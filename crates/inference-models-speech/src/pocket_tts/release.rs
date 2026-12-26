@@ -13,10 +13,41 @@ pub enum Flow {
     Residual,
 }
 
+/// A Phonon repo's `config.json`: the languages, the end of speech and the conditions every audio frame is given.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct PhononConfig {
+    pub languages: Vec<String>,
+    pub eos_threshold: f32,
+    pub num_speakers: usize,
+    pub duration_delta: f32,
+    pub duration_delta_scale: f32,
+    pub duration_delta_max_period: f32,
+}
+
+/// Whose recipe a checkpoint was trained with, where the two differ and the tensors do not tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    /// Kyutai's, a folder a language.
+    PocketTts,
+    /// Gradium's, a repo a model, whose tokenizer cleans the text up itself.
+    Phonon,
+}
+
+impl Family {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PocketTts => "Pocket TTS",
+            Self::Phonon => "Phonon",
+        }
+    }
+}
+
 /// How one checkpoint is run.
 #[derive(Clone, Debug)]
 pub struct Release {
-    pub language: &'static str,
+    pub family: Family,
+    /// The languages it speaks, as a request names them.
+    pub languages: Vec<String>,
     /// The voice for a request that names none.
     pub voice: &'static str,
     /// Characters spoken as others, or left out.
@@ -28,9 +59,14 @@ pub struct Release {
     pub residual_flow: bool,
     /// A frame whose end logit is above this ends the speech.
     pub end_threshold: f32,
+    /// Frames before this one do not end the speech.
+    pub min_frames: usize,
 }
 
 const ENGLISH: &str = "english";
+const MIN_FRAMES: usize = 6;
+/// The name of the voice in a Phonon repo itself.
+pub const PHONON_VOICE: &str = "default";
 const END_THRESHOLD: f32 = -4.0;
 const COMPACT_END_THRESHOLD: f32 = -1.0;
 
@@ -103,13 +139,15 @@ impl Release {
             .find(|(language, ..)| name.starts_with(language))
         {
             return Self {
-                language,
+                family: Family::PocketTts,
+                languages: vec![language.to_string()],
                 voice,
                 replace,
                 remove_semicolons,
                 pad_short: false,
                 residual_flow: false,
                 end_threshold: END_THRESHOLD,
+                min_frames: MIN_FRAMES,
             };
         }
         let sized = |size: &str| {
@@ -118,7 +156,8 @@ impl Release {
         };
         let compact = ["2m", "7m", "18m"].into_iter().any(sized);
         Self {
-            language: ENGLISH,
+            family: Family::PocketTts,
+            languages: vec![ENGLISH.to_string()],
             voice: "alba",
             replace: match name {
                 _ if compact => APOSTROPHES_AND_DASHES,
@@ -140,6 +179,21 @@ impl Release {
             } else {
                 END_THRESHOLD
             },
+            min_frames: MIN_FRAMES,
+        }
+    }
+
+    pub fn phonon(config: &PhononConfig) -> Self {
+        Self {
+            family: Family::Phonon,
+            languages: config.languages.clone(),
+            voice: PHONON_VOICE,
+            replace: &[],
+            remove_semicolons: false,
+            pad_short: false,
+            residual_flow: false,
+            end_threshold: config.eos_threshold,
+            min_frames: 0,
         }
     }
 }

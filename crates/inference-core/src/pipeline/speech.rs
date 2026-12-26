@@ -107,6 +107,9 @@ impl FromStr for SpeechLoaderType {
 impl SpeechLoaderType {
     /// Auto-detect speech loader type from a config.json string.
     pub fn auto_detect_from_config(config: &str) -> Option<Self> {
+        if pocket_tts::is_phonon(config) {
+            return Some(Self::PocketTts);
+        }
         if serde_json::from_str::<KokoroConfig>(config).is_ok() {
             return Some(Self::Kokoro);
         }
@@ -325,7 +328,7 @@ fn detect_arch(config: &std::path::Path) -> Result<SpeechLoaderType> {
     }
     SpeechLoaderType::auto_detect_from_config(&json).ok_or_else(|| {
         anyhow::anyhow!(
-            "`{}` is not the config of a Dia, Kokoro, Qwen3-TTS, OmniVoice or LFM2-Audio model; pass the architecture explicitly",
+            "`{}` is not the config of a Dia, Kokoro, Phonon, Qwen3-TTS, OmniVoice or LFM2-Audio model; pass the architecture explicitly",
             config.display()
         )
     })
@@ -448,7 +451,11 @@ impl Loader for SpeechLoader {
             return self.load_model_from_path(&paths, options);
         }
         if arch == SpeechLoaderType::PocketTts {
-            let paths = pocket_tts_paths(&self.model_id, revision, &token_source, silent)?;
+            let paths =
+                match phonon_paths(&self.model_id, revision.as_deref(), &token_source, silent)? {
+                    Some(paths) => paths,
+                    None => pocket_tts_paths(&self.model_id, revision, &token_source, silent)?,
+                };
             return self.load_model_from_path(&paths, options);
         }
         if arch == SpeechLoaderType::OmniVoice {
@@ -947,6 +954,83 @@ pub(crate) fn pocket_folder(model_id: &str) -> Option<(String, String)> {
             format!("{}/{language}", pocket_tts::LANGUAGES_DIR),
         )
     })
+}
+
+/// A Phonon repo or folder's files, `None` for Kyutai's: its own voice, and those of its languages. A folder has the others
+/// in a `voices/` of its own, and a repo takes them from Gradium's.
+fn phonon_paths(
+    model_id: &str,
+    revision: Option<&str>,
+    token_source: &TokenSource,
+    silent: bool,
+) -> Result<Option<SpeechModelPaths>> {
+    use pocket_tts::{
+        PHONON_CONFIG, PHONON_TOKENIZER, PHONON_VOICE_FILE, PHONON_VOICE_LIST, PHONON_VOICES_DIR,
+        PHONON_VOICES_REPO, PhononConfig, WEIGHTS, is_phonon, phonon_voices,
+    };
+    let id = std::path::Path::new(model_id);
+    let local = id.exists();
+    let other = if local {
+        !id.join(PHONON_CONFIG).is_file()
+    } else {
+        pocket_folder(model_id).is_some()
+    };
+    if other {
+        return Ok(None);
+    }
+    let main = "main".to_string();
+    let hub = crate::pipeline::hf::build_api(token_source, !silent)?;
+    let repo = |name: &str, revision: &str| {
+        hub.repo(Repo::with_revision(
+            name.to_string(),
+            RepoType::Model,
+            revision.to_string(),
+        ))
+    };
+    let revision = revision.unwrap_or(&main);
+    let api = repo(model_id, revision);
+    let get = |file: &str| crate::pipeline::hf::get_file(&api, id, file, revision);
+    if !local {
+        let files = crate::pipeline::hf::list_repo_files(&api, id, true, revision)?;
+        if !files.iter().any(|file| file == PHONON_CONFIG) {
+            return Ok(None);
+        }
+    }
+    let config = get(PHONON_CONFIG)?;
+    let json = std::fs::read_to_string(&config)?;
+    if !is_phonon(&json) {
+        return Ok(None);
+    }
+    get(PHONON_TOKENIZER)?;
+    let mut voices = vec![get(PHONON_VOICE_FILE)?];
+    if local {
+        if let Ok(entries) = std::fs::read_dir(id.join(PHONON_VOICES_DIR)) {
+            for entry in entries {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "safetensors") {
+                    voices.push(path);
+                }
+            }
+        }
+    } else {
+        let languages = serde_json::from_str::<PhononConfig>(&json)?.languages;
+        let api = repo(PHONON_VOICES_REPO, &main);
+        let id = std::path::Path::new(PHONON_VOICES_REPO);
+        let get = |file: &str| crate::pipeline::hf::get_file(&api, id, file, &main);
+        let list = phonon_voices(&std::fs::read_to_string(get(PHONON_VOICE_LIST)?)?)?;
+        for voice in list
+            .iter()
+            .filter(|voice| languages.contains(&voice.language))
+        {
+            voices.push(get(&voice.filename)?);
+        }
+    }
+    voices.sort();
+    Ok(Some(SpeechModelPaths {
+        weights: vec![get(WEIGHTS)?],
+        config,
+        voices,
+    }))
 }
 
 /// One language of Pocket TTS: its weights, its tokenizer and every voice. A repo's name alone is its English.

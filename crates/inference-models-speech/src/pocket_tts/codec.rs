@@ -1,4 +1,4 @@
-//! Pocket TTS's Mimi: 12.5 Hz continuous latents to 24 kHz audio, and a voice's audio to latents.
+//! Pocket TTS's and Phonon's Mimi: 12.5 Hz continuous latents to 24 kHz audio, and a voice's audio to latents.
 
 use inference_nn::layers::Activation;
 use inference_quant::ShardedVarBuilder;
@@ -36,7 +36,7 @@ struct Encoder {
     downsample: CausalConv,
 }
 
-fn transformer(vb: &ShardedVarBuilder, device: &Device) -> Result<Transformer> {
+fn transformer(act: Activation, vb: &ShardedVarBuilder, device: &Device) -> Result<Transformer> {
     let vb = vb.pp("transformer");
     let first = vb.pp("layers").pp(0);
     let (intermediate, hidden) = first.pp("linear1").get_unchecked("weight")?.dims2()?;
@@ -53,7 +53,7 @@ fn transformer(vb: &ShardedVarBuilder, device: &Device) -> Result<Transformer> {
             heads: hidden / head_dim,
             kv_heads: hidden / head_dim,
             head_dim,
-            act: Activation::GeluPytorchTanh,
+            act,
             eps: EPS,
             theta: THETA,
             max_positions: MAX_POSITIONS,
@@ -82,21 +82,30 @@ fn seanet(first: &Tensor, dimension: usize, filters: usize) -> Result<SeanetShap
 }
 
 impl Codec {
-    /// `vb` is the checkpoint's `mimi` prefix. Without voice cloning a checkpoint's encoder is zeros and is left out.
-    pub fn new(vb: &ShardedVarBuilder, device: &Device) -> Result<Self> {
+    /// `vb` is the checkpoint's `mimi` prefix. Without voice cloning a checkpoint's encoder is zeros or missing.
+    pub fn new(act: Activation, vb: &ShardedVarBuilder, device: &Device) -> Result<Self> {
         let output = vb.pp("quantizer.output_proj").get_unchecked("weight")?;
         let first = vb.pp("decoder.model.0.conv").get_unchecked("weight")?;
         let (widest, dimension, _) = first.dims3()?;
         let decoder = seanet(&first, dimension, widest >> RATIOS.len())?;
-        let first = vb.pp("encoder.model.0.conv").get_unchecked("weight")?;
-        let cloning = first
-            .abs()?
-            .max_all()?
-            .to_dtype(DType::F32)?
-            .to_scalar::<f32>()?
-            > 0.0;
-        let encoder = cloning
-            .then(|| {
+        let first = vb.pp("encoder.model.0.conv");
+        let first = first
+            .contains_tensor("weight")
+            .then(|| first.get_unchecked("weight"))
+            .transpose()?;
+        let peak = |xs: &Tensor| {
+            xs.abs()?
+                .max_all()?
+                .to_dtype(DType::F32)?
+                .to_scalar::<f32>()
+        };
+        let cloning = match &first {
+            Some(first) => peak(first)? > 0.0,
+            None => false,
+        };
+        let encoder = first
+            .filter(|_| cloning)
+            .map(|first| {
                 let down = vb.pp("downsample.conv.conv");
                 let (latent, dimension, _) = down.get_unchecked("weight")?.dims3()?;
                 Ok::<_, inference_tensor::Error>(Encoder {
@@ -104,7 +113,7 @@ impl Codec {
                         &seanet(&first, dimension, first.dim(0)?)?,
                         &vb.pp("encoder.model"),
                     )?,
-                    transformer: transformer(&vb.pp("encoder_transformer"), device)?,
+                    transformer: transformer(act, &vb.pp("encoder_transformer"), device)?,
                     downsample: CausalConv::with(
                         dimension,
                         latent,
@@ -119,7 +128,7 @@ impl Codec {
         Ok(Self {
             output: output.squeeze(2)?,
             upsample: FrameUpsample::new(dimension, STEPS, &vb.pp("upsample.convtr.convtr"))?,
-            decoder_transformer: transformer(&vb.pp("decoder_transformer"), device)?,
+            decoder_transformer: transformer(act, &vb.pp("decoder_transformer"), device)?,
             decoder: Seanet::decoder(&decoder, &vb.pp("decoder.model"))?,
             encoder,
         })

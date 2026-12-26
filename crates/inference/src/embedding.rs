@@ -48,7 +48,7 @@ impl EmbeddingRequestBuilder {
         self
     }
 
-    /// One item of `parts`, for a model that reads their media; [`crate::Model::embed_parts`] takes decoded media.
+    /// One item of `parts`, for a model that reads their media; [`inference_api::Engine::embed_parts`] takes decoded media.
     pub fn add_parts(mut self, parts: impl IntoIterator<Item = EmbeddingUrlPart>) -> Self {
         let parts = parts.into_iter().map(|part| match part {
             EmbeddingUrlPart::Text(text) => MessageContent::text_part(text),

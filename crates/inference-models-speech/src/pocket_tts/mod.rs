@@ -1,5 +1,5 @@
-//! Pocket TTS (`kyutai/pocket-tts`): a small language model over continuous Mimi latents, each frame drawn by a flow head
-//! from the model's state, in a voice whose keys and values come before the text.
+//! Pocket TTS (`kyutai/pocket-tts`) and Phonon (`gradium/phonon-31m-en`): a small language model over continuous Mimi
+//! latents, each frame drawn by a flow head from the model's state, in a voice whose keys and values come before the text.
 
 mod codec;
 mod flow;
@@ -30,8 +30,8 @@ use tokenizers::Tokenizer;
 
 pub use codec::{Codec, HOP, SAMPLE_RATE};
 use flow::FlowHead;
-pub use release::Release;
-pub use text::{Splitter, ids, prepare};
+pub use release::{Family, PHONON_VOICE, PhononConfig, Release};
+pub use text::{Splitter, cleaned, ids, prepare};
 
 use crate::layers::Activation;
 use crate::mimi::linear;
@@ -40,6 +40,16 @@ use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference};
 
 pub const WEIGHTS: &str = "model.safetensors";
 pub const TOKENIZER: &str = "tokenizer.json";
+/// Phonon's tokenizer that cleans text up; its `tokenizer.json` leaves that to the caller.
+pub const PHONON_TOKENIZER: &str = "tokenizer.5.0.0.json";
+pub const PHONON_CONFIG: &str = "config.json";
+pub const PHONON_MODEL_TYPE: &str = "gradium_phonon_tts";
+/// The voice in a Phonon repo itself, and the repo of the others.
+pub const PHONON_VOICE_FILE: &str = "default-voice.safetensors";
+pub const PHONON_VOICES_REPO: &str = "gradium/phonon-voices";
+/// The list of a repo's Phonon voices, and their folder beside it.
+pub const PHONON_VOICE_LIST: &str = "voices.jsonl";
+pub const PHONON_VOICES_DIR: &str = "voices";
 /// The folder of a language's voices, each the language model's keys and values after a clip of it.
 pub const VOICES_DIR: &str = "embeddings";
 /// The folder of a repo's languages, and the one spoken when none is asked for.
@@ -64,7 +74,6 @@ const FRAME_RATE: f32 = 12.5;
 // speech is cut off after its estimated length, at this many tokens a second and so many seconds over
 const TOKENS_PER_SECOND: f32 = 3.0;
 const SPARE_SECONDS: f32 = 2.0;
-const MIN_FRAMES: usize = 6;
 // the fade over the codec's first samples, whose state starts empty
 const FADE_IN: usize = SAMPLE_RATE / 200;
 // a clip ends on this much silence, faded into, after its last 20 ms within 35 dB of its loudest
@@ -104,6 +113,8 @@ pub struct PocketTts {
     input: Linear,
     state_proj: Option<Tensor>,
     end: Linear,
+    // added to every audio frame
+    condition: Option<Tensor>,
     flow: FlowHead,
     first_frame: Tensor,
     before_voice: Option<Tensor>,
@@ -121,6 +132,90 @@ pub struct PocketTts {
 pub fn is_language_dir(dir: &Path) -> bool {
     // SAFETY: the header alone is read
     unsafe { MmapedSafetensors::new(dir.join(WEIGHTS)) }.is_ok_and(|file| file.get(MARKER).is_ok())
+}
+
+/// Whether `config.json`'s text is a Phonon model's.
+pub fn is_phonon(config: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(config)
+        .is_ok_and(|config| config["model_type"] == PHONON_MODEL_TYPE)
+}
+
+/// One line of `voices.jsonl`.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct PhononVoice {
+    pub filename: String,
+    pub name: String,
+    pub voice_id: String,
+    pub language: String,
+}
+
+pub fn phonon_voices(list: &str) -> anyhow::Result<Vec<PhononVoice>> {
+    let lines = list.lines().filter(|line| !line.trim().is_empty());
+    Ok(lines
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<_>>()?)
+}
+
+// the names a request may give each voice's file: Phonon's list names its files, which are called by id
+fn voice_names(release: &Release, voices: &[PathBuf]) -> anyhow::Result<BTreeMap<String, PathBuf>> {
+    let mut named = BTreeMap::new();
+    let mut listed = HashMap::new();
+    for path in voices {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        if release.family == Family::PocketTts {
+            named.insert(stem.into_owned(), path.clone());
+            continue;
+        }
+        if path
+            .file_name()
+            .is_some_and(|name| name == PHONON_VOICE_FILE)
+        {
+            named.insert(PHONON_VOICE.to_string(), path.clone());
+            continue;
+        }
+        let root = path
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(Path::new(""));
+        if !listed.contains_key(root) {
+            let list = root.join(PHONON_VOICE_LIST);
+            let list = if list.is_file() {
+                phonon_voices(&std::fs::read_to_string(list)?)?
+            } else {
+                Vec::new()
+            };
+            listed.insert(root, list);
+        }
+        let voice = listed[root].iter().find(|voice| voice.voice_id == stem);
+        let name = voice.map_or(stem.to_string(), |voice| voice.name.to_lowercase());
+        named.insert(name, path.clone());
+    }
+    Ok(named)
+}
+
+// the sum of the conditions Phonon adds to every audio frame: how many speak, and the duration asked for
+fn condition(config: &PhononConfig, vb: &ShardedVarBuilder, device: &Device) -> Result<Tensor> {
+    let speakers = vb.pp("num_speakers");
+    let row = speakers
+        .pp("embed")
+        .get_unchecked("weight")?
+        .narrow(0, config.num_speakers, 1)?;
+    let speakers = row.matmul(&speakers.pp("output_proj").get_unchecked("weight")?.t()?)?;
+    let proj = vb
+        .pp("duration_delta.output_proj")
+        .get_unchecked("weight")?;
+    let half = proj.dim(1)? / 2;
+    let phase = config.duration_delta * config.duration_delta_scale;
+    #[allow(clippy::cast_precision_loss)]
+    let phases = (0..half).map(|i| {
+        phase
+            / config
+                .duration_delta_max_period
+                .powf(i as f32 / (half - 1) as f32)
+    });
+    let waves = phases.clone().map(f32::cos).chain(phases.map(f32::sin));
+    let waves = Tensor::from_vec(waves.collect::<Vec<_>>(), (1, 2 * half), device)?;
+    speakers + waves.matmul(&proj.t()?)?
 }
 
 // the checkpoint as f32, the language model's feed-forward layers named as the decoder stack reads them
@@ -168,17 +263,40 @@ fn end_on_pause(mut samples: Vec<f32>) -> Vec<f32> {
 }
 
 impl PocketTts {
-    /// One language's folder: the weights and tokenizer; `voices` are its `embeddings/` files.
+    /// One model's folder: the weights, the tokenizer and Phonon's config; `voices` are its files of voices.
     pub fn load(dir: &Path, voices: &[PathBuf], device: &Device) -> anyhow::Result<Self> {
-        let tokenizer = tokenizer_from_file(&dir.join(TOKENIZER))?;
-        let name = dir.file_name().unwrap_or_default().to_string_lossy();
-        let release = Release::named(&name);
+        let config = dir.join(PHONON_CONFIG);
+        let config = config
+            .is_file()
+            .then(|| std::fs::read_to_string(config))
+            .transpose()?
+            .filter(|config| is_phonon(config));
+        let phonon = config
+            .map(|config| serde_json::from_str::<PhononConfig>(&config))
+            .transpose()?;
+        let (release, tokenizer, act) = match &phonon {
+            Some(config) => (Release::phonon(config), PHONON_TOKENIZER, Activation::Gelu),
+            None => {
+                let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                (
+                    Release::named(&name),
+                    TOKENIZER,
+                    Activation::GeluPytorchTanh,
+                )
+            }
+        };
+        let tokenizer = tokenizer_from_file(&dir.join(tokenizer))?;
         let vb = ShardedSafeTensors::wrap(weights(dir, device)?, DType::F32, device.clone());
-        let codec = Codec::new(&vb.pp("mimi"), device)?;
+        let codec = Codec::new(act, &vb.pp("mimi"), device)?;
         let vb = vb.pp("flow_lm");
-        let (stack, layers, heads) = Self::stack(&vb, device)?;
+        let (stack, layers, heads) = Self::stack(act, &vb, device)?;
         let hidden = vb.pp(FINAL_NORM).get_unchecked("weight")?.elem_count();
-        let embed = vb.pp("conditioner.embed").get_unchecked("weight")?;
+        let conditioners = vb.pp("condition_provider.conditioners");
+        let text = match &phonon {
+            Some(_) => conditioners.pp("transcript_in_segment"),
+            None => vb.pp("conditioner"),
+        };
+        let embed = text.pp("embed").get_unchecked("weight")?;
         let embed = if vb.contains_tensor("conditioner.proj.weight") {
             let proj = vb.pp("conditioner.proj").get_unchecked("weight")?;
             embed.matmul(&proj.t()?)?
@@ -204,32 +322,34 @@ impl PocketTts {
             )?,
             state_proj,
             end: linear(state, 1, true, &vb.pp("out_eos"))?,
-            flow: FlowHead::new(release.residual_flow, &vb.pp("flow_net"), device)?,
+            condition: phonon
+                .as_ref()
+                .map(|config| condition(config, &conditioners, device))
+                .transpose()?,
+            flow: FlowHead::new(&release, &vb.pp("flow_net"), device)?,
             first_frame,
             before_voice: vb
                 .contains_tensor("bos_before_voice")
                 .then(|| vb.get_unchecked("bos_before_voice"))
                 .transpose()?,
-            speaker: vb.get_unchecked("speaker_proj_weight")?,
+            speaker: match &phonon {
+                Some(_) => conditioners
+                    .pp("speaker_wavs.output_proj")
+                    .get_unchecked("weight")?,
+                None => vb.get_unchecked("speaker_proj_weight")?,
+            },
             mean: vb.get_unchecked("emb_mean")?,
             std: vb.get_unchecked("emb_std")?,
             codec,
             tokenizer,
+            voices: voice_names(&release, voices)?,
             release,
-            voices: voices
-                .iter()
-                .filter_map(|path| {
-                    Some((
-                        path.file_stem()?.to_string_lossy().into_owned(),
-                        path.clone(),
-                    ))
-                })
-                .collect(),
             device: device.clone(),
         })
     }
     // the stack, its layers and its key/value heads, whose sizes the checkpoint tells and whose head width all share
     fn stack(
+        act: Activation,
         vb: &ShardedVarBuilder,
         device: &Device,
     ) -> anyhow::Result<(DecoderStack, usize, usize)> {
@@ -257,7 +377,7 @@ impl PocketTts {
             num_heads: width / HEAD_DIM,
             num_kv_heads: heads,
             head_dim: HEAD_DIM,
-            hidden_act: Activation::GeluPytorchTanh,
+            hidden_act: act,
             rms_norm_eps: EPS,
             rope: RopeKind::Partial {
                 theta: THETA,
@@ -315,10 +435,19 @@ impl PocketTts {
 
     fn voice_path(&self, name: Option<&str>) -> anyhow::Result<&PathBuf> {
         let name = name.unwrap_or(self.release.voice);
-        self.voices.get(name).ok_or_else(|| {
+        let found = match self.release.family {
+            Family::PocketTts => self.voices.get(name),
+            // by its id too, which its file is called
+            Family::Phonon => self.voices.get(&name.to_lowercase()).or_else(|| {
+                let called = |path: &&PathBuf| path.file_stem().is_some_and(|stem| stem == name);
+                self.voices.values().find(called)
+            }),
+        };
+        found.ok_or_else(|| {
             let names = self.voices.keys().map(String::as_str).collect::<Vec<_>>();
             anyhow::anyhow!(
-                "unknown Pocket TTS voice `{name}`; this checkpoint has {}",
+                "unknown {} voice `{name}`; this checkpoint has {}",
+                self.release.family.name(),
                 names.join(", ")
             )
         })
@@ -326,26 +455,34 @@ impl PocketTts {
 
     /// Checks a request's options without generating.
     pub fn validate(&self, options: &SpeechOptions) -> anyhow::Result<()> {
+        let family = self.release.family.name();
         anyhow::ensure!(
             options.phonemes.is_none(),
-            "Pocket TTS speaks `input` text; it does not take `phonemes`"
+            "{family} speaks `input` text; it does not take `phonemes`"
         );
         anyhow::ensure!(
             options.instructions.is_none(),
-            "Pocket TTS takes no `instructions`; pick a voice or give a clip of one"
+            "{family} takes no `instructions`; pick a voice"
         );
         anyhow::ensure!(
             options.speed.is_none_or(|speed| speed == 1.0),
-            "Pocket TTS speaks at its voice's own speed; it does not take `speed`"
+            "{family} speaks at its voice's own speed; it does not take `speed`"
         );
         if let Some(asked) = &options.language {
             anyhow::ensure!(
-                asked.eq_ignore_ascii_case(self.release.language),
-                "this Pocket TTS checkpoint speaks {}, not `{asked}`; load the language's own folder",
-                self.release.language
+                self.release
+                    .languages
+                    .iter()
+                    .any(|language| asked.eq_ignore_ascii_case(language)),
+                "this {family} checkpoint speaks {}, not `{asked}`; load the language's own",
+                self.release.languages.join(", ")
             );
         }
         if options.reference.is_some() {
+            anyhow::ensure!(
+                self.release.family == Family::PocketTts,
+                "Phonon is published without its voice encoder; pick a `voice`"
+            );
             anyhow::ensure!(
                 self.codec.encodes(),
                 "this Pocket TTS checkpoint is published without its voice encoder; `kyutai/pocket-tts` has it"
@@ -364,6 +501,15 @@ impl PocketTts {
     pub fn voice(&self, name: Option<&str>) -> anyhow::Result<StackCache> {
         let path = self.voice_path(name)?;
         let state = inference_tensor::safetensors::load(path, &self.device)?;
+        if self.release.family == Family::Phonon {
+            let width = self.speaker.dim(1)?;
+            let frames = state
+                .get("speaker_wavs")
+                .filter(|frames| matches!(frames.dims(), [1, dim, _] if *dim == width))
+                .ok_or_else(|| anyhow::anyhow!("`{}` is not a Phonon voice", path.display()))?;
+            let frames = frames.squeeze(0)?.t()?.to_dtype(DType::F32)?;
+            return self.after_voice(&frames.contiguous()?);
+        }
         let mut cache = StackCache::new(self.layers, MAX_POSITIONS);
         for (layer, cache) in cache.0.iter_mut().enumerate() {
             let state = state
@@ -392,7 +538,11 @@ impl PocketTts {
 
     /// The state after a clip of a voice.
     pub fn clip(&self, reference: &SpeechReference) -> anyhow::Result<StackCache> {
-        let latents = self.heard(reference)?;
+        self.after_voice(&self.heard(reference)?)
+    }
+
+    // the state after a voice's `latents` `(frames, width)`
+    fn after_voice(&self, latents: &Tensor) -> anyhow::Result<StackCache> {
         let mut prompt = latents.matmul(&self.speaker.t()?)?.unsqueeze(0)?;
         if let Some(before) = &self.before_voice {
             prompt = Tensor::cat(&[before, &prompt], 1)?;
@@ -445,9 +595,16 @@ impl PocketTts {
         let mut end_at = None;
         let mut draws = vec![0f32; width];
         for frame in 0..most {
-            let xs = self.input.forward(&last)?.unsqueeze(0)?;
+            let mut xs = self.input.forward(&last)?;
+            if let Some(condition) = &self.condition {
+                xs = (xs + condition)?;
+            }
+            let xs = xs.unsqueeze(0)?;
             let (state, end) = self.state(xs, cache)?;
-            if end_at.is_none() && frame >= MIN_FRAMES && end > self.release.end_threshold {
+            if end_at.is_none()
+                && frame >= self.release.min_frames
+                && end > self.release.end_threshold
+            {
                 end_at = Some(frame + frames_after);
             }
             // the package draws for the frame it stops at too
@@ -464,7 +621,10 @@ impl PocketTts {
         }
         anyhow::ensure!(!frames.is_empty(), "no frames were asked for");
         if end_at.is_none() && sampling.max_frames.is_none_or(|max| max > estimated) {
-            tracing::warn!("Pocket TTS ran to its length limit without ending a chunk of text");
+            tracing::warn!(
+                "{} ran to its length limit without ending a chunk of text",
+                self.release.family.name()
+            );
         }
         Ok(Tensor::cat(&frames, 0)?
             .broadcast_mul(&self.std)?
@@ -474,6 +634,9 @@ impl PocketTts {
     /// The samples of one chunk's latents.
     pub fn samples(&self, latents: &Tensor) -> Result<Vec<f32>> {
         let mut samples = self.codec.decode(latents)?;
+        if self.release.family == Family::Phonon {
+            return Ok(samples);
+        }
         for (i, x) in samples.iter_mut().take(FADE_IN).enumerate() {
             #[allow(clippy::cast_precision_loss)]
             let gain = i as f32 / (FADE_IN - 1) as f32;
@@ -484,11 +647,15 @@ impl PocketTts {
 
     /// The chunks `text` is spoken in, each as the model reads it and with the frames kept after its end.
     pub fn chunks(&self, text: &str) -> anyhow::Result<Vec<(String, usize)>> {
-        let (prepared, _) = prepare(text, &self.release)?;
+        let prepare = |text: &str| match self.release.family {
+            Family::PocketTts => prepare(text, &self.release),
+            Family::Phonon => cleaned(&self.tokenizer, text),
+        };
+        let (prepared, _) = prepare(text)?;
         Splitter::new(&self.tokenizer, CHUNK_TOKENS)
             .split(&prepared)?
             .iter()
-            .map(|chunk| prepare(chunk, &self.release))
+            .map(|chunk| prepare(chunk))
             .collect()
     }
 
@@ -522,7 +689,8 @@ impl PocketTts {
         self.validate(options)?;
         anyhow::ensure!(
             sampling.steps > 0,
-            "Pocket TTS needs at least one flow step"
+            "{} needs at least one flow step",
+            self.release.family.name()
         );
         let cache = match &options.reference {
             Some(reference) => self.clip(reference)?,

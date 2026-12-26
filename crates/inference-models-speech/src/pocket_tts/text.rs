@@ -23,6 +23,9 @@ const FEW_WORDS: usize = 4;
 const SHORT_PADDING: usize = 8;
 const FRAMES_AFTER_END: usize = 3;
 const FRAMES_AFTER_SHORT_END: usize = 5;
+// Phonon's, the frame that ends the speech included
+const PHONON_AFTER_END: usize = 2;
+const PHONON_AFTER_SHORT_END: usize = 4;
 // a title is looked for in this many tokens before a sentence end, and a closer in this many after it
 const TITLE_TOKENS: usize = 6;
 const CLOSER_TOKENS: usize = 8;
@@ -74,6 +77,24 @@ pub fn prepare(text: &str, release: &Release) -> anyhow::Result<(String, usize)>
         text.insert_str(0, &" ".repeat(SHORT_PADDING));
     }
     Ok((text, after))
+}
+
+/// `text` as Phonon's own tokenizer cleans it up, and how many frames to keep after it says it is done.
+pub fn cleaned(tokenizer: &Tokenizer, text: &str) -> anyhow::Result<(String, usize)> {
+    let text = tokenizer
+        .decode(&ids(tokenizer, text)?, true)
+        .map_err(anyhow::Error::msg)?;
+    let text = text.trim();
+    anyhow::ensure!(
+        text.contains(char::is_alphanumeric),
+        "there is no text to speak"
+    );
+    let after = if text.split_whitespace().count() <= FEW_WORDS {
+        PHONON_AFTER_SHORT_END
+    } else {
+        PHONON_AFTER_END
+    };
+    Ok((text.to_string(), after))
 }
 
 /// `text` ending as a sentence does.
