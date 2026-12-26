@@ -12,6 +12,7 @@ use inference_quant::{
 };
 use inference_tensor::op_matrix::speed::{SpeedCase, matches_filter, peaks, report, speed_sweep};
 use inference_tensor::op_matrix::{FLOATS, spread};
+use inference_tensor::quantized::{GgmlDType, QTensor};
 use inference_tensor::{DType, Device, Result, Tensor};
 
 use super::loaders::{isq, unquantized};
@@ -23,9 +24,9 @@ use crate::layers::{CausalMaskConfig, CausalMasker};
 const OUT: usize = 4096;
 const COLS: usize = 4096;
 const ROWS: [usize; 3] = [1, 8, 512];
-// the types Vulkan reads, which every GPU backend should run near its bound, and the float types GGUFs keep small or
-// sensitive linears in
-const LINEAR_TYPES: [GgufType; 52] = [
+// the types Vulkan reads and this engine writes, which every GPU backend should run near its bound, and the float types
+// GGUFs keep small or sensitive linears in
+const LINEAR_TYPES: [GgufType; 46] = [
     GgufType::F32,
     GgufType::F16,
     GgufType::BF16,
@@ -72,12 +73,6 @@ const LINEAR_TYPES: [GgufType; 52] = [
     GgufType::Q2_0,
     GgufType::Mxfp4,
     GgufType::Nvfp4,
-    GgufType::Tq2T,
-    GgufType::Tqk6,
-    GgufType::Tqk7,
-    GgufType::Tqp5,
-    GgufType::Tqp6,
-    GgufType::Tqp7,
 ];
 // weights a linear dequantizes each forward (ISQ types, bitsandbytes NF4), with their stored bits a value
 const DEQUANTIZED_TYPES: [(IsqType, f64); 3] = [
@@ -127,6 +122,9 @@ const VOCAB: usize = 248_320;
 const RMS_EPS: f32 = 1e-6;
 const WEIGHT_SEED: u64 = 51;
 const ACTIVATION_SEED: u64 = 52;
+// a few superblocks, enough to run each type's quantizer
+const CHECK_ROWS: usize = 2;
+const CHECK_COLS: usize = 512;
 
 // byte and multiply-add counts, far under 2^52
 #[allow(clippy::cast_precision_loss)]
@@ -140,6 +138,16 @@ fn bytes_of(dtype: DType) -> f64 {
 
 fn blocks(ty: GgufType, rows: usize, cols: usize, seed: u64) -> Result<Vec<u8>> {
     let values = spread(rows * cols, seed);
+    // `quantize_matrix` leaves out the types ik_llama.cpp keeps for activations
+    let activation_type = match ty {
+        GgufType::Q8_1 => Some(GgmlDType::Q8_1),
+        GgufType::Q8K => Some(GgmlDType::Q8K),
+        _ => None,
+    };
+    if let Some(dtype) = activation_type {
+        let values = Tensor::from_vec(values, (rows, cols), &Device::Cpu)?;
+        return Ok(QTensor::quantize(&values, dtype)?.data()?.into_owned());
+    }
     let imatrix = vec![1.0f32; cols];
     quantize_matrix(
         ty,
@@ -532,4 +540,17 @@ fn vulkan_op_matrix_speed() {
     };
     let vendor = inference_tensor::op_matrix::vendor(&device);
     run(&device, &format!("vulkan-{vendor}"));
+}
+
+#[test]
+fn vulkan_and_cuda_speed_types_have_blocks() {
+    let failed: Vec<_> = LINEAR_TYPES
+        .into_iter()
+        .chain(EXPERT_TYPES)
+        .filter_map(|ty| {
+            let err = blocks(ty, CHECK_ROWS, CHECK_COLS, WEIGHT_SEED).err()?;
+            Some(format!("{ty:?}: {err}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
