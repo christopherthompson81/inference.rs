@@ -90,7 +90,26 @@ impl BackendStorage for MetalStorage {
     type Device = MetalDevice;
 
     fn try_clone(&self, _: &Layout) -> Result<Self> {
-        Ok(self.clone())
+        // sub-byte dtypes report no size
+        let size = match self.dtype.size_in_bytes() {
+            0 => self.buffer.length(),
+            size => self.count * size,
+        };
+        let buffer = self
+            .device
+            .new_buffer_builder()
+            .with_size_for(size, DType::U8)
+            .with_label("try_clone")
+            .build()?;
+        let mut blit = self.device.blit_command_encoder()?;
+        blit.set_label("try_clone");
+        blit.copy_from_buffer(&self.buffer, 0, &buffer, 0, size);
+        Ok(Self::new(
+            buffer,
+            self.device.clone(),
+            self.count,
+            self.dtype,
+        ))
     }
 
     fn dtype(&self) -> DType {
@@ -2357,4 +2376,144 @@ fn read_to_vec<T: Clone>(buffer: &Buffer, n: usize) -> Vec<T> {
     assert!(!ptr.is_null());
     let slice = unsafe { std::slice::from_raw_parts(ptr, n) };
     slice.to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Device, IndexOp, Storage, Tensor};
+
+    const ROWS: usize = 6;
+    const COLS: usize = 5;
+
+    // The bytes `t`'s whole buffer holds, for dtypes `to_vec` can't read too
+    fn bytes(t: &Tensor) -> Result<Vec<u8>> {
+        let (storage, _) = t.storage_and_layout();
+        let Storage::Metal(storage) = &*storage else {
+            unreachable!("the tensor is on Metal");
+        };
+        let len = storage.buffer.length();
+        MetalStorage::new(
+            storage.buffer.clone(),
+            storage.device.clone(),
+            len,
+            DType::U8,
+        )
+        .to_cpu()
+    }
+
+    fn views(base: &Tensor) -> Result<Vec<Tensor>> {
+        Ok(vec![
+            base.clone(),
+            base.i(2..5)?,
+            base.i((1.., 1..4))?,
+            base.t()?,
+            base.i((3.., 2..))?.t()?,
+            base.i(4)?.broadcast_as((3, COLS))?,
+        ])
+    }
+
+    #[test]
+    fn a_copy_and_its_source_are_written_apart() -> Result<()> {
+        let device = Device::new_metal(0)?;
+        let values = Tensor::arange(1u32, (ROWS * COLS) as u32 + 1, &Device::Cpu)?;
+        for dtype in [
+            DType::U8,
+            DType::U32,
+            DType::I16,
+            DType::I32,
+            DType::I64,
+            DType::BF16,
+            DType::F16,
+            DType::F32,
+            DType::F64,
+            DType::F8E4M3,
+        ] {
+            let filled = || {
+                values
+                    .to_dtype(DType::F32)?
+                    .to_dtype(dtype)?
+                    .reshape((ROWS, COLS))?
+                    .to_device(&device)
+            };
+            let zeros = Tensor::zeros((ROWS, COLS), dtype, &device)?;
+            let read = |t: &Tensor| -> Result<Vec<f64>> {
+                let t = t.to_device(&Device::Cpu)?.flatten_all()?;
+                if dtype == DType::F8E4M3 {
+                    let bits = t.to_vec1::<float8::F8E4M3>()?;
+                    return Ok(bits.iter().map(|x| f64::from(x.to_bits())).collect());
+                }
+                t.to_dtype(DType::F64)?.to_vec1()
+            };
+            for at in 0..views(&zeros)?.len() {
+                let base = filled()?;
+                let view = &views(&base)?[at];
+                let want = read(view)?;
+                let copy = view.copy()?;
+                assert_eq!(copy.layout(), view.layout());
+                base.slice_set(&zeros, 0, 0)?;
+                assert_eq!(read(&copy)?, want, "{dtype:?} view {at}, source written");
+                assert!(read(view)?.iter().all(|&x| x == 0.));
+
+                let base = filled()?;
+                let view = &views(&base)?[at];
+                let copy = view.copy()?;
+                if copy.is_contiguous() {
+                    copy.slice_set(&copy.zeros_like()?, 0, 0)?;
+                    assert_eq!(read(view)?, want, "{dtype:?} view {at}, copy written");
+                    assert!(read(&copy)?.iter().all(|&x| x == 0.));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // More work than a command buffer takes, none of it waited for: the copy falls after the write it reads and before
+    // the next, whether a blit or a compute kernel does the writing
+    #[test]
+    fn a_copy_keeps_its_place_among_unsubmitted_writes() -> Result<()> {
+        const STEPS: usize = 200;
+        const N: usize = 1 << 16;
+        let device = Device::new_metal(0)?;
+        let state = Tensor::zeros((2, N), DType::F32, &device)?;
+        let mut copies = Vec::with_capacity(STEPS);
+        for step in 0..STEPS {
+            let next = (state.i(1)? + 1.)?.unsqueeze(0)?;
+            if step % 2 == 0 {
+                // a row at a time: blits
+                state.slice_set(&next, 0, 0)?;
+                state.slice_set(&next, 0, 1)?;
+            } else {
+                // part of each row: the copy2d kernel
+                let next = next.broadcast_as((2, N))?.contiguous()?;
+                for half in [0, N / 2] {
+                    state.slice_set(&next.narrow(1, half, N / 2)?.contiguous()?, 1, half)?;
+                }
+            }
+            copies.push(state.i(1)?.copy()?);
+        }
+        for (step, copy) in copies.iter().enumerate() {
+            let (min, max) = (copy.min(0)?, copy.max(0)?);
+            let want = (step + 1) as f32;
+            let got = (min.to_scalar::<f32>()?, max.to_scalar::<f32>()?);
+            assert_eq!(got, (want, want), "step {step}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_and_sub_byte_tensors_copy() -> Result<()> {
+        let device = Device::new_metal(0)?;
+        let empty = Tensor::zeros((0, 3), DType::F32, &device)?.copy()?;
+        assert_eq!(empty.to_vec2::<f32>()?.len(), 0);
+        // their dtypes have no whole size in bytes
+        let data = (1..=12).collect::<Vec<u8>>();
+        for dtype in [DType::F4, DType::F6E2M3, DType::F6E3M2, DType::F8E8M0] {
+            let packed = Tensor::from_raw_buffer(&data, dtype, &[data.len()], &device)?;
+            let copy = packed.copy()?;
+            assert!(!packed.same_storage(&copy));
+            assert_eq!(bytes(&copy)?[..data.len()], data, "{dtype:?}");
+        }
+        Ok(())
+    }
 }

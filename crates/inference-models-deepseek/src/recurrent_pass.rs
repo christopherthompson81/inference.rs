@@ -135,8 +135,8 @@ impl<M: ReplayMixer> RecurrentPass<M> {
                 )
             } else {
                 (
-                    state.conv_state.contiguous()?.copy()?,
-                    state.recurrent_state.contiguous()?.copy()?,
+                    state.conv_state.force_contiguous()?,
+                    state.recurrent_state.force_contiguous()?,
                 )
             };
             let (out, inputs) = mixer.forward_replayable(xs, &mut state, batch_kind)?;
@@ -247,6 +247,140 @@ impl<M: ReplayMixer> RecurrentReplays<M> {
                 };
                 mixer.replay(inputs, &mut state, keep)?;
                 state.commit(pool, &slots, host_slots)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use inference_tensor::{DType, Device};
+
+    use super::*;
+    use crate::kv_cache::{
+        HybridCacheConfig, HybridLayerType, RecurrentLayerConfig, RecurrentStateSpec,
+    };
+
+    const HEADS: usize = 2;
+    const DIM: usize = 4;
+    const CONV: usize = 3;
+
+    /// Adds each row's token values to both states: the conv state in a new tensor, the recurrent one where it lies.
+    struct Adder;
+
+    impl Adder {
+        fn advance(xs: &Tensor, cache: &mut GdnLayerCache) -> Result<()> {
+            let sums = xs.sum(1)?;
+            cache.conv_state = cache.conv_state.broadcast_add(&sums.unsqueeze(2)?)?;
+            let sums = sums.unsqueeze(2)?.unsqueeze(3)?;
+            let next = cache.recurrent_state.broadcast_add(&sums)?;
+            cache.recurrent_state.slice_set(&next, 0, 0)
+        }
+    }
+
+    impl ReplayMixer for Adder {
+        type Inputs = Tensor;
+
+        fn forward(
+            &self,
+            xs: &Tensor,
+            cache: &mut GdnLayerCache,
+            _: RecurrentBatchKind,
+        ) -> Result<Tensor> {
+            Self::advance(xs, cache)?;
+            Ok(xs.clone())
+        }
+        fn forward_replayable(
+            &self,
+            xs: &Tensor,
+            cache: &mut GdnLayerCache,
+            kind: RecurrentBatchKind,
+        ) -> Result<(Tensor, Tensor)> {
+            Ok((self.forward(xs, cache, kind)?, xs.clone()))
+        }
+        fn replay(&self, inputs: &Tensor, cache: &mut GdnLayerCache, keep: usize) -> Result<()> {
+            Self::advance(&inputs.narrow(1, 0, keep)?, cache)
+        }
+        fn select_rows(inputs: &Tensor, rows: &Tensor) -> Result<Tensor> {
+            inputs.index_select(rows, 0)
+        }
+    }
+
+    // A verify step of three rows that keeps one leaves the states one row on
+    #[test]
+    fn rewinding_starts_from_the_states_before_the_step() -> Result<()> {
+        let mut devices = vec![Device::Cpu];
+        if cfg!(feature = "metal") {
+            devices.push(Device::new_metal(0)?);
+        }
+        for device in devices {
+            for slots in [vec![1u32], vec![2, 0]] {
+                let config = HybridCacheConfig {
+                    initial_capacity: Some(3),
+                    layer_types: vec![HybridLayerType::Recurrent],
+                    max_seq_len: 8,
+                    recurrent: RecurrentLayerConfig {
+                        conv_dim: 1,
+                        conv_width: CONV,
+                        state: RecurrentStateSpec::Gdn {
+                            heads: HEADS,
+                            key_dim: DIM,
+                            value_dim: DIM,
+                        },
+                        recurrent_dtype: Some(DType::F32),
+                    },
+                    auxiliary: Vec::new(),
+                };
+                let mut cache =
+                    HybridCache::new(config, DType::F32, std::slice::from_ref(&device))?;
+                let indices = Tensor::new(slots.as_slice(), &device)?;
+                cache.set_state_indices_with_host(Some(indices.clone()), Some(slots.clone()))?;
+                let mut pass = RecurrentPass::<Adder> {
+                    label: "adder",
+                    metadata: RecurrentMetadata::new(
+                        RecurrentBatchKind::SpeculativeDecode,
+                        indices,
+                        Some(slots.clone()),
+                    ),
+                    verifying: true,
+                    replays: Vec::new(),
+                };
+                let xs = Tensor::new(&[[[1f32], [10.], [100.]]], &device)?.repeat((
+                    slots.len(),
+                    1,
+                    1,
+                ))?;
+                pass.forward(&Adder, 0, &xs, &mut cache)?;
+                let replays = RecurrentReplays::default();
+                replays.keep(pass);
+                let rows = (0..slots.len())
+                    .map(|batch_idx| SpeculativeCommitRow {
+                        seq_id: batch_idx,
+                        batch_idx,
+                        keep_rows: 1,
+                        accepted_all: false,
+                        terminal: false,
+                    })
+                    .collect::<Vec<_>>();
+                replays.rewind(&mut cache, |_| Some(&Adder), &rows)?;
+
+                let Some(HybridLayerCache::Recurrent(pool)) = cache.get_mut(0) else {
+                    unreachable!("the layer is recurrent");
+                };
+                for (name, state) in [
+                    ("conv", &pool.conv_state),
+                    ("recurrent", &pool.recurrent_state),
+                ] {
+                    let state = state.flatten_from(1)?.to_vec2::<f32>()?;
+                    for (slot, values) in (0u32..).zip(&state) {
+                        let want = f32::from(u8::from(slots.contains(&slot)));
+                        assert!(
+                            values.iter().all(|&x| x == want),
+                            "{name} state of slot {slot}, slots {slots:?} on {device:?}: {values:?}"
+                        );
+                    }
+                }
             }
         }
         Ok(())

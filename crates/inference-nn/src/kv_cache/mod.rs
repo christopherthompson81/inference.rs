@@ -744,6 +744,41 @@ mod metal_tests {
         }
         Ok(())
     }
+
+    // One KV head leaves the retained window contiguous, and one longer than the slack overlaps where it moves to
+    #[test]
+    fn metal_rotating_window_moves_over_itself() -> inference_tensor::Result<()> {
+        const LONG_WINDOW: usize = 4 * NormalCache::CACHE_GROW_SIZE;
+        let metal = Device::new_metal(0)?;
+        let mut wrong = Vec::new();
+        for head_dim in [1, 64, 256] {
+            let tokens = |start: usize, len: usize| {
+                Tensor::arange(start as f32, (start + len) as f32, &metal)?
+                    .reshape((1, 1, len, 1))?
+                    .broadcast_as((1, 1, len, head_dim))?
+                    .contiguous()
+            };
+            let mut cache = KvCache::new_rotating(2, LONG_WINDOW, LONG_WINDOW);
+            cache.append(&tokens(0, LONG_WINDOW)?, &tokens(0, LONG_WINDOW)?)?;
+            // the first grows the buffer, the second fills it and the third moves the window
+            let mut end = LONG_WINDOW;
+            for len in [1, NormalCache::CACHE_GROW_SIZE, 1] {
+                cache.append(&tokens(end, len)?, &tokens(end, len)?)?;
+                end += len;
+            }
+            let want = tokens(end - LONG_WINDOW, LONG_WINDOW)?;
+            for kv in [cache.k()?, cache.v()?] {
+                let kv = kv.expect("the cache holds the window");
+                let off = kv.sub(&want)?.abs()?.flatten_all()?.max(0)?;
+                let off = off.to_scalar::<f32>()?;
+                if off > 0. {
+                    wrong.push((head_dim, off));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "(head dim, tokens off): {wrong:?}");
+        Ok(())
+    }
 }
 
 #[cfg(test)]

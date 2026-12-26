@@ -90,6 +90,9 @@ const LOGPROB_TOLERANCE: f32 = 1e-4;
 // cuBLAS and the paged attention kernels add up in other orders than the CPU's, and a long prompt's chunked scan
 // multiplies in TF32 (0.0026 from the CPU over 128 states)
 const CUDA_LOGPROB_TOLERANCE: f32 = 5e-3;
+// Metal's kernels, likewise
+#[cfg(feature = "metal")]
+const METAL_LOGPROB_TOLERANCE: f32 = 5e-3;
 // Vulkan's ops sum in other orders than the CPU's (its attention, and its kernels as they land), as CUDA's do
 const VULKAN_LOGPROB_TOLERANCE: f32 = 1e-3;
 // an ISQ checkpoint's decode and one prefill on Vulkan: the same int8 activations, summed in another order
@@ -109,6 +112,8 @@ const BF16_LOGPROB_TOLERANCE: f32 = 0.1;
 const CIMATRIX: &str = "collected.cimatrix";
 const PREFIX_CACHE_SEQS: usize = 4;
 const PAGED_BLOCK: usize = 32;
+// Metal caps its paged cache at the context's K/V in whole MiB, and 4096 tokens of this one's take half of one
+const POSITIONS: usize = if cfg!(feature = "metal") { 16384 } else { 4096 };
 const MTP_N_PREDICT: usize = 2;
 // enough steps that drafts are rejected at several positions, each replaying the Mamba state
 const MTP_MAX_LEN: usize = 24;
@@ -181,7 +186,7 @@ fn config(shape: Shape) -> serde_json::Value {
         "moe_shared_expert_intermediate_size": SHARED_WIDTH,
         "routed_scaling_factor": 2.5,
         "layer_norm_epsilon": 1e-5,
-        "max_position_embeddings": 4096,
+        "max_position_embeddings": POSITIONS,
         "tie_word_embeddings": false,
         "num_nextn_predict_layers": 1,
         "mtp_layers_block_type": ["attention", "moe"],
@@ -478,6 +483,21 @@ async fn an_mtp_head_drafts_on_vulkan_without_changing_greedy_output() -> anyhow
     .await
 }
 
+// Metal's scan advances the state it is handed in place, as CUDA's does
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn an_mtp_head_drafts_on_metal_without_changing_greedy_output() -> anyhow::Result<()> {
+    drafting_keeps_greedy_output(
+        |b| b,
+        &|b| b.with_builtin_mtp(Some(MTP_N_PREDICT)),
+        Shape::BASE,
+        ModelDType::F32,
+        None,
+        METAL_LOGPROB_TOLERANCE,
+    )
+    .await
+}
+
 // on CUDA in BF16 with quantized experts, whose scan advances the state it is handed in place: a verify step's replay
 // starts from a copy of the state before it, and the verify steps replay as graphs carrying the Mamba stash
 #[tokio::test]
@@ -585,7 +605,8 @@ async fn drafting_keeps_greedy_output(
         let mut builder = place(
             TextModelBuilder::new(dir.path().to_string_lossy())
                 .with_dtype(dtype)
-                .with_prefix_cache_n(None),
+                .with_prefix_cache_n(None)
+                .with_auto_map_sizing(POSITIONS, 1),
         )
         .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?);
         if let Some(isq) = isq {
