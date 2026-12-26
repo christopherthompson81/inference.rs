@@ -25,7 +25,7 @@ CARD_KEYS = ("general.name", "general.basename", "general.size_label", "general.
              "general.datasets", "general.repo_url", "general.description", "general.author", "general.quantized_by",
              "general.url", "general.doi", "general.uuid", "general.source")
 # GGML block sizes (elements, bytes) for the float types a conversion writes
-TYPE_SIZE = {0: (1, 4), 1: (1, 2), 30: (1, 2), 8: (32, 34)}
+TYPE_SIZE = {0: (1, 4), 1: (1, 2), 30: (1, 2), 8: (32, 34), 39: (32, 17)}
 CHUNK = 1 << 24
 ULP_TENSORS = re.compile(r"\.ssm_a$")
 F32 = 0

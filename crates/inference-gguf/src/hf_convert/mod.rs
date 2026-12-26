@@ -1,5 +1,6 @@
-//! A Hugging Face checkpoint as the GGUF llama.cpp's `convert_hf_to_gguf.py` writes from it, built a tensor at a time
-//! for the requantizer: the same metadata and tensors, less the model-card `general.*` keys no loader reads.
+//! A checkpoint, Hugging Face's or in Mistral's own format, as the GGUF llama.cpp's `convert_hf_to_gguf.py` writes from
+//! it, built a tensor at a time for the requantizer: the same metadata and tensors, less the model-card `general.*` keys
+//! no loader reads.
 
 mod bert;
 mod deepseek;
@@ -12,6 +13,7 @@ mod granite;
 mod inkling2;
 mod metadata;
 mod moe_decoders;
+mod nemochonk;
 mod nemotron_h;
 mod phi;
 mod pre_hashes;
@@ -51,9 +53,41 @@ const FILE_TYPE_F32: u32 = 0;
 const FILE_TYPE_F16: u32 = 1;
 const FILE_TYPE_BF16: u32 = 32;
 const SAFETENSORS_HEADER_LEN: u64 = 8;
-const INDEX_FILE: &str = "model.safetensors.index.json";
-const SHARD_PREFIX: &str = "model";
 const SHARD_SUFFIX: &str = ".safetensors";
+
+/// The files that hold a checkpoint's config and weights.
+pub(crate) struct Layout {
+    pub config: &'static str,
+    pub index: &'static str,
+    shard_prefix: &'static str,
+}
+
+const HUGGING_FACE: Layout = Layout {
+    config: "config.json",
+    index: "model.safetensors.index.json",
+    shard_prefix: "model",
+};
+pub(crate) const MISTRAL: Layout = Layout {
+    config: "params.json",
+    index: "consolidated.safetensors.index.json",
+    shard_prefix: "consolidated",
+};
+
+impl Layout {
+    /// Mistral's format when the directory has no `config.json`.
+    pub fn of(dir: &Path) -> &'static Self {
+        let has = |layout: &Self| dir.join(layout.config).is_file();
+        if has(&MISTRAL) && !has(&HUGGING_FACE) {
+            &MISTRAL
+        } else {
+            &HUGGING_FACE
+        }
+    }
+
+    pub fn is_native(&self) -> bool {
+        self.config == MISTRAL.config
+    }
+}
 
 /// The float type a converted GGUF stores its weight matrices at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,13 +209,14 @@ pub(crate) struct Checkpoint {
 impl Checkpoint {
     fn open(dir: &Path) -> Result<Self> {
         let config = read_config(dir)?;
-        let shard_names = match std::fs::read_to_string(dir.join(INDEX_FILE)) {
+        let layout = Layout::of(dir);
+        let shard_names = match std::fs::read_to_string(dir.join(layout.index)) {
             Ok(text) => {
                 let index: Json = serde_json::from_str(&text)?;
                 let mut names = index
                     .get("weight_map")
                     .and_then(Json::as_object)
-                    .with_context(|| format!("{INDEX_FILE} has no weight map"))?
+                    .with_context(|| format!("{} has no weight map", layout.index))?
                     .values()
                     .filter_map(Json::as_str)
                     .map(str::to_string)
@@ -193,7 +228,7 @@ impl Checkpoint {
             Err(_) => {
                 let mut names = std::fs::read_dir(dir)?
                     .filter_map(|e| e.ok()?.file_name().into_string().ok())
-                    .filter(|n| n.starts_with(SHARD_PREFIX) && n.ends_with(SHARD_SUFFIX))
+                    .filter(|n| n.starts_with(layout.shard_prefix) && n.ends_with(SHARD_SUFFIX))
                     .collect::<Vec<_>>();
                 names.sort();
                 names
@@ -489,6 +524,10 @@ pub(crate) enum ValueOp {
     AddOne,
     // MXFP4 blocks, which the parts' `Mxfp4Blocks` build
     Mxfp4,
+    // The logistic function of each value, times this
+    Sigmoid(f32),
+    // NemoChonk's streams, each keeping `1 - max_forget * sigmoid(-x)` of itself: the diagonal of a mixing matrix
+    Retention { max_forget: f32 },
     // Uniform scalar multiplier (e.g. Falcon-H1 layer multipliers)
     Scale(f32),
     // Per-row-slice scalar multipliers `(row_count, scale)` in order along axis 0 (Falcon-H1 `mamba.in_proj`)
@@ -566,6 +605,7 @@ enum Architecture {
     Ssm(ssm::SsmFamily),
     Rwkv(rwkv::RwkvFamily),
     Inkling2 { looped: bool },
+    NemoChonk,
 }
 
 fn match_hf_class(class: &str) -> Option<Architecture> {
@@ -847,15 +887,26 @@ fn match_wrapper_fallback(top_class: &str, sub_model_type: Option<&str>) -> Opti
     }
 }
 
-/// The checkpoint's `config.json`, whose bare non-finite floats (Mamba-2's `time_step_limit`) JSON has no form for.
+/// The checkpoint's config, whose bare non-finite floats (Mamba-2's `time_step_limit`) JSON has no form for.
 fn read_config(dir: &Path) -> Result<Json> {
-    let text = std::fs::read_to_string(dir.join("config.json")).context("reading config.json")?;
+    let file = Layout::of(dir).config;
+    let text =
+        std::fs::read_to_string(dir.join(file)).with_context(|| format!("reading {file}"))?;
     let text = inference_nn::loaders::encode_non_finite_floats(&text);
-    serde_json::from_str(&text).context("parsing config.json")
+    serde_json::from_str(&text).with_context(|| format!("parsing {file}"))
+}
+
+// Mistral's format names no class: `convert_hf_to_gguf.py --mistral-format` goes by the config's sections
+fn native_architecture(config: &Json) -> Option<Architecture> {
+    let has = |key: &str| config.get(key).is_some_and(|section| !section.is_null());
+    (has("gdp") && has("hybrid_layer_pattern")).then_some(Architecture::NemoChonk)
 }
 
 fn architecture(dir: &Path) -> Result<Option<Architecture>> {
     let config = read_config(dir)?;
+    if Layout::of(dir).is_native() {
+        return Ok(native_architecture(&config));
+    }
     let top_classes = config
         .get("architectures")
         .and_then(Json::as_array)
@@ -921,7 +972,8 @@ impl HfGgufSource {
     pub fn open(dir: &Path, options: &ConvertOptions) -> Result<Self> {
         let arch = architecture(dir)?.with_context(|| {
             format!(
-                "`{}` is no checkpoint the GGUF converter knows (its config's `architectures`)",
+                "`{}` is no checkpoint the GGUF converter knows (by `architectures` in config.json, or by the \
+                 sections of Mistral's params.json, of which NemoChonk's are known)",
                 dir.display()
             )
         })?;
@@ -964,6 +1016,7 @@ impl HfGgufSource {
             Architecture::Inkling2 { looped } => {
                 inkling2::convert(&checkpoint, looped, outtype, options)?
             }
+            Architecture::NemoChonk => nemochonk::convert(&checkpoint, outtype, options)?,
         };
         let mut plans = HashMap::new();
         let mut tensor_order = Vec::new();
@@ -1205,6 +1258,8 @@ impl HfGgufSource {
             ValueOp::Exp
                 | ValueOp::NegExp
                 | ValueOp::AddOne
+                | ValueOp::Sigmoid(_)
+                | ValueOp::Retention { .. }
                 | ValueOp::Scale(_)
                 | ValueOp::ScaleRows(_)
         ) && dtype != SourceDType::I64
@@ -1226,6 +1281,19 @@ impl HfGgufSource {
                 for v in &mut values {
                     *v += 1.0;
                 }
+            }
+            ValueOp::Sigmoid(factor) => {
+                for v in &mut values {
+                    *v = *factor * sigmoid(*v);
+                }
+            }
+            ValueOp::Retention { max_forget } => {
+                let streams = values.len();
+                let mut matrix = vec![0.0; streams * streams];
+                for (stream, v) in values.iter().enumerate() {
+                    matrix[stream * (streams + 1)] = 1.0 - max_forget * sigmoid(-v);
+                }
+                values = matrix;
             }
             ValueOp::Scale(factor) => {
                 for v in &mut values {
@@ -1317,6 +1385,13 @@ impl HfGgufSource {
         );
         Ok(out)
     }
+}
+
+// in torch's steps, each rounded to f32
+fn sigmoid(x: f32) -> f32 {
+    #[allow(clippy::cast_possible_truncation)]
+    let exp = f64::from(-x).exp() as f32;
+    (1.0 + exp).recip()
 }
 
 fn mxfp4_blocks(pairs: &[u8], scales: &[u8]) -> Result<Vec<u8>> {

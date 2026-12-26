@@ -33,15 +33,16 @@ const PIXTRAL: PixtralNames = PixtralNames {
         linear_2: "vision_language_adapter.w_out",
     },
 };
-const MTP_LAYER: &str = "mtp_layers.0";
+pub(crate) const MTP_LAYER: &str = "mtp_layers.0";
 
-const ROOT: [(&str, &str); 4] = [
+/// The tensors by llama.cpp's name and by the checkpoint's, whose logits and log decays a GGUF holds worked out.
+pub(crate) const ROOT: [(&str, &str); 4] = [
     ("token_embd.weight", "tok_embeddings.weight"),
     ("output_norm.weight", "norm.weight"),
     ("output.weight", "output.weight"),
     ("hc_head_read.weight", "wide_residual_readout.read"),
 ];
-const MIXER: [(&str, &str); 22] = [
+pub(crate) const MIXER: [(&str, &str); 22] = [
     ("attn_norm.weight", "attention_norm.weight"),
     ("hc_attn_read.weight", "attention_connection.reader.read"),
     ("hc_attn_write.weight", "attention_connection.writer.write"),
@@ -74,7 +75,7 @@ const MIXER: [(&str, &str); 22] = [
         "attention.indexer.weights_proj.weight",
     ),
 ];
-const FFN: [(&str, &str); 17] = [
+pub(crate) const FFN: [(&str, &str); 17] = [
     ("ffn_norm.weight", "ffn_norm.weight"),
     ("hc_ffn_read.weight", "ffn_connection.reader.read"),
     ("hc_ffn_write.weight", "ffn_connection.writer.write"),
@@ -93,7 +94,7 @@ const FFN: [(&str, &str); 17] = [
     ("ffn_up_shexp.weight", "shared_experts.w1.weight"),
     ("ffn_down_shexp.weight", "shared_experts.w2.weight"),
 ];
-const MTP: [(&str, &str); 4] = [
+pub(crate) const MTP: [(&str, &str); 4] = [
     ("nextn.eh_proj.weight", "mtp_linear.weight"),
     ("nextn.enorm.weight", "mtp_norm_e.weight"),
     ("nextn.hnorm.weight", "mtp_norm_h.weight"),
@@ -103,6 +104,12 @@ const MTP: [(&str, &str); 4] = [
 fn named<'a>(names: &[(&str, &'a str)], source: &str) -> Option<&'a str> {
     let found = names.iter().find(|(name, _)| *name == source);
     found.map(|(_, native)| *native)
+}
+
+/// The GGUF's name for the tensor a checkpoint calls `native`, where `names` has it.
+pub(crate) fn named_by_checkpoint<'a>(names: &[(&'a str, &str)], native: &str) -> Option<&'a str> {
+    let found = names.iter().find(|(_, name)| *name == native);
+    found.map(|(source, _)| *source)
 }
 
 // llama.cpp stores what each stream keeps as a diagonal mixing matrix

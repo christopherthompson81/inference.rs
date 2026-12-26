@@ -2,7 +2,7 @@
 //! the model card's and a projector's chat template, and the same tensors, byte for byte.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use inference_quant::GgufDType;
@@ -13,6 +13,7 @@ use crate::mmproj_writer::{CHAT_TEMPLATE_KEY, write_mmproj};
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../inference/tests/fixtures");
 const REFERENCE: &str = "model.gguf";
 const PROJECTOR: &str = "mmproj.gguf";
+const NEMOCHONK: &str = "nemochonk_tiny";
 const PRE: &str = "tokenizer.ggml.pre";
 const FILE_TYPE: &str = "general.file_type";
 // what llama.cpp derives from the directory's name and the model card, and a template only we write
@@ -109,9 +110,11 @@ fn text_differences(name: &str) -> Result<Vec<String>> {
         anyhow::bail!("a reference with no pre-tokenizer");
     };
     let dir = checkpoint(&fixture)?;
+    // a tiny Hugging Face tokenizer is none llama.cpp's table knows
+    let hashed = dir.path().join("tokenizer.json").is_file();
     let options = ConvertOptions {
         outtype,
-        tokenizer_pre: Some(pre.clone()),
+        tokenizer_pre: hashed.then(|| pre.clone()),
     };
     let ours = HfGgufSource::open(dir.path(), &options)?;
     let mut tensors = BTreeMap::new();
@@ -151,6 +154,7 @@ fn assert_same(models: &[&str], differences: fn(&str) -> Result<Vec<String>>) {
 fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
     assert_same(
         &[
+            "nemochonk_tiny/native",
             "published_tiny/flint",
             "published_tiny/gpt2",
             "published_tiny/gpt_neox",
@@ -177,9 +181,134 @@ fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
 #[test]
 fn a_tiny_projector_is_written_as_llama_cpp_writes_it() {
     let models = [
+        "nemochonk_tiny/native",
+        "nemochonk_tiny/score",
         "small_vlm_tiny/glm5v",
         "small_vlm_tiny/kimi_k3",
         "small_vlm_tiny/ling3_vl",
     ];
     assert_same(&models, projector_differences);
+}
+
+/// A released checkpoint's header over a file that holds nothing, from lines that each stand for a kind of layer's.
+fn write_published(dir: &Path, params: &Json, condensed: &str) -> Result<()> {
+    let count = |path: &str| {
+        let value = params.pointer(path).and_then(metadata::count);
+        value.with_context(|| path.to_string())
+    };
+    let nested = [
+        ("experts.N.", count("/moe/num_experts")?),
+        (
+            "transformer.layers.N.",
+            count("/vision_encoder/num_hidden_layers")?,
+        ),
+    ];
+    let pattern = params["hybrid_layer_pattern"].as_str();
+    let pattern = pattern.context("a pattern")?.as_bytes();
+    let (mut entries, mut end) = (serde_json::Map::new(), 0);
+    for line in condensed.lines() {
+        let fields = line.split(" | ").collect::<Vec<_>>();
+        let &[name, dtype, shape, expected] = &fields[..] else {
+            anyhow::bail!("{line}");
+        };
+        let expected: usize = expected.parse()?;
+        let shape: Vec<usize> = serde_json::from_str(shape)?;
+        let width = match dtype {
+            "U8" => 1,
+            "BF16" => 2,
+            _ => 4,
+        };
+        let layers = match name.split_once(' ') {
+            Some((kind, rest)) => {
+                let of_kind = (0..pattern.len()).filter(|&i| pattern[i] == kind.as_bytes()[0]);
+                let named = of_kind.map(|i| (format!("layers.{i}.{rest}"), pattern.get(i + 1)));
+                named.collect()
+            }
+            None => vec![(name.to_string(), None)],
+        };
+        let (inner, repeats) = nested
+            .into_iter()
+            .find(|(inner, _)| name.contains(inner))
+            .unwrap_or(("N", 1));
+        // a recurrent layer may have no experts behind it
+        let all = layers.len() * repeats == expected;
+        let held = layers
+            .iter()
+            .filter(|(_, next)| all || *next == Some(&b'E'));
+        let before = entries.len();
+        for (name, _) in held {
+            for index in 0..repeats {
+                let name = name.replace(inner, &inner.replace('N', &index.to_string()));
+                let start = end;
+                end += width * shape.iter().product::<usize>();
+                let entry = serde_json::json!({
+                    "dtype": dtype, "shape": shape, "data_offsets": [start, end]
+                });
+                entries.insert(name, entry);
+            }
+        }
+        anyhow::ensure!(entries.len() - before == expected, "{line}");
+    }
+    let header = serde_json::to_vec(&entries)?;
+    let mut file = File::create(dir.join("consolidated.safetensors"))?;
+    file.write_all(&(header.len() as u64).to_le_bytes())?;
+    file.write_all(&header)?;
+    file.set_len((size_of::<u64>() + header.len() + end) as u64)?;
+    Ok(())
+}
+
+#[test]
+fn the_released_nemochonks_convert_to_llama_cpps_tensors() -> Result<()> {
+    let fixtures = PathBuf::from(FIXTURES).join(NEMOCHONK);
+    for model in ["nano", "flash"] {
+        let published = |file: &str| {
+            let path = fixtures.join("published").join(format!("{model}_{file}"));
+            std::fs::read_to_string(path)
+        };
+        let dir = tempfile::tempdir()?;
+        let params = published("params.json")?;
+        std::fs::write(dir.path().join(MISTRAL.config), &params)?;
+        let tokenizer = crate::tekken::TEKKEN_FILE;
+        std::fs::copy(
+            fixtures.join("native").join(tokenizer),
+            dir.path().join(tokenizer),
+        )?;
+        let params = serde_json::from_str(&params)?;
+        write_published(dir.path(), &params, &published("tensors.txt")?)?;
+        let source = HfGgufSource::open(dir.path(), &ConvertOptions::default())?;
+        let mut found: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (name, info) in &source.header.tensor_infos {
+            let (kind, shape) = (info.ggml_dtype, info.shape.dims());
+            let block = name.strip_prefix("blk.").and_then(|n| n.split_once('.'));
+            let role = match block {
+                Some((_, role)) => format!("blk.N.{role}"),
+                None => name.clone(),
+            };
+            let blocks = found.entry(format!("{role} | {kind} | {shape:?}"));
+            let blocks = blocks.or_default();
+            if let Some((index, _)) = block {
+                blocks.push(index.parse()?);
+            }
+        }
+        let found = found.into_iter().map(|(tensor, mut blocks)| {
+            blocks.sort_unstable();
+            format!("{tensor} | {blocks:?}")
+        });
+        let found = found.collect::<BTreeSet<_>>();
+        let expected = published("gguf.txt")?;
+        let expected = expected.lines().map(str::to_string).collect();
+        let differ = found.symmetric_difference(&expected).collect::<Vec<_>>();
+        assert!(differ.is_empty(), "{model}: {differ:#?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn config_json_comes_before_params_json() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (file, native) in [(MISTRAL.config, true), (HUGGING_FACE.config, false)] {
+        std::fs::write(dir.path().join(file), "{}")?;
+        assert_eq!(Layout::of(dir.path()).is_native(), native, "with {file}");
+    }
+    Ok(())
 }

@@ -1,6 +1,6 @@
 //! Tiny random NemoChonk checkpoints in Mistral's own format and as llama.cpp converts them, against what llama.cpp
-//! computes from them: logits, the MTP layer's drafts, and prompts with an image. scripts/nemochonk_tiny_reference.py
-//! regenerates the fixtures.
+//! computes from them: logits, the MTP layer's drafts, and prompts with an image. scripts/nemochonk_tiny_reference.py and
+//! scripts/nemochonk_gguf_reference.py regenerate the fixtures.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -9,13 +9,15 @@ use inference::{
     GgufModelBuilder, IsqType, LogitsOutput, Model, ModelDType, MultimodalModelBuilder,
     PagedAttentionMetaBuilder, PromptInput, PromptLogitsRequest, TextModelBuilder,
 };
+use inference_api::operations::TokenizeRequest;
+use inference_gguf::hf_convert::ConvertOptions;
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_tensor::{DType, Device, Tensor};
 use serde_json::{Value, json};
 
 use crate::tiny_harness::{
-    ReferenceLogits, assert_matches_reference_logits, assert_trace_matches, greedy_decode,
-    image_request, log_softmax, max_abs_diff, trace,
+    ReferenceLogits, assert_matches_reference_logits, assert_trace_matches, convert_checkpoint,
+    greedy_decode, image_request, log_softmax, max_abs_diff, trace,
 };
 
 #[path = "../support/traces.rs"]
@@ -24,11 +26,15 @@ mod traces;
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/nemochonk_tiny");
 const SCORE: &str = "score";
 const LOGIT: &str = "logit";
+const NATIVE: &str = "native";
+const FP8_SCALE: &str = ".qscale_weight";
+const FP8_SCALE_COLUMNS: usize = 32;
 const PARAMS: &str = "params.json";
 const WEIGHTS: &str = "consolidated.safetensors";
 const GGUF: &str = "model.gguf";
 const MMPROJ: &str = "mmproj.gguf";
 const TOKENIZER_FILES: [&str; 2] = ["tokenizer.json", "tokenizer_config.json"];
+const TEKKEN: &str = "tekken.json";
 const TEMPLATE_FILE: &str = "chat_template.jinja";
 const TEMPLATE: &str = "<s>{% for message in messages %}[INST]{% if message.content is string %}\
      {{ message.content }}{% else %}{% for part in message.content %}{% if part.type == 'image' %}[IMG]{% else %}\
@@ -410,6 +416,74 @@ async fn images_match_llama_cpp() -> anyhow::Result<()> {
         }
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// The native fixture with its FP8 weights worked out, which no loader reads in Mistral's layout.
+fn native_in_floats() -> anyhow::Result<tempfile::TempDir> {
+    let source = Path::new(FIXTURES).join(NATIVE);
+    let dir = tempfile::tempdir()?;
+    std::fs::copy(source.join(TEKKEN), dir.path().join(TEKKEN))?;
+    std::fs::copy(source.join(PARAMS), dir.path().join(PARAMS))?;
+    let mut held = HashMap::new();
+    for entry in std::fs::read_dir(&source)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "safetensors") {
+            held.extend(inference_tensor::safetensors::load(&path, &Device::Cpu)?);
+        }
+    }
+    let mut weights = HashMap::new();
+    for (name, tensor) in &held {
+        let module = name.strip_suffix(".weight").unwrap_or(name);
+        let tensor = match held.get(&format!("{module}{FP8_SCALE}")) {
+            Some(scales) if tensor.dtype() == DType::F8E4M3 => {
+                let (rows, columns) = tensor.dims2()?;
+                let blocks = scales.dim(1)?;
+                let scales = scales
+                    .unsqueeze(2)?
+                    .broadcast_as((rows, blocks, FP8_SCALE_COLUMNS))?
+                    .reshape((rows, blocks * FP8_SCALE_COLUMNS))?
+                    .narrow(1, 0, columns)?;
+                let product = (tensor.to_dtype(DType::F32)? * scales)?;
+                product.to_dtype(DType::BF16)?
+            }
+            _ => tensor.clone(),
+        };
+        if !name.ends_with(FP8_SCALE) {
+            weights.insert(name.clone(), tensor);
+        }
+    }
+    inference_tensor::safetensors::save(&weights, dir.path().join(WEIGHTS))?;
+    Ok(dir)
+}
+
+/// Mistral's own files, FP8 and `tekken.json` with them, become a GGUF that needs nothing beside it.
+#[tokio::test]
+async fn a_converted_checkpoint_answers_as_itself() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let written = tempfile::tempdir()?;
+    let source = Path::new(FIXTURES).join(NATIVE);
+    let out = written.path().join(GGUF);
+    convert_checkpoint(&source, &out, &ConvertOptions::default())?;
+    let floats = native_in_floats()?;
+    let vision = MultimodalModelBuilder::new(floats.path().to_string_lossy());
+    let checkpoint = load!(vision, None::<&str>, false)?;
+    let converted = GgufModelBuilder::new(written.path().to_string_lossy(), vec![GGUF]);
+    let converted = load!(converted, None::<&str>, false)?;
+    let mut prompts = Vec::new();
+    for model in [&checkpoint, &converted] {
+        let request = TokenizeRequest {
+            model: None,
+            text: "[INST]hell he\u{e9}l 1234567[/INST]".to_string(),
+            add_special_tokens: false,
+        };
+        prompts.push(model.tokenize(request).await?.tokens);
+    }
+    assert_eq!(prompts[0], prompts[1]);
+    let ours = prompt_logits(&converted, &prompts[1]).await?;
+    let theirs = prompt_logits(&checkpoint, &prompts[0]).await?;
+    let worst = max_abs_diff(&ours, &theirs);
+    anyhow::ensure!(worst < EXACT_TOL, "off by {worst:.3e}");
     Ok(())
 }
 

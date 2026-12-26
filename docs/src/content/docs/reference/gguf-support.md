@@ -193,7 +193,8 @@ tile as RADIO resizes it, and its tile count.
 Matrices keep the checkpoint's float type unless `--matrix-type` names another (`f16`, `q8_0`, ...); norms, biases,
 convolutions and embeddings stay f32, as llama.cpp's converter keeps them.
 
-`inference quantize mmproj` writes the projectors of these families from their Hugging Face checkpoints:
+`inference quantize mmproj` writes the projectors of these families from their Hugging Face checkpoints, and NemoChonk's
+from Mistral's:
 
 - images: DeepSeek V4 Vision, DeepSeek-OCR and OCR 2, EXAONE 4.5, Gemma 3, 3n and 4, GLM-4V, GLM-4.5V and GLM-OCR, GLM-5V,
   GLM-5.x-Flash, Granite 4 Vision, Idefics3 and SmolVLM, Inkling 2, InternVL in transformers' layout (`-HF`), Kimi-VL,
@@ -203,8 +204,10 @@ convolutions and embeddings stay f32, as llama.cpp's converter keeps them.
   Qwen3-ASR, Ultravox, Voxtral
 
 `inference quantize gguf --checkpoint` writes the text model as llama.cpp's converter does. FP8 weights become floats
-(BF16 by default). It refuses LLaVA 1.5 and LLaVA-NeXT, CogVLM2, Sarvam's MLA model and Ultravox's text half (use the text
-model's own GGUF).
+(BF16 by default). A checkpoint in Mistral's own format (`params.json`, `consolidated*.safetensors`, `tekken.json`, and
+no `config.json`) converts too if it is NemoChonk's: its MTP layer is included and its MXFP4 experts stay as they are.
+Other models need their Hugging Face files. The converter refuses LLaVA 1.5 and LLaVA-NeXT, CogVLM2, Sarvam's MLA model
+and Ultravox's text half (use the text model's own GGUF).
 
 Text GGUFs of Gemma 4, Llama 4 and Muse Glimmer also load without their projector, as text models; their configuration
 comes from the base model (`--tok-model-id`).

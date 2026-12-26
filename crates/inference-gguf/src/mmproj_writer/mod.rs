@@ -29,10 +29,10 @@ use inference_tensor::safetensors::MmapedSafetensors;
 use inference_tensor::{DType, Device, Tensor};
 use serde_json::Value as Json;
 
-const CONFIG: &str = "config.json";
+use crate::hf_convert::Layout;
+
 const PREPROCESSOR_CONFIG: &str = "preprocessor_config.json";
 const PROCESSOR_CONFIG: &str = "processor_config.json";
-const INDEX: &str = "model.safetensors.index.json";
 const TEMPLATE: &str = "chat_template.jinja";
 const TOKENIZER_CONFIG: &str = "tokenizer_config.json";
 /// The checkpoint's chat template, which a published text GGUF may carry without its media parts.
@@ -523,6 +523,8 @@ pub struct MmprojSpec {
 /// The checkpoint a spec is built from: its configs and every tensor of the safetensors files present.
 pub struct Checkpoint {
     dir: PathBuf,
+    // in Mistral's own format, which names no class
+    native: bool,
     pub config: Json,
     pub preprocessor: Option<Json>,
     pub chat_template: Option<String>,
@@ -535,9 +537,10 @@ impl Checkpoint {
     /// A checkpoint directory; shards its index lists but that are not on disk are left out, so a family whose towers
     /// sit in one shard needs only that one.
     pub fn open(dir: &Path) -> Result<Self> {
-        let config = read_json(dir, CONFIG)?
-            .with_context(|| format!("{} has no {CONFIG}", dir.display()))?;
-        let files = shard_files(dir, read_json(dir, INDEX)?)?;
+        let layout = Layout::of(dir);
+        let config = read_json(dir, layout.config)?
+            .with_context(|| format!("{} has no {}", dir.display(), layout.config))?;
+        let files = shard_files(dir, read_json(dir, layout.index)?)?;
         if files.is_empty() {
             bail!("{} has no safetensors files", dir.display());
         }
@@ -559,6 +562,7 @@ impl Checkpoint {
         let preprocessor = load_preprocessor(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
+            native: layout.is_native(),
             config,
             preprocessor,
             chat_template,
@@ -590,6 +594,10 @@ impl Checkpoint {
     }
 
     pub fn architecture(&self) -> Option<&str> {
+        if self.native {
+            let vision = self.config.get("vision_encoder")?;
+            return vision.is_object().then_some(pixtral::NATIVE);
+        }
         self.config["architectures"][0].as_str()
     }
 }
@@ -945,7 +953,7 @@ pub(crate) fn push_siglip_encoder(
 
 // families by the checkpoint's `architectures[0]`
 type SpecBuilder = fn(&Checkpoint) -> Result<MmprojSpec>;
-const FAMILIES: [(&str, SpecBuilder); 59] = [
+const FAMILIES: [(&str, SpecBuilder); 60] = [
     (
         "AudioFlamingo3ForConditionalGeneration",
         whisper::audio_flamingo3_mmproj_spec,
@@ -1069,6 +1077,7 @@ const FAMILIES: [(&str, SpecBuilder); 59] = [
         super::nemotron_omni_bindings::nano_vl_mmproj_spec,
     ),
     ("OpenJevModel", qwen::qwen3_vl_mmproj_spec),
+    (pixtral::NATIVE, pixtral::native_pixtral_mmproj_spec),
     (
         "PaddleOCRVLForConditionalGeneration",
         ocr::paddleocr_vl_mmproj_spec,
@@ -1150,7 +1159,9 @@ pub fn write_mmproj(dir: &Path, out: &Path, matrix_type: Option<&str>) -> Result
     let checkpoint = Checkpoint::open(dir)?;
     let architecture = checkpoint
         .architecture()
-        .context("the checkpoint's config has no `architectures`")?
+        .context(
+            "the checkpoint's config names no `architectures`, or params.json no `vision_encoder`",
+        )?
         .to_string();
     let Some((_, build)) = FAMILIES.iter().find(|(name, _)| *name == architecture) else {
         bail!(

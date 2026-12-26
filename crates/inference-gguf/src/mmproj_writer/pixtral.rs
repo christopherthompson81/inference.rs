@@ -1,7 +1,10 @@
-//! Mistral 3 / Pixtral mmproj spec (`Mistral3ForConditionalGeneration`, `LlavaForConditionalGeneration`).
+//! Mistral 3 / Pixtral mmproj spec (`Mistral3ForConditionalGeneration`, `LlavaForConditionalGeneration`), from
+//! Hugging Face's checkpoint or Mistral's own.
 
 use anyhow::{Context, Result, bail};
 use inference_tensor::quantized::gguf_file::Value;
+
+use crate::tekken::{TEKKEN_FILE, Tekken};
 
 use super::{
     Checkpoint, MmprojSpec, MmprojTensor, Role, Source, VisionHeader, opt_f64, opt_usize,
@@ -11,6 +14,33 @@ use super::{
 const FAMILY: &str = "Mistral 3/Pixtral";
 const DEFAULT_EPS: f64 = 1e-5;
 const IMG_BREAK_TOKEN: &str = "[IMG_BREAK]";
+/// The class vLLM runs Mistral's own checkpoints with a tower as.
+pub const NATIVE: &str = "PixtralForConditionalGeneration";
+const PATCH_MERGE: &str = "patch_merge";
+// mistral_common's `DATASET_MEAN` and `DATASET_STD`
+const NATIVE_MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
+const NATIVE_STD: [f32; 3] = [0.268_629_54, 0.261_302_6, 0.275_777_1];
+const NATIVE_PROJECTOR: [(&str, &str, Role); 4] = [
+    ("mm.input_norm", "pre_mm_projector_norm", Role::Float),
+    (
+        "mm.patch_merger",
+        "patch_merger.merging_layer",
+        Role::PatchConv,
+    ),
+    ("mm.1", "vision_language_adapter.w_in", Role::Matrix),
+    ("mm.2", "vision_language_adapter.w_out", Role::Matrix),
+];
+const NATIVE_LAYER: [(&str, &str, Role); 9] = [
+    ("attn_q", "attention.wq", Role::Matrix),
+    ("attn_k", "attention.wk", Role::Matrix),
+    ("attn_v", "attention.wv", Role::Matrix),
+    ("attn_out", "attention.wo", Role::Matrix),
+    ("ffn_gate", "feed_forward.w1", Role::Matrix),
+    ("ffn_down", "feed_forward.w2", Role::Matrix),
+    ("ffn_up", "feed_forward.w3", Role::Matrix),
+    ("ln1", "attention_norm", Role::Float),
+    ("ln2", "ffn_norm", Role::Float),
+];
 
 pub fn pixtral_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
     let vision = checkpoint
@@ -171,6 +201,107 @@ pub fn pixtral_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
         ));
     }
 
+    Ok(spec)
+}
+
+/// As `pixtral_mmproj_spec`, from Mistral's `params.json` and tensors, whose rotary pairs lie as llama.cpp's do.
+pub fn native_pixtral_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
+    let config = &checkpoint.config;
+    let vision = &config["vision_encoder"];
+    let layers = req_usize(vision, &["num_hidden_layers"], FAMILY)?;
+    let mut spec = MmprojSpec::default();
+    push_vision_header(
+        &mut spec.metadata,
+        &VisionHeader {
+            projection_dim: req_usize(config, &["dim"], FAMILY)?,
+            image_size: req_usize(vision, &["image_size"], FAMILY)?,
+            patch_size: req_usize(vision, &["patch_size"], FAMILY)?,
+            embedding_length: req_usize(vision, &["hidden_size"], FAMILY)?,
+            feed_forward_length: req_usize(vision, &["intermediate_size"], FAMILY)?,
+            block_count: layers,
+            head_count: req_usize(vision, &["num_attention_heads"], FAMILY)?,
+            image_mean: NATIVE_MEAN.to_vec(),
+            image_std: NATIVE_STD.to_vec(),
+        },
+    );
+    let float = |obj, key: &str| {
+        let value = opt_f64(obj, &[key]);
+        value.with_context(|| format!("{FAMILY}: params.json has no `{key}`"))
+    };
+    spec.metadata.extend([
+        (
+            "clip.projector_type".into(),
+            Value::String("pixtral".into()),
+        ),
+        (
+            "clip.vision.attention.layer_norm_epsilon".into(),
+            Value::F32(float(config, "norm_eps")? as f32),
+        ),
+        (
+            "clip.rope.freq_base".into(),
+            Value::F32(float(vision, "rope_theta")? as f32),
+        ),
+        ("clip.use_silu".into(), Value::Bool(true)),
+    ]);
+    if config["gdp"].is_object() {
+        let largest = req_usize(vision, &["max_image_size"], FAMILY)?;
+        spec.metadata.extend([
+            (
+                "clip.vision.preproc_image_size".into(),
+                Value::U32(u32::try_from(largest)?),
+            ),
+            (
+                "clip.vision.image_resize_algo".into(),
+                Value::String("bicubic_opencv".into()),
+            ),
+        ]);
+    }
+    if vision["mm_projector_id"].as_str() == Some(PATCH_MERGE) {
+        let merge = req_usize(vision, &["spatial_merge_size"], FAMILY)?;
+        spec.metadata.push((
+            "clip.vision.spatial_merge_size".into(),
+            Value::U32(u32::try_from(merge)?),
+        ));
+    }
+
+    let tower = [
+        ("v.patch_embd", "patch_conv", Role::PatchConv),
+        ("v.pre_ln", "ln_pre", Role::Float),
+    ];
+    let tower = tower.map(|(gguf, name, role)| {
+        let name = format!("vision_encoder.{name}");
+        (gguf.to_string(), name, role)
+    });
+    let blocks = (0..layers).flat_map(|layer| {
+        NATIVE_LAYER.map(|(gguf, name, role)| {
+            let name = format!("vision_encoder.transformer.layers.{layer}.{name}");
+            (format!("v.blk.{layer}.{gguf}"), name, role)
+        })
+    });
+    let projector = NATIVE_PROJECTOR.into_iter();
+    let projector = projector.filter(|(_, name, _)| checkpoint.contains(&format!("{name}.weight")));
+    let projector = projector.map(|(gguf, name, role)| (gguf.into(), name.into(), role));
+    for (gguf, name, role) in tower.into_iter().chain(blocks).chain(projector) {
+        push_linear(checkpoint, &mut spec.tensors, &gguf, &name, role);
+    }
+
+    // some params.json give -1, and the tokenizer the id
+    let break_id = match vision["image_break_token_id"].as_i64() {
+        Some(id) if id >= 0 => Some(usize::try_from(id)?),
+        _ => {
+            let tekken = checkpoint.dir().join(TEKKEN_FILE);
+            match tekken.is_file() {
+                true => Tekken::read(&tekken)?.special(IMG_BREAK_TOKEN),
+                false => find_token_id(checkpoint, IMG_BREAK_TOKEN)?,
+            }
+        }
+    };
+    let break_id = break_id.with_context(|| format!("{FAMILY}: no id for `{IMG_BREAK_TOKEN}`"))?;
+    spec.tensors.push(MmprojTensor::new(
+        "v.token_embd.img_break",
+        Source::tensor("tok_embeddings.weight").row(break_id),
+        Role::Float,
+    ));
     Ok(spec)
 }
 

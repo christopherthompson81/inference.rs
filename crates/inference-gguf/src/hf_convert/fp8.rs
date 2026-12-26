@@ -54,6 +54,10 @@ fn pair(value: &Json) -> Option<[usize; 2]> {
 }
 
 fn stated_block(config: &Json) -> Option<[usize; 2]> {
+    let native = |key: &str| config.get("quantization")?.get(key).and_then(count);
+    if let (Some(rows), Some(cols)) = (native("block_size_out"), native("block_size_in")) {
+        return Some([rows, cols]);
+    }
     let quantization = config.get("quantization_config")?;
     let group_block = || {
         let groups = quantization.get("config_groups")?.as_object()?;

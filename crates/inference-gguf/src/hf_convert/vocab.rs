@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::metadata::MetadataWriter;
 use super::pre_hashes::{PRE_TOKENIZERS, PROBE};
+use crate::tekken::{TEKKEN_FILE, Tekken};
 
 pub(crate) const TOKEN_NORMAL: i32 = 1;
 pub(crate) const TOKEN_UNKNOWN: i32 = 2;
@@ -23,6 +24,13 @@ const WORD_MARKER: &str = "\u{2581}";
 // gguf-py encodes a space inside a merge's half as this (U+0120) so the halves stay splittable on spaces
 const MERGE_SPACE: char = '\u{120}';
 const SPECIAL_TOKEN_TYPES: [&str; 7] = ["bos", "eos", "unk", "sep", "pad", "cls", "mask"];
+// the part of a `tekken.json` pattern that groups digits by three from the right
+const TEKKEN_THREE_DIGITS: &str = r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))";
+const CHAT_TEMPLATE_FILE: &str = "chat_template.jinja";
+// the encoder version NemoChonk's `tekken.json` names
+const NEMOCHONK_VERSION: &str = "v15";
+const NEMOCHONK_TEMPLATE: &str =
+    include_str!("../../../inference-models-deepseek/src/nemochonk/chat_template.jinja");
 const SPM_PAD_SCORE: f32 = -10_000.0;
 const SPM_ADDED_SCORE: f32 = -1_000.0;
 
@@ -116,6 +124,87 @@ pub(super) fn write_auto_vocab_padded(
     }
 }
 
+/// Mistral's own vocabulary (`_set_vocab_mistral`), or the Hugging Face files where there is no `tekken.json`.
+pub(super) fn write_mistral_vocab(
+    dir: &Path,
+    arch: &str,
+    vocab_size: Option<usize>,
+    pre_override: Option<&str>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    use inference_tensor::quantized::gguf_file::Value;
+
+    let path = dir.join(TEKKEN_FILE);
+    if !path.is_file() {
+        return write_auto_vocab(dir, vocab_size, pre_override, out);
+    }
+    let tekken = Tekken::read(&path)?;
+    let byte_encoder = gpt2_bytes_to_unicode();
+    let encode = |bytes: &[u8]| -> String {
+        let chars = bytes.iter().map(|&b| byte_encoder[usize::from(b)]);
+        chars.collect()
+    };
+    let mut ordered = tekken.tokens.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|(_, rank)| *rank);
+    let ranks: HashMap<&[u8], usize> = ordered.iter().map(|(t, rank)| (&t[..], *rank)).collect();
+    let mut tokens = tekken.specials.clone();
+    let mut merges = Vec::new();
+    for (index, (token, rank)) in ordered.iter().enumerate() {
+        anyhow::ensure!(index == *rank, "tekken.json has no token of rank {index}");
+        tokens.push(encode(token));
+        if *rank <= usize::from(u8::MAX) {
+            continue;
+        }
+        let splits = (1..token.len()).map(|at| token.split_at(at));
+        let mut splits = splits
+            .filter_map(|(l, r)| Some(((*ranks.get(l)?, *ranks.get(r)?), l, r)))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            !splits.is_empty(),
+            "no merge makes the token of rank {rank}"
+        );
+        splits.sort_by_key(|(ranks, ..)| *ranks);
+        let pairs = splits.into_iter();
+        merges.extend(pairs.map(|(_, l, r)| format!("{} {}", encode(l), encode(r))));
+    }
+    let pre = match tekken.pattern.contains(TEKKEN_THREE_DIGITS) {
+        true => "tekken-num3",
+        false => "tekken",
+    };
+    out.string("tokenizer.ggml.model", "gpt2");
+    out.string("tokenizer.ggml.pre", pre_override.unwrap_or(pre));
+    out.string_array("tokenizer.ggml.merges", &merges);
+    for (key, token) in [
+        ("bos", "<s>"),
+        ("eos", "</s>"),
+        ("unknown", "<unk>"),
+        ("padding", "<pad>"),
+    ] {
+        let id = tekken.special(token);
+        let id = id.with_context(|| format!("tekken.json lists no `{token}`"))?;
+        out.u32(format!("tokenizer.ggml.{key}_token_id"), id)?;
+    }
+    let count = tokens.len();
+    let types = (0..count).map(|id| match id < tekken.specials.len() {
+        true => Value::I32(TOKEN_CONTROL),
+        false => Value::I32(TOKEN_NORMAL),
+    });
+    out.string_array("tokenizer.ggml.tokens", &tokens);
+    // llama.cpp's converter writes them as integers
+    out.i32_array("tokenizer.ggml.scores", &vec![0; count])?;
+    out.set("tokenizer.ggml.token_type", Value::Array(types.collect()));
+    out.u32(format!("{arch}.vocab_size"), count)?;
+    out.bool("tokenizer.ggml.add_bos_token", true);
+    out.bool("tokenizer.ggml.add_eos_token", false);
+    let local = dir.join(CHAT_TEMPLATE_FILE);
+    if local.is_file() {
+        out.string("tokenizer.chat_template", std::fs::read_to_string(local)?);
+    } else if tekken.version.as_deref() == Some(NEMOCHONK_VERSION) {
+        out.string("tokenizer.chat_template", NEMOCHONK_TEMPLATE);
+    }
+    Ok(())
+}
+
 /// Phi-3 / Phi-4 / PhiMoE vocabulary: GPT-2 BPE when `tokenizer_class == "GPT2Tokenizer"`,
 /// otherwise SentencePiece with `tokenizer.json`'s `added_tokens` overlaid on top.
 pub(super) fn write_phi3_vocab(
@@ -189,7 +278,7 @@ fn gpt2_bytes_to_unicode() -> [char; 256] {
     table
 }
 
-fn decode_base64(input: &str) -> Result<Vec<u8>> {
+pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut buf = 0u32;
     let mut bits = 0u8;
@@ -2629,7 +2718,7 @@ fn set_entry(config: &mut Option<Json>, key: &str, value: Option<Json>) {
 }
 
 fn chat_template(dir: &Path, config: &Json) -> Result<Option<ChatTemplate>> {
-    let jinja = dir.join("chat_template.jinja");
+    let jinja = dir.join(CHAT_TEMPLATE_FILE);
     if jinja.is_file() {
         let default = std::fs::read_to_string(&jinja)?;
         let mut extra = std::fs::read_dir(dir.join("additional_chat_templates"))

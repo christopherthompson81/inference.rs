@@ -25,6 +25,7 @@ mod inkling2_bindings;
 pub mod inkling2_vision_bindings;
 pub mod kimi_vl_bindings;
 mod step3_vl_bindings;
+pub mod tekken;
 pub use hf_convert::inkling2_checkpoint_metadata;
 pub use inkling2_bindings::{
     Inkling2GgufTensor, inkling2_gguf_tensor, official_checkpoint_experts,
