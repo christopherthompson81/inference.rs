@@ -630,7 +630,7 @@ async fn resolve_auto(
         info!("quant: auto -> full precision (model fits)");
         return Ok(ResolvedQuant::default());
     };
-    let isq_name = format!("{isq:?}").to_lowercase();
+    let isq_name = isq.to_string();
     // Logged to a tenth of a GB, so the cast's lost precision never shows.
     #[allow(clippy::cast_precision_loss)]
     let vram_gb = result.total_vram_bytes as f64 / 1e9;

@@ -1,18 +1,36 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use inference_quant::GgufType;
+use inference_tensor::Device;
 use inference_tensor::quantized::gguf_file::Header;
 use itertools::Itertools;
 
-use super::{Group, Ladder, Recipe};
+use super::{Group, Ladder, Recipe, row_bytes};
 use crate::gguf_requantize::writable_type;
 
 // the routed experts, most of a large model, get a group for each third of their layers: early drift feeds every
 // router after it
 const EXPERT_BANDS: [&str; 3] = ["experts_early", "experts_middle", "experts_late"];
-const LADDER: [&str; 5] = ["iq4_kss", "iq4_ks", "q5_k", "q6_k", "q8_0"];
-const EMBEDDING_LADDER: [&str; 4] = ["q4_k", "q5_k", "q6_k", "q8_0"];
+// a type for each step of size, by a sweep of the types of 2 bits and up: the first of each step the device has kernels
+// for (the CPU dequantizes IQ5_KS)
+const LADDER: [&[&str]; 6] = [
+    &["iq3_ks"],
+    &["iq4_kss"],
+    &["iq4_ks"],
+    &["iq5_ks", "q5_k"],
+    &["q6_k"],
+    &["q8_0"],
+];
+// with every type that sweep left near the frontier, as IQ4_KT, which is more accurate than IQ4_KSS but slow to write,
+// and llama.cpp's own next to ik_llama.cpp's
+const WIDE_LADDER: [&str; 15] = [
+    "iq2_kl", "iq3_ks", "iq3_k", "iq4_kss", "iq4_kt", "iq4_xs", "iq4_ks", "q4_k", "iq4_k",
+    "iq5_ks", "q5_k", "iq5_k", "q6_k", "iq6_k", "q8_0",
+];
+// 32-value blocks, for rows no 256-value block divides
+const NARROW_LADDER: [&str; 4] = ["iq4_nl", "q5_0", "q5_1", "q8_0"];
+const BLOCK_COLS: usize = 256;
 const SMALL: &str = "iq4_ks";
-const EMBEDDING: &str = "q4_k";
 const LARGE: &str = "q6_k";
 const LARGEST: &str = "q8_0";
 const BLOCK: &str = "blk";
@@ -51,17 +69,10 @@ impl Kind {
         }
     }
 
-    fn ladder(self) -> &'static [&'static str] {
-        match self {
-            Self::Embedding | Self::PerLayerEmbedding => &EMBEDDING_LADDER,
-            _ => &LADDER,
-        }
-    }
-
     // where the search starts
     fn start(self) -> &'static str {
         match self {
-            Self::Embedding | Self::PerLayerEmbedding => EMBEDDING,
+            Self::Embedding | Self::PerLayerEmbedding => SMALL,
             Self::Experts(_) | Self::FeedForward => SMALL,
             Self::SharedExperts | Self::RecurrentOut | Self::HyperConnections => LARGEST,
             _ => LARGE,
@@ -77,6 +88,22 @@ pub struct Discovered {
     pub left: Vec<String>,
 }
 
+fn gguf_type(ty: &str) -> GgufType {
+    writable_type(ty).expect("the ladders hold types this build writes")
+}
+
+fn offered(device: &Device, wide: bool) -> Vec<&'static str> {
+    let runs = |ty: &&&'static str| gguf_type(ty).has_kernels(device, BLOCK_COLS);
+    if wide {
+        WIDE_LADDER.iter().filter(runs).copied().collect()
+    } else {
+        let steps = LADDER.iter();
+        steps
+            .filter_map(|step| step.iter().find(runs).copied())
+            .collect()
+    }
+}
+
 // a layer's number and its tensor's name, or the whole name
 fn split(name: &str) -> (Option<usize>, &str) {
     let block = name.strip_prefix(BLOCK).and_then(|n| n.strip_prefix('.'));
@@ -87,8 +114,9 @@ fn split(name: &str) -> (Option<usize>, &str) {
     }
 }
 
-/// The groups of a GGUF's tensors, by their names and shapes.
-pub fn discover(header: &Header) -> Discovered {
+/// The groups of a GGUF's tensors, by their names and shapes, with the types `device` has kernels for on their ladders:
+/// one for each step of size, or with `wide` their siblings too.
+pub fn discover(header: &Header, device: &Device, wide: bool) -> Discovered {
     let names = || header.tensor_order.iter().map(String::as_str);
     let recurrent: BTreeSet<_> = names()
         .map(split)
@@ -148,17 +176,20 @@ pub fn discover(header: &Header) -> Discovered {
             None => left.push(name.to_string()),
         }
     }
+    let offered = offered(device, wide);
     let mut groups = Vec::new();
     let mut rules = Vec::new();
     for (kind, members) in members {
-        let ladder = kind.ladder();
-        let fits = |ty: &str, cols: usize| {
-            let ty = writable_type(ty).expect("the ladders hold types this build writes");
-            ty.row_bytes(cols).is_some()
-        };
-        // a few odd rows (a convolution's) do not take types from the group; a small model's rows shorten its ladder
-        let whole = |cols: usize| ladder.iter().all(|ty| fits(ty, cols));
+        let fits = |ty: &str, cols: usize| gguf_type(ty).row_bytes(cols).is_some();
+        // a few odd rows (a convolution's) do not take types from the group; rows no 256-value block divides, in all of
+        // it, take the types of 32-value blocks
+        let whole = |cols: usize| offered.iter().all(|ty| fits(ty, cols));
         let any_whole = members.iter().any(|(_, cols)| whole(*cols));
+        let ladder = if any_whole {
+            &offered[..]
+        } else {
+            &NARROW_LADDER
+        };
         let (members, odd): (Vec<_>, Vec<_>) = members
             .into_iter()
             .partition(|(_, cols)| whole(*cols) || !any_whole && fits(LARGEST, *cols));
@@ -172,8 +203,14 @@ pub fn discover(header: &Header) -> Discovered {
             .filter(|ty| members.iter().all(|(_, cols)| fits(ty, *cols)))
             .collect();
         let members: Vec<&str> = members.into_iter().map(|(name, _)| name).collect();
-        let start = types.contains(&kind.start()).then(|| kind.start());
-        let ty = start.unwrap_or(LARGEST);
+        // the ladder's own type at the start's size where it lacks that one
+        let least = row_bytes(kind.start());
+        let ty = types.iter().find(|ty| row_bytes(ty) >= least);
+        let ty = if types.contains(&kind.start()) {
+            kind.start()
+        } else {
+            ty.copied().unwrap_or(LARGEST)
+        };
         let pattern = pattern(&members, names());
         if kind == Kind::Mtp {
             rules.push(format!("{pattern}={ty}"));
@@ -295,7 +332,7 @@ mod tests {
             .iter()
             .map(|(name, dims)| (name.as_str(), &dims[..]))
             .collect();
-        let found = discover(&header(&named));
+        let found = discover(&header(&named), &Device::Cpu, false);
         found.recipe.check()?;
         let mut of = BTreeMap::<&str, Vec<&str>>::new();
         for (name, _) in &named {
@@ -334,5 +371,35 @@ mod tests {
         );
         assert!(found.left.contains(&"blk.1.ssm_conv1d.weight".to_string()));
         Ok(())
+    }
+
+    #[test]
+    fn a_ladder_holds_what_the_rows_and_the_device_take() {
+        // 2688 is a whole number of 32-value blocks but not of 256-value ones
+        let (wide, narrow): (&[usize], &[usize]) = (&[WIDE, WIDE], &[WIDE, 2688]);
+        let odd = [
+            ("blk.0.attn_q.weight", wide),
+            ("blk.0.ffn_down.weight", narrow),
+        ];
+        let found = |wide| discover(&header(&odd), &Device::Cpu, wide).recipe.groups;
+        let types = |group: &Group| group.ladder.types().map(String::from).collect::<Vec<_>>();
+        let quick = found(false);
+        assert_eq!(
+            types(&quick[0]),
+            ["iq3_ks", "iq4_kss", "iq4_ks", "q5_k", "q6_k", "q8_0"]
+        );
+        assert_eq!(types(&quick[1]), NARROW_LADDER);
+        assert_eq!((&*quick[0].ty, &*quick[1].ty), (LARGE, "iq4_nl"));
+        let all = types(&found(true)[0]);
+        assert!(all.len() > quick[0].ladder.types().count());
+        // the CPU only dequantizes these
+        for slow in ["iq4_kt", "iq5_ks"] {
+            assert!(WIDE_LADDER.contains(&slow) && !all.iter().any(|ty| ty == slow));
+        }
+        #[cfg(feature = "cuda")]
+        if let Ok(cuda) = Device::new_cuda(0) {
+            assert_eq!(offered(&cuda, false), LADDER.map(|step| step[0]));
+            assert_eq!(offered(&cuda, true), WIDE_LADDER);
+        }
     }
 }

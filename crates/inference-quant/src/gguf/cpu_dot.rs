@@ -194,7 +194,7 @@ pub(crate) fn supports(ty: GgufType) -> bool {
 
 /// ik_llama.cpp's types no hand-written kernel serves (IQ4_K, IQ5_K, IQ6_K, IQ5_KS, IQ4_KT), dotted through their row
 /// dequantizers: slower than a kernel, but on the expert pool's threads rather than the generic one-core path.
-fn dequantized_supports(ty: GgufType) -> bool {
+pub(super) fn dequantized_supports(ty: GgufType) -> bool {
     (ty.is_iqk() || ty.is_trellis())
         && !grid::supports(ty)
         && !matches!(ty, GgufType::Iq4Ks | GgufType::Iq4Kss)

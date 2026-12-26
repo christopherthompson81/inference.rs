@@ -278,6 +278,24 @@ impl GgufType {
         })
     }
 
+    /// Whether `device` multiplies by `cols`-wide rows of this type as stored, without dequantizing them first.
+    pub fn has_kernels(self, device: &inference_tensor::Device, cols: usize) -> bool {
+        use inference_tensor::Device;
+        match device {
+            Device::Cpu => {
+                super::cpu_experts::supports(self, cols)
+                    && !super::cpu_dot::dequantized_supports(self)
+            }
+            #[cfg(feature = "cuda")]
+            Device::Cuda(_) => super::fast_mmq::supports_shape(self, cols),
+            #[cfg(feature = "metal")]
+            Device::Metal(_) => self.candle().is_some() || super::raw::metal_tag(self).is_ok(),
+            Device::Vulkan(_) => self.vulkan_block_kind().is_some(),
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+
     pub fn block_size(self) -> usize {
         GgufDType::new(self.layout_id())
             .block_size()
@@ -375,5 +393,25 @@ impl KernelWeight for inference_tensor::quantized::QTensor {
         inference_tensor::cuda_backend::cudarc::driver::SyncOnDrop<'a>,
     )> {
         self.device_ptr_with_guard(stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use inference_tensor::Device;
+
+    use super::*;
+
+    #[test]
+    fn a_device_has_kernels_for_some_types_and_rows() {
+        let on_cpu = |ty: GgufType, cols| ty.has_kernels(&Device::Cpu, cols);
+        assert!(on_cpu(GgufType::Iq4Ks, 512) && on_cpu(GgufType::Q4K, 512));
+        assert!(!on_cpu(GgufType::Iq4Ks, 96) && on_cpu(GgufType::Iq4Nl, 96));
+        assert!(!on_cpu(GgufType::Iq5Ks, 512) && !on_cpu(GgufType::F8E4M3, 512));
+        #[cfg(feature = "cuda")]
+        if let Ok(cuda) = Device::new_cuda(0) {
+            assert!(GgufType::Iq5Ks.has_kernels(&cuda, 512));
+            assert!(!GgufType::Iq1M.has_kernels(&cuda, 512));
+        }
     }
 }

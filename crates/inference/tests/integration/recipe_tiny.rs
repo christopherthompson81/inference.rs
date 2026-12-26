@@ -12,6 +12,7 @@ use inference_api::quant_recipe::{
     measure_recipes, refine, sweep,
 };
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
+use inference_tensor::Device;
 
 use crate::measure_tiny::{GGUF, gguf_builder, write_bases};
 use crate::tiny_harness::convert_hf_to_gguf;
@@ -66,7 +67,7 @@ async fn a_recipe_is_priced_allocated_and_refined() -> anyhow::Result<()> {
         work: dir.path().join(work),
     };
 
-    let mut start = discover(Requantizer::open(&inputs)?.header()).recipe;
+    let mut start = discover(Requantizer::open(&inputs)?.header(), &Device::Cpu, false).recipe;
     let names: Vec<_> = start.groups.iter().map(|g| g.name.clone()).collect();
     for name in ["token_embd", "output", "attention", "experts_early"] {
         assert!(names.iter().any(|n| n == name), "{name} in {names:?}");

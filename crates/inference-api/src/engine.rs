@@ -30,7 +30,8 @@ use crate::{
         identify_language, transcribe,
     },
     inference_for_server_builder::{
-        InferenceRsForServerBuilder, ModelConfig, ModelLoadSettings, defaults, parse_device_layers,
+        InferenceRsForServerBuilder, ModelConfig, ModelLoadSettings, defaults, init_device,
+        parse_device_layers,
     },
     logits_processors::{CustomLogitsProcessor, LogitsProcessors},
     lora_adapters::{
@@ -1052,6 +1053,15 @@ impl EngineSpec {
             Some(device) => builder.with_device(explicit_device(device, runtime.seed)?),
         };
         Ok(builder)
+    }
+}
+
+/// The device `auto` (or `None`), `cpu`, `cuda:N`, `metal:N` or `vulkan:N` names.
+pub fn named_device(device: Option<&str>) -> anyhow::Result<Device> {
+    match device {
+        None | Some("auto") => init_device(false, None),
+        Some("cpu") => Ok(Device::Cpu),
+        Some(device) => Ok(explicit_device(device, None)?),
     }
 }
 

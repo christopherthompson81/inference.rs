@@ -706,7 +706,7 @@ impl RawGgufTensor {
 
 // The decoder each raw type's Metal kernels are instantiated with (gguf_raw.metal)
 #[cfg(feature = "metal")]
-fn metal_tag(ty: GgufType) -> Result<&'static str> {
+pub(super) fn metal_tag(ty: GgufType) -> Result<&'static str> {
     Ok(match ty {
         GgufType::Iq4Nl => "iq4_nl",
         GgufType::Iq4Xs => "iq4_xs",

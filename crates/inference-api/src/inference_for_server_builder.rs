@@ -1246,7 +1246,7 @@ impl InferenceRsForServerBuilder {
 
 // TODO: replace with best device?
 /// Initializes the device to be used for computation, optionally forcing CPU usage and setting a seed.
-fn init_device(force_cpu: bool, seed: Option<u64>) -> Result<inference_tensor::Device> {
+pub(crate) fn init_device(force_cpu: bool, seed: Option<u64>) -> Result<inference_tensor::Device> {
     #[cfg(feature = "metal")]
     let device = if force_cpu {
         Device::Cpu

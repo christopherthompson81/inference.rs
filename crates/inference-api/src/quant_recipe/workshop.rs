@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use inference_core::TokenSource;
 use inference_tensor::quantized::gguf_file::Header;
 use regex::Regex;
@@ -10,7 +11,7 @@ use super::refine::{Move, Trial, Trials};
 use super::{PART, Price, Recipe, SweepTable, mean, paired};
 use crate::engine::{KldScoreConfig, MeasureConfig, ModelDType};
 use crate::engine_logits::KldRun;
-use crate::gguf_requantize::{RequantizeInputs, Requantizer};
+use crate::gguf_requantize::{RequantizeInputs, Requantizer, writable_type};
 use crate::measure::{Placement, ScoringPath, measure, measured_model, measuring_spec};
 
 const BASE: &str = "recipe.gguf";
@@ -23,8 +24,6 @@ const INPUTS: &str = "inputs.txt";
 const DISK_MARGIN: u64 = 8 << 30;
 // the fewest a standard error can be taken over
 const MIN_CHUNKS: usize = 2;
-// at most how much larger a ladder's step makes a tensor
-const STEP_GROWTH: u64 = 2;
 // an expert's scale beside its weights in the types that take one, counted with them
 const SCALE_SUFFIX: &str = ".scale";
 // a hybrid mixture of experts' names in one alternation pass the default limit
@@ -254,12 +253,21 @@ impl<'a> Workshop<'a> {
         Ok(&self.overlays[&step.name])
     }
 
-    // the disk an overlay may take, before it is written
+    // the disk an overlay takes, before it is written
     fn overlay_room(&self, step: &Move) -> anyhow::Result<u64> {
-        let groups: Vec<usize> = step.to.iter().map(|(group, _)| *group).collect();
-        let tensors = self.tensors_of(&self.recipe, &groups)?;
-        let held = tensors.iter().filter_map(|name| self.held.get(*name));
-        Ok(STEP_GROWTH * held.sum::<u64>())
+        let header = self.requantizer.header();
+        let mut room = 0;
+        for (group, ty) in &step.to {
+            let ty = writable_type(ty)?;
+            for name in self.tensors_of(&self.recipe, &[*group])? {
+                let dims = header.tensor_infos[name].shape.dims();
+                let (cols, rows) = dims.split_last().context("a scalar has no type to take")?;
+                let row = ty.row_bytes(*cols);
+                let row = row.with_context(|| format!("{ty:?} rows cannot hold {cols} values"))?;
+                room += (rows.iter().product::<usize>() * row) as u64;
+            }
+        }
+        Ok(room)
     }
 
     // how much larger the model is with the overlay's tensors
