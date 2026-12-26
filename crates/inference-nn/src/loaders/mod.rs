@@ -392,6 +392,10 @@ pub trait NormalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedModelLoa
     fn default_chat_template(&self, _config: &str) -> Option<String> {
         None
     }
+    /// The `(bos, eos)` tokens of a checkpoint that ships no tokenizer config.
+    fn default_bos_eos(&self, _config: &str) -> Option<(String, String)> {
+        None
+    }
     /// The template for a checkpoint whose prompt format shows in `source`: the text of the encoder it ships in place
     /// of a template (inspected, never run), or a template its GGUF embeds, which this one then replaces.
     fn encoder_chat_template(&self, _config: &str, _source: &str) -> Option<String> {

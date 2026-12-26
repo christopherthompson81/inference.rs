@@ -7,7 +7,8 @@ use serde_json::json;
 
 use super::{
     mistral3_bindings::{
-        PixtralNames, VISION_HEAD_COUNT, bind_pixtral, pixtral_config, spatial_merge_size,
+        PixtralNames, ProjectorModules, VISION_HEAD_COUNT, bind_pixtral, pixtral_config,
+        spatial_merge_size,
     },
     multimodal_binding_utils::{
         TensorInventory, metadata_usize, under_language_model, validate_architecture,
@@ -26,7 +27,12 @@ const IMAGE_TOKEN: &str = "<|image_pad|>";
 const NAMES: PixtralNames = PixtralNames {
     family: FAMILY,
     tower: "model.vision_encoder",
-    projector: "model.vision_projection",
+    projector: ProjectorModules {
+        norm: "model.vision_projection.norm",
+        merger: "model.vision_projection.patch_merger.merging_layer",
+        linear_1: "model.vision_projection.linear_1",
+        linear_2: "model.vision_projection.linear_2",
+    },
 };
 
 pub fn build_lighton_ocr_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {

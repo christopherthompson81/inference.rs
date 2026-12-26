@@ -2,8 +2,8 @@
 
 use image::DynamicImage;
 use inference_quant::ShardedVarBuilder;
-use inference_tensor::{DType, Result, Tensor};
-use inference_vision::PilFilter;
+use inference_tensor::{DType, Device, Result, Tensor};
+use inference_vision::{PilFilter, bicubic_resize_planar, over_white};
 
 use super::{
     image_text::ImageTower,
@@ -19,7 +19,7 @@ use crate::{
             unusable_image,
         },
         preprocessor_config::PreProcessorConfig,
-        vision_common::{OPENAI_CLIP_MEAN, OPENAI_CLIP_STD},
+        vision_common::{OPENAI_CLIP_MEAN, OPENAI_CLIP_STD, normalize_rgb_chw},
     },
     model::NormalLoadingMetadata,
     utils::unvarbuilder::UnVarBuilder,
@@ -36,7 +36,8 @@ const PIXELS: PixelDefaults = PixelDefaults {
 #[derive(Clone, Copy)]
 pub struct PixtralNames {
     pub tower: &'static str,
-    pub projector: &'static str,
+    /// `None` for a projector whose modules stand at the checkpoint's root.
+    pub projector: Option<&'static str>,
 }
 
 pub struct PixtralTower {
@@ -44,6 +45,13 @@ pub struct PixtralTower {
     encoder: Mistral3VisionModel,
     projector: Mistral3Projector,
     dtype: DType,
+}
+
+impl PixtralNames {
+    fn projector_vb(&self, vb: &ShardedVarBuilder) -> ShardedVarBuilder {
+        self.projector
+            .map_or_else(|| vb.clone(), |projector| vb.pp(projector))
+    }
 }
 
 impl PixtralTower {
@@ -61,7 +69,7 @@ impl PixtralTower {
         Ok(Self {
             names,
             encoder: Mistral3VisionModel::new(vision, vb.pp(names.tower), normal_loading_metadata)?,
-            projector: Mistral3Projector::new(projector, vb.pp(names.projector))?,
+            projector: Mistral3Projector::new(projector, names.projector_vb(&vb))?,
             dtype: vb.dtype(),
         })
     }
@@ -85,10 +93,29 @@ impl ImageTower for PixtralTower {
         let uvb = UnVarBuilder::new();
         uvb.pp(self.names.tower)
             .extend(self.encoder.residual_tensors());
-        uvb.pp(self.names.projector)
+        uvb.pp(self.names.projector.unwrap_or_default())
             .extend(self.projector.residual_tensors());
         uvb.to_safetensors()
     }
+}
+
+// `image` over white, scaled as `cv2.resize` with `INTER_CUBIC` scales its float pixels, and normalized
+fn opencv_pixels(
+    image: &DynamicImage,
+    size: (usize, usize),
+    config: &PreProcessorConfig,
+) -> anyhow::Result<Tensor> {
+    let rgb = over_white(image).to_rgb8();
+    let source = (rgb.height() as usize, rgb.width() as usize);
+    let mean = config.image_mean.unwrap_or(PIXELS.mean);
+    let std = config.image_std.unwrap_or(PIXELS.std);
+    let planes = normalize_rgb_chw(&rgb, mean, std);
+    let pixels = bicubic_resize_planar(&planes, mean.len(), source, size);
+    Ok(Tensor::from_vec(
+        pixels,
+        (mean.len(), size.0, size.1),
+        &Device::Cpu,
+    )?)
 }
 
 /// The tokens that close a row of an image's tokens and the image itself.
@@ -108,6 +135,16 @@ pub struct PixtralImagePrompt {
     /// Whether sides are resized to whole merged patches; else an odd last patch is left out of the merge.
     pub whole_merges: bool,
     pub rows: Option<RowTokens>,
+    pub resize: PixtralResize,
+}
+
+/// How a processor scales an image.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PixtralResize {
+    /// Transformers': sides rounded down, Pillow's antialiased bicubic on 8-bit pixels.
+    Pillow,
+    /// Mistral's own: sides rounded to the nearest, OpenCV's four-tap bicubic on float pixels.
+    OpenCv,
 }
 
 impl ImagePrompt for PixtralImagePrompt {
@@ -133,6 +170,7 @@ impl ImagePrompt for PixtralImagePrompt {
         let (height, width) = pixtral_resized_dimensions(
             (image.height() as usize, image.width() as usize),
             (longest, longest),
+            self.resize,
             if self.whole_merges {
                 merged
             } else {
@@ -153,7 +191,10 @@ impl ImagePrompt for PixtralImagePrompt {
             tokens.push(PromptToken::Text(rows.image));
         }
         Ok(PreparedImage {
-            pixels: rgb_pixels(image, (height, width), config, &PIXELS)?,
+            pixels: match self.resize {
+                PixtralResize::Pillow => rgb_pixels(image, (height, width), config, &PIXELS)?,
+                PixtralResize::OpenCv => opencv_pixels(image, (height, width), config)?,
+            },
             grid: (height / self.patch_size, width / self.patch_size).into(),
             tokens,
         })

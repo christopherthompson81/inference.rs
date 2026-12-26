@@ -225,8 +225,11 @@ impl ToolCallingMatcher {
                 || parsers::ends_in_tool_call_start(raw_prefix);
             (could_be_tool, false)
         });
-        // Qwen emits parallel calls as consecutive blocks; keep buffering until the model closes the turn
-        if is_complete_tool && qwen_more_calls_possible(raw_prefix) {
+        // some models emit parallel calls one after another; keep buffering until the model closes the turn
+        if is_complete_tool
+            && (qwen_more_calls_possible(raw_prefix)
+                || parsers::mistral_more_calls_possible(raw_prefix))
+        {
             return Ok((true, false));
         }
         Ok((could_be_tool, is_complete_tool))
@@ -591,6 +594,20 @@ mod tests {
             let (could_be_tool, _) = matcher.prefix_could_be_tool(text).unwrap();
             assert_eq!(could_be_tool, held, "{text}");
         }
+    }
+
+    #[test]
+    fn mistral_parallel_calls_keep_buffering_until_the_turn_ends() {
+        let tools = vec![test_tool("get_weather"), test_tool("get_time")];
+        let matcher = ToolCallingMatcher::new(ToolChoice::Auto, Some(&tools)).unwrap();
+        let first = r#"[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}"#;
+        assert_eq!(matcher.prefix_could_be_tool(first).unwrap(), (true, false));
+        let both = format!(r#"{first}[TOOL_CALLS]get_time[ARGS]{{"zone": "UTC"}}"#);
+        assert_eq!(matcher.prefix_could_be_tool(&both).unwrap(), (true, false));
+        assert_eq!(matcher.get_call(&both).unwrap().len(), 2);
+        // a list of calls ends with its bracket
+        let list = r#"[TOOL_CALLS][{"name": "get_time", "arguments": {"zone": "[ARGS]"}}]"#;
+        assert!(matcher.prefix_could_be_tool(list).unwrap().1);
     }
 
     #[test]

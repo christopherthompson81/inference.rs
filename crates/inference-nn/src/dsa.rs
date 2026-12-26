@@ -1285,8 +1285,8 @@ fn sparse_mla_attend_seq(
 
 fn sparse_standard_attend_seq(
     q_b: &Tensor,       // [H, cur_len, q_dim]
-    k_seq_thd: &Tensor, // [total_len, H, q_dim]
-    v_seq_thd: &Tensor, // [total_len, H, v_dim]
+    k_seq_thd: &Tensor, // [total_len, kv heads, q_dim], H a multiple of the kv heads
+    v_seq_thd: &Tensor, // [total_len, kv heads, v_dim]
     topk_b: &Tensor,    // [cur_len, K] U32
     offset: usize,
     softmax_scale: f32,
@@ -1294,7 +1294,8 @@ fn sparse_standard_attend_seq(
 ) -> Result<Tensor> {
     let (num_heads, cur_len, q_dim) = q_b.dims3()?;
     let k = topk_b.dim(1)?;
-    let total_len = k_seq_thd.dim(0)?;
+    let (total_len, kv_heads, _) = k_seq_thd.dims3()?;
+    let group = num_heads / kv_heads;
     let v_dim = v_seq_thd.dim(2)?;
     let dtype = q_b.dtype();
 
@@ -1309,22 +1310,22 @@ fn sparse_standard_attend_seq(
 
         let sel_k = k_seq_thd
             .index_select(&idx_flat, 0)?
-            .reshape((m, k, num_heads, q_dim))?
+            .reshape((m, k, kv_heads, q_dim))?
             .transpose(1, 2)?
             .contiguous()?
-            .to_dtype(DType::F32)?; // [m, H, K, q_dim]
+            .to_dtype(DType::F32)?; // [m, kv heads, K, q_dim]
         let sel_v = v_seq_thd
             .index_select(&idx_flat, 0)?
-            .reshape((m, k, num_heads, v_dim))?
+            .reshape((m, k, kv_heads, v_dim))?
             .transpose(1, 2)?
             .contiguous()?
-            .to_dtype(DType::F32)?; // [m, H, K, v_dim]
+            .to_dtype(DType::F32)?; // [m, kv heads, K, v_dim]
 
         let q_slice = q_b
             .narrow(1, r0, m)?
             .transpose(0, 1)?
             .contiguous()?
-            .reshape((m, num_heads, 1, q_dim))?
+            .reshape((m, kv_heads, group, q_dim))?
             .to_dtype(DType::F32)?;
 
         let scores = (q_slice.matmul(&sel_k.transpose(2, 3)?)? * softmax_scale as f64)?;
@@ -1332,7 +1333,7 @@ fn sparse_standard_attend_seq(
         let probs = selected_probs(&scores, sinks)?;
         let out_slice = probs
             .matmul(&sel_v)?
-            .squeeze(2)?
+            .reshape((m, num_heads, v_dim))?
             .to_dtype(dtype)?
             .transpose(0, 1)?; // [H, m, v_dim]
         out_slices.push(out_slice);
@@ -1354,7 +1355,7 @@ fn selected_probs(scores: &Tensor, sinks: Option<&Tensor>) -> Result<Tensor> {
     let (rows, heads, queries, keys) = scores.dims4()?;
     let sinks = sinks
         .to_dtype(scores.dtype())?
-        .reshape((1, heads, 1, 1))?
+        .reshape((1, heads, queries, 1))?
         .broadcast_as((rows, heads, queries, 1))?;
     let scores = Tensor::cat(&[scores, &sinks], D::Minus1)?.contiguous()?;
     inference_tensor::nn::ops::softmax_last_dim(&scores)?.narrow(D::Minus1, 0, keys)

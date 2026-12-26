@@ -1,6 +1,7 @@
 use super::hf::{
     RemoteAccessIssue, build_api_with_cache, hf_access_error, remote_issue_from_api_error,
 };
+use super::paths::NATIVE_CONFIG;
 use super::{
     AutoMultimodalLoader, DiffusionLoaderBuilder, DiffusionLoaderType, EmbeddingLoaderBuilder,
     EmbeddingLoaderType, EmbeddingSpecificConfig, Loader, ModelKind, ModelPaths,
@@ -16,7 +17,7 @@ use hf_hub::{
     api::sync::{ApiError, ApiRepo},
 };
 use inference_models_speech::outetts;
-use inference_nn::loaders::{encode_non_finite_floats, refuse_original_janus};
+use inference_nn::loaders::{encode_non_finite_floats, is_nemochonk_params, refuse_original_janus};
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -222,6 +223,8 @@ struct AutoConfig {
 
 struct ConfigArtifacts {
     contents: Option<String>,
+    /// Mistral's own config, of a repo with no `config.json`.
+    native_config: Option<String>,
     sentence_transformers_present: bool,
     repo_files: Vec<String>,
     remote_access_issue: Option<RemoteAccessIssue>,
@@ -356,6 +359,11 @@ impl AutoLoader {
                 &revision,
             )?
         };
+        let native_config = (contents.is_none() && repo_files.iter().any(|f| f == NATIVE_CONFIG))
+            .then(|| Self::try_get_file(&api, model_id, NATIVE_CONFIG, &revision))
+            .and_then(|path| std::fs::read_to_string(path.ok()??).ok())
+            .map(|config| self.apply_config_overrides(&config))
+            .transpose()?;
         let weight_index = if contents
             .as_deref()
             .is_some_and(DiffusionLoaderType::needs_weight_index)
@@ -376,6 +384,7 @@ impl AutoLoader {
         .and_then(|path| std::fs::read_to_string(path.ok()??).ok());
         Ok(ConfigArtifacts {
             contents,
+            native_config,
             sentence_transformers_present,
             repo_files,
             remote_access_issue,
@@ -668,8 +677,20 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         return Ok(Detected::Embedding(Some(tp)));
     }
 
+    // a UQFF or a prepared directory carries the params under `config.json`
+    if let Some(config) = (artifacts.contents.as_deref()).or(artifacts.native_config.as_deref())
+        && is_nemochonk_params(config)
+    {
+        info!("Detected NemoChonk's `{NATIVE_CONFIG}`.");
+        return Ok(if has_section(config, "vision_encoder") {
+            Detected::Multimodal(MultimodalLoaderType::NemoChonkVl)
+        } else {
+            Detected::Normal(NormalLoaderType::NemoChonk)
+        });
+    }
+
     // Detect Mistral-native models that use params.json instead of config.json
-    if artifacts.contents.is_none() && artifacts.repo_files.iter().any(|f| f == "params.json") {
+    if artifacts.contents.is_none() && artifacts.repo_files.iter().any(|f| f == NATIVE_CONFIG) {
         // Voxtral uses params.json with a "multimodal" key containing "whisper_model_args"
         info!("Detected `params.json` in repo; routing as Voxtral.");
         return Ok(Detected::Multimodal(MultimodalLoaderType::Voxtral));
@@ -820,11 +841,12 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
 }
 
 fn has_vision_config(config: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(config).is_ok_and(|config| {
-        config
-            .get("vision_config")
-            .is_some_and(|vision| !vision.is_null())
-    })
+    has_section(config, "vision_config")
+}
+
+fn has_section(config: &str, section: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(config)
+        .is_ok_and(|config| config.get(section).is_some_and(|value| !value.is_null()))
 }
 
 /// The text model of an InternVL config, in either layout.
@@ -890,6 +912,11 @@ fn local_config_artifacts(
     } else {
         Vec::new()
     };
+    let native_config = (contents.is_none() && repo_files.iter().any(|f| f == NATIVE_CONFIG))
+        .then(|| std::fs::read_to_string(model_root.join(NATIVE_CONFIG)).ok())
+        .flatten()
+        .map(|config| apply_overrides(&config))
+        .transpose()?;
     let sentence_transformers_present = AutoLoader::has_sentence_transformers_sibling(config_path)
         || repo_files
             .iter()
@@ -912,6 +939,7 @@ fn local_config_artifacts(
         .flatten();
     Ok(ConfigArtifacts {
         contents,
+        native_config,
         sentence_transformers_present,
         repo_files,
         remote_access_issue: None,
@@ -1076,6 +1104,7 @@ mod tests {
         detect(
             model_id,
             &ConfigArtifacts {
+                native_config: None,
                 contents: None,
                 sentence_transformers_present: false,
                 repo_files: repo_files.iter().map(|f| f.to_string()).collect(),
@@ -1170,6 +1199,7 @@ mod tests {
         let detected = detect(
             "local/mamba2",
             &ConfigArtifacts {
+                native_config: None,
                 contents: Some(r#"{"model_type":"mamba2","hidden_size":8}"#.to_string()),
                 sentence_transformers_present: false,
                 repo_files: Vec::new(),
@@ -1193,6 +1223,7 @@ mod tests {
             r#"{"architectures":["MultiModalityCausalLM"],"model_type":"multi_modality"}"#,
         ] {
             let artifacts = ConfigArtifacts {
+                native_config: None,
                 contents: Some(config.to_string()),
                 sentence_transformers_present: false,
                 repo_files: Vec::new(),
@@ -1219,6 +1250,7 @@ mod tests {
             r#"{"architectures":["InternVLForConditionalGeneration"],"text_config":{"model_type":"gpt_oss"}}"#,
         ] {
             let artifacts = ConfigArtifacts {
+                native_config: None,
                 contents: Some(config.to_string()),
                 sentence_transformers_present: false,
                 repo_files: Vec::new(),
@@ -1239,6 +1271,7 @@ mod tests {
         let detected = detect(
             "Qwen/Qwen3.6-35B-A3B",
             &ConfigArtifacts {
+                native_config: None,
                 contents: Some(
                     r#"{"architectures":["Qwen3_5MoeForConditionalGeneration"]}"#.to_string(),
                 ),
@@ -1292,6 +1325,7 @@ mod tests {
             detect(
                 "thinkingmachines/Inkling-2-Mini",
                 &ConfigArtifacts {
+                    native_config: None,
                     contents: Some(config.to_string()),
                     sentence_transformers_present: false,
                     repo_files: Vec::new(),

@@ -1,0 +1,119 @@
+* attention.indexer.k_norm.bias | BF16 | [128] | 12
+* attention.indexer.k_norm.weight | BF16 | [128] | 12
+* attention.indexer.q_input_norm.bias | BF16 | [5632] | 12
+* attention.indexer.q_input_norm.weight | BF16 | [5632] | 12
+* attention.indexer.weights_proj.weight | BF16 | [8, 5632] | 12
+* attention.indexer.wk.weight | BF16 | [128, 5632] | 12
+* attention.indexer.wq_b.weight | BF16 | [1024, 5632] | 12
+* attention.wk.weight | BF16 | [256, 5632] | 12
+* attention.wo.weight | BF16 | [5632, 8192] | 12
+* attention.wq.weight | BF16 | [8192, 5632] | 12
+* attention.wv.weight | BF16 | [256, 5632] | 12
+* attention_connection.reader.read_logit | BF16 | [3] | 12
+* attention_connection.writer.discount.retention_logit | BF16 | [3] | 12
+* attention_connection.writer.write_logit | BF16 | [3] | 12
+* attention_norm.weight | BF16 | [5632] | 12
+* experts.N.w1.weight | U8 | [7168, 768] | 6144
+* experts.N.w1.weight_scale | U8 | [7168, 48] | 6144
+* experts.N.w2.weight | U8 | [1536, 3584] | 6144
+* experts.N.w2.weight_scale | U8 | [1536, 224] | 6144
+* ffn_connection.reader.read_logit | BF16 | [3] | 12
+* ffn_connection.writer.discount.retention_logit | BF16 | [3] | 12
+* ffn_connection.writer.write_logit | BF16 | [3] | 12
+* ffn_norm.weight | BF16 | [5632] | 12
+* gate.weight | BF16 | [512, 5632] | 12
+* routed_expert_down_proj.weight | BF16 | [1536, 5632] | 12
+* routed_expert_norm.weight | BF16 | [1536] | 12
+* routed_expert_up_proj.weight | BF16 | [5632, 1536] | 12
+* router_biases | F32 | [512] | 12
+* shared_experts.w1.weight | BF16 | [7168, 5632] | 12
+* shared_experts.w2.weight | BF16 | [5632, 7168] | 12
+* shortcut_moe_pre_norm.weight | BF16 | [5632] | 12
+* shortcut_moe_reader.read_logit | BF16 | [3] | 12
+- ffn.ffn.w1.weight | BF16 | [22528, 5632] | 4
+- ffn.ffn.w2.weight | BF16 | [5632, 22528] | 4
+- ffn_connection.reader.read_logit | BF16 | [3] | 4
+- ffn_connection.writer.discount.retention_logit | BF16 | [3] | 4
+- ffn_connection.writer.write_logit | BF16 | [3] | 4
+- ffn_norm.weight | BF16 | [5632] | 4
+M attention.decay.A_log | BF16 | [40] | 40
+M attention.decay.dt_bias | BF16 | [40] | 40
+M attention.k_conv1d.weight | BF16 | [15360, 4] | 40
+M attention.o_norm.weight | BF16 | [2560] | 40
+M attention.q_conv1d.weight | BF16 | [5120, 4] | 40
+M attention.v_conv1d.weight | BF16 | [7680, 4] | 40
+M attention.w_beta.weight | BF16 | [120, 5632] | 40
+M attention.w_decay.weight | BF16 | [40, 5632] | 40
+M attention.wk.weight | BF16 | [15360, 5632] | 40
+M attention.wo.weight | BF16 | [5632, 2560] | 40
+M attention.wo_gate.weight | BF16 | [2560, 5632] | 40
+M attention.wq.weight | BF16 | [5120, 5632] | 40
+M attention.wv.weight | BF16 | [7680, 5632] | 40
+M attention_connection.reader.read_logit | BF16 | [3] | 40
+M attention_connection.writer.discount.retention_logit | BF16 | [3] | 40
+M attention_connection.writer.write_logit | BF16 | [3] | 40
+M attention_norm.weight | BF16 | [5632] | 40
+M experts.N.w1.weight | U8 | [7168, 768] | 12288
+M experts.N.w1.weight_scale | U8 | [7168, 48] | 12288
+M experts.N.w2.weight | U8 | [1536, 3584] | 12288
+M experts.N.w2.weight_scale | U8 | [1536, 224] | 12288
+M ffn_connection.reader.read_logit | BF16 | [3] | 24
+M ffn_connection.writer.discount.retention_logit | BF16 | [3] | 24
+M ffn_connection.writer.write_logit | BF16 | [3] | 24
+M ffn_norm.weight | BF16 | [5632] | 24
+M gate.weight | BF16 | [512, 5632] | 24
+M routed_expert_down_proj.weight | BF16 | [1536, 5632] | 24
+M routed_expert_norm.weight | BF16 | [1536] | 24
+M routed_expert_up_proj.weight | BF16 | [5632, 1536] | 24
+M router_biases | F32 | [512] | 24
+M shared_experts.w1.weight | BF16 | [7168, 5632] | 24
+M shared_experts.w2.weight | BF16 | [5632, 7168] | 24
+M shortcut_moe_pre_norm.weight | BF16 | [5632] | 24
+M shortcut_moe_reader.read_logit | BF16 | [3] | 24
+mtp_layers.0.attention.indexer.k_norm.bias | BF16 | [128] | 1
+mtp_layers.0.attention.indexer.k_norm.weight | BF16 | [128] | 1
+mtp_layers.0.attention.indexer.q_input_norm.bias | BF16 | [5632] | 1
+mtp_layers.0.attention.indexer.q_input_norm.weight | BF16 | [5632] | 1
+mtp_layers.0.attention.indexer.weights_proj.weight | BF16 | [8, 5632] | 1
+mtp_layers.0.attention.indexer.wk.weight | BF16 | [128, 5632] | 1
+mtp_layers.0.attention.indexer.wq_b.weight | BF16 | [1024, 5632] | 1
+mtp_layers.0.attention.wk.weight | BF16 | [256, 5632] | 1
+mtp_layers.0.attention.wo.weight | BF16 | [5632, 8192] | 1
+mtp_layers.0.attention.wq.weight | BF16 | [8192, 5632] | 1
+mtp_layers.0.attention.wv.weight | BF16 | [256, 5632] | 1
+mtp_layers.0.attention_norm.weight | BF16 | [5632] | 1
+mtp_layers.0.experts.N.w1.weight | U8 | [7168, 768] | 512
+mtp_layers.0.experts.N.w1.weight_scale | U8 | [7168, 48] | 512
+mtp_layers.0.experts.N.w2.weight | U8 | [1536, 3584] | 512
+mtp_layers.0.experts.N.w2.weight_scale | U8 | [1536, 224] | 512
+mtp_layers.0.ffn_norm.weight | BF16 | [5632] | 1
+mtp_layers.0.gate.weight | BF16 | [512, 5632] | 1
+mtp_layers.0.routed_expert_down_proj.weight | BF16 | [1536, 5632] | 1
+mtp_layers.0.routed_expert_norm.weight | BF16 | [1536] | 1
+mtp_layers.0.routed_expert_up_proj.weight | BF16 | [5632, 1536] | 1
+mtp_layers.0.router_biases | F32 | [512] | 1
+mtp_layers.0.shared_experts.w1.weight | BF16 | [7168, 5632] | 1
+mtp_layers.0.shared_experts.w2.weight | BF16 | [5632, 7168] | 1
+mtp_linear.weight | BF16 | [5632, 11264] | 1
+mtp_norm.weight | BF16 | [5632] | 1
+mtp_norm_e.weight | BF16 | [5632] | 1
+mtp_norm_h.weight | BF16 | [5632] | 1
+norm.weight | BF16 | [5632] | 1
+output.weight | BF16 | [262144, 5632] | 1
+patch_merger.merging_layer.weight | BF16 | [2048, 8192] | 1
+pre_mm_projector_norm.weight | BF16 | [2048] | 1
+tok_embeddings.weight | BF16 | [262144, 5632] | 1
+vision_encoder.ln_pre.weight | BF16 | [2048] | 1
+vision_encoder.patch_conv.weight | BF16 | [2048, 3, 14, 14] | 1
+vision_encoder.transformer.layers.N.attention.wk.weight | BF16 | [2048, 2048] | 30
+vision_encoder.transformer.layers.N.attention.wo.weight | BF16 | [2048, 2048] | 30
+vision_encoder.transformer.layers.N.attention.wq.weight | BF16 | [2048, 2048] | 30
+vision_encoder.transformer.layers.N.attention.wv.weight | BF16 | [2048, 2048] | 30
+vision_encoder.transformer.layers.N.attention_norm.weight | BF16 | [2048] | 30
+vision_encoder.transformer.layers.N.feed_forward.w1.weight | BF16 | [6144, 2048] | 30
+vision_encoder.transformer.layers.N.feed_forward.w2.weight | BF16 | [2048, 6144] | 30
+vision_encoder.transformer.layers.N.feed_forward.w3.weight | BF16 | [6144, 2048] | 30
+vision_encoder.transformer.layers.N.ffn_norm.weight | BF16 | [2048] | 30
+vision_language_adapter.w_in.weight | BF16 | [5632, 2048] | 1
+vision_language_adapter.w_out.weight | BF16 | [5632, 5632] | 1
+wide_residual_readout.read_logit | BF16 | [3] | 1

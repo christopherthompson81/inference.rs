@@ -19,8 +19,6 @@ use crate::{
     TryIntoDType,
 };
 use anyhow::{Context, Result};
-use either::Either;
-use inference_protocol::chat_template::BeginEndUnkPadTok;
 use inference_quant::IsqType;
 use inference_tensor::Device;
 use std::fs;
@@ -586,16 +584,7 @@ impl MultimodalLoader {
             },
         );
 
-        // If no bos/eos tokens are set, use the loader's defaults (e.g. for Voxtral
-        // which has no tokenizer_config.json).
-        if let Some((bos, eos)) = self.inner.default_bos_eos(&config) {
-            if chat_template.bos_token.is_none() {
-                chat_template.bos_token = Some(BeginEndUnkPadTok(Either::Left(bos)));
-            }
-            if chat_template.eos_token.is_none() {
-                chat_template.eos_token = Some(BeginEndUnkPadTok(Either::Left(eos)));
-            }
-        }
+        super::loading::fill_bos_eos(&mut chat_template, self.inner.default_bos_eos(&config));
 
         let codec = match paths.get_config_filename().parent() {
             Some(dir) if model.speaks_replies() => {

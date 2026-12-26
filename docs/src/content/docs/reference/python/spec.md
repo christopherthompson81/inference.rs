@@ -728,6 +728,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `MultimodalLoaderType.GEMMA3` | `'gemma3'` |
 | `MultimodalLoaderType.MISTRAL3` | `'mistral3'` |
 | `MultimodalLoaderType.MISTRAL4_VL` | `'mistral4_vl'` |
+| `MultimodalLoaderType.NEMOCHONK_VL` | `'nemochonk_vl'` |
 | `MultimodalLoaderType.LLAMA4` | `'llama4'` |
 | `MultimodalLoaderType.GEMMA3N` | `'gemma3n'` |
 | `MultimodalLoaderType.QWEN3VL` | `'qwen3vl'` |
@@ -802,6 +803,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.DOTS3_NOTE` | `'dots3_note'` |
 | `NormalLoaderType.DEEPSEEKV2` | `'deepseekv2'` |
 | `NormalLoaderType.MISTRAL4` | `'mistral4'` |
+| `NormalLoaderType.NEMOCHONK` | `'nemochonk'` |
 | `NormalLoaderType.DEEPSEEKV3` | `'deepseekv3'` |
 | `NormalLoaderType.DEEPSEEKV32` | `'deepseekv32'` |
 | `NormalLoaderType.DEEPSEEKV4` | `'deepseekv4'` |

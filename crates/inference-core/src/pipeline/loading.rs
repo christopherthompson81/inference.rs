@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::Result;
+use inference_protocol::chat_template::BeginEndUnkPadTok;
 use inference_quant::{QuantizedWeightSource, UqffReader};
 use inference_tensor::{DType, Device};
 use tracing::{info, warn};
@@ -339,6 +340,15 @@ pub(crate) struct LoaderTemplates<'a> {
     pub for_encoder: &'a dyn Fn(&str) -> Option<String>,
     /// `default` stands in for the checkpoint's own template too, though not for one the user names.
     pub overrides_checkpoint: bool,
+}
+
+/// Gives a template whose files name no `(bos, eos)` tokens those of `defaults`.
+pub(crate) fn fill_bos_eos(template: &mut super::ChatTemplate, defaults: Option<(String, String)>) {
+    if let Some((bos, eos)) = defaults {
+        let token = |token| BeginEndUnkPadTok(either::Either::Left(token));
+        template.bos_token.get_or_insert_with(|| token(bos));
+        template.eos_token.get_or_insert_with(|| token(eos));
+    }
 }
 
 /// The chat template the files, the request or the prepared source give, else one of the loader's `built_in`, with

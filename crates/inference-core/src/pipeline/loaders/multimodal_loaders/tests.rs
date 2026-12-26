@@ -63,6 +63,7 @@ fn auto_loader_reports_encoder_cache_capability() {
         ("MuseGlimmerForConditionalGeneration", true),
         ("DiffusionGemmaForBlockDiffusion", false),
         ("Glm5NextForConditionalGeneration", true),
+        ("MistralLarge5ForConditionalGeneration", true),
     ] {
         let config = format!(r#"{{"architectures":["{architecture}"]}}"#);
         assert_eq!(
@@ -1714,6 +1715,10 @@ fn every_multimodal_architecture_round_trips_and_aliases_resolve() {
         (
             "Glm5NextForConditionalGeneration",
             MultimodalLoaderType::Glm5NextVl,
+        ),
+        (
+            "MistralLarge5ForConditionalGeneration",
+            MultimodalLoaderType::NemoChonkVl,
         ),
         (
             "Qwen3_5MoeForConditionalGeneration",

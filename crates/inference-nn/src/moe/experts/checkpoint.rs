@@ -881,7 +881,8 @@ mod tests {
         }
 
         // per-expert, both naming families
-        for names in super::super::config::ExpertProjNames::KNOWN {
+        let known = super::super::config::ExpertProjNames::KNOWN;
+        for names in known.into_iter().filter(|names| !names.gate.is_empty()) {
             let dir = tempfile::tempdir()?;
             let file = dir.path().join("model.safetensors");
             let mut tensors = Vec::new();

@@ -145,14 +145,23 @@ impl CpuExpertProjection<'_> {
     }
 }
 
-/// How an expert's hidden rows come from `up`: gated, as [`MoeGlu`] says, or `relu(up)^2` (Nemotron-H's experts).
+/// How an expert's hidden rows come from `up`: gated, as [`MoeGlu`] says, or `relu(up)^2` (Nemotron-H's experts), `up`
+/// first softly capped as `cap tanh(up / cap)` where there is a cap (NemoChonk's).
 #[derive(Clone, Copy)]
 pub enum CpuExpertGate<'a> {
     Glu {
         gate: CpuExpertProjection<'a>,
         act: MoeGlu,
     },
-    SquaredRelu,
+    SquaredRelu {
+        cap: Option<f32>,
+    },
+}
+
+fn capped_relu_sqr(up: f32, cap: Option<f32>) -> f32 {
+    let up = up.max(0.0);
+    let up = cap.map_or(up, |cap| cap * (up / cap).tanh());
+    up * up
 }
 
 /// gate, up and down of one MoE layer's experts.
@@ -345,7 +354,7 @@ impl CpuExperts<'_> {
     fn glu(&self) -> Option<&CpuExpertProjection<'_>> {
         match &self.gate {
             CpuExpertGate::Glu { gate, .. } => Some(gate),
-            CpuExpertGate::SquaredRelu => None,
+            CpuExpertGate::SquaredRelu { .. } => None,
         }
     }
 
@@ -422,7 +431,7 @@ impl CpuExperts<'_> {
                 let (gate, up) = (gate * gate_scale(row), up * self.up.scale(expert, row));
                 let value = match self.gate {
                     CpuExpertGate::Glu { act, .. } => act.apply_cpu(gate, up),
-                    CpuExpertGate::SquaredRelu => up.max(0.0) * up.max(0.0),
+                    CpuExpertGate::SquaredRelu { cap } => capped_relu_sqr(up, cap),
                 };
                 // SAFETY: route r's row `row` belongs to this item alone
                 unsafe { gated_out.set(r * inter + row, value) };
@@ -797,23 +806,36 @@ mod tests {
 
     fn check_against_dense(tokens: usize, routes: &[CpuExpertRoute]) -> Result<()> {
         for (types, inter) in TYPE_SETS {
-            for gated in [true, false] {
-                check_types_against_dense_dims(types, HIDDEN, inter, tokens, routes, gated)?;
+            for act in ACTS {
+                check_types_against_dense_dims(types, HIDDEN, inter, tokens, routes, act)?;
             }
         }
         Ok(())
     }
 
-    // `gated` false runs squared-ReLU experts, whose recorded hidden rows are checked too
+    // SiLU-gated experts, or ungated ones under a squared ReLU
+    #[derive(Clone, Copy)]
+    enum Act {
+        Silu,
+        SquaredRelu { cap: Option<f32> },
+    }
+
+    // the cap is within the test's hidden values, so it bends them
+    const ACTS: [Act; 3] = [
+        Act::Silu,
+        Act::SquaredRelu { cap: None },
+        Act::SquaredRelu { cap: Some(4.0) },
+    ];
+
     fn check_types_against_dense_dims(
         types: [GgufType; 2],
         hidden: usize,
         inter: usize,
         tokens: usize,
         routes: &[CpuExpertRoute],
-        gated: bool,
+        act: Act,
     ) -> Result<()> {
-        check_scaled_against_dense(types, [hidden, inter], tokens, routes, gated, [None; 3])
+        check_scaled_against_dense(types, [hidden, inter], tokens, routes, act, [None; 3])
     }
 
     // as above, the gate's, up's and down's outputs under scales
@@ -822,7 +844,7 @@ mod tests {
         [hidden, inter]: [usize; 2],
         tokens: usize,
         routes: &[CpuExpertRoute],
-        gated: bool,
+        act: Act,
         [gate_scales, up_scales, down_scales]: [Option<&[f32]>; 3],
     ) -> Result<()> {
         let gate = projection_bytes(gate_up_ty, inter, hidden, 1);
@@ -836,13 +858,12 @@ mod tests {
             scales: gate_scales,
         };
         let experts = CpuExperts {
-            gate: if gated {
-                CpuExpertGate::Glu {
+            gate: match act {
+                Act::Silu => CpuExpertGate::Glu {
                     gate: gate_proj,
                     act: MoeGlu::Act(GluActivationType::Silu),
-                }
-            } else {
-                CpuExpertGate::SquaredRelu
+                },
+                Act::SquaredRelu { cap } => CpuExpertGate::SquaredRelu { cap },
             },
             up: CpuExpertProjection {
                 ty: gate_up_ty,
@@ -883,13 +904,17 @@ mod tests {
         for (r, route) in routes.iter().enumerate() {
             let x = &xs[route.token * hidden..][..hidden];
             let u = project(&experts.up, route.expert, x);
-            let h = match experts.glu() {
-                Some(gate) => project(gate, route.expert, x)
+            let h = match act {
+                Act::Silu => project(&gate_proj, route.expert, x)
                     .iter()
                     .zip(&u)
                     .map(|(g, u)| silu(*g) * u)
                     .collect::<Vec<_>>(),
-                None => u.iter().map(|u| u.max(0.0) * u.max(0.0)).collect(),
+                Act::SquaredRelu { cap: None } => u.iter().map(|u| u.max(0.0).powi(2)).collect(),
+                Act::SquaredRelu { cap: Some(cap) } => u
+                    .iter()
+                    .map(|u| (cap * (u / cap).tanh()).max(0.0).powi(2))
+                    .collect(),
             };
             let recorded = &hidden_rows[r * inter..][..inter];
             let norm = h.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -923,7 +948,10 @@ mod tests {
                 .sqrt();
             // both activations are quantized to Q8_K on this path; squaring `up` doubles its share of that error
             // the untiled path (without AVX2) reaches ~0.022 on IQ4_KS's random scale codes
-            let tolerance = if gated { 0.025 } else { 0.03 };
+            let tolerance = match act {
+                Act::Silu => 0.025,
+                Act::SquaredRelu { .. } => 0.03,
+            };
             assert!(
                 err < tolerance * norm,
                 "{gate_up_ty:?} / {down_ty:?} token {t}: relative error {}",
@@ -960,7 +988,7 @@ mod tests {
                 [HIDDEN, INTER_32],
                 2,
                 &routes,
-                true,
+                Act::Silu,
                 scales,
             )?;
         }
@@ -993,8 +1021,8 @@ mod tests {
             [GgufType::Q4_0, GgufType::Q5_0],
         ] {
             for (hidden, inter) in [(64, 32), (64, 64), (96, 64), (32 * 7, 32 * 3)] {
-                for gated in [true, false] {
-                    check_types_against_dense_dims(types, hidden, inter, 2, &routes, gated)?;
+                for act in ACTS {
+                    check_types_against_dense_dims(types, hidden, inter, 2, &routes, act)?;
                 }
             }
         }

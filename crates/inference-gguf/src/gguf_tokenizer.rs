@@ -113,6 +113,8 @@ const CHAMELEON_REGEXES: &[&str] = &[
     GPT2_REGEX,
 ];
 const TEKKEN_REGEX: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+// the pattern of `tekken.json` itself, which groups digits by three from the right
+const TEKKEN_NUM3_REGEX: &str = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 const GGML_TOKEN_TYPE_NORMAL: i32 = 1;
 const GGML_TOKEN_TYPE_UNKNOWN: i32 = 2;
 const GGML_TOKEN_TYPE_CONTROL: i32 = 3;
@@ -914,6 +916,12 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
         "tekken" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Tekken,
             regexes: &[TEKKEN_REGEX],
+            ignore_merges: true,
+            normalize_nfc: false,
+        },
+        "tekken-num3" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Tekken,
+            regexes: &[TEKKEN_NUM3_REGEX],
             ignore_merges: true,
             normalize_nfc: false,
         },
@@ -2136,6 +2144,7 @@ mod tests {
             ("gpt-4o", BpePreTokenizerKind::Gpt4O, false, false, 1),
             ("inkling2", BpePreTokenizerKind::Gpt4O, false, false, 1),
             ("tekken", BpePreTokenizerKind::Tekken, true, false, 1),
+            ("tekken-num3", BpePreTokenizerKind::Tekken, true, false, 1),
             ("afmoe", BpePreTokenizerKind::Afmoe, false, false, 4),
             ("laguna", BpePreTokenizerKind::Qwen2, false, false, 2),
             ("k2-horizon", BpePreTokenizerKind::Qwen2, false, true, 1),

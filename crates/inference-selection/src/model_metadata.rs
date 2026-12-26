@@ -39,6 +39,11 @@ macro_rules! ex {
     };
 }
 
+const NEMOCHONK_REPOS: &[ModelExample] = &[
+    ex!("mistralai/NemoChonk-Nano-95B-A7B-Preview", "Nano 95B"),
+    ex!("mistralai/NemoChonk-Flash-422B-A24B-Preview", "Flash 422B"),
+];
+
 trait SupportedArch {
     fn arch_metadata(&self) -> ArchMetadata;
 
@@ -157,6 +162,11 @@ impl SupportedArch for NormalLoaderType {
                 families: &["Mistral 4", "Mistral Small 4"],
                 modalities: m,
                 examples: &[ex!("mistralai/Mistral-Small-4-119B-2603")],
+            },
+            Self::NemoChonk => ArchMetadata {
+                families: &["NemoChonk"],
+                modalities: m,
+                examples: NEMOCHONK_REPOS,
             },
             Self::DeepSeekV3 => ArchMetadata {
                 families: &["DeepSeek-V3", "DeepSeek-R1"],
@@ -890,6 +900,11 @@ impl SupportedArch for MultimodalLoaderType {
                 families: &["Mistral Small 4"],
                 modalities: &[Text, Vision],
                 examples: &[ex!("mistralai/Mistral-Small-4-119B-2603")],
+            },
+            Self::NemoChonkVl => ArchMetadata {
+                families: &["NemoChonk"],
+                modalities: &[Text, Vision],
+                examples: NEMOCHONK_REPOS,
             },
             Self::Llama4 => ArchMetadata {
                 families: &["Llama 4"],

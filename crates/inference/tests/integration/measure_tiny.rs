@@ -42,8 +42,11 @@ const BASE_SHIFT_PERIOD: usize = 7;
 // of a mean divergence of about 0.01
 const KLD_TOLERANCE: f32 = 1e-4;
 #[cfg(feature = "cuda")]
-const CUDA_TOLERANCES: Tolerances =
-    &[(2e-3, &["gemma4", "small_vlm/glm5v", "small_vlm/muse_spark"])];
+const CUDA_TOLERANCES: Tolerances = &[
+    (2e-3, &["gemma4", "small_vlm/glm5v", "small_vlm/muse_spark"]),
+    // the int8 activations of its MXFP4 experts widen the attention's rounding
+    (1e-3, &["nemochonk", "nemochonk_vl"]),
+];
 // a Hessian's largest difference as a share of its largest entry
 const HESSIAN_TOLERANCE: f32 = 1e-3;
 const CALIBRATION_CHUNK: usize = 32;
@@ -91,6 +94,14 @@ const GAPS: &[(&str, &str)] = &[
     ("minimax_m3 kld", OWN),
     ("minimax_m3_vl kld", OWN),
     ("muse_glimmer kld", OWN),
+];
+// elsewhere they load as GGUF blocks, which do
+#[cfg(feature = "cuda")]
+const MXFP4: &str = "CUDA's MXFP4 layers collect no Hessians";
+#[cfg(feature = "cuda")]
+const CUDA_GAPS: &[(&str, &str)] = &[
+    ("nemochonk hessians", MXFP4),
+    ("nemochonk_vl hessians", MXFP4),
 ];
 
 fn builder(dir: &Path) -> ModelBuilder {
@@ -303,7 +314,7 @@ async fn a_streamed_measurement_is_the_resident_one_on_cuda() -> anyhow::Result<
         return Ok(());
     }
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    assert_no_new_faults(AT_ONCE_ON_CUDA, GAPS, cuda_faults).await
+    assert_no_new_faults(AT_ONCE_ON_CUDA, &[GAPS, CUDA_GAPS].concat(), cuda_faults).await
 }
 
 #[cfg(feature = "vulkan")]

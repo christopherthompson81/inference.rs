@@ -335,7 +335,7 @@ def compile_logits(llama, libs, program):
 
 
 def run(program, model, prompt):
-    first_row = len(prompt) - PROMPT_ROWS
+    first_row = max(len(prompt) - PROMPT_ROWS, 0)
     command = [program, model, first_row, DECODE_STEPS, *prompt]
     done = subprocess.run([str(x) for x in command], capture_output=True, text=True)
     if done.returncode:

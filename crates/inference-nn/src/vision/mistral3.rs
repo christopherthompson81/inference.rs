@@ -8,6 +8,7 @@ use crate::{
     layers::{self, GetFloatInfo, RmsNorm, Sdpa},
     model::NormalLoadingMetadata,
     utils::unvarbuilder::UnVarBuilder,
+    vision::pixtral::PixtralResize,
 };
 
 fn default_act() -> inference_tensor::nn::Activation {
@@ -100,6 +101,36 @@ impl Mistral3VisionConfig {
     }
 }
 
+/// What a checkpoint calls the tower's projections, and how its rotary pairs lie.
+struct TowerNames {
+    qkvo: [&'static str; 4],
+    gate_up_down: [&'static str; 3],
+    /// Pairs span the halves of a head, as Transformers permutes them, rather than neighbours.
+    half_split: bool,
+}
+
+const TRANSFORMERS_TOWER: TowerNames = TowerNames {
+    qkvo: ["q_proj", "k_proj", "v_proj", "o_proj"],
+    gate_up_down: ["gate_proj", "up_proj", "down_proj"],
+    half_split: true,
+};
+const MISTRAL_TOWER: TowerNames = TowerNames {
+    qkvo: ["wq", "wk", "wv", "wo"],
+    gate_up_down: ["w1", "w3", "w2"],
+    half_split: false,
+};
+
+impl TowerNames {
+    fn of(vb_first_layer: &ShardedVarBuilder) -> &'static Self {
+        let native = vb_first_layer.pp("attention").pp(MISTRAL_TOWER.qkvo[0]);
+        if layers::contains_tensor_or_weight_source(&native, "weight") {
+            &MISTRAL_TOWER
+        } else {
+            &TRANSFORMERS_TOWER
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Attention {
     q_proj: Arc<dyn QuantMethod>,
@@ -112,14 +143,15 @@ struct Attention {
 }
 
 impl Attention {
-    fn new(cfg: &Mistral3VisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
+    fn new(cfg: &Mistral3VisionConfig, names: &TowerNames, vb: ShardedVarBuilder) -> Result<Self> {
         let h = cfg.hidden_size;
+        let [q, k, v, o] = names.qkvo;
         let num_heads = cfg.num_attention_heads;
         let head_dim = cfg.head_dim();
-        let q_proj = linear_b(h, h, false, &None, vb.pp("q_proj"))?;
-        let k_proj = linear_b(h, h, false, &None, vb.pp("k_proj"))?;
-        let v_proj = linear_b(h, h, false, &None, vb.pp("v_proj"))?;
-        let o_proj = linear_b(h, h, false, &None, vb.pp("o_proj"))?;
+        let q_proj = linear_b(h, h, false, &None, vb.pp(q))?;
+        let k_proj = linear_b(h, h, false, &None, vb.pp(k))?;
+        let v_proj = linear_b(h, h, false, &None, vb.pp(v))?;
+        let o_proj = linear_b(h, h, false, &None, vb.pp(o))?;
         let scale =
             f64::from(u32::try_from(head_dim).map_err(inference_tensor::Error::wrap)?).powf(-0.5);
         Ok(Self {
@@ -189,11 +221,12 @@ struct Mlp {
 }
 
 impl Mlp {
-    fn new(cfg: &Mistral3VisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
+    fn new(cfg: &Mistral3VisionConfig, names: &TowerNames, vb: ShardedVarBuilder) -> Result<Self> {
+        let [gate, up, down] = names.gate_up_down;
         let (h, i) = (cfg.hidden_size, cfg.intermediate_size);
-        let gate_proj = linear_b(h, i, false, &None, vb.pp("gate_proj"))?;
-        let up_proj = linear_b(h, i, false, &None, vb.pp("up_proj"))?;
-        let down_proj = linear_b(i, h, false, &None, vb.pp("down_proj"))?;
+        let gate_proj = linear_b(h, i, false, &None, vb.pp(gate))?;
+        let up_proj = linear_b(h, i, false, &None, vb.pp(up))?;
+        let down_proj = linear_b(i, h, false, &None, vb.pp(down))?;
         Ok(Self {
             gate_proj,
             up_proj,
@@ -223,6 +256,7 @@ struct AttentionLayer {
 impl AttentionLayer {
     fn new(
         cfg: &Mistral3VisionConfig,
+        names: &TowerNames,
         vb: ShardedVarBuilder,
         normal_loading_metadata: &NormalLoadingMetadata,
     ) -> Result<Self> {
@@ -232,8 +266,8 @@ impl AttentionLayer {
             vb.pp("attention_norm")
                 .set_device(normal_loading_metadata.real_device.clone()),
         )?;
-        let feed_forward = Mlp::new(cfg, vb.pp("feed_forward"))?;
-        let attention = Attention::new(cfg, vb.pp("attention"))?;
+        let feed_forward = Mlp::new(cfg, names, vb.pp("feed_forward"))?;
+        let attention = Attention::new(cfg, names, vb.pp("attention"))?;
         let ffn_norm = RmsNorm::new(
             cfg.hidden_size,
             1e-5,
@@ -277,13 +311,14 @@ struct Transformer {
 impl Transformer {
     fn new(
         cfg: &Mistral3VisionConfig,
+        names: &TowerNames,
         vb: ShardedVarBuilder,
         normal_loading_metadata: &NormalLoadingMetadata,
     ) -> Result<Self> {
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         let vb = vb.pp("layers");
         for layer_idx in 0..cfg.num_hidden_layers {
-            let layer = AttentionLayer::new(cfg, vb.pp(layer_idx), normal_loading_metadata)?;
+            let layer = AttentionLayer::new(cfg, names, vb.pp(layer_idx), normal_loading_metadata)?;
             layers.push(layer)
         }
         Ok(Self { layers })
@@ -308,10 +343,11 @@ impl Transformer {
 struct RotaryEmbedding {
     cos: Tensor,
     sin: Tensor,
+    half_split: bool,
 }
 
 impl RotaryEmbedding {
-    fn new(cfg: &Mistral3VisionConfig, vb: ShardedVarBuilder) -> Result<Self> {
+    fn new(cfg: &Mistral3VisionConfig, half_split: bool, vb: ShardedVarBuilder) -> Result<Self> {
         let dtype = vb.dtype();
         let dev = vb.device();
         let dim = cfg.head_dim();
@@ -349,7 +385,11 @@ impl RotaryEmbedding {
         .reshape(((), dim / 2))?;
         let cos = inv_freq.cos()?.to_dtype(dtype)?;
         let sin = inv_freq.sin()?.to_dtype(dtype)?;
-        Ok(Self { cos, sin })
+        Ok(Self {
+            cos,
+            sin,
+            half_split,
+        })
     }
 
     fn apply_rotary_emb_qkv(
@@ -366,7 +406,7 @@ impl RotaryEmbedding {
                 &self.sin.index_select(pos, 0)?,
             ),
         };
-        crate::layers::apply_rotary_preselected_qk(q, k, cos, sin, true)
+        crate::layers::apply_rotary_preselected_qk(q, k, cos, sin, self.half_split)
     }
 }
 
@@ -405,9 +445,12 @@ impl Mistral3VisionModel {
             vb.pp("ln_pre")
                 .set_device(normal_loading_metadata.real_device.clone()),
         )?;
-        let transformer = Transformer::new(cfg, vb.pp("transformer"), normal_loading_metadata)?;
+        let vb_transformer = vb.pp("transformer");
+        let names = TowerNames::of(&vb_transformer.pp("layers").pp(0));
+        let transformer = Transformer::new(cfg, names, vb_transformer, normal_loading_metadata)?;
         let patch_positional_embedding = RotaryEmbedding::new(
             cfg,
+            names.half_split,
             vb.pp("patch_positional_embedding")
                 .set_device(normal_loading_metadata.real_device.clone()),
         )?;
@@ -576,7 +619,7 @@ impl Mistral3VisionModel {
     }
 }
 
-/// The `(height, width)` Pixtral's image processor resizes to: inside `max`, each side rounded up to whole patches.
+/// The `(height, width)` Pixtral's image processor resizes to: inside `max`, then each side up to whole patches.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -585,6 +628,7 @@ impl Mistral3VisionModel {
 pub fn pixtral_resized_dimensions(
     (mut height, mut width): (usize, usize),
     (max_height, max_width): (usize, usize),
+    resize: PixtralResize,
     patch_size: usize,
 ) -> Result<(usize, usize)> {
     if height == 0 || width == 0 {
@@ -595,8 +639,12 @@ pub fn pixtral_resized_dimensions(
     }
     let ratio = (height as f64 / max_height as f64).max(width as f64 / max_width as f64);
     if ratio > 1. {
-        height = ((height as f64 / ratio).floor() as usize).max(1);
-        width = ((width as f64 / ratio).floor() as usize).max(1);
+        let round = match resize {
+            PixtralResize::Pillow => f64::floor,
+            PixtralResize::OpenCv => f64::round_ties_even,
+        };
+        height = (round(height as f64 / ratio) as usize).max(1);
+        width = (round(width as f64 / ratio) as usize).max(1);
     }
 
     let num_height_tokens = height.div_ceil(patch_size);
@@ -627,6 +675,37 @@ impl Mistral3ProjectorConfig {
     pub fn weight_elems(&self) -> usize {
         let (vision, text) = (self.vision_hidden_size, self.text_hidden_size);
         vision + (vision * self.spatial_merge_size).pow(2) + (vision + text) * text
+    }
+}
+
+/// What a checkpoint calls the projector's modules.
+struct ProjectorNames {
+    norm: &'static str,
+    merger: &'static str,
+    linear_1: &'static str,
+    linear_2: &'static str,
+}
+
+const TRANSFORMERS_PROJECTOR: ProjectorNames = ProjectorNames {
+    norm: "norm",
+    merger: "patch_merger",
+    linear_1: "linear_1",
+    linear_2: "linear_2",
+};
+const MISTRAL_PROJECTOR: ProjectorNames = ProjectorNames {
+    norm: "pre_mm_projector_norm",
+    merger: "patch_merger",
+    linear_1: "vision_language_adapter.w_in",
+    linear_2: "vision_language_adapter.w_out",
+};
+
+impl ProjectorNames {
+    fn of(vb: &ShardedVarBuilder) -> &'static Self {
+        if vb.pp(MISTRAL_PROJECTOR.norm).contains_tensor("weight") {
+            &MISTRAL_PROJECTOR
+        } else {
+            &TRANSFORMERS_PROJECTOR
+        }
     }
 }
 
@@ -686,6 +765,7 @@ impl Mistral3PatchMerger {
 
 /// Pixtral multimodal projector (`norm` + `patch_merger` + 2-layer MLP) shared by Mistral 3 and Mistral Small 4.
 pub struct Mistral3Projector {
+    names: &'static ProjectorNames,
     norm: RmsNorm,
     linear_1: inference_tensor::nn::Linear,
     linear_2: inference_tensor::nn::Linear,
@@ -695,22 +775,24 @@ pub struct Mistral3Projector {
 
 impl Mistral3Projector {
     pub fn new(cfg: &Mistral3ProjectorConfig, vb: ShardedVarBuilder) -> Result<Self> {
+        let names = ProjectorNames::of(&vb);
         Ok(Self {
-            norm: RmsNorm::new(cfg.vision_hidden_size, cfg.rms_norm_eps, vb.pp("norm"))?,
+            names,
+            norm: RmsNorm::new(cfg.vision_hidden_size, cfg.rms_norm_eps, vb.pp(names.norm))?,
             linear_1: layers::linear_b(
                 cfg.vision_hidden_size,
                 cfg.text_hidden_size,
                 cfg.projector_bias,
-                vb.pp("linear_1"),
+                vb.pp(names.linear_1),
             )?,
             linear_2: layers::linear_b(
                 cfg.text_hidden_size,
                 cfg.text_hidden_size,
                 cfg.projector_bias,
-                vb.pp("linear_2"),
+                vb.pp(names.linear_2),
             )?,
             act: cfg.projector_hidden_act,
-            patch_merger: Mistral3PatchMerger::new(cfg, vb.pp("patch_merger"))?,
+            patch_merger: Mistral3PatchMerger::new(cfg, vb.pp(names.merger))?,
         })
     }
 
@@ -723,10 +805,10 @@ impl Mistral3Projector {
 
     pub fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
-        uvb.pp("norm").add(&self.norm);
-        uvb.pp("linear_1").add(&self.linear_1);
-        uvb.pp("linear_2").add(&self.linear_2);
-        uvb.pp("patch_merger")
+        uvb.pp(self.names.norm).add(&self.norm);
+        uvb.pp(self.names.linear_1).add(&self.linear_1);
+        uvb.pp(self.names.linear_2).add(&self.linear_2);
+        uvb.pp(self.names.merger)
             .pp("merging_layer")
             .add(&self.patch_merger.merging_layer);
         uvb.to_safetensors()

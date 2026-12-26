@@ -16,7 +16,13 @@ pub const PROJECTOR: &str = "pixtral";
 pub(super) const NAMES: PixtralNames = PixtralNames {
     family: FAMILY,
     tower: "vision_tower",
-    projector: "multi_modal_projector",
+    projector: PROJECTOR_MODULES,
+};
+pub(super) const PROJECTOR_MODULES: ProjectorModules = ProjectorModules {
+    norm: "multi_modal_projector.norm",
+    merger: "multi_modal_projector.patch_merger.merging_layer",
+    linear_1: "multi_modal_projector.linear_1",
+    linear_2: "multi_modal_projector.linear_2",
 };
 pub(super) const VISION_HEAD_COUNT: &str = "clip.vision.attention.head_count";
 
@@ -67,7 +73,14 @@ pub(super) fn pixtral_config(metadata: &HashMap<String, GgufValue>) -> Result<Js
 pub(super) struct PixtralNames {
     pub family: &'static str,
     pub tower: &'static str,
-    pub projector: &'static str,
+    pub projector: ProjectorModules,
+}
+
+pub(super) struct ProjectorModules {
+    pub norm: &'static str,
+    pub merger: &'static str,
+    pub linear_1: &'static str,
+    pub linear_2: &'static str,
 }
 
 /// llama.cpp's Pixtral tower and projector, with the Q/K order its converter changes put back.
@@ -82,15 +95,14 @@ pub(super) fn bind_pixtral(
         tower,
         projector,
     } = names;
-    for (native, source) in [("linear_1", "mm.1"), ("linear_2", "mm.2")] {
-        let native = format!("{projector}.{native}");
-        bind_required_linear(inventory, bindings, &native, source)?;
+    for (native, source) in [(projector.linear_1, "mm.1"), (projector.linear_2, "mm.2")] {
+        bind_required_linear(inventory, bindings, native, source)?;
     }
     for (native, source) in [
-        ("norm", "mm.input_norm.weight"),
-        ("patch_merger.merging_layer", "mm.patch_merger.weight"),
+        (projector.norm, "mm.input_norm.weight"),
+        (projector.merger, "mm.patch_merger.weight"),
     ] {
-        let native = format!("{projector}.{native}.weight");
+        let native = format!("{native}.weight");
         bind_required(inventory, bindings, native, source)?;
     }
     bind_required(

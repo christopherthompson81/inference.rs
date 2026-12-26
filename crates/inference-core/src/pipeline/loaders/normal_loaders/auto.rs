@@ -78,6 +78,9 @@ impl NormalModelLoader for AutoNormalLoader {
     fn is_gptx(&self, config: &str) -> Result<bool> {
         Self::get_loader(config)?.is_gptx(config)
     }
+    fn default_bos_eos(&self, config: &str) -> Option<(String, String)> {
+        Self::get_loader(config).ok()?.default_bos_eos(config)
+    }
     fn default_chat_template(&self, config: &str) -> Option<String> {
         Self::get_loader(config).ok()?.default_chat_template(config)
     }

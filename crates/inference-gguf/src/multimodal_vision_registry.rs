@@ -46,6 +46,7 @@ use super::{
     multimodal_binding_utils::{metadata_string, projector_type},
     muse_glimmer_bindings::{self, build_muse_glimmer_bindings},
     muse_spark_bindings::{self, build_muse_spark_bindings, synthesize_muse_spark_config},
+    nemochonk_bindings::{self, build_nemochonk_vl_bindings, synthesize_nemochonk_vl_config},
     nemotron_omni_bindings::{
         self, build_nemotron_omni_bindings, build_nemotron_omni_checkpoint_bindings,
         synthesize_nemotron_omni_config,
@@ -105,6 +106,7 @@ pub enum NativeMultimodalGgufFamily {
     Cohere2Vision,
     Mistral3,
     MistralSmall4,
+    NemoChonkVl,
     Llama4,
     Lfm2Audio,
     Lfm2Vl,
@@ -195,6 +197,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::CogVlm
                 | NativeMultimodalGgufFamily::LightOnOcr
                 | NativeMultimodalGgufFamily::MistralSmall4
+                | NativeMultimodalGgufFamily::NemoChonkVl
                 | NativeMultimodalGgufFamily::Cohere2Vision
                 | NativeMultimodalGgufFamily::Sarashina2Vision
                 | NativeMultimodalGgufFamily::Phi4Vision
@@ -237,6 +240,7 @@ impl NativeMultimodalGgufFamily {
             Self::LightOnOcr => MultimodalLoaderType::LightOnOcr,
             Self::Mistral3 => MultimodalLoaderType::Mistral3,
             Self::MistralSmall4 => MultimodalLoaderType::MistralSmall4,
+            Self::NemoChonkVl => MultimodalLoaderType::NemoChonkVl,
             Self::Cohere2Vision => MultimodalLoaderType::Cohere2Vision,
             Self::Llama4 => MultimodalLoaderType::Llama4,
             Self::Lfm2Audio => MultimodalLoaderType::Lfm2Audio,
@@ -301,6 +305,7 @@ impl NativeMultimodalGgufFamily {
             Self::Sarashina2Vision => synthesize_sarashina2_vision_config(archive).map(Some),
             Self::LightOnOcr => synthesize_lighton_ocr_config(archive).map(Some),
             Self::MistralSmall4 => synthesize_mistral_small4_config(archive).map(Some),
+            Self::NemoChonkVl => synthesize_nemochonk_vl_config(archive).map(Some),
             Self::Cohere2Vision => synthesize_cohere2_vision_config(archive).map(Some),
             Self::Phi4Vision => synthesize_phi4_vision_config(archive).map(Some),
             Self::Qwen2Audio => synthesize_qwen2_audio_config(archive).map(Some),
@@ -363,6 +368,7 @@ impl NativeMultimodalGgufFamily {
             | Self::KimiVl
             | Self::Mistral3
             | Self::MistralSmall4
+            | Self::NemoChonkVl
             | Self::Cohere2Vision
             | Self::Llama4
             | Self::Sarashina2Vision
@@ -412,6 +418,7 @@ impl NativeMultimodalGgufFamily {
             Self::KimiVl => build_kimi_vl_bindings(archive),
             Self::Mistral3 => build_mistral3_bindings(archive),
             Self::MistralSmall4 => build_mistral_small4_bindings(archive),
+            Self::NemoChonkVl => build_nemochonk_vl_bindings(archive),
             Self::Cohere2Vision => build_cohere2_vision_bindings(archive),
             Self::Llama4 => build_llama4_bindings(archive),
             Self::Lfm2Audio => build_lfm2_audio_bindings(archive),
@@ -447,7 +454,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 63] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 64] = [
     (
         cohere2_vision_bindings::PROJECTOR,
         cohere2_vision_bindings::TEXT_ARCHITECTURE,
@@ -545,6 +552,11 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 63] = [
         mistral3_bindings::PROJECTOR,
         mistral4_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::MistralSmall4,
+    ),
+    (
+        mistral3_bindings::PROJECTOR,
+        nemochonk_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::NemoChonkVl,
     ),
     (
         qwen2_audio_bindings::AF3_PROJECTOR,
@@ -816,6 +828,12 @@ mod tests {
                 "mistral3",
                 "pixtral",
                 NativeMultimodalGgufFamily::Mistral3,
+                RopePairing::Adjacent,
+            ),
+            (
+                "nemochonk",
+                "pixtral",
+                NativeMultimodalGgufFamily::NemoChonkVl,
                 RopePairing::Adjacent,
             ),
             (

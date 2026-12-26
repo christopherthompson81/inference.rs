@@ -180,6 +180,7 @@ fn rows() -> Vec<Row> {
         ("glm5_next", Nothing, || {
             crate::glm5_next_tiny::build_tiny_glm5_next(false)
         }),
+        ("nemochonk", Nothing, crate::nemochonk_tiny::text_checkpoint),
         ("minimax_01", Nothing, || {
             use crate::minimax_01_tiny::{M1_ALPHA, PARTIAL_ROTARY_DIM, build_tiny_minimax_01};
             build_tiny_minimax_01(0, true, PARTIAL_ROTARY_DIM, M1_ALPHA)
@@ -500,6 +501,11 @@ pub(crate) async fn media_answer(
 /// The decoder's layers, which a multimodal config has beside its towers'.
 #[cfg(feature = "cuda")]
 pub(crate) fn layers(dir: &Path) -> anyhow::Result<usize> {
+    if let Ok(params) = std::fs::read_to_string(dir.join("params.json")) {
+        let params: Value = serde_json::from_str(&params)?;
+        let pattern = params["hybrid_layer_pattern"].as_str().unwrap_or_default();
+        return Ok(pattern.matches(['M', '*']).count());
+    }
     let config = std::fs::read_to_string(dir.join("config.json"))?;
     let config: Value = serde_json::from_str(&config.replace("Infinity", "0"))?;
     let named = |config: &Value| {

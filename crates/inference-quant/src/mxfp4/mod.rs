@@ -87,6 +87,12 @@ impl QuantMethod for MXFP4Layer {
         self.dequantize_weights_to(self.blocks.device())
     }
 
+    fn weight_dims(&self) -> Option<Vec<usize>> {
+        let mut dims = self.blocks.dims().to_vec();
+        *dims.last_mut()? *= 2;
+        Some(dims)
+    }
+
     fn embedding_forward_raw(&self, ids: &Tensor) -> Result<Tensor> {
         let (_, k_half) = self.blocks.dims2()?;
         let mut output_shape = ids.dims().to_vec();

@@ -12,6 +12,7 @@ use serde_json::Value;
 use tracing::{debug, info, trace, warn};
 
 use inference_nn::embedding::late_interaction::{LATE_INTERACTION_CONFIG, TOKENIZER_CONFIG};
+use inference_nn::loaders::is_nemochonk_params;
 use inference_protocol::chat_template::{BeginEndUnkPadTok, ChatTemplate, ChatTemplateValue};
 
 use crate::{
@@ -22,11 +23,11 @@ use crate::{
 // Match files against these
 const SAFETENSOR_MATCH: &str = r"model-\d+-of-\d+\.safetensors\b";
 const QUANT_SAFETENSOR_MATCH: &str = r"model\.safetensors\b";
-const CONSOLIDATED_SAFETENSOR_MATCH: &str = r"consolidated\.safetensors\b";
+const CONSOLIDATED_SAFETENSOR_MATCH: &str = r"\bconsolidated(-\d+-of-\d+)?\.safetensors$";
 const SAFETENSOR_INDEX: &str = "model.safetensors.index.json";
 // exllamav3 keeps a hashed n-gram table in a file of its own, outside the index
 const EXL3_NGRAM_TABLE: &str = "ngram_embedding.safetensors";
-const NATIVE_CONFIG: &str = "params.json";
+pub(crate) const NATIVE_CONFIG: &str = "params.json";
 const HF_CONFIG: &str = "config.json";
 // architectures whose loader reads Mistral's native `params.json` even beside a `config.json`
 const NATIVE_CONFIG_ARCHITECTURES: &[&str] = &["VoxtralRealtimeForConditionalGeneration"];
@@ -976,6 +977,11 @@ pub(crate) struct GgufPathsRequest<'a> {
     pub silent: bool,
 }
 
+// NemoChonk's `params.json` spells the published tensors' layout, which llama.cpp's converter changes
+fn describes_other_weights(config: &Path) -> bool {
+    fs::read_to_string(config).is_ok_and(|config| is_nemochonk_params(&config))
+}
+
 /// A GGUF model's files, with its LoRA adapters' when given.
 pub(crate) fn get_paths_gguf(
     request: GgufPathsRequest<'_>,
@@ -1020,7 +1026,10 @@ pub(crate) fn get_paths_gguf(
     let tokenizer_filename = repo.get_listed("tokenizer.json")?.unwrap_or_default();
     let config_filename = match repo.get_listed("config.json")? {
         Some(path) => path,
-        None => repo.get_listed("params.json")?.unwrap_or_default(),
+        None => repo
+            .get_listed(NATIVE_CONFIG)?
+            .filter(|path| !describes_other_weights(path))
+            .unwrap_or_default(),
     };
     let chat_template_json_filename = repo.get_listed("chat_template.json")?;
     Ok(
@@ -1220,6 +1229,20 @@ mod tests {
         }
         for id in negative_ids {
             assert!(!safetensor_match.is_match(id));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn match_consolidated_safetensors() -> anyhow::Result<()> {
+        let consolidated = regex_automata::meta::Regex::new(super::CONSOLIDATED_SAFETENSOR_MATCH)?;
+        for (name, matches) in [
+            ("consolidated.safetensors", true),
+            ("consolidated-00001-of-00004.safetensors", true),
+            ("consolidated.safetensors.index.json", false),
+            ("unconsolidated.safetensors", false),
+        ] {
+            assert_eq!(consolidated.is_match(name), matches, "{name}");
         }
         Ok(())
     }

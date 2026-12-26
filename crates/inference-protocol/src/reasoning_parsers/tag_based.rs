@@ -26,6 +26,10 @@ const RESPONSE_TAGS: &str = "<response></response>";
 pub const SEED_THINK_OPEN_TAG: &str = "<seed:think>";
 pub const SEED_THINK_CLOSE_TAG: &str = "</seed:think>";
 
+/// Mistral's control tokens around its reasoning.
+pub const MISTRAL_THINK_OPEN_TAG: &str = "[THINK]";
+pub const MISTRAL_THINK_CLOSE_TAG: &str = "[/THINK]";
+
 /// K2 Horizon's reasoning tags at high, medium and low effort.
 pub const IFM_THINK_TAGS: [(&str, &str); 3] = [
     ("<ifm|think>", "</ifm|think>"),
@@ -188,6 +192,13 @@ impl TagReasoningContext {
     pub fn new_seed_think_tags(prompt: &str) -> Self {
         let mut ctx = Self::with_tags(SEED_THINK_OPEN_TAG, SEED_THINK_CLOSE_TAG);
         ctx.in_think_block = prompt.rfind(SEED_THINK_OPEN_TAG) > prompt.rfind(SEED_THINK_CLOSE_TAG);
+        ctx
+    }
+
+    /// Starts inside the block when the prompt leaves one open, as a prefilled reply may.
+    pub fn new_mistral_think_tags(prompt: &str) -> Self {
+        let mut ctx = Self::with_tags(MISTRAL_THINK_OPEN_TAG, MISTRAL_THINK_CLOSE_TAG);
+        ctx.in_think_block = prompt.trim_end().ends_with(MISTRAL_THINK_OPEN_TAG);
         ctx
     }
 
@@ -664,6 +675,10 @@ pub fn is_inkling_template(template: &str) -> bool {
     template.contains("<|message_user|>") && template.contains(INKLING_THINKING_TAG)
 }
 
+pub fn is_mistral_think_template(template: &str) -> bool {
+    template.contains(MISTRAL_THINK_OPEN_TAG) && template.contains(MISTRAL_THINK_CLOSE_TAG)
+}
+
 pub fn is_ifm_think_template(template: &str) -> bool {
     template.contains("ifm|think")
 }
@@ -681,6 +696,16 @@ pub fn is_channel_tag_template(template: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mistral_control_tokens_split_the_reply() {
+        let mut ctx = super::TagReasoningContext::new_mistral_think_tags("[INST]2+2?[/INST]");
+        for chunk in ["[THINK]", "Add them.", "[/THINK]", "4"] {
+            ctx.process_bytes(chunk.as_bytes());
+        }
+        assert_eq!(ctx.reasoning_content().as_deref(), Some("Add them."));
+        assert_eq!(ctx.content().as_deref(), Some("4"));
+    }
+
     #[test]
     fn response_tags_come_off_the_answer_they_enclose() {
         let asked = "Write your response between <response></response>.";

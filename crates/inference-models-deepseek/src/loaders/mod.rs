@@ -17,7 +17,7 @@ use inference_nn::paged_attention::{
     AttentionImplementation, ModelConfigLike, ModelConfigMetadata,
 };
 use inference_nn::utils::varbuilder_utils::DeviceForLoadTensor;
-use inference_quant::ShardedVarBuilder;
+use inference_quant::{PackFactor, ShardedVarBuilder};
 use inference_tensor::DType;
 use regex::Regex;
 
@@ -45,6 +45,7 @@ mod kimi_vl;
 mod minicpm3;
 mod mistral4;
 mod mistral4_vl;
+mod nemochonk;
 mod sarvam_mla;
 mod youtu_vl;
 
@@ -74,6 +75,7 @@ pub use kimi_vl::*;
 pub use minicpm3::*;
 pub use mistral4::*;
 pub use mistral4_vl::*;
+pub use nemochonk::*;
 pub use sarvam_mla::*;
 pub use youtu_vl::*;
 
@@ -96,6 +98,7 @@ inference_nn::boxed_loaders!(
     KimiLinearLoader,
     MiniCpm3Loader,
     Mistral4Loader,
+    NemoChonkLoader,
 );
 inference_nn::boxed_loaders!(
     MultimodalModelLoader:
@@ -111,5 +114,6 @@ inference_nn::boxed_loaders!(
     KimiK3VlLoader,
     KimiVlLoader,
     MistralSmall4Loader,
+    NemoChonkVlLoader,
     YoutuVlLoader,
 );
