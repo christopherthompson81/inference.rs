@@ -115,7 +115,7 @@ pub(crate) fn build_tiny_glm_dsa(
     build_tiny_glm_dsa_with_mtp(index_topk, shared, false)
 }
 
-fn build_tiny_glm_dsa_with_mtp(
+pub(crate) fn build_tiny_glm_dsa_with_mtp(
     index_topk: usize,
     shared: bool,
     with_mtp: bool,

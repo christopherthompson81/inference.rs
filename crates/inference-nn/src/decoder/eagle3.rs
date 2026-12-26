@@ -524,6 +524,7 @@ pub struct Eagle3Drafter {
     fc: Arc<dyn QuantMethod>,
     fc_input: FcInput,
     taps: [usize; EAGLE3_TAPS],
+    dtype: DType,
 }
 
 impl Eagle3Drafter {
@@ -534,8 +535,13 @@ impl Eagle3Drafter {
 
     /// `fc(concat(taps))`, `[.., 3 * target hidden]` to the drafter's hidden.
     pub fn fuse(&self, taps: &[Tensor]) -> Result<Tensor> {
+        // a layer on the CPU beside a GPU's computes in f32
+        let taps = taps
+            .iter()
+            .map(|tap| tap.to_dtype(self.dtype))
+            .collect::<Result<Vec<_>>>()?;
         let fused = match &self.fc_input {
-            FcInput::Raw => Tensor::cat(taps, D::Minus1)?,
+            FcInput::Raw => Tensor::cat(&taps, D::Minus1)?,
             FcInput::PerTap(norms) => {
                 let normed = taps
                     .iter()
@@ -544,7 +550,7 @@ impl Eagle3Drafter {
                     .collect::<Result<Vec<_>>>()?;
                 Tensor::cat(&normed, D::Minus1)?
             }
-            FcInput::Concat(norm) => norm.forward(&Tensor::cat(taps, D::Minus1)?)?,
+            FcInput::Concat(norm) => norm.forward(&Tensor::cat(&taps, D::Minus1)?)?,
         };
         self.fc.forward(&fused)
     }
@@ -781,6 +787,7 @@ impl Eagle3Drafter {
             fc,
             fc_input,
             taps,
+            dtype: target.dtype,
         })
     }
 }

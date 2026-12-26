@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use inference::{GgufModelBuilder, Model, ModelDType, PagedCacheSpec};
+use inference::{GgufModelBuilder, Model, ModelDType, PagedCacheSpec, TextModelBuilder};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_tensor::quantized::gguf_file;
 
@@ -221,4 +221,32 @@ async fn a_model_with_offloaded_experts_answers_as_with_resident_ones() -> anyho
     }
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     assert_no_new_faults(AT_ONCE, OFFLOAD_GAPS, offload_faults).await
+}
+
+/// Latent caches and indexer keys have no CPU kernels in a CUDA build, so a drafter is refused beside CPU layers.
+#[tokio::test]
+async fn drafting_names_the_cpu_layers_it_cannot_serve() -> anyhow::Result<()> {
+    if inference_tensor::Device::new_cuda(0).is_err() {
+        eprintln!("SKIP: no CUDA device");
+        return Ok(());
+    }
+    for dir in [
+        crate::glm_moe_dsa_tiny::build_tiny_glm_dsa_with_mtp(PAGED_CONTEXT, true, true)?,
+        crate::glm5_next_tiny::build_tiny_glm5_next(true)?,
+    ] {
+        let split = TextModelBuilder::new(dir.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_paged_attn(PagedCacheSpec {
+                context_len: Some(PAGED_CONTEXT),
+                ..PagedCacheSpec::default()
+            })
+            .with_device_layers(vec!["0:2".to_string()])
+            .with_builtin_mtp(Some(1));
+        let Err(refusal) = split.build().await else {
+            anyhow::bail!("a drafter attached beside CPU layers");
+        };
+        let refusal = format!("{refusal:#}");
+        anyhow::ensure!(refusal.contains("layers on the CPU"), "{refusal}");
+    }
+    Ok(())
 }

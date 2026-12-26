@@ -306,6 +306,8 @@ async fn a_joint_head_returns_the_hidden_states() -> anyhow::Result<()> {
 
 const GRAPH_MAX_LEN: usize = 8;
 const MTP_N_PREDICT: usize = 2;
+// plain decoding of a split keeps f16 K/V on the CPU, drafting the paged cache's
+const SPLIT_LOGPROB_TOLERANCE: f32 = 0.05;
 const DFLASH_BLOCK: usize = 4;
 const DRAFTER_TARGET: tiny_drafter::DrafterTarget = tiny_drafter::DrafterTarget {
     hidden: HIDDEN,
@@ -432,6 +434,44 @@ async fn hybrid_builtin_mtp_replays_verify_graphs() -> anyhow::Result<()> {
         .sum();
     assert!(drafts > 0, "MTP never drafted");
     decode_graphs::assert_traces(&rounds, &GRAPH_TRACES);
+    Ok(())
+}
+
+// Attention and recurrent layers on both devices: the built-in head drafts and greedy output holds.
+#[tokio::test]
+async fn hybrid_builtin_mtp_drafts_for_layers_split_with_the_cpu() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    let checkpoint = tiny_qwen3_5_text(GRAPH_HEAD_DIM, true)?;
+    let mut runs = Vec::new();
+    for drafting in [false, true] {
+        let mut builder = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+            .with_dtype(ModelDType::BF16)
+            .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+            .with_device_layers(vec![format!("0:{}", NUM_LAYERS / 2)]);
+        if drafting {
+            builder = builder.with_builtin_mtp(Some(MTP_N_PREDICT));
+        }
+        let model = builder.build().await?;
+        for prompt in decode_graphs::GRAPH_PROMPTS {
+            let messages = TextMessages::new().add_message(TextMessageRole::User, prompt);
+            runs.push(
+                traces::greedy(&model, messages.into(), GRAPH_MAX_LEN)
+                    .await?
+                    .0,
+            );
+        }
+        let stats = model.speculative_stats()?.data;
+        assert_eq!(drafting, stats.iter().map(|m| m.drafts).sum::<usize>() > 0);
+    }
+    let (plain, drafted) = runs.split_at(decode_graphs::GRAPH_PROMPTS.len());
+    for (plain, drafted) in plain.iter().zip(drafted) {
+        assert!(
+            traces::close(plain, drafted, SPLIT_LOGPROB_TOLERANCE),
+            "{plain:?} vs {drafted:?}"
+        );
+    }
     Ok(())
 }
 

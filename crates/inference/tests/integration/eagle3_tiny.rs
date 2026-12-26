@@ -48,6 +48,7 @@ const WIDE: tiny_eagle3::Eagle3Shape = tiny_eagle3::Eagle3Shape {
     ..SHAPE
 };
 const DRAFT_ISQ: &str = "q8_0";
+const GPU_LAYERS: usize = 2;
 const PROMPT: &str =
     "an EAGLE-3 drafter reads three of the target's layers and drafts in its own small vocabulary";
 
@@ -216,6 +217,47 @@ async fn a_drafter_of_another_width_drafts_from_its_own_embedding() -> anyhow::R
         anyhow::ensure!(
             traces::close(expected, &trace, LOGPROB_TOLERANCE),
             "{mtp:?} changed greedy decoding: {expected:?} vs {trace:?}"
+        );
+    }
+    Ok(())
+}
+
+// Half the target's layers on the CPU, on either side of the border: drafting keeps the paged cache for both devices
+#[tokio::test]
+async fn a_drafter_drafts_for_a_target_split_across_gpu_and_cpu() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    let checkpoint = support::tiny_llama_checkpoint_with(serde_json::json!({
+        "num_hidden_layers": LAYERS
+    }))?;
+    let topology = checkpoint.path().join("topology.yml");
+    std::fs::write(&topology, format!("0-{GPU_LAYERS}:\n  device: cpu\n"))?;
+    let drafter = tiny_eagle3::tiny_eagle3(&SHAPE)?;
+    for cpu_first in [false, true] {
+        let mut runs = Vec::new();
+        for drafting in [false, true] {
+            let mut builder = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+                .with_dtype(ModelDType::BF16)
+                .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?);
+            builder = match cpu_first {
+                false => builder.with_device_layers(vec![format!("0:{GPU_LAYERS}")]),
+                true => builder.with_topology_from_path(&topology),
+            };
+            if drafting {
+                builder = builder.with_mtp_model(drafter.path().to_string_lossy(), Some(N_PREDICT));
+            }
+            let model = builder.build().await?;
+            let request = RequestBuilder::from(
+                TextMessages::new().add_message(TextMessageRole::User, PROMPT),
+            );
+            runs.push(traces::greedy(&model, request, MAX_LEN).await?.0);
+            let stats = model.speculative_stats()?.data;
+            anyhow::ensure!(drafting == (stats.iter().map(|m| m.drafts).sum::<usize>() > 0));
+        }
+        anyhow::ensure!(
+            traces::close(&runs[0], &runs[1], LOGPROB_TOLERANCE),
+            "CPU layers first: {cpu_first}, drafting changed greedy decoding: {runs:?}"
         );
     }
     Ok(())

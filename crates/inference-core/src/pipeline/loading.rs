@@ -35,7 +35,7 @@ pub(crate) struct MaterializedDeviceMapper {
     pub dtype: DType,
 }
 
-/// Builds the pipeline's and the loader's mappers, and turns PagedAttention off if any layer lands on the CPU.
+/// Builds the pipeline's and the loader's mappers, and turns PagedAttention off if it does not serve a layer's device.
 pub(crate) fn materialize_device_mapper(
     inputs: DeviceMapperInputs<'_>,
     paged_attn_config: &mut Option<PagedAttentionConfig>,
@@ -68,12 +68,17 @@ pub(crate) fn materialize_device_mapper(
     mapper.set_model_dtype(dtype);
     pipeline_mapper.set_model_dtype(dtype);
 
-    // get_device_layers already keeps PagedAttention off a device it does not serve; a manual map can still mix them
-    if paged_attn_config.is_some()
+    // a drafter reads the target's paged cache, so only drafting keeps one that a GPU build splits with the CPU
+    let splits_to_cpu = inference_nn::utils::paged_attn_splits_to_cpu();
+    let serves = |config: &PagedAttentionConfig, device: &Device| {
+        inference_nn::utils::paged_attn_supported_on(device)
+            || device.is_cpu() && splits_to_cpu && config.drafts()
+    };
+    if let Some(config) = paged_attn_config
         && !mapper
             .get_unique_devices()
             .iter()
-            .all(inference_nn::utils::paged_attn_supported_on)
+            .all(|device| serves(config, device))
     {
         warn!(
             "Device mapping places layers where this build has no PagedAttention backend (a GPU build on the CPU), disabling PagedAttention."

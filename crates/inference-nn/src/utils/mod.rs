@@ -51,6 +51,13 @@ pub fn paged_attn_supported_on(device: &inference_tensor::Device) -> bool {
     }
 }
 
+/// Whether PagedAttention can serve a model with layers on the CPU beside a GPU's: a CUDA build's kernels take CPU
+/// tensors to the CPU's own.
+pub fn paged_attn_splits_to_cpu() -> bool {
+    paged_attn_supported_on(&inference_tensor::Device::Cpu)
+        || cfg!(all(feature = "cuda", target_family = "unix"))
+}
+
 /// `true` if a CUDA FlashAttention backend runs here: fattn on Turing or newer, FA3 with its feature.
 pub fn using_flash_attn() -> bool {
     #[cfg(feature = "cuda")]
