@@ -764,7 +764,7 @@ impl Buffer {
             && memory_type.is_some_and(|t| requirements.memory_type_bits & (1 << t) != 0);
         let mut place = usable.then(|| arena.carve(range)).flatten();
         if place.is_none() && usable && grow {
-            let block = range.max(crate::arena::BLOCK_BYTES);
+            let block = arena.next_block(range);
             let under_cap = arena.total_bytes().saturating_add(block) <= context.arena_cap();
             if under_cap && context.device_free() >= block + ROOM_MARGIN_BYTES {
                 let memory_type = memory_type.expect("a usable memory type");
@@ -2210,23 +2210,23 @@ mod tests {
             }
         };
         context.release_idle();
-        let big = Buffer::new(&context, 128 << 20)?;
+        let big = Buffer::new(&context, 16 << 20)?;
         let handle = big.buffer;
         drop(big);
-        let fit = Buffer::new(&context, 100 << 20)?;
-        assert_eq!(fit.buffer, handle, "100 MiB takes the idle 128 MiB buffer");
-        assert_eq!(fit.capacity, capacity(128 << 20));
+        let fit = Buffer::new(&context, 12 << 20)?;
+        assert_eq!(fit.buffer, handle, "12 MiB takes the idle 16 MiB buffer");
+        assert_eq!(fit.capacity, capacity(16 << 20));
         drop(fit);
-        let small = Buffer::new(&context, 70 << 20)?;
+        let small = Buffer::new(&context, 8 << 20)?;
         assert_ne!(
             small.buffer, handle,
-            "past 1.5 times, a 70 MiB buffer is its own"
+            "past 1.5 times, an 8 MiB buffer is its own"
         );
         let pool = context.pool.lock().unwrap();
         assert_eq!(
             pool.bytes + pool.device_bytes,
-            capacity(128 << 20),
-            "the 128 MiB buffer went back to its class"
+            capacity(16 << 20),
+            "the 16 MiB buffer went back to its class"
         );
         Ok(())
     }
@@ -2252,10 +2252,10 @@ mod tests {
             assert_eq!(context.device_bytes.load(Ordering::Relaxed), base);
             return Ok(());
         }
-        let block = crate::arena::BLOCK_BYTES;
+        let block = crate::arena::FIRST_BLOCK_BYTES * (1 + crate::arena::BLOCK_GROWTH);
         let ranges = || context.arena.lock().unwrap().free_bytes();
         let held: u64 = sizes.iter().map(|&len| capacity(len as u64)).sum();
-        // one block holds all three
+        // the first block holds the two small ones, the next one the large
         assert_eq!(context.device_bytes.load(Ordering::Relaxed), base + block);
         assert_eq!(ranges(), block - held);
         drop(buffers);
@@ -2283,14 +2283,14 @@ mod tests {
         if context.is_unified() {
             return Ok(());
         }
-        let half = crate::arena::BLOCK_BYTES as usize / 4;
+        let half = crate::arena::FIRST_BLOCK_BYTES as usize / 4;
         let base = context.device_bytes.load(Ordering::Relaxed);
         let first = Buffer::new(&context, half)?;
         let second = Buffer::new(&context, half)?;
         let rest = Buffer::new(&context, 2 * half)?;
         assert_eq!(
             context.device_bytes.load(Ordering::Relaxed),
-            base + crate::arena::BLOCK_BYTES
+            base + crate::arena::FIRST_BLOCK_BYTES
         );
         drop(first);
         drop(second);
@@ -2298,7 +2298,7 @@ mod tests {
         let joined = Buffer::new(&context, 2 * half)?;
         assert_eq!(
             context.device_bytes.load(Ordering::Relaxed),
-            base + crate::arena::BLOCK_BYTES
+            base + crate::arena::FIRST_BLOCK_BYTES
         );
         drop((joined, rest));
         Ok(())
@@ -2317,12 +2317,12 @@ mod tests {
             return Ok(());
         }
         // cap the arena to one block so a second block cannot open
-        context.set_arena_cap(crate::arena::BLOCK_BYTES);
-        assert_eq!(context.arena_cap(), crate::arena::BLOCK_BYTES);
+        context.set_arena_cap(crate::arena::FIRST_BLOCK_BYTES);
+        assert_eq!(context.arena_cap(), crate::arena::FIRST_BLOCK_BYTES);
         let a = Buffer::new(&context, 16 << 20)?;
         let b = Buffer::new(&context, 16 << 20)?;
         assert!(context.activation_high_water_bytes() >= 32 << 20);
-        assert!(context.arena_bytes() <= crate::arena::BLOCK_BYTES);
+        assert!(context.arena_bytes() <= crate::arena::FIRST_BLOCK_BYTES);
         let report = context.memory_report();
         assert!(report.pooled_live_bytes >= 32 << 20);
         assert!(report.pooled_high_water_bytes >= 32 << 20);

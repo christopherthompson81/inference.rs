@@ -5,8 +5,11 @@ use std::collections::BTreeMap;
 
 use ash::vk;
 
-/// A block's size: a prompt's working set spans a few of them.
-pub(crate) const BLOCK_BYTES: u64 = 512 << 20;
+// a new block is this many times what the arena holds, between these: a small model holds little, and a large prompt's
+// working set still spans a few blocks
+pub(crate) const BLOCK_GROWTH: u64 = 4;
+pub(crate) const FIRST_BLOCK_BYTES: u64 = 32 << 20;
+const MAX_BLOCK_BYTES: u64 = 512 << 20;
 /// Ranges are placed at multiples of this, which covers every storage buffer's alignment.
 pub(crate) const RANGE_ALIGN: u64 = 4 << 10;
 
@@ -94,6 +97,13 @@ impl Arena {
             block.free.insert(offset + len, free - len);
         }
         Some((block.memory, offset))
+    }
+
+    /// The size of the next block, which a range of `len` bytes has to fit.
+    pub(crate) fn next_block(&self, len: u64) -> u64 {
+        (BLOCK_GROWTH * self.total_bytes())
+            .clamp(FIRST_BLOCK_BYTES, MAX_BLOCK_BYTES)
+            .max(len)
     }
 
     /// Adds a block of `size` bytes, all of it free.
@@ -199,6 +209,19 @@ mod tests {
         arena.give_back(a.0, 0, 256 * MIB);
         arena.give_back(c.0, c.1, 256 * MIB);
         assert_eq!(arena.take_empty().len(), 1);
+    }
+
+    #[test]
+    fn blocks_grow_with_the_arena_up_to_the_largest() {
+        let mut arena = arena(&[]);
+        let mut sizes = Vec::new();
+        for _ in 0..4 {
+            let size = arena.next_block(MIB);
+            arena.add(vk::DeviceMemory::from_raw(1), size, 0);
+            sizes.push(size / MIB);
+        }
+        assert_eq!(sizes, [32, 128, 512, 512]);
+        assert_eq!(arena.next_block(700 * MIB), 700 * MIB);
     }
 
     #[test]
