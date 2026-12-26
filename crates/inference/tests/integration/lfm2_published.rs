@@ -15,8 +15,8 @@ use crate::{
     lfm2_audio_reply_tiny::{Reply, clip, load, off_by, streamed},
     lfm2_audio_tiny::check_frames,
     lfm2_bidirectional_tiny::{
-        assert_matches, assert_ranks, builder, colbert_vectors, devices, golden, masked_lm_logits,
-        ranked,
+        assert_matches, assert_ranks, builder, colbert_vectors, device_name, devices, golden,
+        masked_lm_logits, ranked,
     },
     speech_drawn::samples_off_by,
 };
@@ -128,7 +128,7 @@ async fn the_published_audio_model_answers_as_its_code() -> anyhow::Result<()> {
     let question = clip(&root.join("question.wav"))?;
     let mut failures = Vec::new();
     for device in devices() {
-        let model = load(root, device.is_cuda(), None).await?;
+        let model = load(root, device_name(&device), None).await?;
         for (i, reply) in replies.iter().enumerate() {
             let started = std::time::Instant::now();
             let off = off_by(&model, reply, &question).await;

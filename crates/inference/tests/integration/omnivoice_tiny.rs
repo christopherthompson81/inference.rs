@@ -25,13 +25,15 @@ const TOKENIZER: &str = "tokenizer.json";
 const CODEC: &str = "audio_tokenizer";
 // of the largest sample, and of a log-probability
 const CPU_TOL: f32 = 1e-3;
-const CUDA_TOL: f32 = 5e-3;
+const GPU_TOL: f32 = 5e-3;
 // the long text's first piece has two codes 2e-6 apart, and the other pieces are read after that piece
 const LONG_CODES_TOL: f32 = 2e-2;
-// CUDA attends in f16, which moves scores by up to 6e-4: enough for the first text's one pair of codes 2.5e-5 apart
-const CUDA_CODES_TOL: f32 = 4e-3;
+// a GPU attends in f16, which moves scores by up to 6e-4: enough for the first text's one pair of codes 2.5e-5 apart
+const GPU_CODES_TOL: f32 = 4e-3;
+// and for the clip's one code whose best two rows are 0.1 % apart
+const GPU_CLIP_CODES: usize = 1;
 // a mistake the script tried must change this part of the codes, or move a sample by this part of the largest
-const VISIBLE: f32 = 10.0 * CUDA_TOL;
+const VISIBLE: f32 = 10.0 * GPU_TOL;
 // what the script keeps of the log-probabilities: every so many codes, then every so many of those
 const KEPT_CODES: usize = 61;
 const KEPT: usize = 7;
@@ -186,11 +188,13 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
         ..OmniVoiceSampling::default()
     };
     for device in devices() {
-        let tol = if device.is_cpu() { CPU_TOL } else { CUDA_TOL };
+        let tol = if device.is_cpu() { CPU_TOL } else { GPU_TOL };
         let model = OmniVoice::load(checkpoint.path(), DType::F32, &device)?;
 
         let voice = model.clip(&reference)?;
-        assert_eq!(differing(&voice.codes, &golden.clip.codes), 0, "the clip");
+        let apart = differing(&voice.codes, &golden.clip.codes);
+        let most = if device.is_cpu() { 0 } else { GPU_CLIP_CODES };
+        assert!(apart <= most, "{apart} of the clip's codes");
         assert!((voice.level - golden.clip.level).abs() < CPU_TOL * golden.clip.level);
         for script in &golden.scripts {
             let design = script
@@ -207,7 +211,9 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
                     .transpose()?
                     .flatten(),
                 voice: design.as_deref(),
-                clip: script.clip.then_some((&voice.codes, voice.text.as_str())),
+                clip: script
+                    .clip
+                    .then_some((&golden.clip.codes, voice.text.as_str())),
                 speed: 1.0,
             };
             assert_eq!(model.text_ids(&utterance)?, script.ids, "{}", script.text);
@@ -284,7 +290,9 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
                     .transpose()?
                     .flatten(),
                 voice: design.as_deref(),
-                clip: said.clip.then_some((&voice.codes, voice.text.as_str())),
+                clip: said
+                    .clip
+                    .then_some((&golden.clip.codes, voice.text.as_str())),
                 speed: said.speed.unwrap_or(1.0),
             };
             let codes = model.spoken(&whole, &sampling, &mut uniform(said.seed))?;
@@ -299,13 +307,14 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
             eprintln!("{device:?}: {part} of the codes differ");
             let codes_tol = match (codes.len(), device.is_cpu()) {
                 (1, true) => 0.0,
-                (1, false) => CUDA_CODES_TOL,
+                (1, false) => GPU_CODES_TOL,
                 _ => LONG_CODES_TOL,
             };
             assert!(part <= codes_tol, "{part} of {}", said.text);
             let level = said.clip.then_some(voice.level);
             let mut spoken = vec![model.samples(&said.codes, level)?];
-            if part == 0.0 {
+            // speaking reads the clip again, so it says something else from a clip read otherwise
+            if part == 0.0 && !(said.clip && apart > 0) {
                 spoken.push(model.speak(
                     &said.text,
                     &options(said, &reference),

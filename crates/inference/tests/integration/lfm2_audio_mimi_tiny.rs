@@ -133,7 +133,7 @@ async fn without_a_codec_it_only_writes() -> anyhow::Result<()> {
     let (speech, replies) = (speech()?, replies()?);
     let checkpoint = speaking_checkpoint(&speech)?;
     drop_detokenizer(checkpoint.path())?;
-    let model = load(checkpoint.path(), false, None).await?;
+    let model = load(checkpoint.path(), "cpu", None).await?;
     let written = model
         .send_chat_request(
             RequestBuilder::new()

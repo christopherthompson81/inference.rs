@@ -156,6 +156,8 @@ if [[ $metal -eq 1 ]]; then
 fi
 VULKAN_PACKAGES=(-p vulkan-kernel-kit -p inference-vulkan -p inference-tensor -p inference-paged-attn -p inference-nn -p inference-drafters -p inference)
 VULKAN_FEATURES=vulkan,vulkan-kernel-kit/device-tests
+# these compare every device a build has with the reference, under names that do not say Vulkan
+VULKAN_MODELS='package(inference) & test(/^(chatterbox|lfm2_audio|lfm2_audio_mimi|lfm2_audio_reply|lfm2_bidirectional|omnivoice|outetts|phonon|pocket_tts)_tiny::/)'
 if [[ $vulkan -eq 1 ]]; then
     # the kit is meant to leave the workspace: it may not depend on an inference crate
     if grep -qE '^inference-' crates/vulkan-kernel-kit/Cargo.toml; then
@@ -172,7 +174,7 @@ if [[ $vulkan -eq 1 ]]; then
     VULKAN_KIT_PRUNE_PIPELINE_CACHE=1 nextest "${NO_TESTS[@]}" --profile "$vulkan_profile" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
         -E 'package(inference-vulkan) & test(=kernels::tests::every_shader_fits_the_device_shared_memory)' || failed=1
     VULKAN_KIT_BUILD_THREADS=2 nextest --no-fail-fast "${NO_TESTS[@]}" --profile "$vulkan_profile" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
-        -E "$(narrowed 'package(inference-vulkan) | package(vulkan-kernel-kit) | test(vulkan)')" || failed=1
+        -E "$(narrowed "package(inference-vulkan) | package(vulkan-kernel-kit) | test(vulkan) | ($VULKAN_MODELS)")" || failed=1
 fi
 if [[ $lint -eq 1 ]]; then
     cargo "${CLIPPY[@]}" -- -D warnings || failed=1
