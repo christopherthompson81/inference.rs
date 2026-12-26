@@ -139,7 +139,7 @@ impl Recipe {
     }
 
     fn typed_rules(&self) -> anyhow::Result<Vec<(Regex, GgufType)>> {
-        crate::gguf_requantize::tensor_rules(&self.tensor_types())
+        Ok(crate::gguf_requantize::tensor_rules(&self.tensor_types())?)
     }
 
     /// The recipe with some groups at other types.

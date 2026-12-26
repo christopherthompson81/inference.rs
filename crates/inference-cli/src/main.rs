@@ -183,7 +183,7 @@ async fn main() -> Result<()> {
             QuantizeCommand::Asr(options) => run_asr_quantize(options, cli.global)?,
             QuantizeCommand::HiDreamO1(options) => run_hidream_quantize(options, cli.global)?,
             QuantizeCommand::Worldgen(options) => run_worldgen_quantize(options)?,
-            QuantizeCommand::Gguf(options) => run_gguf_quantize(options)?,
+            QuantizeCommand::Gguf(options) => run_gguf_quantize(options, cli.global).await?,
             QuantizeCommand::Imatrix(options) => run_imatrix_convert(options)?,
             QuantizeCommand::NemotronTranscribeAudio(options) => {
                 run_nemotron_transcribe_audio(options)?

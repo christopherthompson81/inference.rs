@@ -56,6 +56,7 @@ mod hf_convert_tiny;
 mod hidream_o1_tiny;
 mod higgs_audio_tiny;
 mod image_sizes_tiny;
+mod in_order_tiny;
 mod inkling2_dflash2;
 mod inkling2_tiny;
 mod isq_tiny;

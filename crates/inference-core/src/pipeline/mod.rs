@@ -83,8 +83,8 @@ pub(crate) use isq::IsqModelLoader;
 #[cfg(feature = "utoipa")]
 pub use isq::UqffWriteSpec;
 pub use isq::{
-    DEFAULT_CALIBRATION_CHUNK, Exl3WriteConfig, HessiansConfig, KldScoreConfig, LayersNotStreamed,
-    MeasureConfig,
+    DEFAULT_CALIBRATION_CHUNK, Exl3WriteConfig, HessiansConfig, InOrderQuantizeConfig,
+    KldScoreConfig, LayersNotStreamed, MeasureConfig,
 };
 pub use isq::{
     IsqOrganization, UQFF_MULTI_FILE_DELIMITER, UqffWriteConfig, expand_isq_value,

@@ -7712,6 +7712,55 @@
           }
         }
       },
+      "InOrderQuantizeConfig": {
+        "type": "object",
+        "description": "A dense float GGUF quantized with GPTAQ in the order the model runs its linears: each group of them (q/k/v, output,\ngate/up, down) is fit to the full-precision model's outputs on the inputs the groups quantized before it give it.",
+        "required": [
+          "calibration_file",
+          "output",
+          "tensor_types"
+        ],
+        "properties": {
+          "calibration_file": {
+            "type": "string"
+          },
+          "chunk_size": {
+            "type": "integer",
+            "description": "Tokens the model reads at once, besides the BOS.",
+            "default": 1024,
+            "minimum": 0
+          },
+          "gptq_damp": {
+            "type": "number",
+            "format": "double",
+            "description": "The share of each Hessian's mean diagonal added to it.",
+            "default": 0.1
+          },
+          "imatrix": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "llama.cpp's imatrix, for the tensors quantized without error feedback."
+          },
+          "llama_cpp": {
+            "type": "boolean",
+            "description": "Quantize as llama.cpp does, in place of ik_llama.cpp."
+          },
+          "output": {
+            "type": "string",
+            "description": "The GGUF written."
+          },
+          "tensor_types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`<regex>=<type>` rules, the first a tensor's name matches setting its type; the other tensors are copied."
+          }
+        },
+        "additionalProperties": false
+      },
       "IncludeOption": {
         "type": "string",
         "description": "Include options for response content.\n\nThis enum specifies additional content to include in the response.\nBy default, certain content may be omitted for efficiency.",
@@ -9766,6 +9815,19 @@
               "write_base": {
                 "$ref": "#/components/schemas/KldBaseJob",
                 "description": "The model streamed as for `score`, its logits recorded as a new base."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A dense float GGUF quantized a group of linears at a time, each on the inputs the groups before it give it.",
+            "required": [
+              "quantize"
+            ],
+            "properties": {
+              "quantize": {
+                "$ref": "#/components/schemas/InOrderQuantizeConfig",
+                "description": "A dense float GGUF quantized a group of linears at a time, each on the inputs the groups before it give it."
               }
             }
           }

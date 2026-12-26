@@ -57,6 +57,9 @@ pub async fn measure(
         {
             anyhow::bail!("a twin runs beside a streamed model, and this one does not stream");
         }
+        if let MeasureConfig::Quantize(_) = &config {
+            anyhow::bail!("quantizing in order streams the model, and this one does not stream");
+        }
         warn!(
             "This model does not build its layers one at a time to stream them; loading it whole."
         );
@@ -76,6 +79,7 @@ pub async fn measure(
             engine.shutdown().await.map_err(anyhow::Error::msg)?;
             written?;
         }
+        MeasureConfig::Quantize(_) => anyhow::bail!("quantizing in order streams the model"),
     }
     Ok(())
 }

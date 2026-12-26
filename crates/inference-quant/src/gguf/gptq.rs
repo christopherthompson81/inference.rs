@@ -77,6 +77,14 @@ impl Prepared {
         self.drift_map = Some(c.matmul(&u.t()?)?.matmul(u)?);
         Ok(self)
     }
+
+    /// `C H^-1`, once [`Self::with_cross`] has given it one.
+    pub(super) fn drift_map(&self) -> Result<&Tensor> {
+        ensure_factored(&[self])?;
+        self.drift_map
+            .as_ref()
+            .ok_or_else(|| inference_tensor::Error::msg("no cross moment to map the drift by"))
+    }
 }
 
 /// `hessian` (`cols x cols`, the inputs' `X^T X / n`) damped by `damp` of its mean diagonal, a column no token reached

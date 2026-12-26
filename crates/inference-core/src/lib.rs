@@ -284,8 +284,8 @@ pub use pipeline::{
     resolve_uqff_report_output, resolve_uqff_shorthand, write_asr_gguf, write_hidream_gguf,
 };
 pub use pipeline::{
-    DEFAULT_CALIBRATION_CHUNK, Exl3WriteConfig, HessiansConfig, KldScoreConfig, LayersNotStreamed,
-    MODEL_RUN, MeasureConfig, report_kld_runs,
+    DEFAULT_CALIBRATION_CHUNK, Exl3WriteConfig, HessiansConfig, InOrderQuantizeConfig,
+    KldScoreConfig, LayersNotStreamed, MODEL_RUN, MeasureConfig, report_kld_runs,
 };
 #[cfg(feature = "models-llama")]
 pub use pipeline::{

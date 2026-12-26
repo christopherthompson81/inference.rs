@@ -387,6 +387,31 @@ RTX 3090 and 45 s on 8 CPU cores, whose time grows with the cube of a layer's in
 each expert's own Hessian. The two write the same model but for the rounding of the carried errors.
 `--hessian-weights-only` uses the Hessians' diagonals as an imatrix, without the feedback.
 
+##### Quantizing in the order the model runs
+
+Those Hessians come from the full-precision model, but once some layers are quantized the later ones
+read slightly different inputs. With a calibration text in place of `--hessians`, `quantize gguf` runs
+the model and its quantized copy side by side. It takes each group of linears in turn (q/k/v, output,
+gate/up, down) on the inputs the finished groups give it, and rounds toward the full-precision model's
+output on them (GPTAQ):
+
+```bash
+inference quantize gguf -m model-bf16.gguf --calibration-file calibration.txt --chunk-size 512 \
+  -o model.gguf --tensor-type '(attn_(q|k|v|output)|ffn_(gate|up|down))\.weight$=q4_k'
+```
+
+- It takes a dense model in one float GGUF. A mixture-of-experts model is refused: use `--hessians`.
+- `--recipe` and `--tensor-type` set each tensor's type, and tensors no rule matches are copied as they
+  are. A type without error feedback inside a layer is refused before the run starts.
+- The correction for the drifted inputs is fit on half of the text's chunks and scaled by how well it
+  predicts the other half. Where it predicts nothing the tensor gets plain GPTQ.
+- The embedding and the output head get the type a rule names, without error feedback.
+- Until it finishes, it needs about the output's size again in free space beside the output.
+
+The evidence so far is one dense 0.6B model. At `q4_k`, calibrated on 131,072 tokens, it diverged 23 to
+34% less from the full-precision model than GPTQ did in the same order, on three texts it was not
+calibrated on. Compare the two on your own model (`quantize kld`) before relying on it.
+
 <details>
 <summary>Interaction with paged attention and flash attention</summary>
 

@@ -320,7 +320,7 @@ pub use gguf::{
     GgufMatMul, gguf_linear, gguf_linear_b, unquantized_activation_forward,
     unquantized_activation_pair,
 };
-pub use gguf::{iq_quantize, requantize};
+pub use gguf::{gptaq, iq_quantize, requantize};
 /// Runs `f`; without CUDA there are no tile-ordered matvecs to share an input's quantized activations.
 #[cfg(not(feature = "cuda"))]
 pub fn with_shared_input<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {

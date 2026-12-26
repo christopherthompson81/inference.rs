@@ -564,6 +564,42 @@ pub enum MeasureConfig {
     Score(KldScoreConfig),
     /// The model streamed as for `score`, its logits recorded as a new base.
     WriteBase(inference_nn::logits_reference::KldBaseJob),
+    /// A dense float GGUF quantized a group of linears at a time, each on the inputs the groups before it give it.
+    Quantize(InOrderQuantizeConfig),
+}
+
+/// A dense float GGUF quantized with GPTAQ in the order the model runs its linears: each group of them (q/k/v, output,
+/// gate/up, down) is fit to the full-precision model's outputs on the inputs the groups quantized before it give it.
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[derive(Clone, Debug, serde::Serialize, inference_json::FromJson)]
+#[serde(deny_unknown_fields)]
+pub struct InOrderQuantizeConfig {
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub calibration_file: PathBuf,
+    /// The GGUF written.
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub output: PathBuf,
+    /// `<regex>=<type>` rules, the first a tensor's name matches setting its type; the other tensors are copied.
+    pub tensor_types: Vec<String>,
+    /// Tokens the model reads at once, besides the BOS.
+    #[serde(default = "default_calibration_chunk")]
+    #[cfg_attr(feature = "utoipa", schema(default = default_calibration_chunk))]
+    pub chunk_size: usize,
+    /// The share of each Hessian's mean diagonal added to it.
+    #[serde(default = "default_gptq_damp")]
+    #[cfg_attr(feature = "utoipa", schema(default = default_gptq_damp))]
+    pub gptq_damp: f64,
+    /// llama.cpp's imatrix, for the tensors quantized without error feedback.
+    #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub imatrix: Option<PathBuf>,
+    /// Quantize as llama.cpp does, in place of ik_llama.cpp.
+    #[serde(default)]
+    pub llama_cpp: bool,
+}
+
+fn default_gptq_damp() -> f64 {
+    inference_quant::requantize::DEFAULT_GPTQ_DAMP
 }
 
 /// Each linear's input Hessian over a calibration text, `<key>.safetensors` each in exllamav3's `--hessians` layout.

@@ -13,6 +13,7 @@ use inference_nn::logits_reference::{
 };
 use inference_nn::model::{LayerStream, StreamedLayer};
 use inference_nn::utils::memory_usage::MemoryUsage;
+use inference_quant::gptaq::DriftMoments;
 use inference_quant::{
     GgufMatMul, QuantMethod, QuantMethodConfig, ShardedVarBuilder, TrackedModule,
 };
@@ -49,9 +50,9 @@ const SHARED_EXPERT: &str = "shared_expert";
 const GGUF_MAGIC: &[u8] = b"GGUF";
 const GGUF_BLOCK: &str = "blk.";
 // device memory a streamed run leaves beside its states: a layer and a candidate's, a batch's activations, the head
-const STATE_RESERVE_BYTES: usize = 6 << 30;
+pub(super) const STATE_RESERVE_BYTES: usize = 6 << 30;
 // chunks a plain streamed pass runs through a layer in one call
-const STREAM_BATCH_CHUNKS: usize = 8;
+pub(super) const STREAM_BATCH_CHUNKS: usize = 8;
 // set to a directory (with a twin), each layer's MoE input in the model and the twin is written there, row for row
 const STREAM_ROUTER_DUMP_ENV: &str = "INFERENCE_STREAM_ROUTER_DUMP";
 const ROUTER_INPUT_MODULE: &str = "mlp.shared_expert.gate_proj";
@@ -74,6 +75,23 @@ pub(crate) struct CheckpointFiles<'a> {
 pub(crate) struct MeasureOverlays {
     pub twin: Option<ShardedVarBuilder>,
     pub candidates: Vec<StreamCandidate>,
+    /// The model's GGUF, for a run that replaces its tensors as it goes.
+    pub source: Option<GgufSource>,
+}
+
+/// A GGUF and how the model's weights bind to it.
+pub(crate) struct GgufSource {
+    pub archive: Arc<inference_quant::GgufArchive>,
+    pub bindings: inference_quant::GgufBindingMap,
+    pub dtype: DType,
+}
+
+impl GgufSource {
+    /// The model's weights from `archive`, this one's or one with an overlay.
+    pub fn weights(&self, archive: Arc<inference_quant::GgufArchive>) -> Result<ShardedVarBuilder> {
+        let source = inference_quant::GgufWeightSource::new(archive, &self.bindings, self.dtype)?;
+        Ok(Arc::new(source).sharded_var_builder(Device::Cpu))
+    }
 }
 
 /// A variant of the model scored beside it: the model with some tensors replaced (an overlay), built from `weights`,
@@ -103,7 +121,7 @@ pub(crate) fn measure(
         },
         None => {
             let MeasureConfig::Hessians(config) = config else {
-                anyhow::bail!("a KL divergence base is scored and written by a streamed load");
+                anyhow::bail!("only Hessians are collected over a model loaded whole");
             };
             return write_hessians_resident(drive, modules, config, ctx);
         }
@@ -144,6 +162,7 @@ pub(crate) fn measure(
             run_streamed(streaming, chunks, StreamedRun::Score(&mut bases, config))
         }
         MeasureConfig::WriteBase(job) => write_kld_base(streaming, job, ctx),
+        MeasureConfig::Quantize(config) => super::in_order::quantize(streaming, config, ctx),
     }
 }
 
@@ -409,7 +428,7 @@ pub(super) fn take_hessian(module: &TrackedModule) -> Result<Option<Tensor>> {
 }
 
 // a module's weight shape (`[E, out, in]` for stacked experts)
-fn weight_dims(module: &TrackedModule) -> Result<Vec<usize>> {
+pub(super) fn weight_dims(module: &TrackedModule) -> Result<Vec<usize>> {
     let layer = module.ct.resolve()?;
     // a quantized GGUF source's layers hold their blocks (collecting from a quantized model's activations)
     layer
@@ -473,9 +492,7 @@ struct Gptaq {
     index: usize,
     model: TrackedModule,
     twin: TrackedModule,
-    h: Option<Tensor>,
-    cross: Option<Tensor>,
-    rows: usize,
+    moments: Option<DriftMoments>,
 }
 
 impl Gptaq {
@@ -492,34 +509,23 @@ impl Gptaq {
             );
         }
         for (xf, xq) in model.iter().zip(&twin) {
-            let xq = xq.to_dtype(DType::F32)?;
-            let drift = (xf.to_device(xq.device())?.to_dtype(DType::F32)? - &xq)?;
-            let h = xq.t()?.matmul(&xq)?;
-            let cross = drift.t()?.matmul(&xq)?;
-            self.h = Some(match self.h.take() {
-                Some(acc) => (acc + h)?,
-                None => h,
-            });
-            self.cross = Some(match self.cross.take() {
-                Some(acc) => (acc + cross)?,
-                None => cross,
-            });
-            self.rows += xq.dim(0)?;
+            add_moments(&mut self.moments, DriftMoments::of(xf, xq)?)?;
         }
         Ok(())
     }
 
     // both over the rows, on the host
     fn finish(self) -> Result<Option<(Tensor, Tensor)>> {
-        let (Some(h), Some(cross)) = (self.h, self.cross) else {
-            return Ok(None);
-        };
-        let rows = f64::from(u32::try_from(self.rows)?);
-        Ok(Some((
-            (h / rows)?.to_device(&Device::Cpu)?,
-            (cross / rows)?.to_device(&Device::Cpu)?,
-        )))
+        Ok(self.moments.map(|moments| moments.a_row()).transpose()?)
     }
+}
+
+pub(super) fn add_moments(sum: &mut Option<DriftMoments>, moments: DriftMoments) -> Result<()> {
+    *sum = Some(match sum.take() {
+        Some(sum) => sum.sum(&moments)?,
+        None => moments,
+    });
+    Ok(())
 }
 
 // a Hessian as its packed upper triangle (row-major, `i <= j`): exact at half the bytes, where bf16's rounding left
@@ -681,7 +687,9 @@ fn run_streamed(
     let layers = stream.num_layers();
     // each candidate shares the model's states until its embedding or a layer it replaces sets its own apart
     let no_overlays = MeasureOverlays::default();
-    let MeasureOverlays { twin, candidates } = source.overlays.unwrap_or(&no_overlays);
+    let MeasureOverlays {
+        twin, candidates, ..
+    } = source.overlays.unwrap_or(&no_overlays);
     // the states stay on the GPU when they fit beside a layer, so they never cross the bus
     let state_bytes: usize = states
         .iter()
@@ -802,9 +810,7 @@ fn run_streamed(
                         index: i,
                         model: (*module).clone(),
                         twin: twin.clone(),
-                        h: None,
-                        cross: None,
-                        rows: 0,
+                        moments: None,
                     });
                 }
             }
