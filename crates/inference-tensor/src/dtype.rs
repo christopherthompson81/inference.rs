@@ -234,7 +234,8 @@ with_dtype!(f16, F16, f16::from_f64, f16::to_f64);
 with_dtype!(bf16, BF16, bf16::from_f64, bf16::to_f64);
 with_dtype!(f32, F32, |v: f64| v as f32, |v: f32| v as f64);
 with_dtype!(f64, F64, |v: f64| v, |v: f64| v);
-with_dtype!(f8e4m3, F8E4M3, f8e4m3::from_f64, |v: f8e4m3| v.to_f64());
+// `v.to_f64()` would pick the trait method (it takes `self`, float8's takes `&self`) and recurse.
+with_dtype!(f8e4m3, F8E4M3, f8e4m3::from_f64, |v| f8e4m3::to_f64(&v));
 
 pub trait IntDType: WithDType + num_traits::Bounded {
     fn is_true(&self) -> bool;
@@ -293,3 +294,28 @@ impl FloatDType for bf16 {}
 impl FloatDType for f32 {}
 impl FloatDType for f64 {}
 impl FloatDType for f8e4m3 {}
+
+#[cfg(test)]
+mod tests {
+    use super::{DType, WithDType, f8e4m3};
+    use crate::{Device, Result, Tensor, scalar::Scalar};
+
+    #[test]
+    fn f8e4m3_reads_back_as_f64() -> Result<()> {
+        // Includes the largest finite values, the smallest subnormal and the smallest normal.
+        let expected = [0.0, -0.5, 1.125, 448.0, -448.0, 0.001953125, 0.015625];
+        let values = expected.map(f8e4m3::from_f64);
+
+        assert_eq!(values.map(WithDType::to_f64), expected);
+        assert_eq!(values.map(|v| Scalar::F8E4M3(v).to_f64()), expected);
+
+        let t = Tensor::new(&values, &Device::Cpu)?;
+        assert_eq!(t.to_dtype(DType::F64)?.to_vec1::<f64>()?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn f8e4m3_nan_stays_nan_as_f64() {
+        assert!(WithDType::to_f64(f8e4m3::from_bits(0x7f)).is_nan());
+    }
+}
