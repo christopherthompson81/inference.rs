@@ -177,3 +177,26 @@ static __global__ void to_f32(const void* src, int dtype, int64_t n, float* dst)
 
 static unsigned grid(int64_t n) { return (unsigned)((n + THREADS - 1) / THREADS); }
 
+// per row: the block scale of largest magnitude (the first, in order) over -LEVELS, and the f16 header where `out`
+template <int LEVELS>
+static __global__ void signed_row_scale(const float* scales, int64_t rows, int cols, int64_t row_bytes, float* row_d,
+                                        uint8_t* out) {
+    const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    const int per_row = cols / BLOCK;
+    float amax_scale = 0.0f, max_scale = 0.0f;
+    for (int ib = 0; ib < per_row; ++ib) {
+        const float s = scales[row * per_row + ib];
+        if (fabsf(s) > amax_scale) {
+            amax_scale = fabsf(s);
+            max_scale = s;
+        }
+    }
+    const float d = __fdiv_rn(-max_scale, (float)LEVELS);
+    row_d[row] = d;
+    if (!out) return;
+    const uint16_t h = to_f16_bits(d);
+    uint8_t* orow = out + row * row_bytes;
+    orow[0] = (uint8_t)h;
+    orow[1] = (uint8_t)(h >> 8);
+}

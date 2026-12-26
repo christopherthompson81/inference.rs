@@ -82,3 +82,79 @@ Found by that test: a text-only checkpoint of a family whose names carry a multi
 `model.language_model.layers.`) bound none of its Hessians, from a GGUF either. Both roots bind now.
 
 An IQ4_KT rule over a tensor with a Hessian is refused before the output file is made.
+
+## Run 5 - 2026-12-26 06:19
+
+What do the three types without fixed-scale kernels cost before they get them? Hessians of the 0.6B over 400 KB of
+wiki.test.raw (a new calibration text, so the files are not Run 3's), then each type as in Run 3, nothing else running,
+the output hashed. IQ3_KS, whose kernels exist, for scale.
+
+```
+quantize gguf --checkpoint <checkpoint> --hessians hess --tensor-type '<the 196 matrices>=<type>'
+IQ2_KS  49.1 s   e9885d9efc41cdb6
+IQ2_KL  22.9 s   d58b6ebbb93ea404
+IQ5_KS  23.6 s   1163bb48aab67157
+IQ3_KS  4.9 s    080838412271ff40
+```
+
+Close to Run 3's 53.0, 23.1 and 23.1 s. These files are the reference for the kernels: the CPU encodes, the GPU carries.
+
+## Run 6 - 2026-12-26 06:35
+
+Do kernels for the three write the CPU loop's bytes? Each type's row kernel is split as the CPU port is, into a block
+search (a thread per 32 values), a row scale and an encoder (a thread per row), and both passes launch the same three:
+the ordinary one over whole rows, the feedback's over one super-block against the scale fixed first. The test
+(`gptq::cuda_tests`, every type with feedback) now takes 512 and 1280 columns and rows of all zeros, one large value
+among zeros and among small ones, two constants, and a zeroed super-block.
+
+```
+scripts/local_ci.sh --cuda --filter='test(/gguf::(gptq::cuda_tests|quantize_cuda::tests)::/)'
+the CPU's bytes differ: Q3K of 512 columns: rows [2], Q3K of 1280 columns: rows [2]
+```
+
+The three types agree at once, in the ordinary pass too. The new rows found an older fault instead: Q3_K beside one
+large value, where a group's scale rounds to 0. The CPU leaves such a group the levels of its search, the kernel wrote
+zeros. Both decode to 0, so only the bytes differed. The kernel keeps the levels now, and every type passes.
+
+## Run 7 - 2026-12-26 07:00
+
+Does the test see a wrong kernel? One fault put in each type, then taken out: IQ2_KS replaces its fit's running sum
+instead of adding to it, IQ2_KL returns every second level as 0, IQ5_KS fuses the products of its sigma (a rounding
+in the last bit).
+
+```
+Iq2Ks of 512 columns: 20 of 24 rows     of 1280 columns: 23
+Iq2Kl of 512 columns: 22                of 1280 columns: 23
+Iq5Ks of 512 columns: 0                 of 1280 columns: 3 (rows 3, 4, 23)
+```
+
+It does, and the last fault shows only at the wider rows: two super-blocks alone would have missed it.
+
+## Run 8 - 2026-12-26 08:00
+
+Run 5 again with the kernels, same Hessians, nothing else running.
+
+```
+IQ2_KS  6.3 s   e9885d9efc41cdb6   (49.1 s)
+IQ2_KL  7.8 s   d58b6ebbb93ea404   (22.9 s)
+IQ5_KS  6.3 s   1163bb48aab67157   (23.6 s)
+IQ3_KS  5.8 s   080838412271ff40   (4.9 s, its search and encoder unchanged: the spread between runs)
+```
+
+`cmp` finds each file identical to Run 5's. No type with feedback encodes on the CPU any more when a CUDA GPU is there.
+
+## Run 9 - 2026-12-26 08:15
+
+What do the kernels add to the shipped library? One bundle build against the committed baseline
+(`scripts/local_ci.sh --size-update`, its rewritten baseline read and put back).
+
+```
+libinferencequant_ggufq.so   736008 -> 756488   +20 KiB   (IQ2_KS, IQ2_KL, IQ5_KS and Q3_K's levels)
+every other kernel library   unchanged
+.text                      78378760 -> 79513992 +1.4%     (past the check's 1% limit)
+copies                      5294578 -> 5752980  +8.7%     (the same)
+```
+
+The kernels stay far inside the limit, so they need no new baseline. The code growth is `libinference_ffi.so`'s: the
+work here adds only six declarations and a match's arms to it, and the baseline predates the model ports this branch is
+stacked on. `--size` fails on this branch until that growth is looked at and its baseline taken.

@@ -585,32 +585,63 @@ mod cuda_tests {
     const BATCHED_TIE_ROWS: usize = 10;
     const BATCHED_ERROR_TOLERANCE: f64 = 1e-4;
 
-    // the GPU's encoders write the CPU's bytes for each type (random rows with outliers, a dead column, a random
-    // positive definite Hessian, two super-blocks so the feedback runs)
+    // rows the encoders' searches treat apart, over the first of `values`: all zeros, one large value among zeros and
+    // among the row's own, one constant, and a super-block of zeros
+    fn awkward_rows(values: &mut [f32], cols: usize) {
+        const LARGE: f32 = 40.0;
+        let mut rows = values.chunks_exact_mut(cols);
+        let mut row = || rows.next().expect("a row for each case");
+        row().fill(0.0);
+        let one = row();
+        one.fill(0.0);
+        one[cols / 2 + 7] = -LARGE;
+        row()[QK_K + 9] = LARGE;
+        row().fill(0.0125);
+        row().fill(-0.75);
+        row()[..QK_K].fill(0.0);
+    }
+
+    // the GPU's encoders write the CPU's bytes for each type (random rows with outliers and awkward ones, a dead
+    // column, a random positive definite Hessian, two super-blocks and five so the feedback runs)
     fn gpu_and_cpu_encodings_agree() -> Result<()> {
         let device = Device::new_cuda(0)?;
-        let (rows, cols) = (24, 512);
-        let (values, h) = tests::random_layer(rows, cols, 96)?;
-        let prepared = prepare(&h, cols, true, 0.1, &device)?;
-        let values = Tensor::from_slice(&values, (rows, cols), &device)?;
-        for ty in tests::ENCODED_TYPES {
-            let run = |gpu| {
-                quantize_on(
-                    ty,
-                    cols,
-                    &values,
-                    &prepared,
-                    Quantizer::IkLlama,
-                    &device,
-                    quantize_slice,
-                    dequantize_any,
-                    gpu,
-                )
-            };
-            let (gpu, cpu) = (run(true)?, run(false)?);
-            let differing = gpu.iter().zip(&cpu).filter(|(a, b)| a != b).count();
-            assert_eq!((gpu.len(), differing), (cpu.len(), 0), "{ty:?}");
+        let rows = 24;
+        let mut wrong = Vec::new();
+        for cols in [2 * QK_K, 5 * QK_K] {
+            let (mut values, h) = tests::random_layer(rows, cols, 96)?;
+            awkward_rows(&mut values, cols);
+            let prepared = prepare(&h, cols, true, 0.1, &device)?;
+            let values = Tensor::from_slice(&values, (rows, cols), &device)?;
+            for ty in tests::ENCODED_TYPES {
+                let run = |gpu| {
+                    quantize_on(
+                        ty,
+                        cols,
+                        &values,
+                        &prepared,
+                        Quantizer::IkLlama,
+                        &device,
+                        quantize_slice,
+                        dequantize_any,
+                        gpu,
+                    )
+                };
+                let (gpu, cpu) = (run(true)?, run(false)?);
+                let row_bytes = cpu.len() / rows;
+                let differing = gpu
+                    .chunks(row_bytes)
+                    .zip(cpu.chunks(row_bytes))
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .map(|(r, _)| r)
+                    .collect::<Vec<_>>();
+                assert_eq!(gpu.len(), cpu.len(), "{ty:?}");
+                if !differing.is_empty() {
+                    wrong.push(format!("{ty:?} of {cols} columns: rows {differing:?}"));
+                }
+            }
         }
+        assert!(wrong.is_empty(), "the CPU's bytes differ: {wrong:#?}");
         Ok(())
     }
 
@@ -664,6 +695,9 @@ mod cuda_tests {
             GgufType::Iq4Ks,
             GgufType::Iq4Kss,
             GgufType::Iq3Ks,
+            GgufType::Iq2Ks,
+            GgufType::Iq2Kl,
+            GgufType::Iq5Ks,
             GgufType::Q4K,
             GgufType::Q5K,
             GgufType::Q6K,

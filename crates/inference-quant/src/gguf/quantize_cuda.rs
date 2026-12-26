@@ -280,6 +280,15 @@ inference_tensor::kernel_library! {
         fn launch_iq3_ks_row_scale(x: *const f32, importance: *const f32, rows: i64, rows_per_importance: i64, cols: i32, weights: *mut f32,
             scales: *mut f32, shifted: *mut u8, row_d: *mut f32,
             stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq2_ks_row_scale(x: *const f32, importance: *const f32, rows: i64, rows_per_importance: i64, cols: i32, weights: *mut f32,
+            scales: *mut f32, shifted: *mut u8, row_d: *mut f32,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq2_kl_row_scale(x: *const f32, importance: *const f32, rows: i64, rows_per_importance: i64, cols: i32, weights: *mut f32,
+            scales: *mut f32, shifted: *mut u8, row_d: *mut f32,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq5_ks_row_scale(x: *const f32, importance: *const f32, rows: i64, rows_per_importance: i64, cols: i32, weights: *mut f32,
+            scales: *mut f32, shifted: *mut u8, row_d: *mut f32,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
 
         /// One super-block (`x`: rows of 256 f32) encoded against the fixed `row_d`: `out` a row of the header's width
         /// then the super-block's bytes each, `levels` each value's level, `sums` (2 a row) continued in the CPU's order.
@@ -290,6 +299,15 @@ inference_tensor::kernel_library! {
             weights: *mut f32, scales: *mut f32, shifted: *mut u8, out: *mut u8, terms: *mut f32, levels: *mut f32,
             sums: *mut f32, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
         fn launch_iq3_ks_super_fixed(x: *const f32, importance: *const f32, rows: i64, rows_per_importance: i64, row_d: *const f32,
+            weights: *mut f32, scales: *mut f32, shifted: *mut u8, out: *mut u8, terms: *mut f32, levels: *mut f32,
+            sums: *mut f32, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq2_ks_super_fixed(x: *const f32, importance: *const f32, rows: i64, rows_per_importance: i64, row_d: *const f32,
+            weights: *mut f32, scales: *mut f32, shifted: *mut u8, out: *mut u8, terms: *mut f32, levels: *mut f32,
+            sums: *mut f32, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq2_kl_super_fixed(x: *const f32, importance: *const f32, rows: i64, rows_per_importance: i64, row_d: *const f32,
+            weights: *mut f32, scales: *mut f32, shifted: *mut u8, out: *mut u8, terms: *mut f32, levels: *mut f32,
+            sums: *mut f32, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
+        fn launch_iq5_ks_super_fixed(x: *const f32, importance: *const f32, rows: i64, rows_per_importance: i64, row_d: *const f32,
             weights: *mut f32, scales: *mut f32, shifted: *mut u8, out: *mut u8, terms: *mut f32, levels: *mut f32,
             sums: *mut f32, stream: inference_tensor::cuda::cudarc::driver::sys::CUstream) -> i32;
 
@@ -461,6 +479,24 @@ fn fixed_kernels(ty: GgufType) -> Option<(RowScaleLaunch, SuperFixedLaunch, usiz
             launch_iq3_ks_super_fixed,
             F16_ROW_HEADER,
             BLOCK_IQ3_KS,
+        )),
+        GgufType::Iq2Ks => Some((
+            launch_iq2_ks_row_scale,
+            launch_iq2_ks_super_fixed,
+            F16_ROW_HEADER,
+            BLOCK_IQ2_KS,
+        )),
+        GgufType::Iq2Kl => Some((
+            launch_iq2_kl_row_scale,
+            launch_iq2_kl_super_fixed,
+            F16_ROW_HEADER,
+            BLOCK_IQ2_KL,
+        )),
+        GgufType::Iq5Ks => Some((
+            launch_iq5_ks_row_scale,
+            launch_iq5_ks_super_fixed,
+            IQ4_KS_ROW_HEADER,
+            BLOCK_IQ5_KS,
         )),
         _ => None,
     }

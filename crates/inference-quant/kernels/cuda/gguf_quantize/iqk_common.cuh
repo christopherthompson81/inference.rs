@@ -301,3 +301,30 @@ static __device__ __forceinline__ void write_f32_le(uint8_t* dst, float v) {
     dst[2] = (uint8_t)(b >> 16);
     dst[3] = (uint8_t)(b >> 24);
 }
+
+// 32-value block `b` of rows of `cols`: its values, its super-block's and its importances (null without an imatrix)
+struct RowBlock {
+    const float* xb;
+    const float* xbl;
+    const float* qw;
+};
+
+static __device__ __forceinline__ RowBlock row_block(const float* x, const float* imatrix, int64_t rows_per_imatrix,
+                                                     int cols, int64_t b) {
+    const int64_t row = b / (cols / BLOCK);
+    const int ib = (int)(b % (cols / BLOCK));
+    const float* xrow = x + row * cols;
+    return {xrow + ib * BLOCK, xrow + ib / (QK_K / BLOCK) * QK_K,
+            imatrix ? imatrix + row / rows_per_imatrix * cols + ib * BLOCK : nullptr};
+}
+
+// the largest magnitude of `n` values, and into `max` the first value that has it
+static __device__ __forceinline__ float iqk_first_max(const float* xb, int n, float* max) {
+    float amax = 0.0f;
+    *max = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        const float av = fabsf(xb[j]);
+        if (av > amax) { amax = av; *max = xb[j]; }
+    }
+    return amax;
+}
