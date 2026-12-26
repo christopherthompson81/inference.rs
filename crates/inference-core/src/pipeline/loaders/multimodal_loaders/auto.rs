@@ -1,3 +1,5 @@
+use inference_tensor::Device;
+
 use super::*;
 
 /// Automatically selects a MultimodalModelLoader implementation based on the JSON `architectures` field.
@@ -76,6 +78,11 @@ impl MultimodalModelLoader for AutoMultimodalLoader {
         Self::get_loader(config)
             .expect("AutoMultimodalLoader")
             .supports_paged_attention(config)
+    }
+    fn supports_paged_attention_on(&self, config: &str, device: &Device) -> bool {
+        Self::get_loader(config)
+            .expect("AutoMultimodalLoader")
+            .supports_paged_attention_on(config, device)
     }
     fn supports_encoder_cache(&self, config: &str) -> bool {
         Self::get_loader(config)

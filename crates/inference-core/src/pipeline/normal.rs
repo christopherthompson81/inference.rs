@@ -264,7 +264,7 @@ impl NormalLoader {
             .runtime_config(&source_config, self.config.max_model_len)?
             .into_owned();
 
-        if !self.inner.supports_paged_attention(&config)? {
+        if !self.inner.supports_paged_attention_on(&config, device)? {
             paged_attn_config = None;
         }
         if device.is_vulkan() && paged_attn_config.is_some() {

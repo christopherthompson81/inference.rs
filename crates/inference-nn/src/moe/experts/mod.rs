@@ -852,6 +852,7 @@ impl MoEExperts {
             }
         }
         vulkan_offload::VulkanOffloadedExperts::new(
+            host_vb.load_id(),
             [host(&gate), host(&up), host(&down)],
             slots,
             cfg.num_experts_per_tok,
@@ -911,6 +912,7 @@ impl MoEExperts {
         };
         let [gate, up, down] = &stacks;
         vulkan_offload::VulkanOffloadedExperts::new(
+            host_vb.load_id(),
             [host(gate, kind), host(up, kind), host(down, kind)],
             slots,
             cfg.num_experts_per_tok,

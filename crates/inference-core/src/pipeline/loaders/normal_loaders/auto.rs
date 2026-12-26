@@ -1,3 +1,5 @@
+use inference_tensor::Device;
+
 use super::*;
 
 /// Load a model based on the Hugging Face Transformers -CausalLM model class
@@ -69,6 +71,9 @@ impl NormalModelLoader for AutoNormalLoader {
     }
     fn supports_paged_attention(&self, config: &str) -> Result<bool> {
         Self::get_loader(config)?.supports_paged_attention(config)
+    }
+    fn supports_paged_attention_on(&self, config: &str, device: &Device) -> Result<bool> {
+        Self::get_loader(config)?.supports_paged_attention_on(config, device)
     }
     fn is_gptx(&self, config: &str) -> Result<bool> {
         Self::get_loader(config)?.is_gptx(config)

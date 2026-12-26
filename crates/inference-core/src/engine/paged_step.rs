@@ -133,7 +133,12 @@ impl Engine {
         #[cfg(not(feature = "cuda"))]
         let prefix_gather_workspace_limit = None;
         #[cfg(feature = "cuda")]
-        if is_prompt && !output.scheduled.is_empty() {
+        let on_cuda = get_mut_arcmutex!(self.pipeline)
+            .execution_devices()
+            .iter()
+            .any(inference_tensor::Device::is_cuda);
+        #[cfg(feature = "cuda")]
+        if on_cuda && is_prompt && !output.scheduled.is_empty() {
             debug_assert!(decode_lease.is_none());
             match self
                 .admit_cuda_prompt(

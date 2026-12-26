@@ -705,7 +705,7 @@ impl TextModel {
     }
 
     pub(super) fn supports_tree_verify(&self) -> bool {
-        cfg!(feature = "cuda")
+        self.device.is_cuda()
             && self
                 .layers
                 .iter()

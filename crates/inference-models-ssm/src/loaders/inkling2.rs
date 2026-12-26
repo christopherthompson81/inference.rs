@@ -36,6 +36,9 @@ impl NormalModelLoader for Inkling2Loader {
     fn supports_paged_attention(&self, _config: &str) -> Result<bool> {
         Ok(cfg!(feature = "cuda"))
     }
+    fn supports_paged_attention_on(&self, _config: &str, device: &Device) -> Result<bool> {
+        Ok(device.is_cuda())
+    }
 }
 
 impl IsqModelLoader for Inkling2Loader {
@@ -211,5 +214,17 @@ fn base_metadata(cfg: &crate::inkling2::Config) -> ModelConfigMetadata {
         k_head_dim: cfg.head_dim,
         v_head_dim: cfg.head_dim,
         kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_without_the_fused_attention_runs_unpaged() -> Result<()> {
+        assert!(!Inkling2Loader.supports_paged_attention_on("", &Device::Cpu)?);
+        assert!(!Inkling2VlLoader.supports_paged_attention_on("", &Device::Cpu));
+        Ok(())
     }
 }

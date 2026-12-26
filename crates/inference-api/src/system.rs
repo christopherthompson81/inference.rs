@@ -8,9 +8,10 @@ use inference_core::{AutoDeviceMapParams, ModelDType, TokenSource, parse_isq_val
 pub use inference_core::{hf_hub_cache_dir, hf_token_path};
 pub use inference_selection::{
     AutoTuneRequest, AutoTuneResult, DoctorReport, DoctorStatus, FitStatus, QualityTier,
-    SystemInfo, TuneProfile, auto_tune,
+    SystemInfo, TuneProfile, auto_tune, default_tune_device,
 };
 use inference_selection::{ModelSelected, collect_system_info, run_doctor};
+use inference_tensor::Device;
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -122,10 +123,14 @@ pub fn tune_model(request: TuneModelRequest) -> Result<AutoTuneResult, ApiError>
         .map_err(|error| {
             invalid_field(format!("Invalid dtype: {error}"), "invalid_dtype", "dtype")
         })?;
+    let device = match request.cpu {
+        Some(true) => Device::Cpu,
+        _ => default_tune_device(),
+    };
     let requested_isq = request
         .requested_isq
         .map(|value| {
-            parse_isq_value(&value, None).map_err(|error| {
+            parse_isq_value(&value, Some(&device)).map_err(|error| {
                 invalid_field(
                     format!("Invalid isq value: {error}"),
                     "invalid_isq",
@@ -164,7 +169,7 @@ pub fn tune_model(request: TuneModelRequest) -> Result<AutoTuneResult, ApiError>
         model,
         token_source,
         hf_revision: request.hf_revision,
-        force_cpu: request.cpu.unwrap_or(false),
+        device,
         profile: request
             .profile
             .map(Into::into)

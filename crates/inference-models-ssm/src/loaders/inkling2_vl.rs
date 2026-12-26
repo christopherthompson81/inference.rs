@@ -43,6 +43,9 @@ impl MultimodalModelLoader for Inkling2VlLoader {
     fn supports_paged_attention(&self, _config: &str) -> bool {
         cfg!(feature = "cuda")
     }
+    fn supports_paged_attention_on(&self, _config: &str, device: &Device) -> bool {
+        device.is_cuda()
+    }
     fn supports_prefix_cacher(&self, _config: &str) -> bool {
         true
     }

@@ -24,4 +24,5 @@ pub use resource_plan::{
 };
 pub use tuning::{
     AutoTuneRequest, AutoTuneResult, FitStatus, QualityTier, TuneCandidate, TuneProfile, auto_tune,
+    default_tune_device,
 };
