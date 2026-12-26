@@ -184,7 +184,7 @@ requests token by token, CPU against Vulkan, from the fixture with MXFP4 experts
 
 - Vulkan matches llama.cpp's logits: within 2e-3 with BF16 experts, 5e-2 with MXFP4 ones.
 - The CPU moves by 1e-3 at most between the two caches, so the cache does not explain it.
-- With BF16 experts Vulkan stays within 5e-4 of the CPU over every prompt and decoded token. With MXFP4 ones it is 1e-2 to 4e-2
+- With BF16 experts Vulkan stays within 5e-4 of the CPU over every prompt and decoded token. With MXFP4 ones it is 5e-3 to 5e-2
   off, and 0.1 to 0.5 at 3 of the 81 tokens.
 - On CUDA a streamed measurement is 3.2e-4 from the resident one, past the sweep's 1e-4.
 

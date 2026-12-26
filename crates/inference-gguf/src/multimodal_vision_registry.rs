@@ -461,7 +461,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 64] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 65] = [
     (
         cohere2_vision_bindings::PROJECTOR,
         cohere2_vision_bindings::TEXT_ARCHITECTURE,

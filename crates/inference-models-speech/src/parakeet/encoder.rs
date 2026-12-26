@@ -663,7 +663,6 @@ fn rel_shift(scores: &Tensor, t: usize) -> Result<Tensor> {
         .narrow(3, 0, t)
 }
 
-// pointwise, GLU, depthwise, norm, SiLU, pointwise: centred with batch norm folded in, or causal with a layer norm
 /// A depthwise conv over `(B, T, C)`, any batch norm after it folded into its weights.
 pub(crate) struct Depthwise {
     // (C, kernel)
@@ -730,6 +729,7 @@ impl Depthwise {
     }
 }
 
+// pointwise, GLU, depthwise, norm, SiLU, pointwise: centred with batch norm folded in, or causal with a layer norm
 struct ConvModule {
     pointwise1: Linear,
     depthwise: Depthwise,
