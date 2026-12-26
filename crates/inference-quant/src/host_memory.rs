@@ -10,14 +10,20 @@ pub struct HostMemory {
 pub fn host_memory() -> HostMemory {
     let mut sys = System::new();
     sys.refresh_memory();
-    #[cfg(target_vendor = "apple")]
-    let available = apple::available_bytes();
-    #[cfg(not(target_vendor = "apple"))]
-    let available = None;
     HostMemory {
         total: sys.total_memory(),
-        available: available.unwrap_or_else(|| sys.available_memory()),
+        available: available_bytes(&sys),
     }
+}
+
+#[cfg(target_vendor = "apple")]
+fn available_bytes(sys: &System) -> u64 {
+    apple::available_bytes().unwrap_or_else(|| sys.available_memory())
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn available_bytes(sys: &System) -> u64 {
+    sys.available_memory()
 }
 
 // sysinfo's count is wrong here: up to 0.38.2 it subtracts the compressor's pages from counts that never held them,
