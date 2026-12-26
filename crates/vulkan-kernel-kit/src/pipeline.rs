@@ -233,6 +233,7 @@ impl PipelineCache {
             device.executable_properties.as_ref(),
             device.features().statistics,
             device.pack_half_rounds_even(),
+            device.features().fused_fma,
             self.cache,
             specs,
         )
@@ -284,6 +285,8 @@ pub struct PipelineSpec {
     constants: &'static [u32],
     // the driver's statistics captured whatever STATISTICS_ENV says, for its workgroups a compute unit
     resident: bool,
+    // its f32 `fma`s round once where the device can
+    fused_fma: bool,
 }
 
 impl PipelineSpec {
@@ -337,6 +340,7 @@ impl PipelineSpec {
             constant: None,
             constants: &[],
             resident: false,
+            fused_fma: false,
         }
     }
 
@@ -344,6 +348,15 @@ impl PipelineSpec {
     pub const fn resident(self) -> Self {
         Self {
             resident: true,
+            ..self
+        }
+    }
+
+    /// With each f32 `fma` rounding once where the device has [`crate::Features::fused_fma`], for error-free arithmetic. A
+    /// driver may split a plain one, which is faster where rounding does not matter (780M prompt matmuls, 2 to 10%).
+    pub const fn fused_fma(self) -> Self {
+        Self {
+            fused_fma: true,
             ..self
         }
     }
@@ -383,6 +396,7 @@ impl Pipeline {
         props: Option<&ash::khr::pipeline_executable_properties::Device>,
         every: bool,
         pack_half_rte: bool,
+        fused_fma: bool,
         cache: vk::PipelineCache,
         specs: &[PipelineSpec],
     ) -> Result<Vec<Self>> {
@@ -409,7 +423,7 @@ impl Pipeline {
                             let props = props.filter(|_| every || spec.resident);
                             out.push((
                                 index,
-                                Self::build(device, props, pack_half_rte, cache, spec),
+                                Self::build(device, props, pack_half_rte, fused_fma, cache, spec),
                             ));
                         }
                     })
@@ -434,6 +448,7 @@ impl Pipeline {
         device: &ash::Device,
         props: Option<&ash::khr::pipeline_executable_properties::Device>,
         pack_half_rte: bool,
+        fused_fma: bool,
         cache: vk::PipelineCache,
         spec: &PipelineSpec,
     ) -> Result<Self> {
@@ -447,6 +462,11 @@ impl Pipeline {
         } = *spec;
         let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv))
             .map_err(|err| Error::Invalid(format!("embedded SPIR-V: {err}")))?;
+        let code = if fused_fma && spec.fused_fma {
+            crate::fma::fuse(code)
+        } else {
+            code
+        };
         let writes = writable_bindings(&code);
         let unit = crate::Unit::of_spirv(&code);
         let values = spec.values();

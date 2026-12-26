@@ -13,6 +13,7 @@ mod device;
 #[cfg(feature = "bench")]
 mod diagnose;
 mod dtype;
+mod fma;
 #[cfg(feature = "bench")]
 mod harness;
 mod host_event;
