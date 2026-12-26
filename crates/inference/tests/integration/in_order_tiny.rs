@@ -34,6 +34,10 @@ const GROUPS: [(&[&str], &str); 4] = [
     (&["ffn_gate", "ffn_up"], "mlp.gate_proj"),
     (&["ffn_down"], "mlp.down_proj"),
 ];
+const GDN_INPUT: &str = "blk.0.attn_qkv_gate.weight";
+const GDN_OUTPUT: &str = "blk.0.ssm_out.weight";
+const GDN_OUTPUT_LINEAR: &str = "model.language_model.layers.0.linear_attn.out_proj";
+const GDN_RULES: [&str; 1] = [r"^blk\.0\.(attn_qkv_gate|ssm_out)\.weight$=q4_0"];
 const LEFT_ALONE: &str = "blk.0.ffn_up.weight";
 // of a tensor's bytes: the two sum the same moments in another order, and a row whose scale ties moves whole
 const ROUNDED_APART: f64 = 0.15;
@@ -88,6 +92,40 @@ impl Files {
     async fn run(&self, config: MeasureConfig) -> anyhow::Result<()> {
         let spec = self.spec.clone();
         measure(spec, config, Placement::Streamed, ScoringPath::Prompt).await
+    }
+
+    // the model with `tensors` as `written` has them, beside it
+    fn twin(&self, written: &Path, tensors: &[String], rules: &[&str]) -> anyhow::Result<PathBuf> {
+        let twin = self.path("twin.gguf");
+        if tensors.is_empty() {
+            std::fs::copy(self.path(GGUF), &twin)?;
+            return Ok(twin);
+        }
+        let so_far = RequantizePlan {
+            only: only(tensors)?,
+            reuse: vec![written.to_path_buf()],
+            ..plan(rules)?
+        };
+        let summary = requantize_gguf(&self.path(GGUF), &twin, &so_far, |_, _, _| {})?;
+        assert_eq!(summary.reused, tensors.len());
+        Ok(twin)
+    }
+
+    // tensor `name` quantized from `held`
+    fn alone(
+        &self,
+        name: &String,
+        held: HeldStatistics,
+        rules: &[&str],
+    ) -> anyhow::Result<Vec<u8>> {
+        let alone = RequantizePlan {
+            only: only(std::slice::from_ref(name))?,
+            hessians: Some(Box::new(held)),
+            ..plan(rules)?
+        };
+        let path = self.path("alone.gguf");
+        requantize_gguf(&self.path(GGUF), &path, &alone, |_, _, _| {})?;
+        Ok(bytes(&path, name)?.1)
     }
 
     // the moments of `linear`'s input over `half` of the chunks, the model beside itself with `twin`'s tensors
@@ -195,6 +233,41 @@ fn mean(a: &[f32], b: &[f32], by: f64) -> Vec<f32> {
         .collect()
 }
 
+// the share of a tensor's bytes that differ
+fn apart(a: &[u8], b: &[u8]) -> f64 {
+    let moved = a.iter().zip(b).filter(|(a, b)| a != b).count();
+    moved as f64 / a.len() as f64
+}
+
+fn floats(bytes: &[u8]) -> Vec<f64> {
+    let values = bytes.as_chunks::<4>().0.iter();
+    values.map(|v| f64::from(f32::from_le_bytes(*v))).collect()
+}
+
+// a GGUF's GDN runs its value heads in the order the converter tiled them, so its output projection's inputs are in the
+// tensor's own column order
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gdn_output_is_fit_in_its_own_column_order() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let files = Files::new(crate::hf_convert_tiny::qwen35()?)?;
+    let written = files.in_order("quantized.gguf", &GDN_RULES).await?;
+    let twin = files.twin(&written, &[GDN_INPUT.to_string()], &GDN_RULES)?;
+    let fit = files.moments(&twin, GDN_OUTPUT_LINEAR, 0).await?;
+    let held_out = files.moments(&twin, GDN_OUTPUT_LINEAR, 1).await?;
+    let name = GDN_OUTPUT.to_string();
+    let (_, weight) = bytes(&files.path(GGUF), &name)?;
+    let scale = scale(&floats(&weight), &fit, &held_out);
+    let hessian = mean(&fit.hessian, &held_out.hessian, 1.0);
+    let cross = mean(&fit.cross, &held_out.cross, scale);
+    let mut held = HeldStatistics::default();
+    held.insert(&name, hessian, (scale > 0.0).then_some(cross));
+    let expected = files.alone(&name, held, &GDN_RULES)?;
+    let apart = apart(&bytes(&written, &name)?.1, &expected);
+    println!("{name}: scale {scale:.3}, {apart:.3} apart");
+    assert!(apart <= ROUNDED_APART, "{apart:.3}");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn each_group_is_fit_on_the_inputs_the_groups_before_it_give_it() -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
@@ -202,21 +275,10 @@ async fn each_group_is_fit_on_the_inputs_the_groups_before_it_give_it() -> anyho
     let model = files.path(GGUF);
     let written = files.in_order("quantized.gguf", &RULES).await?;
     let mut before: Vec<String> = Vec::new();
-    let mut apart = Vec::new();
+    let mut wrong = Vec::new();
     for layer in 0..LAYERS {
         for (tensors, linear) in GROUPS {
-            let twin = files.path("twin.gguf");
-            if before.is_empty() {
-                std::fs::copy(&model, &twin)?;
-            } else {
-                let so_far = RequantizePlan {
-                    only: only(&before)?,
-                    reuse: vec![written.clone()],
-                    ..plan(&RULES)?
-                };
-                let summary = requantize_gguf(&model, &twin, &so_far, |_, _, _| {})?;
-                assert_eq!(summary.reused, before.len());
-            }
+            let twin = files.twin(&written, &before, &RULES)?;
             let linear = format!("model.layers.{layer}.{linear}");
             let fit = files.moments(&twin, &linear, 0).await?;
             let held_out = files.moments(&twin, &linear, 1).await?;
@@ -227,9 +289,7 @@ async fn each_group_is_fit_on_the_inputs_the_groups_before_it_give_it() -> anyho
                 .collect::<Vec<_>>();
             for name in &names {
                 let (_, weight) = bytes(&model, name)?;
-                let weight = weight.as_chunks::<4>().0.iter();
-                let weight = weight.map(|v| f64::from(f32::from_le_bytes(*v)));
-                let scale = scale(&weight.collect::<Vec<_>>(), &fit, &held_out);
+                let scale = scale(&floats(&weight), &fit, &held_out);
                 // nothing before the first group is quantized
                 assert_eq!(scale > 0.0, !before.is_empty(), "{name}: {scale}");
                 let hessian = mean(&fit.hessian, &held_out.hessian, 1.0);
@@ -237,31 +297,20 @@ async fn each_group_is_fit_on_the_inputs_the_groups_before_it_give_it() -> anyho
                 let quantized = |cross: Option<Vec<f32>>| -> anyhow::Result<Vec<u8>> {
                     let mut held = HeldStatistics::default();
                     held.insert(name, hessian.clone(), cross);
-                    let alone = RequantizePlan {
-                        only: only(std::slice::from_ref(name))?,
-                        hessians: Some(Box::new(held)),
-                        ..plan(&RULES)?
-                    };
-                    let path = files.path("alone.gguf");
-                    requantize_gguf(&model, &path, &alone, |_, _, _| {})?;
-                    Ok(bytes(&path, name)?.1)
+                    files.alone(name, held, &RULES)
                 };
                 let (_, ours) = bytes(&written, name)?;
-                let from_ours = |other: &[u8]| {
-                    let moved = ours.iter().zip(other).filter(|(a, b)| a != b).count();
-                    moved as f64 / ours.len() as f64
-                };
-                let expected = from_ours(&quantized((scale > 0.0).then_some(cross))?);
-                let plain = from_ours(&quantized(None)?);
+                let expected = apart(&ours, &quantized((scale > 0.0).then_some(cross))?);
+                let plain = apart(&ours, &quantized(None)?);
                 println!("{name}: scale {scale:.3}, {expected:.3} apart, {plain:.3} from GPTQ");
                 if expected > ROUNDED_APART {
-                    apart.push(format!("{name} {expected:.3}"));
+                    wrong.push(format!("{name} {expected:.3}"));
                 }
             }
             before.extend(names);
         }
     }
-    assert!(apart.is_empty(), "{apart:?}");
+    assert!(wrong.is_empty(), "{wrong:?}");
 
     let header = GgufFileSource::open(&model)?;
     for name in &header.header().tensor_order {

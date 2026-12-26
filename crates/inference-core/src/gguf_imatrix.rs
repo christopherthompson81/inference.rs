@@ -115,8 +115,8 @@ impl LinearTensors {
         })
     }
 
-    /// A `[cols, cols]` matrix over a linear's inputs, in the column order of its tensor `name`.
-    pub fn in_column_order(&self, name: &str, values: Vec<f32>) -> Vec<f32> {
+    // a `[cols, cols]` matrix over a checkpoint linear's inputs, in the column order of its tensor `name`
+    fn in_column_order(&self, name: &str, values: Vec<f32>) -> Vec<f32> {
         let order = self.ssm_out_order.as_deref();
         reordered(order.filter(|_| name.ends_with(SSM_OUT_SUFFIX)), values)
     }

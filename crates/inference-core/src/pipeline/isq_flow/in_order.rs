@@ -378,15 +378,13 @@ impl<'a> InOrder<'a> {
                 .collect::<inference_tensor::Result<Vec<_>>>()?;
             let weight = Tensor::cat(&weights, 0)?;
             let scale = drift_scale(&weight, fit, held_out, self.config.gptq_damp)?;
-            let in_order = |values: &Tensor| -> Result<Vec<f32>> {
-                let values = values.flatten_all()?.to_vec1()?;
-                Ok(self.linears.in_column_order(name, values))
-            };
+            // a layer built from a GGUF reads its inputs in its tensors' own column order
+            let values = |moment: &Tensor| moment.flatten_all()?.to_vec1::<f32>();
             let cross = match scale > 0.0 {
-                true => Some(in_order(&(&cross * scale)?)?),
+                true => Some(values(&(&cross * scale)?)?),
                 false => None,
             };
-            statistics.insert(name, in_order(&hessian)?, cross);
+            statistics.insert(name, values(&hessian)?, cross);
             kept.push(format!("{name} {scale:.3}"));
         }
         let names = group.tensors.iter().map(|(name, _)| name.clone());
