@@ -18,6 +18,7 @@ pub mod glm4v_vision_bindings;
 pub mod glm_asr_bindings;
 pub mod granite_multimodal_bindings;
 pub mod hf_convert;
+mod higgs_audio_bindings;
 mod hunyuan_vl_bindings;
 pub mod idefics3_bindings;
 mod inkling2_bindings;

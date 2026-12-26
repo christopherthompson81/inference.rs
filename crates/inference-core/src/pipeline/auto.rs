@@ -705,6 +705,17 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         return Ok(Detected::VoiceActivity);
     }
 
+    if artifacts.contents.is_none()
+        && Path::new(model_id).exists()
+        && super::transcription::cohere_asr_v2_gguf(model_id, None, &TokenSource::None, true)
+            .is_ok()
+    {
+        info!("Detected a Cohere Transcribe 2 GGUF; routing as transcription.");
+        return Ok(Detected::Transcription(
+            crate::pipeline::TranscriptionLoaderType::CohereAsrV2,
+        ));
+    }
+
     // a local `.nemo` routes by its class, a Hub repo's by name (a multi-GB download to find it is not ours)
     if artifacts.contents.is_none() {
         let local = Path::new(model_id).exists();

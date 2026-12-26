@@ -1,6 +1,6 @@
 ---
 title: Speech models
-description: Parakeet, Whisper, Cohere Transcribe, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, OuteTTS, Qwen3-TTS, OmniVoice and Chatterbox (the last three with voice cloning) for text-to-speech.
+description: Parakeet, Whisper, Cohere Transcribe 1 and 2, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, OuteTTS, Qwen3-TTS, OmniVoice and Chatterbox (the last three with voice cloning) for text-to-speech.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
@@ -13,6 +13,8 @@ inference.rs supports these speech-related model families:
   `/v1/audio/transcriptions` with word and segment timestamps, up to 100 languages identified or forced.
 - **Cohere Transcribe**: a FastConformer encoder-decoder recogniser for 14 languages, each request naming its
   language (or a language identifier), served via `/v1/audio/transcriptions`.
+- **Cohere Transcribe 2.0** (2B and nano): its successor for the same 14 languages, which finds the language itself,
+  writes speech down verbatim or cleaned up, and times every word, served via `/v1/audio/transcriptions`.
 - **IndicConformer**: AI4Bharat's FastConformer recogniser for 22 Indian languages, from its `.nemo`, each request
   naming its language, with word timestamps, served via `/v1/audio/transcriptions`.
 - **VibeVoice-ASR**: an audio-in decoder (7B) that writes timed, speaker-attributed segments itself, through
@@ -29,6 +31,9 @@ inference.rs supports these speech-related model families:
   `/v1/audio/transcriptions` (word and segment timestamps from its CTC alignment head) or `/v1/chat/completions`.
 - **GLM-ASR**: an audio-in decoder (GLM-ASR-Nano) that transcribes up to 655 s through `/v1/audio/transcriptions`
   (whole-clip segments, no word timestamps) or answers through `/v1/chat/completions`.
+- **Higgs Audio v3 STT**: an audio-in decoder on Qwen3 that transcribes English through `/v1/audio/transcriptions`
+  (whole-clip segments, no word timestamps); see the
+  [model family notes](/guides/models/model-family-notes/#higgs-audio-v3-stt).
 - **Audio Flamingo 3**: an audio-in decoder that transcribes up to 600 s through `/v1/audio/transcriptions` and
   reasons about speech, sound and music through `/v1/chat/completions` (NVIDIA OneWay Noncommercial licence).
 - **MERaLiON-2**: an audio-in decoder on Gemma 2 that transcribes up to 300 s through `/v1/audio/transcriptions`
@@ -56,8 +61,8 @@ inference.rs supports these speech-related model families:
 - **OuteTTS**: OuteAI's text-to-speech in English, German and French over the WavTokenizer codec, also served via
   `/v1/audio/speech`.
 
-VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime are classified as multimodal models because audio is an input modality. Parakeet,
-Whisper and Cohere Transcribe are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Qwen3-TTS, OmniVoice, Chatterbox and OuteTTS are dedicated speech models.
+VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime are classified as multimodal models because audio is an input modality. Parakeet,
+Whisper and Cohere Transcribe (1 and 2) are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Qwen3-TTS, OmniVoice, Chatterbox and OuteTTS are dedicated speech models.
 
 ## Parakeet: speech recognition
 
@@ -583,6 +588,42 @@ curl http://localhost:1234/v1/audio/transcriptions -F file=@clip.wav -F language
 clips: the log-mel features, the encoder output and every chunk's greedy token ids (exact in f32, bf16 and f16 on the
 clips tried, a 70 s chunked recording among them). The reference's feature extractor adds a 1e-5 dither from torch's
 generator, which this does not; it is off on both sides for the comparison.
+
+## Cohere Transcribe 2.0: verbatim or clean, with word times
+
+```bash
+inference serve -m CohereLabs/cohere-transcribe-2.0-nano
+```
+
+Cohere Transcribe 2.0 comes in two sizes, both Apache 2.0: `CohereLabs/cohere-transcribe-2.0` (2.1B) and the nano one
+(0.46B). It writes the first version's 14 languages, with punctuation.
+
+- **The language is optional**: without `language` the model tells it by itself, though it does not say which it heard, so
+  the response has no `language`. A named language outside the 14 is refused.
+- **`transcript_mode`** (an inference.rs extension) is `verbatim` (the default: fillers and repetitions stay) or `clean`.
+- **Word times** to 10 ms come from two heads on the encoder, for `words`, segments, `srt`, `vtt` and `diarization_model`.
+  Chinese and Japanese are timed token by token. Punctuation belongs to the word before it.
+- It also times another model's transcript: name it as the `alignment_model` beside a recogniser that gives no word times
+  (see [word times from Qwen3-ForcedAligner](#word-times-from-qwen3-forcedaligner)).
+- A recording past 35 s is cut at quiet points into chunks, as with the first version. It decodes greedily and does not
+  translate or stream.
+
+```bash
+curl http://localhost:1234/v1/audio/transcriptions -F file=@clip.wav -F transcript_mode=clean \
+  -F response_format=verbose_json -F "timestamp_granularities[]=word"
+```
+
+It loads from GGUF in two layouts: transcribe.cpp's single file (architecture `cohere_v2`), which holds the whole model, and
+llama.cpp's text model (`cohere_asr_v2`) with its `mmproj` beside it, which leaves the word-timing heads out, so its
+transcripts come as one segment.
+
+```bash
+inference serve --format gguf -m handy-computer/cohere-transcribe-2.0-nano-gguf -f cohere-transcribe-2.0-nano-Q8_0.gguf
+```
+
+On an RTX 3090 at the default f16, 28 clips (16 minutes) take the nano model 4.5 s (218 times real time, 1.7 GiB) and the
+2.1B one 8.8 s (110 times, 5.7 GiB); in bf16, 235 times in 1.3 GiB and 118 times in 4.5 GiB. In f32 (`--dtype f32`, 2.4 and
+9.5 GiB) every transcript is transformers', and every word time to 10 ms; f16 changes 3 of the 2.1B's 56 transcripts.
 
 ## VibeVoice-ASR: who said what, and when, in one pass
 

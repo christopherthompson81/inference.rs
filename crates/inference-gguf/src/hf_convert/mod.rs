@@ -643,7 +643,9 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         | "Qwen2_5_VLForConditionalGeneration"
         | "Qwen2_5OmniModel" => Some(Architecture::Text(text::TextFamily::Qwen2Vl)),
         "Qwen2MoeForCausalLM" => Some(Architecture::Text(text::TextFamily::Qwen2Moe)),
-        "Qwen3ForCausalLM" | "Qwen3Model" => Some(Architecture::Text(text::TextFamily::Qwen3)),
+        "Qwen3ForCausalLM" | "Qwen3Model" | text::HIGGS_AUDIO_CLASS => {
+            Some(Architecture::Text(text::TextFamily::Qwen3))
+        }
         "Qwen3VLForConditionalGeneration" => Some(Architecture::Text(text::TextFamily::Qwen3Vl)),
         "Qwen3ASRForConditionalGeneration" => Some(Architecture::Text(text::TextFamily::Qwen3Asr)),
         "Qwen3MoeForCausalLM" => Some(Architecture::Text(text::TextFamily::Qwen3Moe)),

@@ -395,6 +395,14 @@ Voxtral Realtime (`VoxtralRealtimeForConditionalGeneration`) is a different, str
 
 GLM-ASR (`GlmAsrForConditionalGeneration`, e.g. `zai-org/GLM-ASR-Nano-2512`) transcribes Chinese and English through `/v1/audio/transcriptions` (with the reference processor's prompt; a `language` is ignored, since the model takes none) and answers questions about audio in chat. Each clip, resampled to 16 kHz mono, is cut into 30 s windows, up to 655 s; every whole window takes 375 tokens. It also loads from llama.cpp's GGUFs (a `llama` text GGUF with its `glma` projector) with nothing else; the loader's template replaces the original one those GGUFs embed.
 
+## Higgs Audio v3 STT
+
+Higgs Audio v3 STT (`HiggsAudio3Model`, `bosonai/higgs-audio-v3-stt`, 2.7B, Apache 2.0) transcribes through `/v1/audio/transcriptions` with the release's prompt, and takes audio in chat. The release is trained and measured on English, so a `language` other than English is refused; with none given, it writes other languages as it hears them. Numbers come out as the model writes them, and most of the text in lowercase.
+
+Each clip, resampled to 16 kHz mono, is encoded in 4 s chunks, each on its own, at 12.5 tokens a second, with no length limit of its own. As in the release's code, a phrase that repeats more than twice in a row is cut to two. The model itself can end early on a recording that repeats itself: four copies of 36 s of speech come back as its first sentence, here and from the release's code.
+
+It also loads from llama.cpp's GGUFs (a `qwen3` text GGUF with its `higgs_audio` projector, e.g. `ggml-org/higgs-audio-v3-stt-GGUF`) with nothing else. On Vulkan pass `--dtype bf16`, half the memory of its default f32. On an RTX 3090 with an 8192-token context, a clip of 10 to 30 s takes about 0.6 s in 6.5 GiB, and 4.5 GiB from the Q8_0 GGUFs.
+
 ## MERaLiON-2
 
 MERaLiON-2 (`MERaLiON2ForConditionalGeneration`, e.g. `MERaLiON/MERaLiON-2-3B`) answers questions about speech in chat and transcribes through `/v1/audio/transcriptions` (with the model card's instruction; a `language` is ignored). A turn with audio is written in the instruction template the model was trained on (`Instruction: <text> \nFollow the text instruction based on the following audio: <SpeechHere>`), so a request sends only its question. Each clip, resampled to 16 kHz mono, is cut into 30 s chunks, up to 300 s; every chunk takes 100 tokens. The checkpoint's generation config sets `no_repeat_ngram_size` 6, which applies to every request. Transcripts keep the model's `<Speaker1>:` labels. It also loads from the repo's official GGUFs (a `gemma2` decoder with its `meralion` projector, `MERaLiON/MERaLiON-2-3B-GGUF`) with nothing else. The weights are under the MERaLiON Public Licence v3.

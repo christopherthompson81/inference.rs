@@ -111,6 +111,7 @@ fn transcription(language: Option<&str>) -> TranscriptionRequest {
         overlap_pass: None,
         alignment_model: None,
         language_model: None,
+        transcript_mode: None,
         task: Default::default(),
     }
 }

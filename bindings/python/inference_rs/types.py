@@ -259,6 +259,7 @@ class MultimodalLoaderType(str, Enum):
     QWEN3_ASR = "qwen3_asr"
     QWEN2_AUDIO = "qwen2_audio"
     AUDIOFLAMINGO3 = "audioflamingo3"
+    HIGGS_AUDIO = "higgs_audio"
     VIBEVOICE_ASR = "vibevoice_asr"
     QWEN3_5 = "qwen3_5"
     QWEN3_5MOE = "qwen3_5moe"
@@ -558,6 +559,7 @@ class TranscriptionLoaderType(str, Enum):
     PARAKEET = "parakeet"
     WHISPER = "whisper"
     COHERE_ASR = "cohere_asr"
+    COHERE_ASR_V2 = "cohere_asr_v2"
     VIBEVOICE_STREAMING = "vibevoice_streaming"
 
 
@@ -3837,6 +3839,7 @@ class TranscriptionRequest:
     task: TranscriptionTask | None = None
     temperature: float | None = None
     timestamp_granularities: list[TimestampGranularity] | None = None
+    transcript_mode: str | None = None
 
 
 @dataclass(kw_only=True)

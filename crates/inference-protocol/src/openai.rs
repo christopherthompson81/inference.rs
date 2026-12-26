@@ -2555,7 +2555,8 @@ pub struct TranscriptionRequest {
     #[schema(example = "nvidia/parakeet-tdt-0.6b-v3")]
     #[serde(default = "default_model")]
     pub model: String,
-    /// The audio's language (`de-DE`, `de`), for Nemotron-3.5; unset lets it identify the language. Parakeet ignores it.
+    /// The audio's language (`de-DE`, `de`), for Nemotron-3.5 and Cohere Transcribe 2; unset lets them identify it.
+    /// Parakeet ignores it.
     #[serde(default)]
     pub language: Option<String>,
     /// Text to steer the transcript: what came before the audio (Whisper), or context such as hotwords (VibeVoice-ASR);
@@ -2592,7 +2593,7 @@ pub struct TranscriptionRequest {
     /// drops words; on unless `false`. An inference.rs extension.
     #[serde(default)]
     pub overlap_pass: Option<bool>,
-    /// A forced aligner (Qwen3-ForcedAligner) that times the transcript's words, for a model that writes none itself
+    /// A forced aligner (Qwen3-ForcedAligner, Cohere Transcribe 2) that times the transcript's words, for a model that writes none itself
     /// (Qwen3-ASR): words, segments, subtitles and `diarization_model` then work as with a model that times its own.
     /// An inference.rs extension.
     #[serde(default)]
@@ -2604,6 +2605,11 @@ pub struct TranscriptionRequest {
     #[serde(default)]
     #[schema(example = "language-id")]
     pub language_model: Option<String>,
+    /// How Cohere Transcribe 2 writes speech down: `verbatim` (when unset) keeps fillers and repetitions, `clean` leaves
+    /// them out. Other models ignore it. An inference.rs extension.
+    #[serde(default)]
+    #[schema(example = "clean")]
+    pub transcript_mode: Option<String>,
     /// `translate` writes an English translation (Whisper); `/v1/audio/translations` sets it. An inference.rs
     /// extension.
     #[serde(default)]
@@ -2627,6 +2633,7 @@ impl TranscriptionRequest {
             overlap_pass: None,
             alignment_model: None,
             language_model: None,
+            transcript_mode: None,
             task: TranscriptionTask::Transcribe,
         }
     }

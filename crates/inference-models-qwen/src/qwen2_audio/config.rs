@@ -38,6 +38,26 @@ pub struct AudioConfig {
     pub activation_function: Activation,
 }
 
+impl AudioConfig {
+    pub fn encoder(&self) -> WhisperEncoderConfig {
+        WhisperEncoderConfig {
+            layer: WhisperLayerConfig {
+                d_model: self.d_model,
+                num_heads: self.encoder_attention_heads,
+                ffn_dim: self.encoder_ffn_dim,
+                activation: self.activation_function,
+                layer_norm_eps: LAYER_NORM_EPS,
+                k_bias: false,
+                names: WhisperLayerNames::Whisper,
+            },
+            num_layers: self.encoder_layers,
+            num_mel_bins: self.num_mel_bins,
+            max_source_positions: self.max_source_positions,
+            positions: WhisperPositions::Learned,
+        }
+    }
+}
+
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct RopeParameters {
     pub rope_theta: f64,
@@ -116,27 +136,6 @@ pub struct PooledAudioSpec {
     pub audio_token: u32,
     pub projector: Projector,
     pub max_windows: usize,
-}
-
-impl PooledAudioSpec {
-    pub fn encoder(&self) -> WhisperEncoderConfig {
-        let ac = &self.audio;
-        WhisperEncoderConfig {
-            layer: WhisperLayerConfig {
-                d_model: ac.d_model,
-                num_heads: ac.encoder_attention_heads,
-                ffn_dim: ac.encoder_ffn_dim,
-                activation: ac.activation_function,
-                layer_norm_eps: LAYER_NORM_EPS,
-                k_bias: false,
-                names: WhisperLayerNames::Whisper,
-            },
-            num_layers: ac.encoder_layers,
-            num_mel_bins: ac.num_mel_bins,
-            max_source_positions: ac.max_source_positions,
-            positions: WhisperPositions::Learned,
-        }
-    }
 }
 
 #[derive(Debug, Clone, inference_json::FromJson)]

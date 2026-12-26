@@ -20,6 +20,11 @@ mod silero_support;
 #[allow(clippy::duplicate_mod)]
 mod whisper_support;
 
+// The tiny Cohere Transcribe 2 the transcript modes are asked of.
+#[path = "../../../inference/tests/support/cohere_asr_v2_tiny.rs"]
+#[allow(clippy::duplicate_mod)]
+mod cohere_asr_v2_support;
+
 // The tiny random-weight Nemotron-3 Diarization the diarization route loads.
 #[path = "../../../inference/tests/support/nemotron3_diarization_tiny.rs"]
 #[allow(clippy::duplicate_mod)]

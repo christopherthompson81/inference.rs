@@ -62,6 +62,7 @@ const WITH_CONFIG: &[&str] = &[
 // Whisper-shaped encoders, whose convolutions a projector holds in F16 as llama.cpp's does
 const F16_CONVOLUTIONS: &[&str] = &[
     "glm_asr",
+    "higgs_audio",
     "meralion2",
     "qwen2_audio",
     "qwen3_asr",

@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use crate::{
-    chat_route::body_text, diarization_support, parakeet_support, silero_support, whisper_support,
+    chat_route::body_text, cohere_asr_v2_support, diarization_support, parakeet_support,
+    silero_support, whisper_support,
 };
 
 const BOUNDARY: &str = "inference-transcription-boundary";
@@ -106,6 +107,37 @@ async fn the_translation_form_translates_where_the_model_can() -> anyhow::Result
         .await?;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(body_text(response).await?.contains("does not translate"));
+    Ok(())
+}
+
+// the form names Cohere Transcribe 2's transcript mode and language, and a mode it lacks is the request's error
+#[tokio::test(flavor = "multi_thread")]
+async fn the_form_names_a_transcript_mode() -> anyhow::Result<()> {
+    let app = router(&cohere_asr_v2_support::fixture()).await?;
+    let wav = cohere_asr_v2_support::clip_wav("short");
+    let cases = cohere_asr_v2_support::transcripts();
+    let english = cases
+        .iter()
+        .filter(|case| case["clip"] == "short" && case["language"] == "en");
+    let mut texts = Vec::new();
+    for case in english {
+        let fields = [
+            ("language", "en"),
+            ("transcript_mode", case["mode"].as_str().unwrap()),
+        ];
+        let response = app.clone().oneshot(form(&fields, Some(&wav))).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&body_text(response).await?)?;
+        assert_eq!(body["text"], case["text"]);
+        texts.push(body["text"].clone());
+    }
+    assert_eq!(texts.len(), 2);
+    assert_ne!(texts[0], texts[1]);
+    let response = app
+        .oneshot(form(&[("transcript_mode", "literal")], Some(&wav)))
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(body_text(response).await?.contains("verbatim, clean"));
     Ok(())
 }
 

@@ -979,6 +979,14 @@ impl SupportedArch for MultimodalLoaderType {
                     ex!("mradermacher/music-flamingo-hf-GGUF", "GGUF"),
                 ],
             },
+            Self::HiggsAudio => ArchMetadata {
+                families: &["Higgs Audio v3 STT"],
+                modalities: &[Text, Audio],
+                examples: &[
+                    ex!("bosonai/higgs-audio-v3-stt"),
+                    ex!("ggml-org/higgs-audio-v3-stt-GGUF", "GGUF"),
+                ],
+            },
             Self::VibeVoiceAsr => ArchMetadata {
                 families: &["VibeVoice-ASR (speaker-attributed, timed transcripts)"],
                 modalities: &[Text, Audio],
@@ -1290,6 +1298,14 @@ impl SupportedArch for TranscriptionLoaderType {
                 families: &["Cohere Transcribe (14 languages, named per request)"],
                 modalities: &[Audio, Text],
                 examples: &[ex!("CohereLabs/cohere-transcribe-03-2026")],
+            },
+            Self::CohereAsrV2 => ArchMetadata {
+                families: &["Cohere Transcribe 2.0 (2B, nano; 14 languages, word times)"],
+                modalities: &[Audio, Text],
+                examples: &[
+                    ex!("CohereLabs/cohere-transcribe-2.0"),
+                    ex!("CohereLabs/cohere-transcribe-2.0-nano"),
+                ],
             },
             Self::VibeVoiceStreaming => ArchMetadata {
                 families: &["VibeVoice-ASR Streaming (1.5B, 7B; speaker turns as audio arrives)"],

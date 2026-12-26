@@ -10,6 +10,7 @@ mod bpe;
 mod bs1770;
 pub mod chatterbox;
 pub mod cohere_asr;
+pub mod cohere_asr_v2;
 mod dac;
 mod dia;
 pub mod diarization;

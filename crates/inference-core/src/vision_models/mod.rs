@@ -54,6 +54,8 @@ pub(crate) mod glm_asr;
 pub(crate) mod granite4_vision;
 #[cfg(feature = "models-ssm")]
 pub(crate) mod granite_speech;
+#[cfg(feature = "models-qwen")]
+pub(crate) mod higgs_audio;
 #[cfg(feature = "models-other")]
 pub(crate) mod hunyuan_vl;
 #[cfg(feature = "models-llama")]

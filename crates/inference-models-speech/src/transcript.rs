@@ -83,4 +83,8 @@ pub struct TranscriptionOptions {
     /// allowed, starts in order).
     #[serde(default)]
     pub spans: Option<Vec<(f64, f64)>>,
+    /// How Cohere Transcribe 2 writes speech down: `verbatim` (when unset) keeps fillers and repetitions, `clean`
+    /// leaves them out.
+    #[serde(default)]
+    pub transcript_mode: Option<String>,
 }

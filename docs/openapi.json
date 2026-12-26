@@ -527,7 +527,7 @@
                           "string",
                           "null"
                         ],
-                        "description": "A forced aligner (Qwen3-ForcedAligner) that times the transcript's words, for a model that writes none itself\n(Qwen3-ASR): words, segments, subtitles and `diarization_model` then work as with a model that times its own.\nAn inference.rs extension.",
+                        "description": "A forced aligner (Qwen3-ForcedAligner, Cohere Transcribe 2) that times the transcript's words, for a model that writes none itself\n(Qwen3-ASR): words, segments, subtitles and `diarization_model` then work as with a model that times its own.\nAn inference.rs extension.",
                         "example": "aligner"
                       },
                       "beam_size": {
@@ -558,7 +558,7 @@
                           "string",
                           "null"
                         ],
-                        "description": "The audio's language (`de-DE`, `de`), for Nemotron-3.5; unset lets it identify the language. Parakeet ignores it."
+                        "description": "The audio's language (`de-DE`, `de`), for Nemotron-3.5 and Cohere Transcribe 2; unset lets them identify it.\nParakeet ignores it."
                       },
                       "language_model": {
                         "type": [
@@ -616,6 +616,14 @@
                           "$ref": "#/components/schemas/TimestampGranularity"
                         },
                         "description": "Timestamps `verbose_json` carries; segments are always given, words only when asked for."
+                      },
+                      "transcript_mode": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "How Cohere Transcribe 2 writes speech down: `verbatim` (when unset) keeps fillers and repetitions, `clean` leaves\nthem out. Other models ignore it. An inference.rs extension.",
+                        "example": "clean"
                       }
                     }
                   }
@@ -671,7 +679,7 @@
                           "string",
                           "null"
                         ],
-                        "description": "A forced aligner (Qwen3-ForcedAligner) that times the transcript's words, for a model that writes none itself\n(Qwen3-ASR): words, segments, subtitles and `diarization_model` then work as with a model that times its own.\nAn inference.rs extension.",
+                        "description": "A forced aligner (Qwen3-ForcedAligner, Cohere Transcribe 2) that times the transcript's words, for a model that writes none itself\n(Qwen3-ASR): words, segments, subtitles and `diarization_model` then work as with a model that times its own.\nAn inference.rs extension.",
                         "example": "aligner"
                       },
                       "beam_size": {
@@ -702,7 +710,7 @@
                           "string",
                           "null"
                         ],
-                        "description": "The audio's language (`de-DE`, `de`), for Nemotron-3.5; unset lets it identify the language. Parakeet ignores it."
+                        "description": "The audio's language (`de-DE`, `de`), for Nemotron-3.5 and Cohere Transcribe 2; unset lets them identify it.\nParakeet ignores it."
                       },
                       "language_model": {
                         "type": [
@@ -760,6 +768,14 @@
                           "$ref": "#/components/schemas/TimestampGranularity"
                         },
                         "description": "Timestamps `verbose_json` carries; segments are always given, words only when asked for."
+                      },
+                      "transcript_mode": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "How Cohere Transcribe 2 writes speech down: `verbatim` (when unset) keeps fillers and repetitions, `clean` leaves\nthem out. Other models ignore it. An inference.rs extension.",
+                        "example": "clean"
                       }
                     }
                   }
@@ -811,7 +827,7 @@
                           "string",
                           "null"
                         ],
-                        "description": "A forced aligner (Qwen3-ForcedAligner) that times the transcript's words, for a model that writes none itself\n(Qwen3-ASR): words, segments, subtitles and `diarization_model` then work as with a model that times its own.\nAn inference.rs extension.",
+                        "description": "A forced aligner (Qwen3-ForcedAligner, Cohere Transcribe 2) that times the transcript's words, for a model that writes none itself\n(Qwen3-ASR): words, segments, subtitles and `diarization_model` then work as with a model that times its own.\nAn inference.rs extension.",
                         "example": "aligner"
                       },
                       "beam_size": {
@@ -842,7 +858,7 @@
                           "string",
                           "null"
                         ],
-                        "description": "The audio's language (`de-DE`, `de`), for Nemotron-3.5; unset lets it identify the language. Parakeet ignores it."
+                        "description": "The audio's language (`de-DE`, `de`), for Nemotron-3.5 and Cohere Transcribe 2; unset lets them identify it.\nParakeet ignores it."
                       },
                       "language_model": {
                         "type": [
@@ -900,6 +916,14 @@
                           "$ref": "#/components/schemas/TimestampGranularity"
                         },
                         "description": "Timestamps `verbose_json` carries; segments are always given, words only when asked for."
+                      },
+                      "transcript_mode": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "How Cohere Transcribe 2 writes speech down: `verbatim` (when unset) keeps fillers and repetitions, `clean` leaves\nthem out. Other models ignore it. An inference.rs extension.",
+                        "example": "clean"
                       }
                     }
                   }
@@ -11823,6 +11847,7 @@
           "qwen3_asr",
           "qwen2_audio",
           "audioflamingo3",
+          "higgs_audio",
           "vibevoice_asr",
           "qwen3_5",
           "qwen3_5moe",
@@ -17197,6 +17222,7 @@
           "parakeet",
           "whisper",
           "cohere_asr",
+          "cohere_asr_v2",
           "vibevoice_streaming"
         ]
       },
@@ -17209,7 +17235,7 @@
               "string",
               "null"
             ],
-            "description": "A forced aligner (Qwen3-ForcedAligner) that times the transcript's words, for a model that writes none itself\n(Qwen3-ASR): words, segments, subtitles and `diarization_model` then work as with a model that times its own.\nAn inference.rs extension.",
+            "description": "A forced aligner (Qwen3-ForcedAligner, Cohere Transcribe 2) that times the transcript's words, for a model that writes none itself\n(Qwen3-ASR): words, segments, subtitles and `diarization_model` then work as with a model that times its own.\nAn inference.rs extension.",
             "example": "aligner"
           },
           "beam_size": {
@@ -17240,7 +17266,7 @@
               "string",
               "null"
             ],
-            "description": "The audio's language (`de-DE`, `de`), for Nemotron-3.5; unset lets it identify the language. Parakeet ignores it."
+            "description": "The audio's language (`de-DE`, `de`), for Nemotron-3.5 and Cohere Transcribe 2; unset lets them identify it.\nParakeet ignores it."
           },
           "language_model": {
             "type": [
@@ -17298,6 +17324,14 @@
               "$ref": "#/components/schemas/TimestampGranularity"
             },
             "description": "Timestamps `verbose_json` carries; segments are always given, words only when asked for."
+          },
+          "transcript_mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How Cohere Transcribe 2 writes speech down: `verbatim` (when unset) keeps fillers and repetitions, `clean` leaves\nthem out. Other models ignore it. An inference.rs extension.",
+            "example": "clean"
           }
         }
       },

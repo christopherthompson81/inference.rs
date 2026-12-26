@@ -28,6 +28,9 @@ use inference_models_qwen::vibevoice_asr::streaming::{
     VibeVoiceStreaming,
 };
 use inference_models_speech::cohere_asr::{self, CohereAsr, CohereAsrFiles};
+use inference_models_speech::cohere_asr_v2::{
+    self, CohereAsrV2, CohereAsrV2Files, is_cohere_asr_v2_gguf,
+};
 use inference_models_speech::diarization::{
     DiarizationOptions, Diarizer, Nemotron3Diarizer, Nemotron3Files, SortformerDiarizer,
     is_sortformer, release_name,
@@ -39,6 +42,7 @@ use inference_models_speech::parakeet::{
 use inference_models_speech::silero::{SegmentOptions, SileroVad, is_silero_gguf, read_gguf};
 use inference_models_speech::voxlingua::{self, VoxLingua, VoxLinguaFiles};
 use inference_models_speech::whisper::{self, Whisper, WhisperFiles};
+use inference_nn::loaders::AlignedWord;
 use inference_nn::utils::tokenizer::tokenizer_from_file;
 use inference_quant::IsqType;
 use inference_tensor::{Device, Tensor};
@@ -81,6 +85,8 @@ pub enum TranscriptionLoaderType {
     Whisper,
     #[serde(rename = "cohere_asr")]
     CohereAsr,
+    #[serde(rename = "cohere_asr_v2")]
+    CohereAsrV2,
     /// VibeVoice-ASR Streaming, from Microsoft's layout.
     #[serde(rename = "vibevoice_streaming")]
     VibeVoiceStreaming,
@@ -93,10 +99,11 @@ impl FromStr for TranscriptionLoaderType {
             "parakeet" => Ok(Self::Parakeet),
             "whisper" => Ok(Self::Whisper),
             "cohere_asr" => Ok(Self::CohereAsr),
+            "cohere_asr_v2" => Ok(Self::CohereAsrV2),
             "vibevoice_streaming" => Ok(Self::VibeVoiceStreaming),
             a => Err(format!(
                 "Unknown architecture `{a}`. Possible architectures: `parakeet`, `whisper`, `cohere_asr`, \
-                 `vibevoice_streaming`."
+                 `cohere_asr_v2`, `vibevoice_streaming`."
             )),
         }
     }
@@ -110,6 +117,9 @@ impl TranscriptionLoaderType {
         }
         if cohere_asr::is_cohere_asr_config(config) {
             return Some(Self::CohereAsr);
+        }
+        if cohere_asr_v2::is_cohere_asr_v2_config(config) {
+            return Some(Self::CohereAsrV2);
         }
         if config.contains(VIBEVOICE_STREAMING_ARCHITECTURE) {
             return Some(Self::VibeVoiceStreaming);
@@ -129,6 +139,9 @@ enum AsrCheckpoint {
     Transformers(ParakeetFiles),
     Whisper(WhisperFiles),
     CohereAsr(CohereAsrFiles),
+    CohereAsrV2(CohereAsrV2Files),
+    // the model, then the audio projector where llama.cpp's conversion splits it off
+    CohereAsrV2Gguf(Vec<PathBuf>),
     VibeVoiceStreaming(VibeVoiceStreamingFiles),
     Nemo(PathBuf),
     Gguf(PathBuf),
@@ -187,6 +200,8 @@ impl ModelPaths for TranscriptionModelPaths {
             AsrCheckpoint::Transformers(files) => &files.config,
             AsrCheckpoint::Whisper(files) => &files.config,
             AsrCheckpoint::CohereAsr(files) => &files.config,
+            AsrCheckpoint::CohereAsrV2(files) => &files.config,
+            AsrCheckpoint::CohereAsrV2Gguf(files) => &files[0],
             AsrCheckpoint::VibeVoiceStreaming(files) => &files.config,
             AsrCheckpoint::Nemo(file) | AsrCheckpoint::Gguf(file) => file,
         }
@@ -196,6 +211,8 @@ impl ModelPaths for TranscriptionModelPaths {
             AsrCheckpoint::Transformers(files) => &files.tokenizer,
             AsrCheckpoint::Whisper(files) => &files.tokenizer,
             AsrCheckpoint::CohereAsr(files) => &files.tokenizer,
+            AsrCheckpoint::CohereAsrV2(files) => &files.tokenizer,
+            AsrCheckpoint::CohereAsrV2Gguf(files) => &files[0],
             AsrCheckpoint::VibeVoiceStreaming(files) => &files.tokenizer,
             AsrCheckpoint::Nemo(file) | AsrCheckpoint::Gguf(file) => file,
         }
@@ -205,6 +222,8 @@ impl ModelPaths for TranscriptionModelPaths {
             AsrCheckpoint::Transformers(files) => &files.weights,
             AsrCheckpoint::Whisper(files) => &files.weights,
             AsrCheckpoint::CohereAsr(files) => &files.weights,
+            AsrCheckpoint::CohereAsrV2(files) => &files.weights,
+            AsrCheckpoint::CohereAsrV2Gguf(files) => files,
             AsrCheckpoint::VibeVoiceStreaming(files) => &files.weights,
             AsrCheckpoint::Nemo(file) | AsrCheckpoint::Gguf(file) => std::slice::from_ref(file),
         }
@@ -359,6 +378,7 @@ enum AudioModel {
     },
     Whisper(Box<Whisper>),
     CohereAsr(Box<CohereAsr>),
+    CohereAsrV2(Box<CohereAsrV2>),
     #[cfg(feature = "models-qwen")]
     VibeVoiceStreaming(Box<VibeVoiceStreaming>),
     Silero(SileroVad),
@@ -372,6 +392,7 @@ impl AudioModel {
             Self::Parakeet { asr, .. } => asr.sample_rate(),
             Self::Whisper(_) => inference_models_speech::whisper::SAMPLE_RATE,
             Self::CohereAsr(asr) => asr.sample_rate(),
+            Self::CohereAsrV2(asr) => asr.sample_rate(),
             #[cfg(feature = "models-qwen")]
             Self::VibeVoiceStreaming(asr) => asr.sample_rate(),
             Self::Silero(vad) => vad.sample_rate(),
@@ -385,6 +406,7 @@ impl AudioModel {
             Self::Parakeet { asr, .. } => asr.device(),
             Self::Whisper(asr) => asr.device(),
             Self::CohereAsr(asr) => asr.device(),
+            Self::CohereAsrV2(asr) => asr.device(),
             #[cfg(feature = "models-qwen")]
             Self::VibeVoiceStreaming(asr) => asr.device(),
             Self::Silero(vad) => vad.device(),
@@ -795,6 +817,57 @@ pub(crate) fn asr_gguf(
     Ok(file)
 }
 
+/// The Cohere Transcribe 2 GGUF `model_id` names, found as `silero_gguf` finds its file.
+pub(crate) fn cohere_asr_v2_gguf(
+    model_id: &str,
+    revision: Option<String>,
+    token_source: &TokenSource,
+    silent: bool,
+) -> Result<PathBuf> {
+    let source = HubSource {
+        revision,
+        token_source,
+        silent,
+    };
+    let what = "Cohere Transcribe 2 GGUF";
+    let file = single_file(
+        model_id,
+        source,
+        GGUF_EXTENSION,
+        what,
+        is_cohere_asr_v2_gguf,
+    )?;
+    if !is_cohere_asr_v2_gguf(&file) {
+        anyhow::bail!("`{}` is not a {what}", file.display())
+    }
+    Ok(file)
+}
+
+/// Loads the Cohere Transcribe 2 GGUF `model`, which llama.cpp's conversion splits a `projector` off.
+pub(crate) fn load_cohere_asr_v2_gguf(
+    model_id: &str,
+    model: PathBuf,
+    projector: Option<PathBuf>,
+    options: LoadOptions<'_>,
+) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
+    let projector = match projector {
+        None if cohere_asr_v2::needs_projector(&model) => cohere_asr_v2::projector_beside(&model),
+        given => given,
+    };
+    let loader = TranscriptionLoader {
+        model_id: model_id.to_string(),
+        arch: Some(TranscriptionLoaderType::CohereAsrV2),
+        vad_model_id: None,
+    };
+    let paths = TranscriptionModelPaths {
+        checkpoint: AsrCheckpoint::CohereAsrV2Gguf(
+            std::iter::once(model).chain(projector).collect(),
+        ),
+        vad: None,
+    };
+    loader.load_model_from_path(&paths, options)
+}
+
 /// The Streaming Sortformer `.nemo` `model_id` names.
 pub(crate) fn sortformer_nemo(
     model_id: &str,
@@ -935,6 +1008,28 @@ impl Loader for TranscriptionLoader {
                 checkpoint: AsrCheckpoint::CohereAsr(CohereAsrFiles {
                     config: get(CONFIG)?,
                     tokenizer: get(TOKENIZER)?,
+                    weights: weights()?,
+                }),
+                vad: None,
+            };
+            return self.load_model_from_path(&paths, options);
+        }
+        if is_cohere_asr_v2_gguf(id) {
+            return load_cohere_asr_v2_gguf(&self.model_id, id.to_path_buf(), None, options);
+        }
+        if arch == Some(TranscriptionLoaderType::CohereAsrV2) {
+            let Ok(config) = get(CONFIG) else {
+                let source = Some(revision.clone());
+                let model =
+                    cohere_asr_v2_gguf(&self.model_id, source, &token_source, options.silent)?;
+                return load_cohere_asr_v2_gguf(&self.model_id, model, None, options);
+            };
+            let paths = TranscriptionModelPaths {
+                checkpoint: AsrCheckpoint::CohereAsrV2(CohereAsrV2Files {
+                    config,
+                    tokenizer: get(TOKENIZER)?,
+                    processor_config: get(PROCESSOR_CONFIG)?,
+                    alignment_tokenizer: Some(get(cohere_asr_v2::ALIGNMENT_TOKENIZER)?),
                     weights: weights()?,
                 }),
                 vad: None,
@@ -1082,6 +1177,15 @@ impl Loader for TranscriptionLoader {
                 };
                 Some(AudioModel::CohereAsr(Box::new(model)))
             }
+            AsrCheckpoint::CohereAsrV2(files) => Some(AudioModel::CohereAsrV2(Box::new(
+                CohereAsrV2::load(files, device, dtype)?,
+            ))),
+            AsrCheckpoint::CohereAsrV2Gguf(files) => {
+                let projector = files.get(1).map(PathBuf::as_path);
+                Some(AudioModel::CohereAsrV2(Box::new(CohereAsrV2::load_gguf(
+                    &files[0], projector, device, dtype,
+                )?)))
+            }
             AsrCheckpoint::VibeVoiceStreaming(files) => {
                 Some(load_vibevoice_streaming(files, device, options_dtype)?)
             }
@@ -1097,6 +1201,8 @@ impl Loader for TranscriptionLoader {
         let asr = match &paths.checkpoint {
             AsrCheckpoint::Whisper(_)
             | AsrCheckpoint::CohereAsr(_)
+            | AsrCheckpoint::CohereAsrV2(_)
+            | AsrCheckpoint::CohereAsrV2Gguf(_)
             | AsrCheckpoint::VibeVoiceStreaming(_) => {
                 unreachable!("a decoder checkpoint loaded above")
             }
@@ -1184,9 +1290,10 @@ impl TranscriptionPipeline {
     ) -> Result<Self> {
         // a VAD answers with times, not text
         let output = match model {
-            AudioModel::Parakeet { .. } | AudioModel::Whisper(_) | AudioModel::CohereAsr(_) => {
-                vec![SupportedModality::Text]
-            }
+            AudioModel::Parakeet { .. }
+            | AudioModel::Whisper(_)
+            | AudioModel::CohereAsr(_)
+            | AudioModel::CohereAsrV2(_) => vec![SupportedModality::Text],
             #[cfg(feature = "models-qwen")]
             AudioModel::VibeVoiceStreaming(_) => vec![SupportedModality::Text],
             AudioModel::Silero(_) | AudioModel::Diarizer(_) | AudioModel::LanguageId(_) => {
@@ -1449,6 +1556,22 @@ impl Pipeline for TranscriptionPipeline {
                     })
                     .collect(),
             },
+            AudioModel::CohereAsrV2(asr) => ForwardInputsResult::Transcription {
+                transcripts: audios
+                    .iter()
+                    .zip(&transcription)
+                    .map(|(input, request)| match input {
+                        AudioRequest::Stream(_) => Err(
+                            "Cohere Transcribe 2 transcribes whole recordings; it does not stream"
+                                .to_string(),
+                        ),
+                        AudioRequest::Audio(audio) => asr
+                            .transcribe(&audio.mono(), audio.sample_rate, request)
+                            .map(TranscriptionOutcome::Whole)
+                            .map_err(|e| e.to_string()),
+                    })
+                    .collect(),
+            },
             #[cfg(feature = "models-qwen")]
             AudioModel::VibeVoiceStreaming(asr) => ForwardInputsResult::Transcription {
                 transcripts: audios
@@ -1530,11 +1653,35 @@ impl Pipeline for TranscriptionPipeline {
         .bt())))
     }
 
+    fn word_timestamps(
+        &self,
+        audio: &AudioInput,
+        transcript: &str,
+        language: Option<&str>,
+    ) -> Result<Option<Vec<AlignedWord>>> {
+        let AudioModel::CohereAsrV2(asr) = &self.model else {
+            return Ok(None);
+        };
+        let words = asr.align(&audio.mono(), audio.sample_rate, transcript, language)?;
+        Ok(words.map(|words| {
+            words
+                .into_iter()
+                .map(|word| AlignedWord {
+                    text: word.text,
+                    start: word.start,
+                    end: word.end,
+                    speaker: None,
+                })
+                .collect()
+        }))
+    }
+
     fn category(&self) -> ModelCategory {
         match self.model {
-            AudioModel::Parakeet { .. } | AudioModel::Whisper(_) | AudioModel::CohereAsr(_) => {
-                ModelCategory::Transcription
-            }
+            AudioModel::Parakeet { .. }
+            | AudioModel::Whisper(_)
+            | AudioModel::CohereAsr(_)
+            | AudioModel::CohereAsrV2(_) => ModelCategory::Transcription,
             #[cfg(feature = "models-qwen")]
             AudioModel::VibeVoiceStreaming(_) => ModelCategory::Transcription,
             AudioModel::Silero(_) => ModelCategory::VoiceActivity,

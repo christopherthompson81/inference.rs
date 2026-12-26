@@ -182,6 +182,10 @@ const QWEN3_ASR_CHAT_TEMPLATE: &str = "\
 {%- endfor -%}\n\
 {%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}\n";
 
+// Higgs Audio v3 STT keeps its Qwen3 decoder at the root and the head among the audio decoder's
+pub(super) const HIGGS_AUDIO_CLASS: &str = "HiggsAudio3Model";
+const HIGGS_AUDIO_HEAD: &str = "audio_decoder_proj.text_";
+
 const ROOT_TENSORS: [(&str, &str); 4] = [
     ("model.embed_tokens.weight", "token_embd.weight"),
     ("model.norm.weight", "output_norm.weight"),
@@ -1169,7 +1173,10 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
         .find_count(&["n_kv_heads", "num_key_value_heads"])?
         .unwrap_or(heads);
     let n_experts = hp.find_count(&["num_local_experts", "num_experts"])?;
-    let add_model_prefix = matches!(class, "LlamaModel" | "Qwen2Model" | "Qwen3Model");
+    let add_model_prefix = matches!(
+        class,
+        "LlamaModel" | "Qwen2Model" | "Qwen3Model" | HIGGS_AUDIO_CLASS
+    );
     let undo_permute =
         family.is_llama_like() || matches!(family, TextFamily::Olmo | TextFamily::MuseGlimmer);
 
@@ -1182,7 +1189,8 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
 
     let mut pending: HashMap<usize, Vec<String>> = HashMap::new();
     for source in &checkpoint.order {
-        if should_skip_tensor(source) || is_multimodal_tensor(source) {
+        let text_head = source.starts_with(HIGGS_AUDIO_HEAD);
+        if should_skip_tensor(source) || (is_multimodal_tensor(source) && !text_head) {
             continue;
         }
         let mut name = source
@@ -1190,7 +1198,8 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
             .replace("model.language_model.", "model.")
             .replace("language_model.model.", "model.")
             .replace("text_decoder.model.", "model.")
-            .replace("text_model.", "");
+            .replace("text_model.", "")
+            .replace(HIGGS_AUDIO_HEAD, "");
         if let Some(rest) = name
             .strip_prefix("language_model.")
             .or_else(|| name.strip_prefix("text_decoder."))
