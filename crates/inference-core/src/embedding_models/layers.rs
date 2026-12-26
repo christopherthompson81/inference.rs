@@ -133,14 +133,16 @@ impl Module for Pooling {
 
         // batches hold equal-length prompts, so every token is real and the mask is all ones
         let seq_len = xs.dim(1)?;
+        // the sum over a long input passes f16's range
+        let divided_sum = |by: f64| (xs.to_dtype(DType::F32)?.sum(1)? / by)?.to_dtype(xs.dtype());
         let outputs = self
             .modes
             .iter()
             .map(|mode| match mode {
                 PoolingMode::Cls => xs.i((.., 0, ..)),
                 PoolingMode::Max => xs.max(1),
-                PoolingMode::Mean => xs.sum(1)? / seq_len as f64,
-                PoolingMode::MeanSqrtLenTokens => xs.sum(1)? / (seq_len as f64).sqrt(),
+                PoolingMode::Mean => divided_sum(seq_len as f64),
+                PoolingMode::MeanSqrtLenTokens => divided_sum((seq_len as f64).sqrt()),
                 PoolingMode::WeightedMean => {
                     inference_tensor::bail!("weighted-mean pooling is not supported")
                 }
@@ -228,6 +230,18 @@ mod tests {
             "{got:?}"
         );
         assert_eq!(pooled(&config("pooling_mode_lasttoken")), [5.0, 8.0]);
+    }
+
+    #[test]
+    fn a_long_f16_input_pools_to_its_mean() -> Result<()> {
+        const LONG: usize = 1010;
+        const STATE: f32 = 72.0;
+        let xs = Tensor::full(STATE, (1, LONG, WIDTH), &Device::Cpu)?.to_dtype(DType::F16)?;
+        let mean = Pooling::mean(WIDTH).forward(&xs)?;
+        assert_eq!(mean.dtype(), DType::F16);
+        let mean = mean.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+        assert_eq!(mean, [[STATE; WIDTH]]);
+        Ok(())
     }
 
     #[test]
