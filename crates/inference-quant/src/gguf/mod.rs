@@ -1,3 +1,5 @@
+mod agention;
+mod agention_codebook;
 pub mod archive;
 mod convert;
 pub mod cpu;
@@ -14,7 +16,7 @@ pub mod fast_mmq;
 pub mod fast_mmvq;
 #[cfg(feature = "cuda")]
 mod ffi;
-mod hadamard;
+pub(crate) mod hadamard;
 #[cfg(feature = "cuda")]
 mod hadamard_cuda;
 #[cfg(feature = "cuda")]
@@ -24,7 +26,9 @@ pub(crate) use ffi::ensure_loaded as ensure_kernels_loaded;
 
 #[cfg(feature = "cuda")]
 pub(crate) fn type_kernel_libraries() -> impl Iterator<Item = &'static str> {
-    ffi::TYPE_LIBRARIES.iter().map(|(name, _, _)| *name)
+    ffi::TYPE_LIBRARIES
+        .chunk_by(|(a, _, _), (b, _, _)| a == b)
+        .map(|types| types[0].0)
 }
 
 #[cfg(feature = "cuda")]

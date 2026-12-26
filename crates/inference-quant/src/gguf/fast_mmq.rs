@@ -108,12 +108,12 @@ pub fn supports(dtype: impl Into<GgufType>) -> bool {
             | GgufType::Iq4Kss
             | GgufType::Iq5Ks
             | GgufType::Iq2Kl
-    )
+    ) || dtype.is_agention()
 }
 
-/// Whether mmq reads a weight of `cols` columns: ik's loaders take whole 256-element blocks, not trellis tails.
+/// Whether mmq reads a weight of `cols` columns: the trellis loaders fill 256-value tile rows, without tails.
 pub fn supports_shape(dtype: GgufType, cols: usize) -> bool {
-    supports(dtype) && (!dtype.is_trellis() || cols.is_multiple_of(256))
+    supports(dtype) && (!(dtype.is_trellis() || dtype.is_agention()) || cols.is_multiple_of(256))
 }
 
 /// Whether mmq reads this weight, by its type and its column count.
@@ -128,7 +128,7 @@ pub fn supports_weight(weight: &dyn KernelWeight) -> bool {
 // The row stride mmq takes: blocks for ggml's types, bytes for ik's (some of whose rows start with a scale) and the
 // tile orders (whose loaders find a row's 16-row group by bytes)
 fn mmq_row_stride(dtype: GgufType, k: usize) -> i64 {
-    if dtype.is_trellis() || dtype.is_iqk() || dtype.is_expert_tiled() {
+    if dtype.is_trellis() || dtype.is_iqk() || dtype.is_agention() || dtype.is_expert_tiled() {
         dtype.row_bytes(k).expect("validated at construction") as i64
     } else {
         (k / qk_for(dtype)) as i64
@@ -181,6 +181,7 @@ fn qk_for(dtype: GgufType) -> usize {
         | GgufType::Iq4Kss
         | GgufType::Iq5Ks
         | GgufType::Iq2Kl => 256,
+        ty if ty.is_agention() => ty.block_size(),
         _ => unreachable!(),
     }
 }
@@ -235,6 +236,7 @@ fn ds_layout_for(dtype: GgufType) -> DsLayout {
         GgufType::Iq4Kss => DsLayout::D4,
         GgufType::Iq5Ks => DsLayout::D4,
         GgufType::Iq2Kl => DsLayout::D4,
+        ty if ty.is_agention() => DsLayout::D4,
         _ => unreachable!(),
     }
 }
@@ -463,6 +465,7 @@ fn mmq_launcher(dtype: GgufType) -> Option<MmqLauncher> {
         GgufType::Iq4Kss => ffi::launch_mmq_gguf_iq4_kss,
         GgufType::Iq5Ks => ffi::launch_mmq_gguf_iq5_ks,
         GgufType::Iq2Kl => ffi::launch_mmq_gguf_iq2_kl,
+        ty if ty.is_agention() => ffi::launch_mmq_gguf_agention,
         _ => return None,
     };
     Some(f)
@@ -515,6 +518,7 @@ fn mmq_moe_launcher(dtype: GgufType) -> Option<MmqMoeLauncher> {
         GgufType::Iq4Kss => ffi::launch_mmq_gguf_iq4_kss_moe,
         GgufType::Iq5Ks => ffi::launch_mmq_gguf_iq5_ks_moe,
         GgufType::Iq2Kl => ffi::launch_mmq_gguf_iq2_kl_moe,
+        ty if ty.is_agention() => ffi::launch_mmq_gguf_agention_moe,
         _ => return None,
     };
     Some(f)

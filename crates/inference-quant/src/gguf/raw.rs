@@ -739,6 +739,9 @@ pub(super) fn metal_tag(ty: GgufType) -> Result<&'static str> {
         GgufType::Q1_0 => inference_tensor::bail!("Q1_0 GGUF tensors have no Metal kernel"),
         GgufType::Q2_0 => inference_tensor::bail!("Q2_0 GGUF tensors have no Metal kernel"),
         GgufType::Ptq1_0 => inference_tensor::bail!("PTQ1_0 GGUF tensors have no Metal kernel"),
+        ty if ty.is_agention() => {
+            inference_tensor::bail!("{ty:?} GGUF tensors have no Metal kernel")
+        }
         other => inference_tensor::bail!("{other:?} is held by Candle, not as raw GGUF blocks"),
     })
 }
@@ -773,9 +776,20 @@ impl super::kernel::KernelWeight for RawGgufTensor {
     }
 }
 
+// one row of a type whose decoder takes whole rows
+pub(super) fn dequantize_row(ty: GgufType, row: &[u8], values: &mut [f32]) {
+    if ty.is_agention() {
+        super::agention::dequantize_row(ty, row, values);
+    } else if ty.is_trellis() {
+        super::kt_dequant::dequantize_row(ty, row, values);
+    } else {
+        super::iqk_dequant::dequantize_row(ty, row, values);
+    }
+}
+
 /// ggml's reference dequantization (`dequantize_row_*` in ggml-quants.c, or ik_llama.cpp's) of rows of `cols`.
 pub fn dequantize_rows(ty: GgufType, cols: usize, bytes: &[u8]) -> Result<Vec<f32>> {
-    if ty.is_trellis() || ty.is_iqk() {
+    if ty.is_trellis() || ty.is_iqk() || ty.is_agention() {
         let row_bytes = ty.row_bytes(cols).ok_or_else(|| {
             inference_tensor::Error::Msg(format!("{ty:?} rows cannot hold {cols} elements"))
         })?;
@@ -786,13 +800,7 @@ pub fn dequantize_rows(ty: GgufType, cols: usize, bytes: &[u8]) -> Result<Vec<f3
         bytes
             .par_chunks_exact(row_bytes)
             .zip(out.par_chunks_exact_mut(cols))
-            .for_each(|(row, values)| {
-                if ty.is_trellis() {
-                    super::kt_dequant::dequantize_row(ty, row, values);
-                } else {
-                    super::iqk_dequant::dequantize_row(ty, row, values);
-                }
-            });
+            .for_each(|(row, values)| dequantize_row(ty, row, values));
         return Ok(out);
     }
     let (block, size) = (ty.block_size(), ty.type_size());
@@ -1584,9 +1592,9 @@ mod tests {
     }
 
     // The CPU and whichever GPUs this build and machine have
-    // Metal has no MXFP4 kernel
+    // Metal has no MXFP4 or Agention kernel
     fn has_gpu_kernels(ty: GgufType) -> bool {
-        ty != GgufType::Mxfp4 || !cfg!(feature = "metal")
+        !(ty == GgufType::Mxfp4 || ty.is_agention()) || !cfg!(feature = "metal")
     }
 
     fn devices() -> Vec<Device> {
@@ -1776,6 +1784,8 @@ mod tests {
         const ROWS: usize = 63;
         // 288 columns leave IQ4_NL rows short of a whole mmq K tile, so the tail reads the padding
         const NL_COLS: usize = 288;
+        // rows ending half way through an mmq K tile
+        const AGENTION_COLS: usize = 384;
         const COLS: usize = 512;
         let Ok(cuda) = Device::new_cuda(0) else {
             eprintln!("SKIP: no CUDA device");
@@ -1786,6 +1796,7 @@ mod tests {
             .filter(|&ty| has_gpu_kernels(ty))
             .map(|ty| (ty, COLS))
             .chain([(GgufType::Iq4Nl, NL_COLS)])
+            .chain([(GgufType::Tqk7, AGENTION_COLS)])
             .chain(KT_TAIL_TYPES.map(|ty| (ty, KT_TAIL_COLS)))
         {
             let bytes = random_rows(ty, ROWS, cols, 7);

@@ -1657,6 +1657,7 @@ gguf_iq_types!(
     (iq5_ks, "IQ5_KS"),
     (iq3_ks, "IQ3_KS"),
     (iq2_kl, "IQ2_KL"),
+    (agention, "AGENTION"),
 );
 
 // Q8_1 and Q8_K weights take Q8_0's dot products (Q8_1's sum and Q8_K's block sums unused)
@@ -1907,6 +1908,36 @@ pub(crate) const TYPE_LIBRARIES: &[(&str, super::kernel::GgufType, fn() -> Resul
         "iq2_kl",
         super::kernel::GgufType::Iq2Kl,
         iq2_kl::ensure_loaded,
+    ),
+    (
+        "agention",
+        super::kernel::GgufType::Tq2T,
+        agention::ensure_loaded,
+    ),
+    (
+        "agention",
+        super::kernel::GgufType::Tqk6,
+        agention::ensure_loaded,
+    ),
+    (
+        "agention",
+        super::kernel::GgufType::Tqk7,
+        agention::ensure_loaded,
+    ),
+    (
+        "agention",
+        super::kernel::GgufType::Tqp5,
+        agention::ensure_loaded,
+    ),
+    (
+        "agention",
+        super::kernel::GgufType::Tqp6,
+        agention::ensure_loaded,
+    ),
+    (
+        "agention",
+        super::kernel::GgufType::Tqp7,
+        agention::ensure_loaded,
     ),
 ];
 

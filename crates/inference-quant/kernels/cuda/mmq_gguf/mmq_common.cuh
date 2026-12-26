@@ -74,6 +74,8 @@ enum ggml_type {
     GGML_TYPE_IQ3_KT  = 154,
     GGML_TYPE_IQ4_KT  = 155,
     GGML_TYPE_IQ1_KT  = 158,
+    // AgentionAI's trellis types, told apart by their block's bytes (agention.cuh)
+    GGML_TYPE_AGENTION = 164,
     // IQ4_KS in 16-row tile order (mmvq_tc.cuh), never in a file
     GGML_TYPE_IQ4_KS_TILED = 240,
     // NVFP4 in 16-row tile order (mmvq_tc_nvfp4.cuh), never in a file
@@ -90,7 +92,7 @@ static constexpr __host__ __device__ bool mmq_byte_rows(ggml_type type) {
         case GGML_TYPE_IQ2_K: case GGML_TYPE_IQ3_K: case GGML_TYPE_IQ4_K: case GGML_TYPE_IQ5_K: case GGML_TYPE_IQ6_K:
         case GGML_TYPE_IQ2_KS: case GGML_TYPE_IQ3_KS: case GGML_TYPE_IQ4_KS: case GGML_TYPE_IQ4_KSS:
         case GGML_TYPE_IQ5_KS: case GGML_TYPE_IQ2_KL: case GGML_TYPE_IQ4_KS_TILED: case GGML_TYPE_NVFP4_TILED:
-        case GGML_TYPE_Q8_0_TILED: case GGML_TYPE_Q6_K_TILED:
+        case GGML_TYPE_Q8_0_TILED: case GGML_TYPE_Q6_K_TILED: case GGML_TYPE_AGENTION:
             return true;
         default:
             return false;
@@ -559,6 +561,7 @@ template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ1_KT>  { static constexpr in
 template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ2_KT>  { static constexpr int qk = QK_K;   static constexpr int qr = QR4_XS;  static constexpr int qi = QI4_XS; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ3_KT>  { static constexpr int qk = QK_K;   static constexpr int qr = QR4_XS;  static constexpr int qi = QI4_XS; };
 template<> struct ggml_cuda_type_traits<GGML_TYPE_IQ4_KT>  { static constexpr int qk = QK_K;   static constexpr int qr = QR4_XS;  static constexpr int qi = QI4_XS; };
+template<> struct ggml_cuda_type_traits<GGML_TYPE_AGENTION> { static constexpr int qk = QK_K;   static constexpr int qr = QR4_XS;  static constexpr int qi = QI4_XS; };
 
 // ============================================================
 // Additional macros and helpers

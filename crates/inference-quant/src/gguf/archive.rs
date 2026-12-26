@@ -276,7 +276,7 @@ impl GgufDType {
             0 | 1 | 24..=28 | 30 | 43 | GGML_F8_E4M3_KS => Some(1),
             2 | 3 | 6..=9 | 20 | 39 | 133 | GGML_IQ4_KS_R16 => Some(32),
             40 | 42 | 134 | 135 | GGML_NVFP4_KS => Some(64),
-            GGML_I2_S | 41 | 142 | 143 | GGML_F8_E4M3_B128 => Some(128),
+            GGML_I2_S | 41 | 142 | 143 | 162..=167 | GGML_F8_E4M3_B128 => Some(128),
             10..=19 | 21..=23 | 29 | 34 | 35 | 137..=141 | 144..=146 | 152..=158 => Some(256),
             _ => None,
         }
@@ -338,6 +338,12 @@ impl GgufDType {
             154 => Some(100),
             155 => Some(128),
             158 => Some(56),
+            162 => Some(26),
+            163 => Some(30),
+            164 => Some(34),
+            165 => Some(42),
+            166 => Some(50),
+            167 => Some(58),
             GGML_IQ4_KS_R16 => Some(17),
             _ => None,
         }
@@ -1268,6 +1274,16 @@ impl ParsedShard {
             }
         }
 
+        let trellis = metadata.get(TRELLIS_STATE_BITS);
+        if let Some(bits) = trellis
+            && !matches!(bits, Value::U32(super::agention::STATE_BITS))
+        {
+            inference_tensor::bail!(
+                "GGUF `{TRELLIS_STATE_BITS}` is {bits:?}; only {}-bit trellises are read",
+                super::agention::STATE_BITS
+            );
+        }
+
         let mut tensors = Vec::new();
         let mut names = HashMap::new();
         for tensor_index in 0..tensor_count {
@@ -1292,7 +1308,7 @@ impl ParsedShard {
             shape.reverse();
             checked_elem_count(&name, &shape)?;
             let dtype = GgufDType::new(reader.read_u32()?);
-            let dtype = if metadata.contains_key(TRELLIS_STATE_BITS) {
+            let dtype = if trellis.is_some() {
                 dtype.trellis()
             } else {
                 dtype
@@ -2363,19 +2379,11 @@ pub(crate) mod tests {
 
     #[test]
     fn unreadable_types_are_refused_by_name() -> Result<()> {
-        // the first six ids are other types' without the trellis key
-        for (id, trellis, name) in [
-            (144, true, "TQ2_T"),
-            (145, true, "TQK6"),
-            (146, true, "TQK7"),
-            (147, true, "TQP5"),
-            (148, true, "TQP6"),
-            (149, true, "TQP7"),
-            (164, false, "TQ2_T"),
-            (171, false, "IQ4_NT"),
-            (172, false, "IQ3_NT"),
-            (346, false, "IQ3_KS_R16"),
-            (396, false, "Q8_0_R16"),
+        for (id, name) in [
+            (171, "IQ4_NT"),
+            (172, "IQ3_NT"),
+            (346, "IQ3_KS_R16"),
+            (396, "Q8_0_R16"),
         ] {
             let tensor = TestTensor {
                 name: "w.weight",
@@ -2384,11 +2392,7 @@ pub(crate) mod tests {
                 data: vec![0; 160],
                 offset: None,
             };
-            let mut keys = base_metadata();
-            if trellis {
-                keys.push((TRELLIS_STATE_BITS, Value::U32(15)));
-            }
-            let file = write_test_gguf(&keys, &[tensor], DEFAULT_ALIGNMENT);
+            let file = write_test_gguf(&base_metadata(), &[tensor], DEFAULT_ALIGNMENT);
             let archive = GgufArchive::open_file(file.path())?;
             assert_eq!(archive.tensor_info("w.weight")?.dtype().gguf_type(), None);
             let err = archive.tensor_data("w.weight").unwrap_err().to_string();
@@ -2444,6 +2448,43 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    // Rows and values from ik_llama.cpp (tests/fixtures/gguf_low_bit/make_agention_goldens.py)
+    const AGENTION_GOLDENS: &str =
+        include_str!("../../tests/fixtures/gguf_low_bit/agention_goldens.json");
+
+    #[test]
+    fn agention_trellises_hold_the_references_values() -> Result<()> {
+        let goldens: Vec<DecodedGolden> =
+            serde_json::from_str(AGENTION_GOLDENS).expect("valid goldens");
+        assert_eq!(goldens.len(), 6);
+        let name = "blk.0.w.weight";
+        for golden in goldens {
+            let tensor = || golden.tensor(name, None);
+            let mut keys = base_metadata();
+            keys.push((TRELLIS_STATE_BITS, Value::U32(15)));
+            let file = write_test_gguf(&keys, &[tensor()], DEFAULT_ALIGNMENT);
+            let archive = GgufArchive::open_file(file.path())?;
+            let info = archive.tensor_info(name)?;
+            assert_eq!(info.stored_dtype().name(), golden.ty);
+            let ty = info.dtype().gguf_type().expect("a type we read");
+            let data = archive.tensor_data(name)?;
+            let got = crate::dequantize_rows(ty, golden.cols, data.bytes())?;
+            assert!(got == golden.values(), "{} holds other values", golden.ty);
+
+            // the same ids without the key are other types
+            let file = write_test_gguf(&base_metadata(), &[tensor()], DEFAULT_ALIGNMENT);
+            let other = GgufArchive::open_file(file.path())
+                .and_then(|archive| Ok(archive.tensor_info(name)?.stored_dtype().name()));
+            assert!(other.is_err() || other.is_ok_and(|other| other != golden.ty));
+
+            keys.pop();
+            keys.push((TRELLIS_STATE_BITS, Value::U32(16)));
+            let file = write_test_gguf(&keys, &[tensor()], DEFAULT_ALIGNMENT);
+            assert!(GgufArchive::open_file(file.path()).is_err());
+        }
+        Ok(())
+    }
+
     // Rows and values from ik_llama.cpp (tests/fixtures/gguf_low_bit/make_converted_goldens.py)
     const CONVERTED_GOLDENS: &str =
         include_str!("../../tests/fixtures/gguf_low_bit/converted_goldens.json");
@@ -2470,19 +2511,23 @@ pub(crate) mod tests {
 
         /// A file of the tensor as `name`, its rows shared out over `experts` where given.
         pub(crate) fn file(&self, name: &'static str, experts: Option<usize>) -> NamedTempFile {
+            let tensor = self.tensor(name, experts);
+            write_test_gguf(&base_metadata(), &[tensor], DEFAULT_ALIGNMENT)
+        }
+
+        fn tensor(&self, name: &'static str, experts: Option<usize>) -> TestTensor {
             let rows = self.values().len() / self.cols / experts.unwrap_or(1);
             let mut shape = vec![rows as u64, self.cols as u64];
             if let Some(experts) = experts {
                 shape.insert(0, experts as u64);
             }
-            let tensor = TestTensor {
+            TestTensor {
                 name,
                 shape,
                 dtype: self.id,
                 data: decode_base64(&self.stored),
                 offset: None,
-            };
-            write_test_gguf(&base_metadata(), &[tensor], DEFAULT_ALIGNMENT)
+            }
         }
     }
 
