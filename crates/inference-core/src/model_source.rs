@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Result, bail};
 
-use crate::GGUF_MULTI_FILE_DELIMITER;
+use crate::{GGUF_MULTI_FILE_DELIMITER, pipeline::audiocpp::split_t3};
 
 /// Whether `name` is written as a path (absolute, `./`, `../`, `~`, or several files), which no repository id is.
 fn is_written_as_path(name: &str) -> bool {
@@ -29,6 +29,12 @@ pub fn local_model_paths(model: &str) -> Result<Option<Vec<PathBuf>>> {
     }
     if !is_written_as_path(model) {
         return Ok(None);
+    }
+    // a T3 within a local package, which has no path of its own
+    if let (package, Some(_)) = split_t3(model)
+        && Path::new(package).exists()
+    {
+        return Ok(Some(vec![PathBuf::from(model)]));
     }
     let paths = model
         .split(GGUF_MULTI_FILE_DELIMITER)
@@ -78,6 +84,12 @@ mod tests {
         for hub in ["org/model", "gpt2", "org/repo/dir/model.gguf", "org/m-1.5"] {
             assert_eq!(local_model_paths(hub).unwrap(), None, "{hub}");
             ensure_hub_request(Path::new(hub), Some("BF16/model.gguf")).unwrap();
+        }
+        for package in [first.as_path(), dir.path()] {
+            let t3 = package.join("t3_mtl23ls_v2.safetensors");
+            let id = t3.to_string_lossy();
+            assert_eq!(local_model_paths(&id).unwrap(), Some(vec![t3.clone()]));
+            assert!(ensure_hub_request(&t3, None).is_err(), "{id}");
         }
         let missing = format!("{};{}/c.gguf", first.display(), dir.path().display());
         for path in [

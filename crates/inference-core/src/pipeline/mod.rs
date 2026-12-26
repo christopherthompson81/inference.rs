@@ -1,5 +1,5 @@
 mod amoe;
-mod audiocpp;
+pub(crate) mod audiocpp;
 mod auto;
 pub(crate) mod cache_manager;
 pub(crate) use crate::model::{ModelForwardContext, recurrent_batch_kind_for_input};

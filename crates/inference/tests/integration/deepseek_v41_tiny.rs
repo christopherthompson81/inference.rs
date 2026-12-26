@@ -18,9 +18,9 @@ use tokenizers::Tokenizer;
 use crate::deepseek_v4_published_tiny::{
     CPU_TOL, DECODE_STEPS, DSPARK_BLOCK, DSPARK_NOISE, DSPARK_RANK, DSPARK_STAGES, ExpertDtype,
     HC_MULT, HEAD_DIM, HEADS, HIDDEN, MOE_INTER, O_GROUPS, O_LORA, PROMPT_ROWS, Q_LORA, QK_ROPE,
-    VOCAB, Weights, assert_residual_is_the_rest, check_dspark, checkpoint_dir,
-    dspark_changes_nothing, dspark_reference, f32_cpu_cache, load_model, load_model_with, load_on,
-    prompt, publish_in_blocks, save_stored, traces::uqff_files, write_dspark_gguf,
+    VOCAB, Weights, assert_residual_is_the_rest, check_dspark, checkpoint_dir, dspark_reference,
+    f32_cpu_cache, load_model, load_model_with, load_on, prompt, publish_in_blocks, save_stored,
+    traces::uqff_files, write_dspark_gguf,
 };
 use crate::gguf_embedding_tiny::tokens_by_id;
 use crate::tiny_harness::{
@@ -851,7 +851,7 @@ async fn dspark_drafts() -> anyhow::Result<()> {
     if cfg!(feature = "cuda") && Device::new_cuda(0).is_err() {
         return Ok(());
     }
-    dspark_changes_nothing(
+    crate::deepseek_v4_published_tiny::dspark_changes_nothing(
         device,
         &TINY.weights()?,
         ["embed", "head"],
