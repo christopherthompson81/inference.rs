@@ -3387,12 +3387,21 @@ fn vulkan_isq_mxfp4_runs_on_the_device_and_round_trips_uqff() -> inference_tenso
     };
     const ROWS: usize = 48;
     const COLS: usize = 256;
+    const BLOCK: usize = 32;
     const PREFIX: &str = "layer";
     // the device's matvec takes its activations as q8_1 int8 blocks, the CPU layer's as they are
     const TOLERANCE: f32 = 1e-2;
     let cpu = Device::Cpu;
     let values = (0..ROWS * COLS)
         .map(|i| ((i * 2_654_435_761) % 1009) as f32 / 504.5 - 1.0)
+        // the first row's blocks peak at whole powers of two and its first block is zero
+        .enumerate()
+        .map(|(i, v)| match (i / BLOCK, i % BLOCK) {
+            (0, _) => 0.0,
+            (block, 0) if i < COLS => (-(block as f32)).exp2(),
+            (block, _) if i < COLS => v * (-(block as f32)).exp2(),
+            _ => v * (1.0 + (i / BLOCK % 7) as f32 / 7.0),
+        })
         .collect::<Vec<_>>();
     let dense = Tensor::from_vec(values, (ROWS, COLS), &cpu)?;
     let isq = |device: &Device| {
