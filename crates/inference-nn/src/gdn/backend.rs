@@ -1963,7 +1963,48 @@ mod tests {
             eprintln!("SKIP: no CUDA device");
             return Ok(());
         };
-        let dims = dims(2, 4, 5, 3);
+        assert_f32_conv_matches_the_cpu(&cuda, &dims(2, 4, 5, 3))
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn causal_conv1d_on_metal_in_f32_matches_the_cpu() -> CandleResult<()> {
+        let metal = Device::new_metal(0)?;
+        // channels within one threadgroup of the kernels, and past it
+        for dims in [dims(2, 4, 5, 3), dims(2, 4, 48, 32)] {
+            assert_f32_conv_matches_the_cpu(&metal, &dims)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn gates_on_metal_in_f32_match_the_cpu() -> CandleResult<()> {
+        const HEADS: usize = 3;
+        // past one threadgroup of the kernel
+        const TOKENS: usize = 100;
+        let metal = Device::new_metal(0)?;
+        let input = |shape: (usize, usize, usize), salt, scale| {
+            let values = patterned(shape.0 * shape.1 * shape.2, salt, scale, 0.01);
+            Tensor::from_vec(values, shape, &Device::Cpu)
+        };
+        let [b, a] = [2, 3].map(|salt| input((2, TOKENS, HEADS), salt, 6.));
+        let [a_log, dt_bias] = [4, 5].map(|salt| input((1, 1, HEADS), salt, 0.5));
+        let (b, a, a_log, dt_bias) = (b?, a?, a_log?.flatten_all()?, dt_bias?.flatten_all()?);
+        let expected = compute_beta_g(&b, &a, &a_log, &dt_bias, DType::F32)?;
+        let actual = compute_beta_g(
+            &b.to_device(&metal)?,
+            &a.to_device(&metal)?,
+            &a_log.to_device(&metal)?,
+            &dt_bias.to_device(&metal)?,
+            DType::F32,
+        )?;
+        assert_close(&actual.0, &expected.0)?;
+        assert_close(&actual.1, &expected.1)
+    }
+
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    fn assert_f32_conv_matches_the_cpu(gpu: &Device, dims: &GdnDims) -> CandleResult<()> {
         let batch_size = 2;
         let weight = Tensor::from_vec(
             patterned(dims.conv_dim * dims.conv_kernel_size, 8, 0.05, -0.01),
@@ -2000,9 +2041,10 @@ mod tests {
                 pool_views: None,
             })
         };
-        // a prefill, then a decode step from the state it leaves
+        // a prefill, one too short to fill the conv's state, and a decode step
         for (seq_len, kind) in [
             (6, RecurrentBatchKind::Prefill),
+            (2, RecurrentBatchKind::Prefill),
             (1, RecurrentBatchKind::Decode),
         ] {
             let x = Tensor::from_vec(
@@ -2011,18 +2053,18 @@ mod tests {
                 &Device::Cpu,
             )?;
             let mut cpu_cache = cache_on(&Device::Cpu)?;
-            let mut cuda_cache = cache_on(&cuda)?;
-            let expected = causal_conv1d(&x, &weight, &dims, &mut cpu_cache, kind)?;
+            let mut gpu_cache = cache_on(gpu)?;
+            let expected = causal_conv1d(&x, &weight, dims, &mut cpu_cache, kind)?;
             let actual = causal_conv1d(
-                &x.to_device(&cuda)?,
-                &weight.to_device(&cuda)?,
-                &dims,
-                &mut cuda_cache,
+                &x.to_device(gpu)?,
+                &weight.to_device(gpu)?,
+                dims,
+                &mut gpu_cache,
                 kind,
             )?;
             assert_close(&actual.to_device(&Device::Cpu)?, &expected)?;
             assert_close(
-                &cuda_cache.conv_state.to_device(&Device::Cpu)?,
+                &gpu_cache.conv_state.to_device(&Device::Cpu)?,
                 &cpu_cache.conv_state,
             )?;
         }

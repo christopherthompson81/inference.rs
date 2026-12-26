@@ -737,8 +737,8 @@ pub(super) fn metal_tag(ty: GgufType) -> Result<&'static str> {
         GgufType::Tq1_0 => "tq1_0",
         GgufType::Tq2_0 => "tq2_0",
         GgufType::Ptq1_0 => "ptq1_0",
+        GgufType::Mxfp4 => "mxfp4_block",
         GgufType::Nvfp4 => inference_tensor::bail!("NVFP4 GGUF tensors have no Metal kernel"),
-        GgufType::Mxfp4 => inference_tensor::bail!("MXFP4 GGUF tensors have no Metal kernel"),
         ty if ty.is_agention() => {
             inference_tensor::bail!("{ty:?} GGUF tensors have no Metal kernel")
         }
@@ -1592,10 +1592,9 @@ mod tests {
     }
 
     // The CPU and whichever GPUs this build and machine have
-    // Metal has no NVFP4, MXFP4 or Agention kernel
+    // Metal has no NVFP4 or Agention kernel
     fn has_gpu_kernels(ty: GgufType) -> bool {
-        !(matches!(ty, GgufType::Nvfp4 | GgufType::Mxfp4) || ty.is_agention())
-            || !cfg!(feature = "metal")
+        !(ty == GgufType::Nvfp4 || ty.is_agention()) || !cfg!(feature = "metal")
     }
 
     fn devices() -> Vec<Device> {
@@ -2790,7 +2789,9 @@ mod tests {
 
     // Rows the kernels' 256-value steps do not divide, and one shorter than a step
     #[cfg(feature = "metal")]
-    const PARTIAL_STEPS: [(GgufType, usize); 6] = [
+    const PARTIAL_STEPS: [(GgufType, usize); 8] = [
+        (GgufType::Mxfp4, 288),
+        (GgufType::Mxfp4, 32),
         (GgufType::Q1_0, 384),
         (GgufType::Q1_0, 128),
         (GgufType::Q2_0, 320),

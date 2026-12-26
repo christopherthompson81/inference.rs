@@ -93,9 +93,11 @@ mxfp4_matmul_impl(const device T *x, const device uchar *w,
   const int n_base = int(gid.x) * kBlockN;
   const int n = n_base + int(simd_gid);
 
-  if (row >= M || n >= N) {
+  if (row >= M) {
     return;
   }
+  // simdgroups past the last column still load their share of the inputs
+  const bool has_column = n < N;
 
   const device T *x_row = x + row * K;
   const device uchar *w_row = w + n * (K / 2);
@@ -119,8 +121,10 @@ mxfp4_matmul_impl(const device T *x, const device uchar *w,
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    mxfp4_dot_k1024_tiles<T>(w_row, s_row, x_tile, acc0, acc1, K, k_base,
-                             lane_id);
+    if (has_column) {
+      mxfp4_dot_k1024_tiles<T>(w_row, s_row, x_tile, acc0, acc1, K, k_base,
+                               lane_id);
+    }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -128,7 +132,7 @@ mxfp4_matmul_impl(const device T *x, const device uchar *w,
   float acc = acc0 + acc1;
   acc = simdgroup_reduce_sum(acc);
 
-  if (lane_id == 0) {
+  if (lane_id == 0 && has_column) {
     if (has_bias != 0) {
       acc += float(bias[n]);
     }
@@ -150,13 +154,14 @@ METAL_FUNC void mxfp4_moe_gemm_split_impl(
   const int expert_slot = int(gid.z);
   const int n = n_base + int(simd_gid);
 
-  if (token_idx >= num_tokens || expert_slot >= topk || n >= N) {
+  if (token_idx >= num_tokens || expert_slot >= topk) {
     return;
   }
+  const bool has_column = n < N;
 
   const uint expert_idx = indices[token_idx * topk + expert_slot];
   if (expert_idx >= uint(num_experts)) {
-    if (lane_id == 0) {
+    if (lane_id == 0 && has_column) {
       y[(token_idx * topk + expert_slot) * N + n] = T(0.0f);
     }
     return;
@@ -189,8 +194,10 @@ METAL_FUNC void mxfp4_moe_gemm_split_impl(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    mxfp4_dot_k1024_tiles<T>(w_row, s_row, x_tile, acc0, acc1, K, k_base,
-                             lane_id);
+    if (has_column) {
+      mxfp4_dot_k1024_tiles<T>(w_row, s_row, x_tile, acc0, acc1, K, k_base,
+                               lane_id);
+    }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -198,7 +205,7 @@ METAL_FUNC void mxfp4_moe_gemm_split_impl(
   float acc = acc0 + acc1;
   acc = simdgroup_reduce_sum(acc);
 
-  if (lane_id == 0) {
+  if (lane_id == 0 && has_column) {
     if (has_bias != 0) {
       acc += float(biases[size_t(expert_idx) * N + size_t(n)]);
     }
@@ -219,9 +226,10 @@ METAL_FUNC void mxfp4_moe_gemm_reuse_impl(
   const int token_idx = int(gid.y);
   const int n = n_base + int(simd_gid);
 
-  if (token_idx >= num_tokens || n >= N) {
+  if (token_idx >= num_tokens) {
     return;
   }
+  const bool has_column = n < N;
   if (topk > MAX_TOPK) {
     return;
   }
@@ -259,7 +267,7 @@ METAL_FUNC void mxfp4_moe_gemm_reuse_impl(
 
 #pragma unroll
     for (int s = 0; s < MAX_TOPK; ++s) {
-      if (s >= topk) {
+      if (s >= topk || !has_column) {
         continue;
       }
       const uint e = expert_idx[s];
@@ -284,7 +292,7 @@ METAL_FUNC void mxfp4_moe_gemm_reuse_impl(
     }
     float acc = acc0[s] + acc1[s];
     acc = simdgroup_reduce_sum(acc);
-    if (lane_id == 0) {
+    if (lane_id == 0 && has_column) {
       const uint e = expert_idx[s];
       if (e >= uint(num_experts)) {
         y[(token_idx * topk + s) * N + n] = T(0.0f);
@@ -421,10 +429,11 @@ mxfp4_vecmat_impl(const device T *x, const device uchar *w,
 
 } // namespace mxfp4
 
-[[kernel]] void mxfp4_matmul_f16(
-    const device half *x [[buffer(0)]], const device uchar *w [[buffer(1)]],
+template <typename T>
+[[kernel]] void mxfp4_matmul(
+    const device T *x [[buffer(0)]], const device uchar *w [[buffer(1)]],
     const device uchar *scales [[buffer(2)]],
-    const device half *bias [[buffer(3)]], device half *y [[buffer(4)]],
+    const device T *bias [[buffer(3)]], device T *y [[buffer(4)]],
     const constant int &M [[buffer(5)]], const constant int &N [[buffer(6)]],
     const constant int &K [[buffer(7)]],
     const constant int &has_bias [[buffer(8)]],
@@ -433,34 +442,16 @@ mxfp4_vecmat_impl(const device T *x, const device uchar *w,
     ushort lane_id [[thread_index_in_simdgroup]],
     uint3 gid [[threadgroup_position_in_grid]]) {
   threadgroup float x_tile[mxfp4::kKTilePadded];
-  mxfp4::mxfp4_matmul_impl<half>(x, w, scales, bias, y, M, N, K, has_bias,
-                                 x_tile, tid, simd_gid, lane_id, gid);
+  mxfp4::mxfp4_matmul_impl<T>(x, w, scales, bias, y, M, N, K, has_bias, x_tile,
+                              tid, simd_gid, lane_id, gid);
 }
 
-[[kernel]] void mxfp4_matmul_bf16(const device bfloat16_t *x [[buffer(0)]],
-                                  const device uchar *w [[buffer(1)]],
-                                  const device uchar *scales [[buffer(2)]],
-                                  const device bfloat16_t *bias [[buffer(3)]],
-                                  device bfloat16_t *y [[buffer(4)]],
-                                  const constant int &M [[buffer(5)]],
-                                  const constant int &N [[buffer(6)]],
-                                  const constant int &K [[buffer(7)]],
-                                  const constant int &has_bias [[buffer(8)]],
-                                  uint tid [[thread_index_in_threadgroup]],
-                                  ushort simd_gid
-                                  [[simdgroup_index_in_threadgroup]],
-                                  ushort lane_id [[thread_index_in_simdgroup]],
-                                  uint3 gid [[threadgroup_position_in_grid]]) {
-  threadgroup float x_tile[mxfp4::kKTilePadded];
-  mxfp4::mxfp4_matmul_impl<bfloat16_t>(x, w, scales, bias, y, M, N, K, has_bias,
-                                       x_tile, tid, simd_gid, lane_id, gid);
-}
-
-[[kernel]] void mxfp4_moe_gemm_split_f16(
-    const device half *x [[buffer(0)]], const device uchar *w [[buffer(1)]],
+template <typename T>
+[[kernel]] void mxfp4_moe_gemm_split(
+    const device T *x [[buffer(0)]], const device uchar *w [[buffer(1)]],
     const device uchar *scales [[buffer(2)]],
-    const device half *biases [[buffer(3)]],
-    const device uint *indices [[buffer(4)]], device half *y [[buffer(5)]],
+    const device T *biases [[buffer(3)]],
+    const device uint *indices [[buffer(4)]], device T *y [[buffer(5)]],
     const constant int &num_tokens [[buffer(6)]],
     const constant int &topk [[buffer(7)]],
     const constant int &num_experts [[buffer(8)]],
@@ -472,40 +463,17 @@ mxfp4_vecmat_impl(const device T *x, const device uchar *w,
     ushort lane_id [[thread_index_in_simdgroup]],
     uint3 gid [[threadgroup_position_in_grid]]) {
   threadgroup float x_tile[mxfp4::kKTilePadded];
-  mxfp4::mxfp4_moe_gemm_split_impl<half>(
+  mxfp4::mxfp4_moe_gemm_split_impl<T>(
       x, w, scales, biases, indices, y, num_tokens, topk, num_experts, N, K,
       has_bias, input_has_topk_dim, x_tile, tid, simd_gid, lane_id, gid);
 }
 
-[[kernel]] void
-mxfp4_moe_gemm_split_bf16(const device bfloat16_t *x [[buffer(0)]],
-                          const device uchar *w [[buffer(1)]],
-                          const device uchar *scales [[buffer(2)]],
-                          const device bfloat16_t *biases [[buffer(3)]],
-                          const device uint *indices [[buffer(4)]],
-                          device bfloat16_t *y [[buffer(5)]],
-                          const constant int &num_tokens [[buffer(6)]],
-                          const constant int &topk [[buffer(7)]],
-                          const constant int &num_experts [[buffer(8)]],
-                          const constant int &N [[buffer(9)]],
-                          const constant int &K [[buffer(10)]],
-                          const constant int &has_bias [[buffer(11)]],
-                          const constant int &input_has_topk_dim [[buffer(12)]],
-                          uint tid [[thread_index_in_threadgroup]],
-                          ushort simd_gid [[simdgroup_index_in_threadgroup]],
-                          ushort lane_id [[thread_index_in_simdgroup]],
-                          uint3 gid [[threadgroup_position_in_grid]]) {
-  threadgroup float x_tile[mxfp4::kKTilePadded];
-  mxfp4::mxfp4_moe_gemm_split_impl<bfloat16_t>(
-      x, w, scales, biases, indices, y, num_tokens, topk, num_experts, N, K,
-      has_bias, input_has_topk_dim, x_tile, tid, simd_gid, lane_id, gid);
-}
-
-[[kernel]] void mxfp4_moe_gemm_reuse_f16(
-    const device half *x [[buffer(0)]], const device uchar *w [[buffer(1)]],
+template <typename T>
+[[kernel]] void mxfp4_moe_gemm_reuse(
+    const device T *x [[buffer(0)]], const device uchar *w [[buffer(1)]],
     const device uchar *scales [[buffer(2)]],
-    const device half *biases [[buffer(3)]],
-    const device uint *indices [[buffer(4)]], device half *y [[buffer(5)]],
+    const device T *biases [[buffer(3)]],
+    const device uint *indices [[buffer(4)]], device T *y [[buffer(5)]],
     const constant int &num_tokens [[buffer(6)]],
     const constant int &topk [[buffer(7)]],
     const constant int &num_experts [[buffer(8)]],
@@ -516,39 +484,17 @@ mxfp4_moe_gemm_split_bf16(const device bfloat16_t *x [[buffer(0)]],
     ushort lane_id [[thread_index_in_simdgroup]],
     uint3 gid [[threadgroup_position_in_grid]]) {
   threadgroup float x_tile[mxfp4::kKTilePadded];
-  mxfp4::mxfp4_moe_gemm_reuse_impl<half, 8>(
+  mxfp4::mxfp4_moe_gemm_reuse_impl<T, 8>(
       x, w, scales, biases, indices, y, num_tokens, topk, num_experts, N, K,
       has_bias, tid, simd_gid, x_tile, lane_id, gid);
 }
 
-[[kernel]] void
-mxfp4_moe_gemm_reuse_bf16(const device bfloat16_t *x [[buffer(0)]],
-                          const device uchar *w [[buffer(1)]],
-                          const device uchar *scales [[buffer(2)]],
-                          const device bfloat16_t *biases [[buffer(3)]],
-                          const device uint *indices [[buffer(4)]],
-                          device bfloat16_t *y [[buffer(5)]],
-                          const constant int &num_tokens [[buffer(6)]],
-                          const constant int &topk [[buffer(7)]],
-                          const constant int &num_experts [[buffer(8)]],
-                          const constant int &N [[buffer(9)]],
-                          const constant int &K [[buffer(10)]],
-                          const constant int &has_bias [[buffer(11)]],
-                          uint tid [[thread_index_in_threadgroup]],
-                          ushort simd_gid [[simdgroup_index_in_threadgroup]],
-                          ushort lane_id [[thread_index_in_simdgroup]],
-                          uint3 gid [[threadgroup_position_in_grid]]) {
-  threadgroup float x_tile[mxfp4::kKTilePadded];
-  mxfp4::mxfp4_moe_gemm_reuse_impl<bfloat16_t, 8>(
-      x, w, scales, biases, indices, y, num_tokens, topk, num_experts, N, K,
-      has_bias, tid, simd_gid, x_tile, lane_id, gid);
-}
-
-// Vecmat kernels for decode (M <= 4)
-[[kernel]] void mxfp4_vecmat_f16(
-    const device half *x [[buffer(0)]], const device uchar *w [[buffer(1)]],
+// For decode (M <= 4)
+template <typename T>
+[[kernel]] void mxfp4_vecmat(
+    const device T *x [[buffer(0)]], const device uchar *w [[buffer(1)]],
     const device uchar *scales [[buffer(2)]],
-    const device half *bias [[buffer(3)]], device half *y [[buffer(4)]],
+    const device T *bias [[buffer(3)]], device T *y [[buffer(4)]],
     const constant int &M [[buffer(5)]], const constant int &N [[buffer(6)]],
     const constant int &K [[buffer(7)]],
     const constant int &has_bias [[buffer(8)]],
@@ -557,25 +503,18 @@ mxfp4_moe_gemm_reuse_bf16(const device bfloat16_t *x [[buffer(0)]],
     ushort lane_id [[thread_index_in_simdgroup]],
     uint3 gid [[threadgroup_position_in_grid]]) {
   threadgroup float reduce_buf[mxfp4::kVecmatCols * mxfp4::kVecmatWarps];
-  mxfp4::mxfp4_vecmat_impl<half>(x, w, scales, bias, y, M, N, K, has_bias,
-                                 reduce_buf, tid, simd_gid, lane_id, gid);
+  mxfp4::mxfp4_vecmat_impl<T>(x, w, scales, bias, y, M, N, K, has_bias,
+                              reduce_buf, tid, simd_gid, lane_id, gid);
 }
 
-[[kernel]] void mxfp4_vecmat_bf16(const device bfloat16_t *x [[buffer(0)]],
-                                  const device uchar *w [[buffer(1)]],
-                                  const device uchar *scales [[buffer(2)]],
-                                  const device bfloat16_t *bias [[buffer(3)]],
-                                  device bfloat16_t *y [[buffer(4)]],
-                                  const constant int &M [[buffer(5)]],
-                                  const constant int &N [[buffer(6)]],
-                                  const constant int &K [[buffer(7)]],
-                                  const constant int &has_bias [[buffer(8)]],
-                                  uint tid [[thread_index_in_threadgroup]],
-                                  ushort simd_gid
-                                  [[simdgroup_index_in_threadgroup]],
-                                  ushort lane_id [[thread_index_in_simdgroup]],
-                                  uint3 gid [[threadgroup_position_in_grid]]) {
-  threadgroup float reduce_buf[mxfp4::kVecmatCols * mxfp4::kVecmatWarps];
-  mxfp4::mxfp4_vecmat_impl<bfloat16_t>(x, w, scales, bias, y, M, N, K, has_bias,
-                                       reduce_buf, tid, simd_gid, lane_id, gid);
-}
+#define instantiate_mxfp4(tname, type)                                         \
+  instantiate_kernel("mxfp4_matmul_" #tname, mxfp4_matmul, type)               \
+  instantiate_kernel("mxfp4_moe_gemm_split_" #tname, mxfp4_moe_gemm_split,     \
+                     type)                                                     \
+  instantiate_kernel("mxfp4_moe_gemm_reuse_" #tname, mxfp4_moe_gemm_reuse,     \
+                     type)                                                     \
+  instantiate_kernel("mxfp4_vecmat_" #tname, mxfp4_vecmat, type)
+
+instantiate_mxfp4(f32, float);
+instantiate_mxfp4(f16, half);
+instantiate_mxfp4(bf16, bfloat16_t);
