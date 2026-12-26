@@ -32,6 +32,12 @@ const KERNELS: &[u8] = include_bytes!(concat!(
 
 include!("source_set.rs");
 
+// The indices in kernels/metal/function_constants.metal
+const FC_USE_PARTITIONING: usize = 10;
+const FC_USE_ALIBI: usize = 20;
+const FC_USE_FP8_SCALES: usize = 30;
+const FC_USE_SINKS: usize = 40;
+
 #[derive(thiserror::Error, Debug)]
 pub enum MetalKernelError {
     #[error("Could not lock kernel map: {0}")]
@@ -269,8 +275,8 @@ pub fn call_reshape_and_cache(
     );
 
     let constants = Some(ConstantValues::new(vec![(
-        10,
-        Value::Bool(/* use_fp8_scales */ k_v_scale.is_some()),
+        FC_USE_FP8_SCALES,
+        Value::Bool(k_v_scale.is_some()),
     )]));
 
     let pipeline = kernels.load_pipeline_with_constants(device, name, constants)?;
@@ -377,13 +383,13 @@ pub fn call_paged_attention_v1(
     );
 
     let constants = Some(ConstantValues::new(vec![
-        (10, Value::Bool(/* use_partitioning */ false)),
+        (FC_USE_PARTITIONING, Value::Bool(false)),
         (
-            20,
-            Value::Bool(/* use_alibi */ alibi_storage_and_offset.is_some()),
+            FC_USE_ALIBI,
+            Value::Bool(alibi_storage_and_offset.is_some()),
         ),
-        (30, Value::Bool(/* use_fp8_scales */ k_v_scale.is_some())),
-        (40, Value::Bool(/* use_sinks */ sinks.is_some())),
+        (FC_USE_FP8_SCALES, Value::Bool(k_v_scale.is_some())),
+        (FC_USE_SINKS, Value::Bool(sinks.is_some())),
     ]));
 
     let pipeline = kernels.load_pipeline_with_constants(device, name, constants)?;
@@ -517,13 +523,13 @@ pub fn call_paged_attention_v2(
         // v2 has partition.
         // Handle alibi
         let constants = Some(ConstantValues::new(vec![
-            (10, Value::Bool(/* use_partitioning */ true)),
+            (FC_USE_PARTITIONING, Value::Bool(true)),
             (
-                20,
-                Value::Bool(/* use_alibi */ alibi_storage_and_offset.is_some()),
+                FC_USE_ALIBI,
+                Value::Bool(alibi_storage_and_offset.is_some()),
             ),
-            (30, Value::Bool(/* use_fp8_scales */ k_v_scale.is_some())),
-            (40, Value::Bool(/* use_sinks */ sinks.is_some())),
+            (FC_USE_FP8_SCALES, Value::Bool(k_v_scale.is_some())),
+            (FC_USE_SINKS, Value::Bool(sinks.is_some())),
         ]));
 
         let pipeline = kernels.load_pipeline_with_constants(device, name, constants)?;
@@ -627,8 +633,8 @@ pub fn call_paged_attention_v2(
         name.push_str(&format!("_ps{PARTITION_SIZE}"));
 
         let reduce_constants = Some(ConstantValues::new(vec![(
-            40,
-            Value::Bool(/* use_sinks */ sinks.is_some()),
+            FC_USE_SINKS,
+            Value::Bool(sinks.is_some()),
         )]));
         let pipeline = kernels.load_pipeline_with_constants(device, name, reduce_constants)?;
 
@@ -705,8 +711,8 @@ pub fn call_gather_kv_cache(
     );
 
     let constants = Some(ConstantValues::new(vec![(
-        10,
-        Value::Bool(/* use_fp8_scales */ k_v_scale.is_some()),
+        FC_USE_FP8_SCALES,
+        Value::Bool(k_v_scale.is_some()),
     )]));
 
     let pipeline = kernels.load_pipeline_with_constants(device, name, constants)?;
@@ -836,4 +842,20 @@ pub fn call_kv_scale_update(
     };
     encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Kernels;
+    use inference_tensor::{Device, Result};
+
+    // Precompiled builds compile each file alone, so only this sees one file's names or constants clash with another's
+    #[test]
+    fn metal_runtime_source_compiles() -> Result<()> {
+        let device = Device::new_metal(0)?;
+        Kernels::new()
+            .compile_kernels_at_runtime(device.as_metal_device()?.device())
+            .map_err(inference_tensor::Error::wrap)?;
+        Ok(())
+    }
 }
