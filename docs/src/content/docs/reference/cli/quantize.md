@@ -234,6 +234,7 @@ inference quantize gguf [OPTIONS] --output <OUTPUT_PATH>
 | `-m, --model <MODEL>` |  | The source `.gguf` (F32, F16 or BF16 tensors). Without one, `--checkpoint` names a Hugging Face checkpoint, converted as llama.cpp's `convert_hf_to_gguf.py` converts it (a float GGUF without `--tensor-type`), or Inkling 2's own, written as recipe C (the head and embedding Q6_K, the projections Q8_0, the NVFP4 experts as stored, the others' gate/up Q6_K and down Q8_0) |
 | `-o, --output <OUTPUT_PATH>` | required | Output `.gguf` path |
 | `--tensor-type <TENSOR_TYPES>` |  | `<regex>=<type>`, repeatable: the first pattern a tensor's name matches sets its type (`q8_0`, `q6_k`, `iq4_ks`, ...); tensors none matches are copied as they are |
+| `--recipe <RECIPE>` |  | A recipe `quantize recipe` wrote, its rules after the `--tensor-type` ones |
 | `--checkpoint <CHECKPOINT>` |  | Without `-m`, the Hugging Face checkpoint to convert. With it, the checkpoint the GGUF was made from (Inkling 2's own), read in place of its expert stacks: NVFP4 ones written as stored, in llama.cpp's NVFP4 blocks with their per-expert `<weight>.scale`, unless a rule names another type; those and MXFP8 ones quantized by the rules from their values (the source's own scales for them dropped) |
 | `--outtype <OUTTYPE>` |  | A converted checkpoint's float type for the tensors no rule quantizes (`f32`, `f16`, `bf16`); the checkpoint's own by default, as llama.cpp's `--outtype auto` picks it. Possible values: `f32`, `f16`, `bf16`. |
 | `--tokenizer-pre <TOKENIZER_PRE>` |  | A converted checkpoint's `tokenizer.ggml.pre`, for a tokenizer llama.cpp's pre-tokenizer table does not know |
@@ -348,8 +349,154 @@ inference quantize kld [OPTIONS] --model-id <MODEL_ID> --kld-base <KLD_BASE>
 | `--chunks <CHUNKS>` | `40` | With `--text`, the most chunks written (fewer when the text runs out) |
 | `--resident` | `false` | Load the model whole onto its device and score through it, instead of a layer at a time (which a model that cannot stream falls back to) |
 | `--pa-cache-type <CACHE_TYPE>` |  | With `--resident`, score through a paged KV cache of this storage (`q8`, `f8e4m3`, ...), sized for one chunk, to measure what the cache's quantization costs |
+| `--pa-cache-layers <CACHE_LAYERS>` |  | With `--pa-cache-type`, layers stored otherwise: `0=q8,20-27=q6`, or `uniform` for no profile or default rule |
 | `--device <DEVICE>` |  | The device to run on (`cuda:N`, `vulkan:N`, `cpu`, ...) [default: the best available] |
 | `--decode` | `false` | With `--resident`, score the base's rows through decode steps over a paged cache, each token fed one at a time as generation feeds its sampled ones (teacher forcing), instead of through one prompt pass: what the decode path's kernels cost |
 | `--dtype <DTYPE>` |  | The activation dtype to score in [default: bf16 streamed; with `--resident` `auto`, the engine's for the device] |
 | `--residual-activations <true\|false>` |  | Whether quantized matmuls also read each int8 activation block's residual [default: the model's choice]. Possible values: `true`, `false`. |
+
+## inference quantize kv-layers
+
+Which layers' K/V cache a low bit width hurts, scored as decoding reads the cache over llama-perplexity bases: each layer in turn at `--probe`, the model loaded once. Prints the model's KV cache profile
+
+```
+inference quantize kv-layers [OPTIONS] --model-id <MODEL_ID> --kld-base <KLD_BASE>
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `-m, --model-id <MODEL_ID>` | required | Hugging Face model ID, local model directory or GGUF file (a split one's shards `;`-separated) |
+| `--tok-model-id <TOK_MODEL_ID>` |  | For a GGUF, the original model whose `config.json` and tokenizer a multimodal GGUF needs |
+| `--kld-base <KLD_BASE>` | required | The llama-perplexity KL divergence base whose rows are scored (`quantize kld --text` writes one). Repeatable |
+| `--pa-cache-type <CACHE_TYPE>` | `q8` | What the layers not being probed store |
+| `--probe <PROBE>` | `q3/q8` | What the probed layer stores |
+| `--layers <LAYERS>` |  | Layers to probe, such as `0-27` or `3,7,11` [default: every layer with a K/V cache] |
+| `--threshold <THRESHOLD>` | `0.01` | The perplexity cost past which the profile keeps a layer at 8 bits, as a share of the unprobed perplexity |
+| `--name <NAME>` |  | The profile's name [default: the model ID] |
+| `-o, --output <OUTPUT_PATH>` |  | Write every score and the profile to this file as JSON: `{unprobed, layers: [{layer, cost, run}], profile}` |
+| `--device <DEVICE>` |  | The device to run on (`cuda:N`, `vulkan:N`, `cpu`, ...) [default: the best available] |
+| `--dtype <DTYPE>` | `auto` | The activation dtype to score in [default: the engine's for the device] |
+
+## inference quantize recipe
+
+Which type each group of a model's tensors takes, chosen by what it costs the model's KL divergence: groups found in the GGUF, a sweep of their types, the best choice for a size, and a refinement measured in place
+
+```
+inference quantize recipe [OPTIONS] <COMMAND>
+```
+
+### inference quantize recipe groups
+
+Write the groups a model's tensors fall into as a recipe to edit: `{groups: [{name, pattern, ladder, type}], rules: ["<regex>=<type>"]}`, a ladder the types a group may take, the smallest first
+
+```
+inference quantize recipe groups [OPTIONS] --output <OUTPUT>
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `-m, --model <MODEL>` |  | The source `.gguf` (F32, F16 or BF16 tensors) |
+| `--checkpoint <CHECKPOINT>` |  | Without `-m`, the Hugging Face checkpoint to convert; with it, the checkpoint whose expert stacks are read in place of the GGUF's, as in `quantize gguf` |
+| `--tokenizer-pre <TOKENIZER_PRE>` |  | A converted checkpoint's `tokenizer.ggml.pre`, for a tokenizer llama.cpp's pre-tokenizer table does not know |
+| `--imatrix <IMATRIX>` |  | llama.cpp's imatrix (`.dat` or `.gguf`), for the tensors no Hessian covers |
+| `--hessians <HESSIANS>` |  | Input Hessians (`quantize hessians`): the tensors they cover are quantized with GPTQ's error feedback |
+| `--gptq-damp <GPTQ_DAMP>` | `0.1` | With `--hessians`, the share of each Hessian's mean diagonal added to it before the feedback |
+| `--quantizer <QUANTIZER>` | `ik-llama` | Whose quantizer the bytes match. Possible values: `llama-cpp`, `ik-llama`. |
+| `--cpu` | `false` | Quantize on the CPU even where a GPU quantizer writes the type |
+| `-o, --output <OUTPUT>` | required | The recipe to write (JSON) |
+
+### inference quantize recipe sweep
+
+Price every type of each group's ladder over a recipe, one group moved at a time
+
+```
+inference quantize recipe sweep [OPTIONS] --kld-base <KLD_BASE> --output <OUTPUT>
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `-m, --model <MODEL>` |  | The source `.gguf` (F32, F16 or BF16 tensors) |
+| `--checkpoint <CHECKPOINT>` |  | Without `-m`, the Hugging Face checkpoint to convert; with it, the checkpoint whose expert stacks are read in place of the GGUF's, as in `quantize gguf` |
+| `--tokenizer-pre <TOKENIZER_PRE>` |  | A converted checkpoint's `tokenizer.ggml.pre`, for a tokenizer llama.cpp's pre-tokenizer table does not know |
+| `--imatrix <IMATRIX>` |  | llama.cpp's imatrix (`.dat` or `.gguf`), for the tensors no Hessian covers |
+| `--hessians <HESSIANS>` |  | Input Hessians (`quantize hessians`): the tensors they cover are quantized with GPTQ's error feedback |
+| `--gptq-damp <GPTQ_DAMP>` | `0.1` | With `--hessians`, the share of each Hessian's mean diagonal added to it before the feedback |
+| `--quantizer <QUANTIZER>` | `ik-llama` | Whose quantizer the bytes match. Possible values: `llama-cpp`, `ik-llama`. |
+| `--cpu` | `false` | Quantize on the CPU even where a GPU quantizer writes the type |
+| `--kld-base <KLD_BASE>` | required | A llama-perplexity KL divergence base (`quantize kld --text` writes one). Repeatable: each move is scored on all |
+| `--tok-model-id <TOK_MODEL_ID>` |  | The original model whose `config.json` and tokenizer a multimodal GGUF needs |
+| `--device <DEVICE>` |  | The device to score on (`cuda:N`, `vulkan:N`, `cpu`, ...) [default: the best available] |
+| `--work <WORK>` | `recipe-work` | The directory for the quantized model and its moves, on a disk with room for two of the model |
+| `--recipe <RECIPE>` |  | The recipe to price moves from [default: the groups found in the model] |
+| `-o, --output <OUTPUT>` | required | The table to write (JSON), for `allocate` |
+
+### inference quantize recipe allocate
+
+Choose types from a sweep: the least KL divergence within a size, or the smallest size within a KL divergence. The prices are summed, so measure or refine what it chooses
+
+```
+inference quantize recipe allocate [OPTIONS] --sweep <SWEEP> --output <OUTPUT> <--max-bytes <MAX_BYTES>|--max-kld <MAX_KLD>>
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--sweep <SWEEP>` | required | The table `sweep` wrote |
+| `--max-bytes <MAX_BYTES>` |  | The largest file, in bytes |
+| `--max-kld <MAX_KLD>` |  | The highest KL divergence |
+| `-o, --output <OUTPUT>` | required | The recipe to write (JSON) |
+
+### inference quantize recipe measure
+
+Quantize by each recipe and score it, beside its change from the first and that change's error
+
+```
+inference quantize recipe measure [OPTIONS] --kld-base <KLD_BASE> --recipe <RECIPES>
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `-m, --model <MODEL>` |  | The source `.gguf` (F32, F16 or BF16 tensors) |
+| `--checkpoint <CHECKPOINT>` |  | Without `-m`, the Hugging Face checkpoint to convert; with it, the checkpoint whose expert stacks are read in place of the GGUF's, as in `quantize gguf` |
+| `--tokenizer-pre <TOKENIZER_PRE>` |  | A converted checkpoint's `tokenizer.ggml.pre`, for a tokenizer llama.cpp's pre-tokenizer table does not know |
+| `--imatrix <IMATRIX>` |  | llama.cpp's imatrix (`.dat` or `.gguf`), for the tensors no Hessian covers |
+| `--hessians <HESSIANS>` |  | Input Hessians (`quantize hessians`): the tensors they cover are quantized with GPTQ's error feedback |
+| `--gptq-damp <GPTQ_DAMP>` | `0.1` | With `--hessians`, the share of each Hessian's mean diagonal added to it before the feedback |
+| `--quantizer <QUANTIZER>` | `ik-llama` | Whose quantizer the bytes match. Possible values: `llama-cpp`, `ik-llama`. |
+| `--cpu` | `false` | Quantize on the CPU even where a GPU quantizer writes the type |
+| `--kld-base <KLD_BASE>` | required | A llama-perplexity KL divergence base (`quantize kld --text` writes one). Repeatable: each move is scored on all |
+| `--tok-model-id <TOK_MODEL_ID>` |  | The original model whose `config.json` and tokenizer a multimodal GGUF needs |
+| `--device <DEVICE>` |  | The device to score on (`cuda:N`, `vulkan:N`, `cpu`, ...) [default: the best available] |
+| `--work <WORK>` | `recipe-work` | The directory for the quantized model and its moves, on a disk with room for two of the model |
+| `--recipe <RECIPES>` | required | A recipe (JSON). Repeatable |
+| `-o, --output <OUTPUT>` |  | Write the scores to this file as JSON |
+
+### inference quantize recipe refine
+
+Move a recipe's groups along their ladders a step at a time, each step scored in the recipe as it stands and taken when it beats twice the error of its change and the model still fits
+
+```
+inference quantize recipe refine [OPTIONS] --kld-base <KLD_BASE> --max-bytes <MAX_BYTES> --output <OUTPUT>
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `-m, --model <MODEL>` |  | The source `.gguf` (F32, F16 or BF16 tensors) |
+| `--checkpoint <CHECKPOINT>` |  | Without `-m`, the Hugging Face checkpoint to convert; with it, the checkpoint whose expert stacks are read in place of the GGUF's, as in `quantize gguf` |
+| `--tokenizer-pre <TOKENIZER_PRE>` |  | A converted checkpoint's `tokenizer.ggml.pre`, for a tokenizer llama.cpp's pre-tokenizer table does not know |
+| `--imatrix <IMATRIX>` |  | llama.cpp's imatrix (`.dat` or `.gguf`), for the tensors no Hessian covers |
+| `--hessians <HESSIANS>` |  | Input Hessians (`quantize hessians`): the tensors they cover are quantized with GPTQ's error feedback |
+| `--gptq-damp <GPTQ_DAMP>` | `0.1` | With `--hessians`, the share of each Hessian's mean diagonal added to it before the feedback |
+| `--quantizer <QUANTIZER>` | `ik-llama` | Whose quantizer the bytes match. Possible values: `llama-cpp`, `ik-llama`. |
+| `--cpu` | `false` | Quantize on the CPU even where a GPU quantizer writes the type |
+| `--kld-base <KLD_BASE>` | required | A llama-perplexity KL divergence base (`quantize kld --text` writes one). Repeatable: each move is scored on all |
+| `--tok-model-id <TOK_MODEL_ID>` |  | The original model whose `config.json` and tokenizer a multimodal GGUF needs |
+| `--device <DEVICE>` |  | The device to score on (`cuda:N`, `vulkan:N`, `cpu`, ...) [default: the best available] |
+| `--work <WORK>` | `recipe-work` | The directory for the quantized model and its moves, on a disk with room for two of the model |
+| `--recipe <RECIPE>` |  | The recipe to start from [default: the groups found in the model] |
+| `--resume <RESUME>` |  | Go on from the state an earlier run over the same inputs left |
+| `--state <STATE>` |  | Where the state goes after every round (JSON) [default: the resumed file, or `refine.json` in `--work`] |
+| `--max-bytes <MAX_BYTES>` | required | The largest file, in bytes |
+| `--rounds <ROUNDS>` | `8` | The most rounds, each a quantized model and a scoring pass over it with every step |
+| `--pairs <PAIRS>` | `3` | Steps up and down scored together when none alone helps |
+| `-o, --output <OUTPUT>` | required | The refined recipe to write (JSON), for `quantize gguf --recipe` |
 

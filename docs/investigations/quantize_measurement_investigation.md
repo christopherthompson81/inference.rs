@@ -151,3 +151,32 @@ Then the published 0.6B Qwen3 on CUDA, 4 chunks of 512, `quantize kv-layers` at 
 
 Implication: the script goes. The two worst layers, 0 and 5, are the two its profile already protects. Four chunks leave about 1% of noise (layer 3 comes out at -1.2%), so a profile to keep
 wants more of them.
+
+## Run 12 - 2026-12-25 18:33
+
+`quantize recipe`: the sweep, allocate, measure and refine loop of the script this replaces, in one process over the
+layer stream. First a run on the 0.8B Qwen3.5 checkpoint (safetensors, converted as it is read), 16 chunks of 512:
+groups found, then every type of every group priced.
+
+23 moves in 31.8 s, quantizing included. One finding: every type of the `mtp` group priced alike, KLD 0.04380 +/- 0,
+since no score runs the draft head. An allocation would always give it the smallest type. The draft head's own tensors
+are now a rule at q6_k in the recipe that `groups` writes, not a group.
+
+## Run 13 - 2026-12-25 18:39
+
+The whole loop with a limit of 560 MB, from the groups' starting types:
+
+| | bytes | KLD |
+|---|---|---|
+| starting recipe | 511378368 | 0.04380 |
+| allocated: predicted | 556077504 | 0.01719 |
+| allocated: measured | 556077504 | 0.01644, -0.02736 +/- 0.00297 from the start |
+| refined from the start, not from the allocation | 553567168 | 0.02218 |
+
+Sweep 30.2 s, measure 10.4 s, two rounds of refine 27.3 s, a third by `--resume` 13.5 s with the same scores as the
+second. `quantize gguf --recipe` on the refined recipe writes the same bytes as the model refine kept, and that file
+loaded whole scores 0.02184.
+
+Refining from the start stops at 0.02218 after one step: no single step helps within the 6 MB left, and no pair fits.
+The allocation, which moves several groups at once, is 26% lower at half a percent more bytes. So refine from an
+allocation, as the guide now says; the search is the script's, unchanged.

@@ -104,6 +104,7 @@ mod qwen3_tts_tiny;
 mod qwen4exp_text_tiny;
 mod qwen_omni_tiny;
 mod qwen_vl_tiny;
+mod recipe_tiny;
 mod reply_formats_tiny;
 mod rope_encoder_embedding_tiny;
 mod rwkv_tiny;

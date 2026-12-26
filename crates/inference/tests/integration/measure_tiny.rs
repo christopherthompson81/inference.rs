@@ -57,7 +57,7 @@ const QUANT_KV_HEAD_DIM: usize = 64;
 const KV_CONTEXT: usize = 512;
 const SCORES: &str = "scores.json";
 const PRE_TOKENIZER: &str = "default";
-const GGUF: &str = "model.gguf";
+pub(crate) const GGUF: &str = "model.gguf";
 // the tensors a candidate replaces: a layer's, the embedding, the head
 const REPLACED: [&str; 3] = [
     r"^blk\.1\.ffn_down_exps\.weight$",
@@ -107,7 +107,7 @@ fn on(builder: ModelBuilder, device: Option<&str>) -> ModelBuilder {
 }
 
 /// Bases of the model's own logits shifted by a fixed pattern, over tokens every tiny vocabulary has.
-async fn write_bases(model: &Model, dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+pub(crate) async fn write_bases(model: &Model, dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut bases = Vec::new();
     for (i, (n_ctx, chunks)) in BASES.into_iter().enumerate() {
         let tokens = prompt(i, n_ctx * chunks);
@@ -354,7 +354,7 @@ fn requantized(checkpoint: &Path, out: &Path, tensors: &str, alone: bool) -> any
     Ok(())
 }
 
-fn gguf_builder(dir: &Path, checkpoint: &Path) -> GgufModelBuilder {
+pub(crate) fn gguf_builder(dir: &Path, checkpoint: &Path) -> GgufModelBuilder {
     GgufModelBuilder::new(dir.to_string_lossy(), vec![GGUF])
         .with_tok_model_id(checkpoint.to_string_lossy())
         .with_dtype(ModelDType::F32)

@@ -55,6 +55,11 @@ pub enum QuantizeCommand {
     /// Which layers' K/V cache a low bit width hurts, scored as decoding reads the cache over llama-perplexity bases:
     /// each layer in turn at `--probe`, the model loaded once. Prints the model's KV cache profile
     KvLayers(KvLayersOptions),
+
+    /// Which type each group of a model's tensors takes, chosen by what it costs the model's KL divergence: groups found
+    /// in the GGUF, a sweep of their types, the best choice for a size, and a refinement measured in place
+    #[command(subcommand)]
+    Recipe(RecipeCommand),
 }
 
 #[derive(Args, Clone)]
@@ -173,6 +178,173 @@ pub struct KldOptions {
     /// model's choice]
     #[arg(long, value_name = "true|false")]
     pub residual_activations: Option<bool>,
+}
+
+#[derive(Subcommand, Clone)]
+pub enum RecipeCommand {
+    /// Write the groups a model's tensors fall into as a recipe to edit: `{groups: [{name, pattern, ladder, type}],
+    /// rules: ["<regex>=<type>"]}`, a ladder the types a group may take, the smallest first
+    Groups {
+        #[command(flatten)]
+        source: RecipeSourceOptions,
+
+        /// The recipe to write (JSON)
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+    },
+
+    /// Price every type of each group's ladder over a recipe, one group moved at a time
+    Sweep {
+        #[command(flatten)]
+        source: RecipeSourceOptions,
+
+        #[command(flatten)]
+        scoring: RecipeScoringOptions,
+
+        /// The recipe to price moves from [default: the groups found in the model]
+        #[arg(long)]
+        recipe: Option<PathBuf>,
+
+        /// The table to write (JSON), for `allocate`
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+    },
+
+    /// Choose types from a sweep: the least KL divergence within a size, or the smallest size within a KL divergence.
+    /// The prices are summed, so measure or refine what it chooses
+    #[command(group(clap::ArgGroup::new("target").required(true)))]
+    Allocate {
+        /// The table `sweep` wrote
+        #[arg(long)]
+        sweep: PathBuf,
+
+        /// The largest file, in bytes
+        #[arg(long, group = "target")]
+        max_bytes: Option<u64>,
+
+        /// The highest KL divergence
+        #[arg(long, group = "target")]
+        max_kld: Option<f64>,
+
+        /// The recipe to write (JSON)
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+    },
+
+    /// Quantize by each recipe and score it, beside its change from the first and that change's error
+    Measure {
+        #[command(flatten)]
+        source: RecipeSourceOptions,
+
+        #[command(flatten)]
+        scoring: RecipeScoringOptions,
+
+        /// A recipe (JSON). Repeatable
+        #[arg(long = "recipe", required = true)]
+        recipes: Vec<PathBuf>,
+
+        /// Write the scores to this file as JSON
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Move a recipe's groups along their ladders a step at a time, each step scored in the recipe as it stands and
+    /// taken when it beats twice the error of its change and the model still fits
+    Refine(RefineOptions),
+}
+
+#[derive(Args, Clone)]
+pub struct RefineOptions {
+    #[command(flatten)]
+    pub source: RecipeSourceOptions,
+
+    #[command(flatten)]
+    pub scoring: RecipeScoringOptions,
+
+    /// The recipe to start from [default: the groups found in the model]
+    #[arg(long)]
+    pub recipe: Option<PathBuf>,
+
+    /// Go on from the state an earlier run over the same inputs left
+    #[arg(long, conflicts_with = "recipe")]
+    pub resume: Option<PathBuf>,
+
+    /// Where the state goes after every round (JSON) [default: the resumed file, or `refine.json` in `--work`]
+    #[arg(long)]
+    pub state: Option<PathBuf>,
+
+    /// The largest file, in bytes
+    #[arg(long)]
+    pub max_bytes: u64,
+
+    /// The most rounds, each a quantized model and a scoring pass over it with every step
+    #[arg(long, default_value_t = 8, value_parser = parse_positive_usize)]
+    pub rounds: usize,
+
+    /// Steps up and down scored together when none alone helps
+    #[arg(long, default_value_t = 3)]
+    pub pairs: usize,
+
+    /// The refined recipe to write (JSON), for `quantize gguf --recipe`
+    #[arg(short = 'o', long)]
+    pub output: PathBuf,
+}
+
+/// What a recipe's models are quantized from.
+#[derive(Args, Clone)]
+pub struct RecipeSourceOptions {
+    /// The source `.gguf` (F32, F16 or BF16 tensors)
+    #[arg(short = 'm', long, required_unless_present = "checkpoint")]
+    pub model: Option<PathBuf>,
+
+    /// Without `-m`, the Hugging Face checkpoint to convert; with it, the checkpoint whose expert stacks are read in
+    /// place of the GGUF's, as in `quantize gguf`
+    #[arg(long)]
+    pub checkpoint: Option<PathBuf>,
+
+    /// A converted checkpoint's `tokenizer.ggml.pre`, for a tokenizer llama.cpp's pre-tokenizer table does not know
+    #[arg(long, requires = "checkpoint", conflicts_with = "model")]
+    pub tokenizer_pre: Option<String>,
+
+    /// llama.cpp's imatrix (`.dat` or `.gguf`), for the tensors no Hessian covers
+    #[arg(long)]
+    pub imatrix: Option<PathBuf>,
+
+    /// Input Hessians (`quantize hessians`): the tensors they cover are quantized with GPTQ's error feedback
+    #[arg(long)]
+    pub hessians: Option<PathBuf>,
+
+    /// With `--hessians`, the share of each Hessian's mean diagonal added to it before the feedback
+    #[arg(long, default_value_t = inference_api::gguf_requantize::DEFAULT_GPTQ_DAMP, requires = "hessians")]
+    pub gptq_damp: f64,
+
+    /// Whose quantizer the bytes match
+    #[arg(long, value_enum, default_value_t = QuantizerChoice::IkLlama)]
+    pub quantizer: QuantizerChoice,
+
+    /// Quantize on the CPU even where a GPU quantizer writes the type
+    #[arg(long)]
+    pub cpu: bool,
+}
+
+/// What recipes are scored against.
+#[derive(Args, Clone)]
+pub struct RecipeScoringOptions {
+    /// A llama-perplexity KL divergence base (`quantize kld --text` writes one). Repeatable: each move is scored on all
+    #[arg(long, required = true)]
+    pub kld_base: Vec<PathBuf>,
+
+    /// The original model whose `config.json` and tokenizer a multimodal GGUF needs
+    #[arg(long)]
+    pub tok_model_id: Option<String>,
+
+    /// The device to score on (`cuda:N`, `vulkan:N`, `cpu`, ...) [default: the best available]
+    #[arg(long)]
+    pub device: Option<String>,
+
+    /// The directory for the quantized model and its moves, on a disk with room for two of the model
+    #[arg(long, default_value = "recipe-work")]
+    pub work: PathBuf,
 }
 
 #[derive(Args, Clone)]
@@ -340,8 +512,12 @@ pub struct GgufQuantizeOptions {
 
     /// `<regex>=<type>`, repeatable: the first pattern a tensor's name matches sets its type (`q8_0`, `q6_k`,
     /// `iq4_ks`, ...); tensors none matches are copied as they are
-    #[arg(long = "tensor-type", required_unless_present = "checkpoint")]
+    #[arg(long = "tensor-type", required_unless_present_any = ["checkpoint", "recipe"])]
     pub tensor_types: Vec<String>,
+
+    /// A recipe `quantize recipe` wrote, its rules after the `--tensor-type` ones
+    #[arg(long)]
+    pub recipe: Option<PathBuf>,
 
     /// Without `-m`, the Hugging Face checkpoint to convert. With it, the checkpoint the GGUF was made from (Inkling
     /// 2's own), read in place of its expert stacks: NVFP4 ones written as stored, in llama.cpp's NVFP4 blocks with
@@ -913,6 +1089,7 @@ pub fn resolve_quantize_command(
             | QuantizeCommand::Exl3(_)
             | QuantizeCommand::Hessians(_)
             | QuantizeCommand::KvLayers(_)
+            | QuantizeCommand::Recipe(_)
             | QuantizeCommand::Kld(_)),
         ) => {
             return Ok(other);
@@ -984,6 +1161,7 @@ mod tests {
             | QuantizeCommand::Exl3(_)
             | QuantizeCommand::Hessians(_)
             | QuantizeCommand::KvLayers(_)
+            | QuantizeCommand::Recipe(_)
             | QuantizeCommand::Kld(_) => {
                 unreachable!("these tests quantize UQFF")
             }
@@ -1115,6 +1293,24 @@ mod tests {
             unreachable!()
         };
         Ok(model_type.expect("a quantize subcommand"))
+    }
+
+    #[test]
+    fn a_recipe_takes_a_source_and_a_target() {
+        let parses = |args: &[&str]| measured(&[&["recipe"], args].concat()).is_ok();
+        let allocate = ["allocate", "--sweep", "s", "-o", "r"];
+        assert!(!parses(&allocate));
+        assert!(parses(&[&allocate[..], &["--max-kld", "0.1"]].concat()));
+        let both = ["--max-kld", "0.1", "--max-bytes", "9"];
+        assert!(!parses(&[&allocate[..], &both].concat()));
+        let refine = ["refine", "--kld-base", "b", "--max-bytes", "9", "-o", "r"];
+        assert!(!parses(&refine));
+        assert!(parses(&[&refine[..], &["--checkpoint", "c"]].concat()));
+        let resumed = ["-m", "g", "--resume", "s"];
+        assert!(parses(&[&refine[..], &resumed].concat()));
+        assert!(!parses(
+            &[&refine[..], &resumed, &["--recipe", "r"]].concat()
+        ));
     }
 
     #[test]

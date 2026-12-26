@@ -11,14 +11,18 @@ use inference_core::{
 use tracing::{info, warn};
 
 use crate::engine::{
-    Engine, EngineLoadError, EngineSpec, KldScoreConfig, MeasureConfig, ModelSelected,
-    PagedCacheLayers, PagedCacheLayersState, PagedCacheType,
+    AutoDeviceMapParams, Engine, EngineLoadError, EngineSpec, KldScoreConfig, MeasureConfig,
+    MmprojSelection, ModelDType, ModelSelected, PagedCacheLayers, PagedCacheLayersState,
+    PagedCacheType, RuntimeSpec, TokenSource,
 };
 use crate::engine_logits::{
     KldBase, KldBaseJob, KldBaseWriter, KldRun, LogitsOutput, LogitsReference, PromptInput,
     PromptLogits, PromptLogitsRequest,
 };
 use crate::operations::TokenizeRequest;
+use crate::uqff::{QuantPolicy, resolve_model_source};
+
+const GGUF_EXTENSION: &str = "gguf";
 
 /// How a measurement holds the model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -323,4 +327,108 @@ async fn tokenize(engine: &Engine, text: String) -> anyhow::Result<Vec<u32>> {
 // the BOS encoding adds, which llama-perplexity starts each chunk with
 async fn added_bos(engine: &Engine) -> anyhow::Result<Option<u32>> {
     Ok(tokenize(engine, String::new()).await?.first().copied())
+}
+
+/// `model_id` (a GGUF file, a split one's shards `;`-separated, or a model) resolved to load in `dtype`.
+pub async fn measured_model(
+    model_id: String,
+    tok_model_id: Option<String>,
+    dtype: ModelDType,
+    token_source: &TokenSource,
+) -> anyhow::Result<ModelSelected> {
+    // a split GGUF's shards `;`-separated, in one directory
+    let shards = model_id
+        .split(GGUF_MULTI_FILE_DELIMITER)
+        .map(Path::new)
+        .collect::<Vec<_>>();
+    let gguf = shards[0];
+    let model = if shards
+        .iter()
+        .all(|shard| shard.is_file() && shard.extension().is_some_and(|e| e == GGUF_EXTENSION))
+    {
+        ModelSelected::GGUF {
+            tok_model_id,
+            quantized_model_id: gguf
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map_or_else(|| ".".into(), |p| p.display().to_string()),
+            quantized_filename: shards
+                .iter()
+                .filter_map(|shard| shard.file_name())
+                .map(|f| f.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(GGUF_MULTI_FILE_DELIMITER),
+            quant: None,
+            tokenizer_json: None,
+            mmproj_filename: None,
+            // a multimodal-only architecture loads with the projector published beside its file
+            mmproj_selection: MmprojSelection::Any,
+            lora_adapters: Vec::new(),
+            lora_runtime_config: None,
+            dtype,
+            topology: None,
+            organization: None,
+            write_uqff: None,
+            imatrix: None,
+            calibration_file: None,
+            measure: None,
+            max_edge: None,
+            max_seq_len: AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN,
+            max_batch_size: AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE,
+            max_num_images: None,
+            max_image_length: None,
+            hf_cache_path: None,
+            matformer_config_path: None,
+            matformer_slice_name: None,
+        }
+    } else {
+        ModelSelected::Run {
+            model_id,
+            quant: None,
+            tokenizer_json: None,
+            dtype,
+            topology: None,
+            organization: None,
+            write_uqff: None,
+            from_uqff: None,
+            imatrix: None,
+            calibration_file: None,
+            measure: None,
+            exl3_out: None,
+            max_edge: None,
+            max_seq_len: AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN,
+            max_batch_size: AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE,
+            max_num_images: None,
+            max_image_length: None,
+            hf_cache_path: None,
+            matformer_config_path: None,
+            matformer_slice_name: None,
+        }
+    };
+    Ok(
+        resolve_model_source(model, token_source, false, QuantPolicy::GgufInput)
+            .await?
+            .model,
+    )
+}
+
+/// An engine over `model` that holds one sequence and no cache beside it.
+pub fn measuring_spec(
+    model: ModelSelected,
+    device: Option<String>,
+    token_source: &TokenSource,
+) -> EngineSpec {
+    EngineSpec {
+        model: Some(model),
+        model_id: None,
+        runtime: RuntimeSpec {
+            max_seqs: Some(1),
+            prefix_cache_n: Some(0),
+            paged_attn: Some(false),
+            token_source: Some(token_source.to_string()),
+            device,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
