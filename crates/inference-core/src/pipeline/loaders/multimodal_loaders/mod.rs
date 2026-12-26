@@ -134,7 +134,7 @@ pub use auto::*;
 pub use inference_models_deepseek::loaders::{
     BailingMoeV3VlLoader, DeepSeekV4VlLoader, DeepseekOcrLoader, Dots3NoteMmLoader, Glm4vLoader,
     Glm4vMoeLoader, Glm5NextVlLoader, Glm5vLoader, KimiK3VlLoader, KimiK25Loader, KimiVlLoader,
-    MistralSmall4Loader, YoutuVlLoader,
+    MistralSmall4Loader, NemoChonkVlLoader, YoutuVlLoader,
 };
 #[cfg(feature = "models-gemma")]
 pub use inference_models_gemma::loaders::{

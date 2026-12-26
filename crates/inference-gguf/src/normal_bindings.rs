@@ -69,6 +69,9 @@ pub fn build_normal_bindings(
     if matches!(loader, NormalLoaderType::KimiK3) {
         return kimi_k3_bindings(archive, architecture);
     }
+    if matches!(loader, NormalLoaderType::NemoChonk) {
+        return super::nemochonk_bindings::build_nemochonk_text_bindings(archive);
+    }
     if matches!(loader, NormalLoaderType::Glm5Next) {
         return glm5_next_bindings(archive, architecture);
     }

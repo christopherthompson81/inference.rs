@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 111;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 112;
 
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 107;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 108;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -43,6 +43,7 @@ pub enum CanonicalGgufArchitecture {
     Glm4Moe,
     GlmDsa,
     Glm5Next,
+    NemoChonk,
     SmolLm3,
     Granite,
     GraniteMoe,
@@ -157,6 +158,7 @@ impl CanonicalGgufArchitecture {
             Self::Glm4Moe => "glm4moe",
             Self::GlmDsa => "glm-dsa",
             Self::Glm5Next => "glm5-next",
+            Self::NemoChonk => super::nemochonk_bindings::TEXT_ARCHITECTURE,
             Self::SmolLm3 => "smollm3",
             Self::Granite => "granite",
             Self::GraniteMoe => "granitemoe",
@@ -279,6 +281,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "glm4moe" => Ok(Self::Glm4Moe),
             "glm-dsa" => Ok(Self::GlmDsa),
             "glm5-next" => Ok(Self::Glm5Next),
+            super::nemochonk_bindings::TEXT_ARCHITECTURE => Ok(Self::NemoChonk),
             "smollm3" => Ok(Self::SmolLm3),
             "granite" => Ok(Self::Granite),
             "granitemoe" => Ok(Self::GraniteMoe),
@@ -751,6 +754,8 @@ const GLM4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GLM4];
 const GLM4_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GLM4Moe];
 const GLM_DSA_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GlmMoeDsa];
 const GLM5_NEXT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Glm5Next];
+const NEMOCHONK_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::NemoChonk];
+const NEMOCHONK_TENSORS: &[&str] = &[".ssm_beta.", ".hc_attn_read."];
 const SMOLLM3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::SmolLm3];
 const GRANITE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Granite];
 const GRANITE_MOE_LOADERS: &[NormalLoaderType] = &[
@@ -1047,6 +1052,15 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::Adjacent,
         required_metadata: DSA_METADATA,
         required_tensors: DSA_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    // no positions: the pairing is never used
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::NemoChonk,
+        compatible_loaders: NEMOCHONK_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: MOE_METADATA,
+        required_tensors: NEMOCHONK_TENSORS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -1877,6 +1891,11 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
             GgufLayout::SplitMlaKvB,
             GgufLayout::StackedExperts,
         ],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::NemoChonk,
+        architectures: &[CanonicalGgufArchitecture::NemoChonk],
+        layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
     },
     NativeModelAdapter {
         loader: NormalLoaderType::Glm5Next,
@@ -2915,6 +2934,7 @@ mod tests {
             CanonicalGgufArchitecture::Glm4,
             CanonicalGgufArchitecture::GlmDsa,
             CanonicalGgufArchitecture::Glm5Next,
+            CanonicalGgufArchitecture::NemoChonk,
             CanonicalGgufArchitecture::HyV4,
             CanonicalGgufArchitecture::SmolLm3,
             CanonicalGgufArchitecture::Granite,

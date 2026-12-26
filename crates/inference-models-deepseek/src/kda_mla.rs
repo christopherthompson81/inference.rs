@@ -15,10 +15,9 @@ use crate::deepseek_family::{
     build_nextn_mtp_head,
 };
 use crate::device_map::DeviceMappedMask;
-use crate::gdn::KdaConfig;
+use crate::gdn::{KdaConfig, KimiDeltaAttention};
 use crate::kda_mla_common::{
-    KdaMlaMixer, KdaPass, KdaReplays, build_kda_hybrid_cache, load_kda_mla_mixer,
-    load_kda_moe_or_mlp,
+    KdaMlaMixer, build_kda_hybrid_cache, load_kda_mla_mixer, load_kda_moe_or_mlp,
 };
 use crate::kv_cache::{EitherCache, HybridLayerCache};
 use crate::layers::masker::{CausalMaskConfig, PastKvLenCache};
@@ -32,6 +31,7 @@ use crate::model::{
 use crate::paged_attention::{
     AttentionImplementation, HybridPagedKvCacheConfig, ModelConfigLike, ModelConfigMetadata,
 };
+use crate::recurrent_pass::{RecurrentPass, RecurrentReplays};
 use crate::speculative::{
     SpeculativeAttachInfo, SpeculativeBatchPlan, SpeculativeCommitRow, SpeculativeConfig,
     SpeculativePrefillCtx, SpeculativeProposalBatch, SpeculativeProposeBatchCtx,
@@ -189,7 +189,7 @@ pub struct KdaMlaModel {
     norm: RmsNorm,
     lm_head: Arc<dyn QuantMethod>,
     mtp: Option<KdaMlaMtp>,
-    kda_replays: KdaReplays,
+    kda_replays: RecurrentReplays<KimiDeltaAttention>,
     cache: EitherCache,
     mapper: Box<dyn crate::device_map::DeviceMapper + Send + Sync>,
     device: Device,
@@ -338,7 +338,7 @@ impl KdaMlaModel {
             norm,
             lm_head,
             mtp,
-            kda_replays: KdaReplays::default(),
+            kda_replays: RecurrentReplays::default(),
             cache: EitherCache::Hybrid(Arc::new(Mutex::new(cache))),
             mapper,
             device: real_device,
@@ -376,7 +376,7 @@ impl KdaMlaModel {
         mut x: Tensor,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        let mut kda_pass = KdaPass::new(ctx, self.label, self.drafting().is_some())?;
+        let mut kda_pass = RecurrentPass::new(ctx, self.label, self.drafting().is_some())?;
         let mut cache = self.cache.hybrid();
         // later chunks attend through the paged cache, so only the first needs a mask
         let mask = if ctx.is_first_prompt_chunk() {
@@ -416,7 +416,7 @@ impl KdaMlaModel {
                         None,
                     )
                 }
-                KdaMlaMixer::Kda(kda) => kda_pass.forward(kda, layer_idx, xn, &mut cache),
+                KdaMlaMixer::Kda(kda) => kda_pass.forward(&**kda, layer_idx, xn, &mut cache),
             })?;
         }
         self.kda_replays.keep(kda_pass);

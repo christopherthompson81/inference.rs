@@ -315,6 +315,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_kimi_k3,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::NemoChonk,
+        build: build_nemochonk,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Glm5Next,
         build: build_glm5_next,
     },
@@ -3505,6 +3509,113 @@ fn build_glm_moe_dsa(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> 
     Ok(JsonValue::Object(config))
 }
 
+// Mistral's `params.json`; what llama.cpp leaves out of the file it hardcodes
+fn build_nemochonk(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    const HOUSEHOLDER_UPDATES: usize = 3;
+    const ACTIVATION_CAP: f64 = 16.0;
+    // a GGUF holds what each stream keeps, not the logit this scales
+    const MAX_FORGET: f64 = 0.0;
+    const MTP_DEPTH: usize = 3;
+
+    let blocks = metadata.required_usize("block_count")?;
+    let mapped = transformer_block_count(metadata)?;
+    let per_block = |suffix: &str| {
+        // a head from a file of its own leaves the model's arrays without an entry for it
+        let values = match metadata.per_layer_usize(suffix, blocks) {
+            Err(_) if blocks > mapped => metadata.per_layer_usize(suffix, mapped)?,
+            values => values?,
+        };
+        values.ok_or_else(|| {
+            NormalConfigSynthesisError::new(format!(
+                "NemoChonk config requires `{}`",
+                metadata.key(suffix)
+            ))
+        })
+    };
+    let kv_heads = per_block("attention.head_count_kv")?;
+    let dense = per_block("feed_forward_length")?;
+    let experts = per_block("expert_feed_forward_length")?;
+    let mut pattern = String::new();
+    for block in 0..mapped {
+        pattern.push(if kv_heads[block] == 0 { 'M' } else { '*' });
+        if dense[block] > 0 {
+            pattern.push('-');
+        } else if experts[block] > 0 {
+            pattern.push('E');
+        }
+    }
+    let largest = |values: &[usize]| values.iter().copied().max().unwrap_or(0);
+    if matches!(metadata.expert_gating()?, Some(ExpertGating::Softmax)) {
+        return Err(NormalConfigSynthesisError::new(
+            "NemoChonk routes its experts by sigmoid scores",
+        ));
+    }
+    let renormalize = metadata.optional_bool("expert_weights_norm")?;
+    let gdp_heads = metadata.required_usize("ssm.group_count")?;
+    let v_heads = metadata.required_usize("ssm.time_step_rank")?;
+    let inner = metadata.required_usize("ssm.inner_size")?;
+    if v_heads == 0 || !inner.is_multiple_of(v_heads) {
+        return Err(NormalConfigSynthesisError::new(format!(
+            "`{}` ({inner}) is not a multiple of {v_heads} heads",
+            metadata.key("ssm.inner_size")
+        )));
+    }
+    let dsa = json!({
+        "topk": metadata.required_usize("attention.indexer.top_k")?,
+        "n_heads": metadata.required_usize("attention.indexer.head_count")?,
+        "head_dim": metadata.required_usize("attention.indexer.key_length")?,
+        "norm_eps": metadata.required_f64("attention.layer_norm_epsilon")?,
+    });
+    let mut config = json!({
+        "architectures": ["MistralLarge5ForCausalLM"],
+        "dim": metadata.required_uniform_usize("embedding_length")?,
+        "head_dim": metadata.required_usize("attention.key_length")?,
+        "hidden_dim": largest(&dense),
+        "n_heads": metadata.required_uniform_nonzero_usize("attention.head_count")?,
+        "n_kv_heads": largest(&kv_heads),
+        "norm_eps": metadata.required_f64("attention.layer_norm_rms_epsilon")?,
+        "vocab_size": metadata.vocab_size()?,
+        "tied_embeddings": metadata.tie_word_embeddings(),
+        "max_position_embeddings": metadata.required_usize("context_length")?,
+        "hybrid_layer_pattern": pattern,
+        "squared_relu_tanh_clamp_scale": ACTIVATION_CAP,
+        "dsa": dsa,
+        "moe": {
+            "num_experts": metadata.required_usize("expert_count")?,
+            "num_experts_per_tok": metadata.required_usize("expert_used_count")?,
+            "expert_hidden_dim": largest(&experts),
+            "num_shared_experts": metadata.required_usize("expert_shared_count")?,
+            "expert_latent_dim": metadata.required_usize("moe_latent_size")?,
+            "routed_scale": metadata.required_f64("expert_weights_scale")?,
+            "renorm_strategy": if renormalize == Some(false) { "SIGMOID" } else { "NORMALIZED_SIGMOID" },
+            "router_bias_space": metadata.optional_string("router_bias_space")?.unwrap_or("score"),
+        },
+        "gdp": {
+            "n_qk_heads": gdp_heads,
+            "n_v_heads": v_heads,
+            "qk_head_dim": metadata.required_usize("ssm.state_size")?,
+            "v_head_dim": inner / v_heads,
+            "conv_kernel_size": metadata.required_usize("ssm.conv_kernel")?,
+            "decay": { "lower_bound": metadata.optional_f64("ssm.decay_min")? },
+            "num_householder": HOUSEHOLDER_UPDATES,
+            "updates_outermost": true,
+        },
+        "residual": { "wide_residual": {
+            "num_residuals": metadata.required_usize("hyper_connection.count")?,
+            "retention": { "max_forget": MAX_FORGET },
+        } },
+    });
+    if blocks > mapped {
+        config["mtp"] = json!({
+            "n_layers": blocks - mapped,
+            "depth": MTP_DEPTH,
+            "is_moe": true,
+            "dsa": dsa,
+        });
+    }
+    Ok(config)
+}
+
 fn build_glm5_next(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let num_layers = transformer_block_count(metadata)?;
     let total_blocks = metadata.required_usize("block_count")?;
@@ -6381,6 +6492,7 @@ mod tests {
                 | NormalLoaderType::GLM4Moe
                 | NormalLoaderType::GlmMoeDsa
                 | NormalLoaderType::Glm5Next
+                | NormalLoaderType::NemoChonk
                 | NormalLoaderType::Qwen2Moe
                 | NormalLoaderType::Qwen3Moe
                 | NormalLoaderType::GroveMoe
@@ -6644,6 +6756,40 @@ mod tests {
                 format!("{}.attention.head_count_kv", architecture.as_str()),
                 GgufValue::Array(vec![GgufValue::I32(0); LAYER_COUNT]),
             );
+        }
+        if matches!(loader, NormalLoaderType::NemoChonk) {
+            for (suffix, value) in [
+                ("ssm.group_count", 2),
+                ("ssm.time_step_rank", 2),
+                ("ssm.state_size", 128),
+                ("ssm.inner_size", 128),
+                ("ssm.conv_kernel", 4),
+                ("hyper_connection.count", 3),
+                ("attention.key_length", 32),
+                ("attention.indexer.head_count", 4),
+                ("attention.indexer.key_length", 32),
+                ("attention.indexer.top_k", 16),
+                ("expert_shared_count", 1),
+                ("moe_latent_size", 32),
+                ("expert_gating_func", 2),
+            ] {
+                insert_u32(&mut metadata, architecture, suffix, value);
+            }
+            let epsilon = "attention.layer_norm_epsilon";
+            insert_f32(&mut metadata, architecture, epsilon, 1e-6);
+            insert_f32(&mut metadata, architecture, "expert_weights_scale", 3.16);
+            for (suffix, values) in [
+                ("attention.head_count_kv", [0, 1, 0, 1]),
+                ("feed_forward_length", [64, 0, 0, 0]),
+                ("expert_feed_forward_length", [0, 0, 64, 64]),
+            ] {
+                metadata.insert(
+                    format!("{}.{suffix}", architecture.as_str()),
+                    GgufValue::Array(values.map(GgufValue::I32).to_vec()),
+                );
+            }
+            tensors
+                .extend(["blk.0.ssm_beta.weight", "blk.0.hc_attn_read.weight"].map(str::to_string));
         }
         if matches!(loader, NormalLoaderType::BailingMoeV3) {
             insert_f32(&mut metadata, architecture, "kda.gate_lower_bound", -5.0);
@@ -7224,6 +7370,11 @@ mod tests {
             NormalLoaderType::KimiK3 => {
                 assert_deserializes(loader, config, models::kimi_k3::Config::from_json)
             }
+            NormalLoaderType::NemoChonk => {
+                use inference_models_deepseek::nemochonk::config::Config;
+                let read = Config::from_json(&config.to_string()).unwrap();
+                assert_eq!(read.hybrid_layer_pattern, "M-*ME*E");
+            }
             NormalLoaderType::Glm5Next => assert_deserializes(
                 loader,
                 config,
@@ -7410,6 +7561,17 @@ mod tests {
                 assert_deserializes(loader, config, models::minimax_m3::Config::from_json)
             }
         }
+    }
+
+    #[test]
+    fn a_nemochonk_head_from_its_own_file_drafts() {
+        let loader = NormalLoaderType::NemoChonk;
+        let (architecture, mut metadata, tensors) = default_fixture(&loader);
+        insert_u32(&mut metadata, architecture, "block_count", 5);
+        insert_u32(&mut metadata, architecture, "nextn_predict_layers", 1);
+        let config = synthesize_normal_config_value(&loader, &metadata, &tensors).unwrap();
+        assert_eq!(config["mtp"]["n_layers"], 1);
+        assert_native_config_deserializes(&loader, config);
     }
 
     #[test]

@@ -10,6 +10,10 @@ impl AutoMultimodalLoader {
         let auto_cfg: AutoMultimodalLoaderConfig = serde_json::from_str(config)?;
         inference_nn::loaders::refuse_original_janus(config)?;
 
+        if inference_nn::loaders::is_nemochonk_params(config) {
+            return Ok(MultimodalLoaderType::NemoChonkVl);
+        }
+
         // Voxtral: params.json has `multimodal` but no `architectures`
         if auto_cfg.multimodal.is_some() && auto_cfg.architectures.is_empty() {
             once_log_debug("Automatic loader type determined to be `voxtral`");

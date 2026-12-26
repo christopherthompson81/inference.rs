@@ -100,6 +100,8 @@ pub(crate) mod mllama;
 pub(crate) mod muse_glimmer;
 #[cfg(feature = "models-qwen")]
 pub(crate) mod muse_spark;
+#[cfg(feature = "models-deepseek")]
+pub(crate) mod nemochonk;
 #[cfg(feature = "models-ssm")]
 pub(crate) mod nemotron_omni;
 #[cfg(feature = "models-ssm")]

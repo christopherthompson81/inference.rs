@@ -367,7 +367,7 @@ impl NormalLoader {
             &config,
         );
 
-        let chat_template = super::loading::load_chat_template(
+        let mut chat_template = super::loading::load_chat_template(
             paths,
             self.jinja_explicit.as_ref(),
             self.chat_template.as_ref(),
@@ -378,6 +378,7 @@ impl NormalLoader {
                 overrides_checkpoint: false,
             },
         );
+        super::loading::fill_bos_eos(&mut chat_template, self.inner.default_bos_eos(&config));
 
         // cloned out so the tracker lock is not held through calibration and the UQFF write
         let tracked = tracker.get().clone();

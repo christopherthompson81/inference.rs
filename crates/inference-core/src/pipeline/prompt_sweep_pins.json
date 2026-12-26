@@ -293,6 +293,20 @@
     "tools offered": "16062831331902267553",
     "user": "10555876629066731538"
   },
+  "crates/inference-models-deepseek/src/nemochonk/chat_template.jinja": {
+    "awkward characters": "17205603000632118356",
+    "awkward spaces": "17602891342748770040",
+    "awkward tools": "12143901875155454379",
+    "empty": "7147987979478387837",
+    "history": "11287979664624479983",
+    "history no thinking": "11287979664624479983",
+    "history thinking": "11287979664624479983",
+    "parts": "1926075703554726043",
+    "system": "10226472723307912717",
+    "tools": "4607673453412287486",
+    "tools offered": "5405650040567018326",
+    "user": "892526482872379881"
+  },
   "crates/inference-models-deepseek/src/prompts/deepseek_v32.jinja": {
     "awkward characters": "7829639018344574323",
     "awkward spaces": "1226564761928791791",

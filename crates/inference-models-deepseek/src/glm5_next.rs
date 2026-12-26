@@ -23,7 +23,7 @@ use crate::deepseek_family::{
 use crate::device_map::{DeviceMappedMask, DeviceMapper, DummyDeviceMapper};
 use crate::dsa::{DsaConfig, DsaSharedState};
 use crate::gdn::{KdaConfig, KimiDeltaAttention};
-use crate::kda_mla_common::{KdaMlaMixer as Mixer, KdaPass, KdaReplays};
+use crate::kda_mla_common::KdaMlaMixer as Mixer;
 use crate::kv_cache::{
     EitherCache, HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType,
     RecurrentLayerConfig, RecurrentStateSpec,
@@ -42,6 +42,7 @@ use crate::paged_attention::{
     AttentionImplementation, AuxiliaryPagedKvCacheConfig, HybridPagedKvCacheConfig,
     ModelConfigLike, ModelConfigMetadata, PagedAttention,
 };
+use crate::recurrent_pass::{RecurrentPass, RecurrentReplays};
 use crate::serde_default_fn;
 use crate::utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder};
 
@@ -566,7 +567,7 @@ pub struct Model {
     lm_head: Arc<dyn QuantMethod>,
     hc_mult: usize,
     mtp: Option<MtpHead<StandardMtpBlock<MlaAttention, MoeOrMlp>>>,
-    kda_replays: KdaReplays,
+    kda_replays: RecurrentReplays<KimiDeltaAttention>,
     text_prefix: &'static str,
     cache: EitherCache,
     mapper: Box<dyn crate::device_map::DeviceMapper + Send + Sync>,
@@ -760,7 +761,7 @@ impl Model {
             lm_head,
             hc_mult: cfg.hc_mult,
             mtp,
-            kda_replays: KdaReplays::default(),
+            kda_replays: RecurrentReplays::default(),
             text_prefix,
             cache: EitherCache::Hybrid(Arc::new(Mutex::new(cache))),
             mapper,
@@ -790,7 +791,7 @@ impl Model {
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let drafting = self.mtp.as_ref().is_some_and(|m| m.n_predict() > 0);
-        let mut kda_pass = KdaPass::new(ctx, "GLM-5.3-Flash", drafting)?;
+        let mut kda_pass = RecurrentPass::new(ctx, "GLM-5.3-Flash", drafting)?;
         let mut cache = self.cache.hybrid();
 
         let mask = if ctx.is_first_prompt_chunk() {
@@ -833,7 +834,7 @@ impl Model {
                         None,
                     )
                 }
-                Mixer::Kda(kda) => kda_pass.forward(kda, layer_idx, xn, &mut cache),
+                Mixer::Kda(kda) => kda_pass.forward(&**kda, layer_idx, xn, &mut cache),
             })?;
         }
 

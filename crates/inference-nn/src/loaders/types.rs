@@ -178,6 +178,13 @@ macro_rules! normal_loader_table {
                 loader: Mistral4Loader,
                 feature: "models-deepseek",
             },
+            NemoChonk {
+                cli: "nemochonk",
+                hf: "MistralLarge5ForCausalLM",
+                model_type: "mistral_large5",
+                loader: NemoChonkLoader,
+                feature: "models-deepseek",
+            },
             DeepSeekV3 {
                 cli: "deepseekv3",
                 hf: "DeepseekV3ForCausalLM",
@@ -710,6 +717,12 @@ macro_rules! multimodal_loader_table {
                 loader: MistralSmall4Loader,
                 feature: "models-deepseek",
             },
+            NemoChonkVl {
+                cli: "nemochonk_vl",
+                hf: "MistralLarge5ForConditionalGeneration",
+                loader: NemoChonkVlLoader,
+                feature: "models-deepseek",
+            },
             Llama4 { cli: "llama4", hf: "Llama4ForConditionalGeneration", loader: VLlama4Loader, feature: "models-llama" },
             Gemma3n { cli: "gemma3n", hf: "Gemma3nForConditionalGeneration", loader: Gemma3nLoader, feature: "models-gemma" },
             Qwen3VL { cli: "qwen3vl", hf: "Qwen3VLForConditionalGeneration", loader: Qwen3VLLoader, feature: "models-qwen" },
@@ -843,6 +856,15 @@ macro_rules! multimodal_loader_table {
 
 normal_loader_table!(normal_loader_types);
 multimodal_loader_table!(multimodal_loader_types);
+
+/// Whether `config` is NemoChonk's `params.json`, which names no architecture.
+pub fn is_nemochonk_params(config: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(config).is_ok_and(|config| {
+        config.get("architectures").is_none()
+            && config.get("hybrid_layer_pattern").is_some()
+            && config.get("gdp").is_some()
+    })
+}
 
 impl NormalLoaderType {
     /// Checkpoints too large to have been run: a tiny model in their layout agrees with a reference, and that is all.

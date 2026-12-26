@@ -46,7 +46,9 @@ pub mod loaders;
 pub mod minicpm3;
 pub mod mistral4;
 mod moonvit_inputs;
+pub mod nemochonk;
 pub mod prompts;
+mod recurrent_pass;
 #[cfg(test)]
 mod resize_tests;
 pub mod sarvam_mla;

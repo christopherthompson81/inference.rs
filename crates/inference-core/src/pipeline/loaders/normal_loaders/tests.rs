@@ -840,6 +840,32 @@ fn native_gguf_isq_predicates_match_model_linear_sites() -> Result<()> {
         )?;
     }
 
+    assert_default_isq_paths(
+        "NemoChonkLoader",
+        &NemoChonkLoader,
+        "",
+        &[
+            "layers.0.attention.wq.weight",
+            "layers.0.attention.wo_gate.weight",
+            "layers.0.attention.w_decay.weight",
+            "layers.1.ffn.ffn.w2.weight",
+            "layers.6.attention.indexer.wq_b.weight",
+            "layers.9.experts.w1.weight",
+            "layers.9.shared_experts.w2.weight",
+            "layers.9.routed_expert_up_proj.weight",
+            "mtp_layers.0.attention.wo.weight",
+            "mtp_linear.weight",
+            "output.weight",
+        ],
+        &[
+            "layers.0.attention.o_norm.weight",
+            "layers.0.attention.conv1d.weight",
+            "layers.9.gate.weight",
+            "layers.9.routed_expert_norm.weight",
+            "vision_encoder.transformer.layers.0.attention.wq.weight",
+        ],
+    )?;
+
     let deepseek_config = deepseek_moe_config();
     let glm5_next_config = glm5_next_config();
     assert_default_isq_paths(
