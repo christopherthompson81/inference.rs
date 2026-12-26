@@ -1300,6 +1300,9 @@ impl QTensor {
     }
 }
 
+/// Set to run quantized weights on the CPU without rounding activations ([`cpu_exact`]).
+pub const CPU_EXACT_ENV: &str = "INFERENCE_CPU_EXACT";
+
 #[derive(Clone, Debug)]
 pub enum QMatMul {
     QTensor(std::sync::Arc<QTensor>),
@@ -1376,6 +1379,9 @@ impl QTensor {
     /// Fused m==1 matmul over same-dtype tensors sharing one lhs (e.g. qkv or gate+up in
     /// decode): one lhs quantization and one parallel region. None when unsupported.
     pub fn gemv_fused_shared_lhs(ts: &[&Self], lhs: &Tensor) -> Result<Option<Vec<Tensor>>> {
+        if cpu_exact() {
+            return Ok(None);
+        }
         #[cfg(target_arch = "aarch64")]
         {
             if ts.is_empty() || !lhs.device().is_cpu() || lhs.dtype() != crate::DType::F32 {
@@ -1523,6 +1529,9 @@ impl QTensor {
     /// (token, expert-id) pair gemvs against its expert's rows via the repacked cache.
     /// Returns None when the layout, dtype, or device is unsupported.
     pub fn indexed_gemv(&self, x: &Tensor, ids: &Tensor) -> Result<Option<Tensor>> {
+        if cpu_exact() {
+            return Ok(None);
+        }
         #[cfg(target_arch = "aarch64")]
         {
             if !x.device().is_cpu()
@@ -1814,9 +1823,19 @@ impl crate::CustomOp1 for QTensor {
     }
 }
 
+/// Whether CPU matmuls take a quantized weight's floats and unrounded f32 activations ([`CPU_EXACT_ENV`]): slow,
+/// the reference the int8 kernels are measured against.
+pub fn cpu_exact() -> bool {
+    static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EXACT.get_or_init(|| std::env::var(CPU_EXACT_ENV).is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
 impl crate::Module for QMatMul {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
+            Self::QTensor(t) if cpu_exact() && t.device().is_cpu() => {
+                Self::Tensor(t.dequantize(&Device::Cpu)?).forward(xs)
+            }
             Self::QTensor(t) => xs.apply_op1_no_bwd(t.as_ref()),
             Self::Tensor(w) => {
                 // a weight kept as stored (a float GGUF linear) meets other activations in the wider dtype

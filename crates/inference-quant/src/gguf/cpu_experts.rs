@@ -67,7 +67,7 @@ pub fn supports(ty: GgufType, cols: usize) -> bool {
 /// Whether weights of this type that live on the CPU skip these kernels. They round activations to int8, which changes
 /// what DeepSeek V4's sparse attention selects; experts offloaded from a GPU take them, as its kernels round too.
 pub(super) fn resident_stays_exact(ty: GgufType) -> bool {
-    ty == GgufType::Mxfp4
+    ty == GgufType::Mxfp4 || inference_tensor::quantized::cpu_exact()
 }
 
 /// [`supports`] for experts that live on the CPU rather than being offloaded from a GPU.

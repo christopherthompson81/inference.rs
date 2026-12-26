@@ -18,7 +18,7 @@ const ITEM_ROWS: usize = 64;
 /// Whether [`matmul`] runs a `ty` weight `cols` wide.
 pub(crate) fn supports(ty: GgufType, cols: usize) -> bool {
     (cpu_dot::supports_32(ty) && !resident_stays_exact(ty) && cols.is_multiple_of(QK32))
-        || (is_ternary(ty) && cols.is_multiple_of(QK_K))
+        || (is_ternary(ty) && !resident_stays_exact(ty) && cols.is_multiple_of(QK_K))
 }
 
 fn is_ternary(ty: GgufType) -> bool {
