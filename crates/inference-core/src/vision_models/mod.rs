@@ -36,6 +36,8 @@ pub(crate) mod deepseek_v4;
 pub(crate) mod dots3_note;
 #[cfg(feature = "models-qwen")]
 pub(crate) mod dots_ocr;
+#[cfg(feature = "models-qwen")]
+pub(crate) mod fish_realtime;
 #[cfg(feature = "models-gemma")]
 pub(crate) mod gemma3;
 #[cfg(feature = "models-gemma")]

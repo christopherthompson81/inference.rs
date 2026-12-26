@@ -19,6 +19,8 @@ use crate::{hf_convert_tiny as converted, mamba_tiny, published_tiny, rwkv_tiny}
 
 #[path = "../support/audio_flamingo3_tiny.rs"]
 mod audio_flamingo3;
+#[path = "../support/fish_realtime_tiny.rs"]
+mod fish_realtime;
 #[path = "../support/glm_asr_tiny.rs"]
 mod glm_asr;
 #[path = "../support/granite_speech_tiny.rs"]
@@ -244,6 +246,7 @@ fn rows() -> Vec<Row> {
         }),
         ("flash_next_vl", Picture, qwen_vl::tiny_flash_next_vl),
         ("audio_flamingo3", Clip, audio_flamingo3::tiny_checkpoint),
+        ("fish_realtime", Clip, fish_realtime::tiny_checkpoint),
         ("glm_asr", Clip, glm_asr::tiny_checkpoint),
         ("higgs_audio", Clip, higgs_audio::tiny_checkpoint),
         ("granite_speech", Clip, granite_speech::tiny_checkpoint),

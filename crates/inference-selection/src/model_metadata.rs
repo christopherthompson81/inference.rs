@@ -987,6 +987,14 @@ impl SupportedArch for MultimodalLoaderType {
                     ex!("ggml-org/higgs-audio-v3-stt-GGUF", "GGUF"),
                 ],
             },
+            Self::FishRealtime => ArchMetadata {
+                families: &["Fish Audio Realtime 1 mini (speech in, text out)"],
+                modalities: &[Text, Audio],
+                examples: &[
+                    ex!("fishaudio/realtime1-mini-thinker"),
+                    ex!("ggml-org/Realtime1-Mini-Thinker-GGUF", "GGUF"),
+                ],
+            },
             Self::VibeVoiceAsr => ArchMetadata {
                 families: &["VibeVoice-ASR (speaker-attributed, timed transcripts)"],
                 modalities: &[Text, Audio],

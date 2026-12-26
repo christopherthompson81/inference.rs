@@ -1,7 +1,7 @@
 use std::{any::Any, sync::Arc};
 
 use inference_audio::whisper::{LogMelMax, WhisperLogMel};
-use inference_tensor::{Device, Tensor};
+use inference_tensor::Device;
 use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
@@ -74,22 +74,8 @@ pub fn log_mel_chunks(
     samples: &[f32],
     device: &Device,
 ) -> anyhow::Result<AudioClip> {
-    let log_mel = log_mel(audio);
-    let frames = log_mel.frames(samples, LogMelMax::Clip);
-    let valid_frames = frames.len();
-    let chunk = 2 * audio.n_window;
-    let padded_frames = valid_frames.div_ceil(chunk) * chunk;
-    let n_mels = log_mel.n_mels;
-    let mut mel = vec![0.0f32; n_mels * padded_frames];
-    for (t, frame) in frames.iter().enumerate() {
-        for (m, &value) in frame.iter().enumerate() {
-            mel[m * padded_frames + t] = value;
-        }
-    }
-    Ok(AudioClip {
-        mel: Tensor::from_vec(mel, (n_mels, padded_frames), device)?,
-        valid_frames,
-    })
+    let frames = log_mel(audio).frames(samples, LogMelMax::Clip);
+    Ok(AudioClip::new(&frames, audio, device)?)
 }
 
 impl Qwen3AsrInputsProcessor {

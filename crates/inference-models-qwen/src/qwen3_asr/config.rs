@@ -3,6 +3,16 @@ use serde::Serialize;
 
 use crate::layers::Activation;
 
+/// Which tokens the audio encoder's layers let see each other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub enum AudioAttention {
+    /// Those within a window of `n_window_infer` frames, over sinusoidal positions.
+    #[default]
+    Windows,
+    /// Each itself and the ones before it, `window` in all, over rotary positions.
+    Causal { window: usize, theta: f32 },
+}
+
 #[derive(Debug, Clone, Serialize, inference_json::FromJson)]
 pub struct AudioConfig {
     pub d_model: usize,
@@ -15,6 +25,28 @@ pub struct AudioConfig {
     pub n_window: usize,
     pub n_window_infer: usize,
     pub activation_function: Activation,
+    #[serde(skip)]
+    pub attention: AudioAttention,
+}
+
+impl AudioConfig {
+    /// The tower's weights, its projector's included.
+    pub fn weight_elems(&self) -> usize {
+        let (d, c, ffn) = (
+            self.d_model,
+            self.downsample_hidden_size,
+            self.encoder_ffn_dim,
+        );
+        let freq = self.num_mel_bins.div_ceil(2).div_ceil(2).div_ceil(2);
+        let convs = (c * 9 + c) + 2 * (c * c * 9 + c);
+        let layer = 4 * (d * d + d) + 2 * (d * ffn) + ffn + d + 4 * d;
+        convs
+            + c * freq * d
+            + self.encoder_layers * layer
+            + 2 * d
+            + (d * d + d)
+            + (d * self.output_dim + self.output_dim)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, inference_json::FromJson)]
@@ -101,22 +133,27 @@ pub enum Layout {
     Transformers,
 }
 
-impl Layout {
-    pub fn audio_tower(self) -> &'static str {
-        match self {
-            Self::Original => "thinker.audio_tower",
-            Self::Transformers => "model.audio_tower",
-        }
-    }
+/// Where a checkpoint keeps the audio tower and its projector's two linears.
+#[derive(Debug, Clone, Copy)]
+pub struct TowerNames {
+    pub tower: &'static str,
+    pub projector: [&'static str; 2],
+}
 
-    // the projector's two linears
-    pub fn projector(self) -> [&'static str; 2] {
+impl Layout {
+    pub fn tower(self) -> TowerNames {
         match self {
-            Self::Original => ["thinker.audio_tower.proj1", "thinker.audio_tower.proj2"],
-            Self::Transformers => [
-                "model.multi_modal_projector.linear_1",
-                "model.multi_modal_projector.linear_2",
-            ],
+            Self::Original => TowerNames {
+                tower: "thinker.audio_tower",
+                projector: ["thinker.audio_tower.proj1", "thinker.audio_tower.proj2"],
+            },
+            Self::Transformers => TowerNames {
+                tower: "model.audio_tower",
+                projector: [
+                    "model.multi_modal_projector.linear_1",
+                    "model.multi_modal_projector.linear_2",
+                ],
+            },
         }
     }
 

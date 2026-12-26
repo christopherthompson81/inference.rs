@@ -43,7 +43,7 @@ impl OmniTowers for Towers {
         let uvb = UnVarBuilder::new();
         self.vision.fill_residual_tensors(&uvb.pp(VISION_TOWER));
         let mut tensors = uvb.to_safetensors();
-        tensors.extend(self.audio.residual_tensors(AudioLayout::Original));
+        tensors.extend(self.audio.residual_tensors(AudioLayout::Original.tower()));
         tensors
     }
 }
@@ -77,7 +77,7 @@ pub fn thinker(
         audio: AudioEncoder::new(
             &thinker.audio_config,
             tower_vb,
-            AudioLayout::Original,
+            AudioLayout::Original.tower(),
             &device,
         )?,
     };

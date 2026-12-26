@@ -33,6 +33,7 @@ mod engine_recovery_tiny;
 mod ernie4_5_tiny;
 mod exaone_tiny;
 mod falcon_h1_tiny;
+mod fish_realtime_tiny;
 mod gemma3_tiny;
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 mod gemma_audio_tiny;

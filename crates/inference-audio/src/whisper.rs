@@ -20,6 +20,12 @@ pub enum LogMelMax {
     Clip,
 }
 
+fn log10_floored(frames: &mut [Vec<f32>]) {
+    for value in frames.iter_mut().flatten() {
+        *value = value.max(POWER_FLOOR).log10();
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct WhisperLogMel {
     pub sample_rate: u32,
@@ -87,15 +93,40 @@ impl WhisperLogMel {
 
     fn log_frames(&self, samples: &[f32], range: std::ops::Range<usize>) -> Vec<Vec<f32>> {
         let mut frames = self.powers(samples, range);
-        for value in frames.iter_mut().flatten() {
-            *value = value.max(POWER_FLOOR).log10();
-        }
+        log10_floored(&mut frames);
         frames
     }
 
     /// Mel powers of frames `range`, each from the reflection-padded signal around it; the frame after the last that
     /// [`Self::frame_count`] counts is there too.
     pub fn powers(&self, samples: &[f32], range: std::ops::Range<usize>) -> Vec<Vec<f32>> {
+        self.powers_from(samples, range, 0)
+    }
+
+    /// The frames `samples` hold whole, as `torch.stft(center=False)` has them: none reads past the samples it covers, so
+    /// a stream's frames never change as more arrives.
+    pub fn uncentered_frame_count(&self, samples: usize) -> usize {
+        match samples.checked_sub(self.n_fft) {
+            Some(rest) => rest / self.hop_length + 1,
+            None => 0,
+        }
+    }
+
+    /// The first `count` frames of [`Self::uncentered_frame_count`], floored below the fixed `max` and scaled.
+    pub fn uncentered_frames(&self, samples: &[f32], count: usize, max: f32) -> Vec<Vec<f32>> {
+        let mut frames = self.powers_from(samples, 0..count, self.n_fft / 2);
+        log10_floored(&mut frames);
+        self.scale(&mut frames, max);
+        frames
+    }
+
+    // frame 0 starts `first` into the padded signal
+    fn powers_from(
+        &self,
+        samples: &[f32],
+        range: std::ops::Range<usize>,
+        first: usize,
+    ) -> Vec<Vec<f32>> {
         let n_fft = self.n_fft;
         let pad = n_fft / 2;
         let len = samples.len();
@@ -117,7 +148,7 @@ impl WhisperLogMel {
         let n_freqs = n_fft / 2 + 1;
         range
             .map(|frame| {
-                let start = frame * self.hop_length;
+                let start = first + frame * self.hop_length;
                 let mut buf: Vec<Complex32> = (0..n_fft)
                     .zip(&window)
                     .map(|(k, &w)| Complex32::new(at(start + k) * w, 0.0))
@@ -180,6 +211,23 @@ mod tests {
             pieced.extend(mel.frames_in(&samples, start..(start + 97).min(count), peak));
         }
         assert_eq!(pieced, whole);
+    }
+
+    #[test]
+    fn uncentered_frames_stay_as_more_samples_arrive() {
+        let samples: Vec<f32> = (0..RATE as usize)
+            .map(|i| (i as f32 * 0.37).sin())
+            .collect();
+        let mel = extractor();
+        let frames = |samples: &[f32]| {
+            mel.uncentered_frames(samples, mel.uncentered_frame_count(samples.len()), 1.5)
+        };
+        let whole = frames(&samples);
+        assert_eq!(whole.len(), 98);
+        let first = frames(&samples[..2000]);
+        assert_eq!(first.len(), 11);
+        assert_eq!(first, whole[..11]);
+        assert!(frames(&samples[..399]).is_empty());
     }
 
     // the clip's maximum maps to (max + 4) / 4 and nothing sits more than 8 below it

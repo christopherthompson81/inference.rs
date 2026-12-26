@@ -11,6 +11,7 @@ use inference_nn::{get_mut_arcmutex, serde_default_fn};
 pub mod dots;
 pub mod dream;
 pub mod exaone4_5;
+pub mod fish_realtime;
 pub mod grove_moe;
 pub mod higgs_audio;
 pub mod internvl;

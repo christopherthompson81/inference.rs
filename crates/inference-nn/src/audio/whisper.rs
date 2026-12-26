@@ -10,7 +10,10 @@ use inference_tensor::nn::{Conv1d, Conv1dConfig, LayerNorm, Linear, Module};
 use inference_tensor::{D, DType, Device, Result, Tensor};
 
 use crate::attention::{AttentionMask, FlashParams, SdpaParams};
-use crate::layers::{Activation, Sdpa, conv1d, layer_norm, linear_b};
+use crate::kv_cache::KvCache;
+use crate::layers::{
+    Activation, CausalMaskConfig, CausalMasker, RotaryEmbedding, Sdpa, conv1d, layer_norm, linear_b,
+};
 use crate::utils::unvarbuilder::UnVarBuilder;
 
 /// The checkpoint names a layer's weights go by.
@@ -166,24 +169,30 @@ impl Attention {
         })
     }
 
-    fn forward(
-        &self,
-        xs: &Tensor,
-        rotary: Option<&WhisperRotary>,
-        keys: Option<usize>,
-    ) -> Result<Tensor> {
-        let (b, t, d) = xs.dims3()?;
+    // `(batch, heads, frames, head_dim)` queries, keys and values
+    fn project(&self, xs: &Tensor) -> Result<[Tensor; 3]> {
+        let (b, t, _) = xs.dims3()?;
         let heads = |proj: &Linear| -> Result<Tensor> {
             proj.forward(xs)?
                 .reshape((b, t, self.num_heads, self.head_dim))?
                 .transpose(1, 2)?
                 .contiguous()
         };
-        let (mut q, mut k, v) = (
+        Ok([
             heads(&self.q_proj)?,
             heads(&self.k_proj)?,
             heads(&self.v_proj)?,
-        );
+        ])
+    }
+
+    fn forward(
+        &self,
+        xs: &Tensor,
+        rotary: Option<&WhisperRotary>,
+        keys: Option<usize>,
+    ) -> Result<Tensor> {
+        let t = xs.dim(1)?;
+        let [mut q, mut k, v] = self.project(xs)?;
         if let Some(rotary) = rotary {
             q = rotary.apply(&q)?.contiguous()?;
             k = rotary.apply(&k)?.contiguous()?;
@@ -196,6 +205,23 @@ impl Attention {
             ),
             _ => (k, v),
         };
+        self.attend(&q, &k, &v, &AttentionMask::None)
+    }
+
+    fn forward_causal(
+        &self,
+        xs: &Tensor,
+        piece: &CausalPiece,
+        cache: &mut KvCache,
+    ) -> Result<Tensor> {
+        let [q, k, v] = self.project(xs)?;
+        let (q, k) = piece.rotary.forward(&q, &k, &piece.positions)?;
+        let (k, v) = cache.append(&k, &v)?;
+        self.attend(&q, &k, &v, &piece.mask)
+    }
+
+    fn attend(&self, q: &Tensor, k: &Tensor, v: &Tensor, mask: &AttentionMask) -> Result<Tensor> {
+        let (b, _, t, _) = q.dims4()?;
         let params = SdpaParams {
             n_kv_groups: 1,
             sliding_window: None,
@@ -204,17 +230,10 @@ impl Attention {
             sinks: None,
             chunk: None,
         };
-        // empty seqlens: the flash path's non-varlen kernel, bidirectional
-        let out = Sdpa.run_attention(
-            &q,
-            &k,
-            &v,
-            &AttentionMask::None,
-            Some(&FlashParams::empty(false)),
-            &params,
-        )?;
+        // empty seqlens: the flash path's non-varlen kernel, bidirectional but for `mask`
+        let out = Sdpa.run_attention(q, k, v, mask, Some(&FlashParams::empty(false)), &params)?;
         self.out_proj
-            .forward(&out.transpose(1, 2)?.reshape((b, t, d))?)
+            .forward(&out.transpose(1, 2)?.reshape((b, t, ()))?)
     }
 
     fn residual_tensors(&self, uvb: &UnVarBuilder) {
@@ -222,6 +241,80 @@ impl Attention {
         uvb.pp("k_proj").add(&self.k_proj);
         uvb.pp("v_proj").add(&self.v_proj);
         uvb.pp(self.names.out_proj()).add(&self.out_proj);
+    }
+}
+
+/// What causal layers with rotary positions keep between the pieces of a stream: each layer's K/V of the last positions,
+/// and how many came before.
+pub struct WhisperCausalState {
+    layers: Vec<KvCache>,
+    /// The positions one attends to, itself included.
+    window: usize,
+    theta: f32,
+    position: usize,
+}
+
+struct CausalPiece {
+    rotary: RotaryEmbedding,
+    positions: Tensor,
+    mask: AttentionMask,
+}
+
+impl WhisperCausalState {
+    pub fn new(layers: usize, window: usize, theta: f32) -> Self {
+        Self {
+            layers: (0..layers)
+                .map(|_| KvCache::new_rotating(2, window, window))
+                .collect(),
+            window,
+            theta,
+            position: 0,
+        }
+    }
+
+    fn piece(&self, frames: usize, head_dim: usize, like: &Tensor) -> Result<CausalPiece> {
+        const ADJACENT_PAIRS: bool = false;
+        let (device, dtype) = (like.device(), like.dtype());
+        let ids = Tensor::zeros((1, frames), DType::U32, device)?;
+        let kept = [self.position.min(self.window)];
+        Ok(CausalPiece {
+            rotary: RotaryEmbedding::over(
+                self.theta,
+                head_dim,
+                self.position..self.position + frames,
+                device,
+                ADJACENT_PAIRS,
+                dtype,
+            )?,
+            positions: Tensor::arange(0u32, frames as u32, device)?.unsqueeze(0)?,
+            mask: CausalMasker.make_causal_mask(
+                &ids,
+                &kept.as_slice(),
+                dtype,
+                &CausalMaskConfig {
+                    sliding_window: Some(self.window),
+                    // the kernels' own causal mask has no offset for the K/V kept from before
+                    force_custom: true,
+                },
+            )?,
+        })
+    }
+
+    /// `layers` over the stream's next `(1, frames, d_model)`.
+    pub fn encode(&mut self, layers: &[WhisperEncoderLayer], xs: &Tensor) -> Result<Tensor> {
+        let frames = xs.dim(1)?;
+        let Some(first) = layers.first() else {
+            return Ok(xs.clone());
+        };
+        let piece = self.piece(frames, first.self_attn.head_dim, xs)?;
+        let mut xs = xs.clone();
+        for (layer, cache) in layers.iter().zip(&mut self.layers) {
+            let normed = layer.self_attn_layer_norm.forward(&xs)?;
+            let attended = layer.self_attn.forward_causal(&normed, &piece, cache)?;
+            xs = layer.feed_forward((xs + attended)?)?;
+        }
+        self.position += frames;
+        Ok(xs)
     }
 }
 
@@ -265,7 +358,10 @@ impl WhisperEncoderLayer {
         let attended =
             self.self_attn
                 .forward(&self.self_attn_layer_norm.forward(xs)?, rotary, keys)?;
-        let xs = (xs + attended)?;
+        self.feed_forward((xs + attended)?)
+    }
+
+    fn feed_forward(&self, xs: Tensor) -> Result<Tensor> {
         let ffn = self.fc2.forward(
             &self
                 .activation
