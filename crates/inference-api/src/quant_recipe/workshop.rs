@@ -11,7 +11,7 @@ use super::refine::{Move, Trial, Trials};
 use super::{PART, Price, Recipe, SweepTable, mean, paired};
 use crate::engine::{KldScoreConfig, MeasureConfig, ModelDType};
 use crate::engine_logits::KldRun;
-use crate::gguf_requantize::{RequantizeInputs, Requantizer, writable_type};
+use crate::gguf_requantize::{RequantizeInputs, Requantizer, takes_hessians, writable_type};
 use crate::measure::{Placement, ScoringPath, measure, measured_model, measuring_spec};
 
 const BASE: &str = "recipe.gguf";
@@ -118,6 +118,7 @@ impl<'a> Workshop<'a> {
             overlays: BTreeMap::new(),
             built: false,
         };
+        workshop.check_hessians()?;
         let patterns = recipe.groups.iter().map(|group| &group.pattern);
         let patterns = patterns.chain(&recipe.rules).cloned().collect::<Vec<_>>();
         let made_of = format!("{}\n{}\n", scoring.identity(inputs)?, patterns.join("\n"));
@@ -130,6 +131,28 @@ impl<'a> Workshop<'a> {
             std::fs::write(inputs_file, made_of)?;
         }
         Ok(workshop)
+    }
+
+    // every type a group may take is one its tensors' Hessians can be used with
+    fn check_hessians(&self) -> anyhow::Result<()> {
+        let Some(hessians) = &self.requantizer.plan.hessians else {
+            return Ok(());
+        };
+        for (at, group) in self.recipe.groups.iter().enumerate() {
+            let tensors = self.tensors_of(&self.recipe, &[at])?;
+            if !tensors.iter().any(|name| hessians.covers(name)) {
+                continue;
+            }
+            for ty in group.ladder.types() {
+                if !takes_hessians(writable_type(ty)?) {
+                    anyhow::bail!(
+                        "group `{}` cannot step to `{ty}`: it has no GPTQ error feedback for the group's Hessians",
+                        group.name
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn file(&self, name: &str) -> PathBuf {

@@ -110,7 +110,9 @@ mod gguf_imatrix;
 mod gguf_write;
 mod inkling2_recipe;
 mod qwen4_recipe;
-pub use gguf_imatrix::{HessianDir, ImatrixMapping, cimatrix_for_gguf, hessians_for_gguf};
+pub use gguf_imatrix::{
+    HessianDir, ImatrixMapping, cimatrix_for_gguf, hessians_for_checkpoint, hessians_for_gguf,
+};
 pub use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
 pub use inference_gguf::official_checkpoint_experts;
 pub use inference_nn::control_vectors;

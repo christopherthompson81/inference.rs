@@ -134,7 +134,7 @@ pub fn run_hidream_quantize(options: HiDreamQuantizeOptions, global: GlobalOptio
 /// Rewrites a float GGUF with the given per-tensor types.
 pub fn run_gguf_quantize(options: GgufQuantizeOptions) -> Result<()> {
     initialize_logging();
-    let gpu = (!options.cpu || options.hessians.is_some())
+    let gpu = (!options.cpu)
         .then(|| gguf_requantize::quantizer_gpu(options.hessians.is_some()))
         .flatten();
     #[cfg(feature = "cuda")]
@@ -152,6 +152,10 @@ pub fn run_gguf_quantize(options: GgufQuantizeOptions) -> Result<()> {
         && rules.is_empty()
         && options.outtype.is_none()
     {
+        anyhow::ensure!(
+            options.hessians.is_none(),
+            "`--hessians` takes `--tensor-type` rules: Inkling 2's own recipe has no error feedback"
+        );
         return write_inkling2_recipe(&options, dir, gpu);
     }
     let mut requantizer = gguf_requantize::Requantizer::open(&gguf_requantize::RequantizeInputs {
@@ -336,7 +340,7 @@ impl From<RecipeSourceOptions> for gguf_requantize::RequantizeInputs {
     fn from(options: RecipeSourceOptions) -> Self {
         let hessians = options.hessians.is_some();
         Self {
-            gpu: (!options.cpu || hessians)
+            gpu: (!options.cpu)
                 .then(|| gguf_requantize::quantizer_gpu(hessians))
                 .flatten(),
             model: options.model,

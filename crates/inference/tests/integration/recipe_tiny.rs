@@ -12,7 +12,7 @@ use inference_api::quant_recipe::{
     measure_recipes, refine, sweep,
 };
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
-use inference_tensor::Device;
+use inference_tensor::{Device, Tensor};
 
 use crate::measure_tiny::{GGUF, gguf_builder, write_bases};
 use crate::tiny_harness::convert_hf_to_gguf;
@@ -21,6 +21,9 @@ use crate::tiny_harness::convert_hf_to_gguf;
 const LADDER: [&str; 2] = ["q4_0", "q8_0"];
 const SMALL: &str = LADDER[0];
 const LARGE: &str = LADDER[1];
+// a trellis type, with no GPTQ error feedback
+const UNFED: &str = "iq4_kt";
+const OUTPUT: &str = "output.weight";
 const ROUNDS: usize = 4;
 const KLD_TOLERANCE: f64 = 1e-9;
 const PRE_TOKENIZER: &str = "default";
@@ -76,6 +79,22 @@ async fn a_recipe_is_priced_allocated_and_refined() -> anyhow::Result<()> {
         group.ladder = Ladder::new(LADDER);
         group.ty = SMALL.to_string();
     }
+
+    // a type the group's Hessians cannot be used with is named before any model is written
+    let mut fed = self::inputs(&model);
+    fed.hessians = Some(dir.path().join("hessians.safetensors"));
+    let output = start.groups.iter().position(|group| group.name == "output");
+    let cols = Requantizer::open(&inputs)?.header().tensor_infos[OUTPUT]
+        .shape
+        .dims()[1];
+    let hessian = Tensor::eye(cols, inference_tensor::DType::F32, &Device::Cpu)?;
+    let hessians = std::collections::HashMap::from([(OUTPUT, hessian)]);
+    inference_tensor::safetensors::save(&hessians, fed.hessians.as_ref().expect("set above"))?;
+    let mut unfed = start.clone();
+    unfed.groups[output.expect("named above")].ladder = Ladder::new([SMALL, UNFED]);
+    let refused = sweep(&fed, &scoring("fed"), &unfed).await;
+    assert!(refused.is_err_and(|e| format!("{e:#}").contains(UNFED)));
+    assert!(!dir.path().join("fed").join("recipe.gguf").exists());
 
     let table = sweep(&inputs, &scoring("sweep"), &start).await?;
     assert_eq!(table.prices.len(), start.groups.len());

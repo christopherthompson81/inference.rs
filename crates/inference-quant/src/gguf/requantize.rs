@@ -28,19 +28,15 @@ const GGML_F32: u32 = 0;
 const ROWS_PER_TASK: usize = 64;
 // the source bytes read at once: one expert of an expert stack, else rows up to this
 const SLICE_BYTES: usize = 64 << 20;
-/// The share of a Hessian's mean diagonal GPTQ adds to it by default (its `percdamp`): 0.01 fit the calibration's
-/// domain and lost on other text, 0.1 held up across held-out text (quant_allocation_investigation Run 9).
 // set, each GPTQ tensor logs its reconstruction error and its Hessians' off-diagonal share (a diagnostic)
-#[cfg(feature = "cuda")]
 const GPTQ_REPORT_ENV: &str = "INFERENCE_GPTQ_REPORT";
 // the stacked factors and rows one batched GPTQ pass over a stack's experts takes at most
-#[cfg(feature = "cuda")]
 const GPTQ_BATCH_BYTES: usize = 2 << 30;
-// GPTQ inputs read ahead of the GPU (each a tensor's bytes and Hessians, an expert stack ~0.8 GB)
-#[cfg(feature = "cuda")]
+// GPTQ inputs read ahead of the pass (each a tensor's bytes and Hessians, an expert stack ~0.8 GB)
 const GPTQ_PREFETCH_DEPTH: usize = 3;
-#[cfg(feature = "cuda")]
 const GPTQ_LOADER_THREAD: &str = "gptq-loader";
+/// The share of a Hessian's mean diagonal GPTQ adds to it by default (its `percdamp`): 0.01 fit the calibration's
+/// domain and lost on other text, 0.1 held up across held-out text (quant_allocation_investigation Run 9).
 pub const DEFAULT_GPTQ_DAMP: f64 = 0.1;
 // f32 bytes of rows the GPU quantizes in one call (its scratch takes about three times this)
 const GPU_CHUNK_BYTES: usize = 1 << 30;
@@ -136,7 +132,7 @@ pub fn quantize_matrix(
     Ok(out)
 }
 
-fn quantize_slice(
+pub(super) fn quantize_slice(
     ty: GgufType,
     cols: usize,
     values: &[f32],
@@ -191,11 +187,15 @@ pub trait HessianSource: Send + Sync {
     /// for all its experts or none).
     fn hessian(&self, name: &str, expert: Option<usize>) -> Result<Option<Vec<f32>>>;
 
-    /// GPTAQ's cross moment beside tensor `name`'s Hessian (`(X_fp - X_q)^T X_q / n`, `[cols, cols]`), where its
-    /// Hessian was collected over a quantized model's inputs paired with the full-precision model's.
-    fn cross(&self, _name: &str) -> Result<Option<Vec<f32>>> {
+    /// GPTAQ's cross moment beside the Hessian [`Self::hessian`] gives for the same `name` and `expert`
+    /// (`(X_fp - X_q)^T X_q / n`, `[cols, cols]`), where that was collected over a quantized model's inputs paired with
+    /// the full-precision model's.
+    fn cross(&self, _name: &str, _expert: Option<usize>) -> Result<Option<Vec<f32>>> {
         Ok(None)
     }
+
+    /// Whether any Hessian is held for tensor `name`, its own or its experts'.
+    fn covers(&self, name: &str) -> bool;
 }
 
 /// A safetensors file of Hessians keyed by GGUF tensor name.
@@ -224,6 +224,10 @@ impl HessianSource for HessianFile {
                 .to_vec1::<f32>()?,
         ))
     }
+
+    fn covers(&self, name: &str) -> bool {
+        self.0.get(name).is_ok()
+    }
 }
 
 /// A checkpoint the GGUF was made from, read in place of the GGUF's tensors where it holds them: its NVFP4 stacks
@@ -241,6 +245,16 @@ pub trait CheckpointSource: Send + Sync {
     fn values(&self, tensor: &str) -> Result<Vec<f32>>;
 }
 
+/// Whether a tensor with a Hessian can be written as `ty`: with GPTQ's error feedback, or a float type that needs none.
+pub fn takes_hessians(ty: GgufType) -> bool {
+    // F8_E4M3 rounds each value alone, so nothing it could feed back is lost
+    let float = matches!(
+        ty,
+        GgufType::F32 | GgufType::F16 | GgufType::BF16 | GgufType::F8E4M3
+    );
+    float || super::gptq::supports(ty)
+}
+
 /// The rules for which tensors become which type, in order: the first pattern matching a name wins, and a tensor
 /// no pattern matches is copied as it is.
 pub struct RequantizePlan {
@@ -256,7 +270,7 @@ pub struct RequantizePlan {
     /// The device whose quantizers write the types they cover (the same bytes as the CPU's, sooner).
     pub gpu: Option<Device>,
     /// Input Hessians: a tensor with one (each expert of a stack with its own or the stack's), of a type GPTQ covers,
-    /// is quantized with GPTQ-style error feedback on `gpu` (CUDA).
+    /// is quantized with GPTQ-style error feedback, on `gpu` where that is CUDA, else on the host.
     pub hessians: Option<Box<dyn HessianSource>>,
     /// With `hessians`, only their diagonals weigh the quantizer (the baseline the feedback is measured against).
     pub hessian_weights_only: bool,
@@ -423,19 +437,19 @@ fn scale_name(weight: &str) -> String {
     format!("{}.scale", weight.strip_suffix(".weight").unwrap_or(weight))
 }
 
-// what GPTQ reads for a tensor before its GPU pass: its Hessians and its values, uploaded as stored and widened to
-// f32 on the GPU (rows of the last dimension)
-#[cfg(feature = "cuda")]
+// what GPTQ reads for a tensor before its pass: its Hessians and its values, on the pass's device as stored and widened
+// to f32 there (rows of the last dimension)
 struct GptqInput {
     shared: Option<Vec<f32>>,
     cross: Option<Vec<f32>>,
     per_expert: Vec<Option<Vec<f32>>>,
+    // each expert's, beside its own Hessian
+    per_expert_cross: Vec<Option<Vec<f32>>>,
     values: Tensor,
 }
 
-// `t`'s GPTQ input from the source at `offset`, or None when no Hessian covers it
-#[cfg(feature = "cuda")]
-// `checkpoint`: where a tensor planned from the checkpoint's values reads them
+// `t`'s GPTQ input, or None when no Hessian covers it; `checkpoint` where a tensor planned from the checkpoint's values
+// reads them
 fn load_gptq(
     t: &Planned<'_>,
     hessians: &dyn HessianSource,
@@ -446,15 +460,18 @@ fn load_gptq(
     let experts = if t.dims.len() == 3 { t.dims[0] } else { 1 };
     let span = profile::span("gptq.hessians", None);
     let shared = hessians.hessian(t.name, None)?;
-    let per_expert = if t.dims.len() == 3 {
-        // each expert's file read and unpacked side by side (a stack's are GBs)
-        (0..experts)
-            .into_par_iter()
-            .map(|e| hessians.hessian(t.name, Some(e)))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
+    let cross = hessians.cross(t.name, None)?;
+    let stacked = if t.dims.len() == 3 { experts } else { 0 };
+    // each expert's file read and unpacked side by side (a stack's are GBs)
+    let (per_expert, per_expert_cross) = (0..stacked)
+        .into_par_iter()
+        .map(|e| {
+            Ok((
+                hessians.hessian(t.name, Some(e))?,
+                hessians.cross(t.name, Some(e))?,
+            ))
+        })
+        .collect::<Result<(Vec<_>, Vec<_>)>>()?;
     drop(span);
     if shared.is_none() && per_expert.iter().all(Option::is_none) {
         return Ok(None);
@@ -466,9 +483,10 @@ fn load_gptq(
         let values = Tensor::from_vec(values, (rows, cols), device)?;
         device.synchronize()?;
         return Ok(Some(GptqInput {
-            cross: hessians.cross(t.name)?,
             shared,
+            cross,
             per_expert,
+            per_expert_cross,
             values,
         }));
     }
@@ -493,16 +511,16 @@ fn load_gptq(
     device.synchronize()?;
     drop(span);
     Ok(Some(GptqInput {
-        cross: hessians.cross(t.name)?,
         shared,
+        cross,
         per_expert,
+        per_expert_cross,
         values,
     }))
 }
 
 // `t` quantized with GPTQ feedback from its loaded input (a stack's experts each with their own Hessian, or the
 // stack's for all)
-#[cfg(feature = "cuda")]
 fn gptq_tensor(
     t: &Planned<'_>,
     ty: GgufType,
@@ -514,6 +532,7 @@ fn gptq_tensor(
         shared,
         cross,
         per_expert,
+        per_expert_cross,
         values,
     } = input;
     let cols = *t.dims.last().unwrap_or(&1);
@@ -523,9 +542,15 @@ fn gptq_tensor(
     let expert_rows = rows / experts;
     // the diagnostic reads the values on the host
     let host = || values.flatten_all()?.to_vec1::<f32>();
+    let named = |err| inference_tensor::Error::Msg(format!("{}: {err}", t.name));
+    // the shared Hessian, with its cross moment where it has one
     let prepare = |h: &[f32]| {
-        super::gptq::prepare(h, cols, !plan.hessian_weights_only, plan.gptq_damp, device)
-            .map_err(|err| inference_tensor::Error::Msg(format!("{}: {err}", t.name)))
+        let feedback = !plan.hessian_weights_only;
+        let prepared = super::gptq::prepare(h, cols, feedback, plan.gptq_damp, device)?;
+        match &cross {
+            Some(cross) => prepared.with_cross(cross, device),
+            None => Ok(prepared),
+        }
     };
     let quantize = |values: &Tensor, prepared: &super::gptq::Prepared| {
         super::gptq::quantize(
@@ -542,12 +567,7 @@ fn gptq_tensor(
     };
     // experts sharing one Hessian are rows of one matrix to it (GPTQ treats rows alone): one pass over them all
     if per_expert.iter().all(Option::is_none) {
-        let mut prepared = prepare(shared.as_deref().expect("a shared Hessian"))?;
-        if let Some(cross) = &cross {
-            prepared = prepared
-                .with_cross(cross, device)
-                .map_err(|err| inference_tensor::Error::Msg(format!("{}: {err}", t.name)))?;
-        }
+        let prepared = prepare(shared.as_deref().expect("a shared Hessian")).map_err(named)?;
         let out = quantize(&values, &prepared)?;
         if std::env::var_os(GPTQ_REPORT_ENV).is_some() {
             report(
@@ -564,7 +584,7 @@ fn gptq_tensor(
         }
         return Ok(out);
     }
-    let shared_prepared = shared.as_deref().map(prepare).transpose()?;
+    let shared_prepared = shared.as_deref().map(prepare).transpose().map_err(named)?;
     // the experts' own Hessians factored together
     let owned = per_expert
         .iter()
@@ -582,8 +602,16 @@ fn gptq_tensor(
     .into_iter();
     let own = per_expert
         .iter()
-        .map(|h| h.as_ref().and_then(|_| factored.next()))
-        .collect::<Vec<_>>();
+        .zip(&per_expert_cross)
+        .map(|(h, cross)| {
+            let prepared = h.as_ref().and_then(|_| factored.next());
+            match (prepared, cross) {
+                (Some(prepared), Some(cross)) => prepared.with_cross(cross, device).map(Some),
+                (prepared, _) => Ok(prepared),
+            }
+        })
+        .collect::<Result<Vec<_>>>()
+        .map_err(named)?;
     let prepared = own
         .iter()
         .enumerate()
@@ -595,7 +623,10 @@ fn gptq_tensor(
         .collect::<Result<Vec<_>>>()?;
     // experts with their own Hessians run together on the GPU, as many at once as their stacked factors and rows fit
     // GPTQ_BATCH_BYTES; elsewhere side by side, each factoring its own
-    let batch = (GPTQ_BATCH_BYTES / (4 * (cols * cols + 3 * per))).clamp(1, experts);
+    // (GPTAQ's residual term takes a matrix the factor's size)
+    let has_cross = cross.is_some() || per_expert_cross.iter().any(Option::is_some);
+    let matrices = if has_cross { 2 } else { 1 };
+    let batch = (GPTQ_BATCH_BYTES / (4 * (matrices * cols * cols + 3 * per))).clamp(1, experts);
     let mut parts = Vec::new();
     for e0 in (0..experts).step_by(batch) {
         let e1 = (e0 + batch).min(experts);
@@ -646,7 +677,6 @@ fn gptq_tensor(
 }
 
 // the diagnostic report over the plan's report Hessians, or the ones the tensor was quantized with
-#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn report(
     t: &Planned<'_>,
@@ -682,7 +712,6 @@ fn report(
 
 // a diagnostic line: the encoding's output error over the calibration inputs, `tr(dW H dW^T) / tr(W H W^T)` summed
 // over the experts, and the Hessians' off-diagonal share of their Frobenius norm (what GPTQ's feedback works with)
-#[cfg(feature = "cuda")]
 fn report_reconstruction(
     name: &str,
     ty: GgufType,
@@ -720,8 +749,7 @@ fn report_reconstruction(
 }
 
 // rows of `cols` of `ty` back to f32: the raw types' dequantizers, or Candle's for the types it holds
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-fn dequantize_any(ty: GgufType, cols: usize, bytes: &[u8]) -> Result<Vec<f32>> {
+pub(super) fn dequantize_any(ty: GgufType, cols: usize, bytes: &[u8]) -> Result<Vec<f32>> {
     if let Some(dtype) = ty.candle()
         && !matches!(dtype, GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16)
         && !matches!(ty, GgufType::Iq4Nl | GgufType::Iq4Xs)
@@ -1079,6 +1107,16 @@ pub fn requantize_source(
         kv_bytes = gguf_file::metadata_bytes(&metadata)?;
         kv_count = metadata.len();
     }
+    let fed_nothing = tensors.iter().find_map(|t| {
+        let ty = t.target.filter(|ty| !takes_hessians(*ty))?;
+        let covered = plan.hessians.as_ref()?.covers(t.name);
+        covered.then_some((t.name, ty))
+    });
+    if let Some((name, ty)) = fed_nothing {
+        inference_tensor::bail!(
+            "{name}: {ty:?} has no GPTQ error feedback: name another type for it, or leave its Hessian out"
+        );
+    }
     let mut reuse = plan
         .reuse
         .iter()
@@ -1122,16 +1160,20 @@ pub fn requantize_source(
         ..Default::default()
     };
     let mut by_type = HashMap::<u32, (usize, u64)>::new();
-    // the tensors GPTQ takes (a type it covers, not reused, on a CUDA device with Hessians), whose Hessians and values
-    // a second thread reads ahead while the GPU works on the one before
-    #[cfg(feature = "cuda")]
+    // GPTQ runs on CUDA, or on the host beside any other device
+    let gptq_device = match &plan.gpu {
+        Some(gpu) if gpu.is_cuda() => gpu.clone(),
+        _ => Device::Cpu,
+    };
+    // the tensors GPTQ takes (a type it covers, not reused, with Hessians given), whose Hessians and values a second
+    // thread reads ahead while the one before is worked on
     let gptq_targets: std::collections::HashSet<usize> = tensors
         .iter()
         .enumerate()
         .filter(|(_, t)| {
             plan.hessians.is_some()
-                && matches!(plan.gpu, Some(Device::Cuda(_)))
                 && t.target.is_some_and(super::gptq::supports)
+                && !t.from_nvfp4
                 && !t.target.is_some_and(|ty| {
                     reuse.iter().any(|(_, h)| {
                         h.tensor_infos.get(t.name).is_some_and(|info| {
@@ -1143,9 +1185,6 @@ pub fn requantize_source(
         .map(|(i, _)| i)
         .collect();
     std::thread::scope(|scope| -> Result<()> {
-        #[cfg(not(feature = "cuda"))]
-        let _ = scope;
-        #[cfg(feature = "cuda")]
         let prefetched = plan.hessians.as_deref().map(|hessians| {
             let (tx, rx) = std::sync::mpsc::sync_channel(GPTQ_PREFETCH_DEPTH);
             let mut order = gptq_targets.iter().copied().collect::<Vec<_>>();
@@ -1153,19 +1192,13 @@ pub fn requantize_source(
             let tensors = &tensors;
             let checkpoint = plan.checkpoint.as_deref();
             let loader = std::thread::Builder::new().name(GPTQ_LOADER_THREAD.into());
-            let device = plan.gpu.clone();
+            let device = &gptq_device;
             let spawned = loader.spawn_scoped(scope, move || {
-                let Some(device) = device else {
-                    return drop(tx.send((
-                        usize::MAX,
-                        Err(inference_tensor::Error::msg("GPTQ runs on a GPU")),
-                    )));
-                };
                 for i in order {
                     let t = &tensors[i];
                     let span = profile::span("gptq.load", None);
                     let checkpoint = t.from_values.then_some(()).and(checkpoint);
-                    let loaded = load_gptq(t, hessians, checkpoint, source, &device);
+                    let loaded = load_gptq(t, hessians, checkpoint, source, device);
                     drop(span);
                     // a send fails only once the loop has stopped, which ends this thread too
                     if tx.send((i, loaded)).is_err() {
@@ -1175,7 +1208,6 @@ pub fn requantize_source(
             });
             spawned.map(|_| rx)
         });
-        #[cfg(feature = "cuda")]
         let prefetched = prefetched.transpose()?;
         for (i, t) in tensors.iter().enumerate() {
             progress(i, tensors.len(), t.name);
@@ -1256,8 +1288,7 @@ pub fn requantize_source(
                 continue;
             }
             // GPTQ takes the whole matrix (each expert's) at once, its Hessian beside it, read ahead by the prefetcher
-            #[cfg(feature = "cuda")]
-            if let (Some(ty), Some(device), Some(rx)) = (t.target, &plan.gpu, &prefetched)
+            if let (Some(ty), Some(rx)) = (t.target, &prefetched)
                 && gptq_targets.contains(&i)
                 && let Some(input) = {
                     let span = profile::span("gptq.wait", None);
@@ -1269,8 +1300,8 @@ pub fn requantize_source(
                     input?
                 }
             {
-                let span = profile::span("gptq.tensor", Some(device));
-                let out = gptq_tensor(t, ty, input, plan, device)?;
+                let span = profile::span("gptq.tensor", Some(&gptq_device));
+                let out = gptq_tensor(t, ty, input, plan, &gptq_device)?;
                 drop(span);
                 if out.len() != t.size {
                     inference_tensor::bail!(
@@ -2230,14 +2261,16 @@ mod tests {
     }
 
     // one Hessian for a whole stack, as a calibration collects for an expert stack's shared input
-    #[cfg(feature = "cuda")]
     struct StackHessian {
         name: &'static str,
         cols: usize,
     }
 
-    #[cfg(feature = "cuda")]
     impl HessianSource for StackHessian {
+        fn covers(&self, name: &str) -> bool {
+            name == self.name
+        }
+
         fn hessian(&self, name: &str, expert: Option<usize>) -> Result<Option<Vec<f32>>> {
             Ok((name == self.name && expert.is_none()).then(|| {
                 (0..self.cols * self.cols)
@@ -2248,15 +2281,10 @@ mod tests {
     }
 
     // GPTQ takes a stack the checkpoint's values stand in for (an NVFP4 one a rule requantizes), its Hessian beside it
-    #[cfg(feature = "cuda")]
     #[test]
     fn gptq_requantizes_an_nvfp4_stack_from_its_values() -> Result<()> {
         const SCALE_BYTE: u8 = 0x30;
         const NVFP4_SCALES: usize = 4;
-        let Ok(cuda) = Device::new_cuda(0) else {
-            eprintln!("SKIP: no CUDA device");
-            return Ok(());
-        };
         let dir = tempfile::tempdir()?;
         let (src, dst) = (dir.path().join("src.gguf"), dir.path().join("dst.gguf"));
         let (experts, rows, cols) = (2, 4, 128);
@@ -2285,7 +2313,7 @@ mod tests {
                 _ => (i * 13) as u8,
             })
             .collect::<Vec<_>>();
-        let plan = RequantizePlan {
+        let mut plan = RequantizePlan {
             rules: vec![(
                 Regex::new(r"ffn_down_exps").unwrap(),
                 writable_type("iq4_nl")?,
@@ -2294,7 +2322,7 @@ mod tests {
             quantizer: Quantizer::LlamaCpp,
             reuse: Vec::new(),
             only: None,
-            gpu: Some(cuda),
+            gpu: Device::new_cuda(0).ok(),
             hessians: Some(Box::new(StackHessian {
                 name: "blk.0.ffn_down_exps.weight",
                 cols,
@@ -2317,6 +2345,16 @@ mod tests {
             header.tensor_infos["blk.0.ffn_down_exps.weight"].ggml_dtype,
             GgufType::Iq4Nl.id()
         );
+        // a type with no feedback is refused, and the stack's own NVFP4 blocks are copied past its Hessian
+        plan.rules[0].1 = writable_type("ptq1_0")?;
+        let refused = requantize_gguf(&src, &dst, &plan, |_, _, _| {}).unwrap_err();
+        assert!(
+            refused.to_string().contains("no GPTQ error feedback"),
+            "{refused}"
+        );
+        plan.rules.clear();
+        let summary = requantize_gguf(&src, &dst, &plan, |_, _, _| {})?;
+        assert_eq!((summary.gptq, summary.quantized), (0, 1));
         Ok(())
     }
 }

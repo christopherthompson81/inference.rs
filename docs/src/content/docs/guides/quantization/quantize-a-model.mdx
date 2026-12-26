@@ -363,6 +363,30 @@ part in the scores, so its type is a rule in the recipe rather than a group.
 Full example: [Rust](/examples/rust/quantization/imatrix/),
 [Python](/examples/python/imatrix/).
 
+##### GPTQ error feedback
+
+An imatrix weighs each column alone. With the inputs' full second moments (their Hessians), each
+block's rounding error is also carried onto the columns not yet quantized, as GPTQ does, for a lower
+error in the same types and bytes. Collect the Hessians from the full-precision model over a varied
+text, then quantize from the same checkpoint (or, with `-m`, from a float GGUF of it: the bytes are
+the same):
+
+```bash
+inference quantize hessians -m <checkpoint dir> --calibration-file calibration.txt -o hessians
+inference quantize gguf --checkpoint <checkpoint dir> --hessians hessians -o model.gguf \
+  --tensor-type '(attn_(q|k|v|output)|ffn_(gate|up|down))\.weight$=iq4_k'
+```
+
+On a 0.6B model this lowered the KLD of each type measured by 19% to 52% (`iq4_k` from 0.057 to
+0.041). It covers ggml's `q*` and `iq*` types, ik_llama.cpp's `iq*_k`, `iq*_ks`, `iq4_kss` and
+`iq2_kl`, `mxfp4` and `nvfp4`. The trellis (`iq*_kt`) and ternary types have no feedback: a rule that
+gives one to a tensor with a Hessian is refused before anything is written.
+
+The pass runs on a CUDA GPU, or on the CPU without one or with `--cpu`. The 0.6B took 5 s on an
+RTX 3090 and 45 s on 8 CPU cores, whose time grows with the cube of a layer's input width and with
+each expert's own Hessian. The two write the same model but for the rounding of the carried errors.
+`--hessian-weights-only` uses the Hessians' diagonals as an imatrix, without the feedback.
+
 <details>
 <summary>Interaction with paged attention and flash attention</summary>
 

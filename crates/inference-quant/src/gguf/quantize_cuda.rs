@@ -642,6 +642,26 @@ pub fn blocks_supported(ty: GgufType) -> bool {
             | GgufType::Mxfp4
             | GgufType::Nvfp4
     ) || row_block_type(ty).is_some()
+        || raw_block_type(ty)
+}
+
+// a type whose GPU quantizer writes each super-block alone and whose blocks the host decodes
+fn raw_block_type(ty: GgufType) -> bool {
+    matches!(
+        ty,
+        GgufType::Iq2K
+            | GgufType::Iq3K
+            | GgufType::Iq4K
+            | GgufType::Iq5K
+            | GgufType::Iq6K
+            | GgufType::Iq2Xxs
+            | GgufType::Iq2Xs
+            | GgufType::Iq2S
+            | GgufType::Iq3Xxs
+            | GgufType::Iq3S
+            | GgufType::Iq1S
+            | GgufType::Iq1M
+    )
 }
 
 // a type whose row quantizer encodes each block alone (no row header), with the Candle type that decodes it
@@ -687,6 +707,9 @@ pub fn encode_blocks_on(
     let (rows, cols) = x.dims2()?;
     if let Some(ggml) = row_block_type(ty) {
         return encode_row_blocks(dev, ty, ggml, &x, importance, rows_per_importance);
+    }
+    if raw_block_type(ty) {
+        return encode_raw_blocks(dev, ty, &x, importance, rows_per_importance);
     }
     let (block, block_bytes) = match ty {
         GgufType::Q6K => (QK_K, BLOCK_Q6K),
@@ -995,15 +1018,14 @@ pub(crate) fn quantize_to_qtensor(
             }
         }
         _ => {
-            let Some((launch, _, _)) = kernels(ty, cols) else {
+            if kernels(ty, cols).is_none() {
                 return Ok(None);
-            };
+            }
             let source = tensor_ptr(&x_f32)?;
             launch_rows(
                 dev,
                 &RowJob {
                     ty,
-                    launch,
                     source,
                     dtype: GGML_F32,
                     rows,
@@ -1038,7 +1060,7 @@ fn encode_row_blocks(
     use inference_tensor::quantized::cuda::{MATRIX_ROW_PADDING, QCudaStorage};
     use inference_tensor::quantized::{QStorage, QTensor};
     let (rows, cols) = x.dims2()?;
-    let Some((launch, row_bytes, block)) = kernels(ty, cols) else {
+    let Some((_, row_bytes, block)) = kernels(ty, cols) else {
         inference_tensor::bail!("{ty:?} has no GPU quantizer");
     };
     if !cols.is_multiple_of(block)
@@ -1059,7 +1081,6 @@ fn encode_row_blocks(
         dev,
         &RowJob {
             ty,
-            launch,
             source,
             dtype: GGML_F32,
             rows,
@@ -1087,6 +1108,42 @@ fn encode_row_blocks(
     .narrow(0, 0, len)?
     .reshape((rows, row_bytes))?;
     Ok((bytes, decoded))
+}
+
+// `encode_blocks_on` for a type only the raw layers hold: its row or grid kernels, the bytes decoded on the host
+fn encode_raw_blocks(
+    dev: &CudaDevice,
+    ty: GgufType,
+    x: &Tensor,
+    importance: Option<&[f32]>,
+    rows_per_importance: usize,
+) -> Result<(Tensor, Tensor)> {
+    let (rows, cols) = x.dims2()?;
+    let job = RowJob {
+        ty,
+        source: tensor_ptr(x)?,
+        dtype: GGML_F32,
+        rows,
+        cols,
+        imatrix: importance,
+        rows_per_imatrix: rows_per_importance,
+    };
+    let out = if grid_block_bytes(ty).is_some() {
+        launch_grid_rows(dev, &job)?
+    } else {
+        quantize_device_rows(dev, &job)?
+    };
+    let row_bytes = out.len() / rows;
+    let decoded = super::raw::dequantize_rows(ty, cols, &dev.clone_dtoh(&out)?)?;
+    let device = inference_tensor::Device::Cuda(dev.clone());
+    let bytes = Tensor::from((
+        inference_tensor::Storage::Cuda(inference_tensor::CudaStorage::wrap_cuda_slice(
+            out,
+            dev.clone(),
+        )),
+        inference_tensor::Shape::from((rows, row_bytes)),
+    ));
+    Ok((bytes, Tensor::from_vec(decoded, (rows, cols), &device)?))
 }
 
 /// Whether [`quantize_rows`] writes `ty` on the GPU.
@@ -1417,18 +1474,45 @@ fn quantize_grid_rows(
     imatrix: Option<&[f32]>,
     rows_per_imatrix: usize,
 ) -> Result<Vec<u8>> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    let block_bytes = grid_block_bytes(ty).expect("grid type");
     let width = if dtype == GGML_F32 { 4 } else { 2 };
     let values = source.len() / width;
-    if !cols.is_multiple_of(QK_K)
-        || !values.is_multiple_of(cols)
-        || !source.len().is_multiple_of(width)
-    {
+    if !values.is_multiple_of(cols) || !source.len().is_multiple_of(width) {
         inference_tensor::bail!("{ty:?} rows of {cols} values are not whole blocks of {QK_K}");
     }
-    let rows = values / cols;
+    let src = dev.clone_htod(source)?;
+    let (srcp, _s) = slice_ptr(&src, 0);
+    let out = launch_grid_rows(
+        dev,
+        &RowJob {
+            ty,
+            source: srcp,
+            dtype,
+            rows: values / cols,
+            cols,
+            imatrix,
+            rows_per_imatrix,
+        },
+    )?;
+    dev.clone_dtoh(&out)
+}
+
+// a grid type's rows from values already on the device, its bytes left there
+fn launch_grid_rows(dev: &CudaDevice, job: &RowJob<'_>) -> Result<CudaSlice<u8>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    let &RowJob {
+        ty,
+        source: srcp,
+        dtype,
+        rows,
+        cols,
+        imatrix,
+        rows_per_imatrix,
+    } = job;
+    let block_bytes = grid_block_bytes(ty).expect("grid type");
+    if !cols.is_multiple_of(QK_K) {
+        inference_tensor::bail!("{ty:?} rows of {cols} values are not whole blocks of {QK_K}");
+    }
     if super::iq_quantize::requires_imatrix(ty) && imatrix.is_none() {
         inference_tensor::bail!("{ty:?} needs an imatrix to quantize");
     }
@@ -1449,13 +1533,11 @@ fn quantize_grid_rows(
         e.insert(upload_grid_tables(dev, ty)?);
     }
     let tables = &guard[&key];
-    let src = dev.clone_htod(source)?;
     // SAFETY: conversion kernel writes every value before the grid kernel reads it
-    let x = unsafe { dev.alloc::<f32>(values)? };
+    let x = unsafe { dev.alloc::<f32>(rows * cols)? };
     let w = imatrix.map(|w| dev.clone_htod(w)).transpose()?;
     // SAFETY: the grid kernel writes every output byte
     let out = unsafe { dev.alloc::<u8>(rows * (cols / QK_K) * block_bytes)? };
-    let (srcp, _s) = slice_ptr(&src, 0);
     let (xp, _x) = slice_ptr(&x, 0);
     let w_ptr = w.as_ref().map(|w| slice_ptr(w, 0));
     let (gp, _g) = slice_ptr(&tables.grid, 0);
@@ -1581,7 +1663,8 @@ fn quantize_grid_rows(
             "the {ty:?} grid quantize kernels failed to launch (CUDA error {status})"
         );
     }
-    dev.clone_dtoh(&out)
+    drop(_o);
+    Ok(out)
 }
 
 /// Rows of `cols` values (`source`, little-endian of ggml type `dtype`: f32, f16 or bf16) as `ty` on `dev`, the bytes
@@ -1621,17 +1704,43 @@ pub fn quantize_rows(
     if kt_block_bytes(ty).is_some() {
         return quantize_kt_rows(dev, ty, cols, dtype, source, imatrix, rows_per_imatrix);
     }
-    let Some((launch, row_bytes, block)) = kernels(ty, cols) else {
-        inference_tensor::bail!("{ty:?} has no GPU quantizer");
-    };
-    if !cols.is_multiple_of(block)
-        || !values.is_multiple_of(cols)
-        || !source.len().is_multiple_of(width)
-    {
-        inference_tensor::bail!("{ty:?} rows of {cols} values are not whole blocks of {block}");
+    if !values.is_multiple_of(cols) || !source.len().is_multiple_of(width) {
+        inference_tensor::bail!("{ty:?}: {values} values are not whole rows of {cols}");
     }
     ensure_loaded().map_err(inference_tensor::Error::msg)?;
-    let rows = values / cols;
+    let src = dev.clone_htod(source)?;
+    let (srcp, _src) = slice_ptr(&src, 0);
+    let out = quantize_device_rows(
+        dev,
+        &RowJob {
+            ty,
+            source: srcp,
+            dtype,
+            rows: values / cols,
+            cols,
+            imatrix,
+            rows_per_imatrix,
+        },
+    )?;
+    dev.clone_dtoh(&out)
+}
+
+// a row quantizer's rows from values already on the device, its bytes left there
+fn quantize_device_rows(dev: &CudaDevice, job: &RowJob<'_>) -> Result<CudaSlice<u8>> {
+    let &RowJob {
+        ty,
+        rows,
+        cols,
+        imatrix,
+        rows_per_imatrix,
+        ..
+    } = job;
+    let Some((_, row_bytes, block)) = kernels(ty, cols) else {
+        inference_tensor::bail!("{ty:?} has no GPU quantizer");
+    };
+    if !cols.is_multiple_of(block) {
+        inference_tensor::bail!("{ty:?} rows of {cols} values are not whole blocks of {block}");
+    }
     if let Some(w) = imatrix
         && (rows_per_imatrix == 0 || w.len() != rows.div_ceil(rows_per_imatrix) * cols)
     {
@@ -1640,31 +1749,15 @@ pub fn quantize_rows(
             w.len()
         );
     }
-    let src = dev.clone_htod(source)?;
-    let (srcp, _src) = slice_ptr(&src, 0);
     // SAFETY: the row kernel writes each row's every byte
     let out = unsafe { dev.alloc::<u8>(rows * row_bytes)? };
-    launch_rows(
-        dev,
-        &RowJob {
-            ty,
-            launch,
-            source: srcp,
-            dtype,
-            rows,
-            cols,
-            imatrix,
-            rows_per_imatrix,
-        },
-        &out,
-    )?;
-    dev.clone_dtoh(&out)
+    launch_rows(dev, job, &out)?;
+    Ok(out)
 }
 
 // one launch of a row quantizer over `rows` of `cols` values already on the device
 struct RowJob<'a> {
     ty: GgufType,
-    launch: Launch,
     source: u64,
     dtype: u32,
     rows: usize,
@@ -1674,6 +1767,9 @@ struct RowJob<'a> {
 }
 
 fn launch_rows(dev: &CudaDevice, job: &RowJob<'_>, out: &CudaSlice<u8>) -> Result<()> {
+    let Some((launch, ..)) = kernels(job.ty, job.cols) else {
+        inference_tensor::bail!("{:?} has no GPU quantizer", job.ty);
+    };
     let values = job.rows * job.cols;
     // SAFETY: the conversion kernel writes every value before the others read them
     let x = unsafe { dev.alloc::<f32>(values)? };
@@ -1720,7 +1816,7 @@ fn launch_rows(dev: &CudaDevice, job: &RowJob<'_>, out: &CudaSlice<u8>) -> Resul
     let (op, _o) = slice_ptr(out, 0);
     // SAFETY: the pointers are live device buffers sized as the kernels index them, on this stream
     let status = unsafe {
-        (job.launch)(
+        launch(
             job.source as *const u8,
             job.dtype as i32,
             xp as *mut f32,

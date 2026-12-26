@@ -13,7 +13,7 @@ use inference_tensor::{
     Device, Error, Result,
     quantized::{
         GgmlDType, QStorage, QTensor,
-        gguf_file::{Value, drop_padding_dims},
+        gguf_file::{Header, Value, drop_padding_dims},
         k_quants::{
             BlockQ2K, BlockQ3K, BlockQ4_0, BlockQ4_1, BlockQ4K, BlockQ5_0, BlockQ5_1, BlockQ5K,
             BlockQ6K, BlockQ8_0, BlockQ8_1, BlockQ8K,
@@ -816,6 +816,30 @@ impl GgufArchive {
             metadata,
             tensors,
         })
+    }
+
+    /// The catalog of a GGUF not written yet, from its header: names, shapes, types and metadata, with no data to read.
+    pub fn from_header(header: &Header) -> Self {
+        let tensors = header.tensor_infos.iter().map(|(name, info)| {
+            let dtype = GgufDType::new(info.ggml_dtype);
+            let info = GgufTensorInfo {
+                name: name.clone(),
+                shape: info.shape.dims().to_vec(),
+                dtype,
+                shard_index: 0,
+                relative_offset: 0,
+                data_range: None,
+                storage_range: 0..0,
+                stored_dtype: dtype,
+            };
+            (name.clone(), info)
+        });
+        Self {
+            mappings: Vec::new(),
+            shards: Vec::new(),
+            metadata: header.metadata.clone(),
+            tensors: tensors.collect(),
+        }
     }
 
     /// Opens independent GGUF components while keeping adjacent split shards in one archive; a `.safetensors` path

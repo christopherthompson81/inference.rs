@@ -517,7 +517,7 @@ pub struct HfGgufSource {
     metadata: Vec<(String, Value)>,
     checkpoint: Checkpoint,
     plans: HashMap<String, TensorPlan>,
-    // the tensor last built, as the requantizer reads one at a time in slices
+    // the tensor last built, as the requantizer reads one at a time in slices (a tensor read whole passes it by)
     last: Mutex<Option<(String, Arc<Vec<u8>>)>>,
 }
 
@@ -940,6 +940,12 @@ impl HfGgufSource {
         })
     }
 
+    fn plan(&self, name: &str) -> Result<&TensorPlan> {
+        self.plans
+            .get(name)
+            .with_context(|| format!("the converted GGUF has no `{name}`"))
+    }
+
     fn bytes(&self, name: &str) -> Result<Arc<Vec<u8>>> {
         let mut last = self.last.lock().expect("converted tensor cache poisoned");
         if let Some((held, bytes)) = last.as_ref()
@@ -947,11 +953,7 @@ impl HfGgufSource {
         {
             return Ok(bytes.clone());
         }
-        let plan = self
-            .plans
-            .get(name)
-            .with_context(|| format!("the converted GGUF has no `{name}`"))?;
-        let bytes = Arc::new(self.build(plan)?);
+        let bytes = Arc::new(self.build(self.plan(name)?)?);
         *last = Some((name.to_string(), bytes.clone()));
         Ok(bytes)
     }
@@ -1754,7 +1756,15 @@ impl RequantizeSource for HfGgufSource {
     }
 
     fn read(&self, name: &str, offset: u64, buf: &mut [u8]) -> inference_tensor::Result<()> {
-        let bytes = self.bytes(name).map_err(inference_tensor::Error::msg)?;
+        let slice = offset > 0 || buf.len() < self.header.tensor_infos[name].shape.elem_count();
+        let bytes = if slice {
+            self.bytes(name)
+        } else {
+            self.plan(name)
+                .and_then(|plan| self.build(plan))
+                .map(Arc::new)
+        };
+        let bytes = bytes.map_err(inference_tensor::Error::msg)?;
         let start = usize::try_from(offset).map_err(inference_tensor::Error::wrap)?;
         let held = bytes
             .get(start..start + buf.len())

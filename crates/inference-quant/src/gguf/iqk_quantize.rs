@@ -18,6 +18,8 @@ const IQ2_KS_EPS: f32 = 1e-14;
 // the scale search's steps either side of each codebook's max-based scale, half a code apart
 const IQ2_KS_TRIES: i32 = 13;
 const LANES: usize = 8;
+// the values each scale of a row-scaled type covers
+const ROW_SCALED_BLOCK: usize = 32;
 pub(super) const BLOCK_IQ2_KL: usize = 86;
 pub(super) const BLOCK_IQ3_K: usize = 110;
 pub(super) const BLOCK_IQ3_KS: usize = 102;
@@ -110,7 +112,7 @@ const SIMPLE_INDEX_IQ3NL: [u8; 128] = [
     4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6,
     6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
 ];
-const IQ2_KL_FUDGE: f32 = 1.025;
+pub(super) const IQ2_KL_FUDGE: f32 = 1.025;
 const IQ2_KL_SIGMA_FACTOR: f32 = 2.25;
 const IQ2_KL_TRIES: i32 = 5;
 // ik's 3-bit codebook (its first half), which IQ2_KL pairs
@@ -494,123 +496,197 @@ fn iq2ks_rmse(d: f32, xb: &[f32], w: &[f32], values: &[i8]) -> ([u8; 32], f32) {
     (codes, hsum8(&lanes))
 }
 
+const IQ2_KS_BLOCK: usize = 32;
+const IQ2_KS_LEVELS: i32 = 16;
+
+fn iq2_ks_sigma2(xbl: &[f32]) -> f32 {
+    1.5 * sum_squares(xbl) / QK_K as f32
+}
+
+// a super-block's eight block scales with their weights' sums, and its codebook bits
+fn iq2_ks_search(xbl: &[f32], qw: Option<&[f32]>, scales: &mut [f32], sw: &mut [f32]) -> u16 {
+    let (values, shifted) = IQ2NL_VALUES.split_at(4);
+    let sigma2 = iq2_ks_sigma2(xbl);
+    let mut weight = [0f32; IQ2_KS_BLOCK];
+    let mut extra = 0u16;
+    for ib in 0..QK_K / IQ2_KS_BLOCK {
+        let xb = &xbl[IQ2_KS_BLOCK * ib..][..IQ2_KS_BLOCK];
+        let qw = qw.map(|w| &w[IQ2_KS_BLOCK * ib..][..IQ2_KS_BLOCK]);
+        iq2_k_weights(xb, qw, sigma2, &mut weight);
+        let (mut amax, mut max, mut sumw) = (0f32, 0f32, 0f32);
+        for j in 0..IQ2_KS_BLOCK {
+            if xb[j].abs() > amax {
+                (amax, max) = (xb[j].abs(), xb[j]);
+            }
+            sumw += weight[j];
+        }
+        sw[ib] = sumw;
+        if amax < IQ2_KS_EPS {
+            continue;
+        }
+        let mut d = max / f32::from(IQ2NL_VALUES[7]);
+        let mut best = 0f32;
+        if let Some((_, this_d, score)) = iq2ks_block(d, xb, &weight, values) {
+            (best, d) = (score, this_d);
+        }
+        let mut is_shifted = false;
+        for (codebook, shift) in [(values, false), (shifted, true)] {
+            for itry in -IQ2_KS_TRIES..=IQ2_KS_TRIES {
+                let start = max / (f32::from(codebook[0]) + 0.5 * itry as f32);
+                if let Some((_, this_d, score)) = iq2ks_block(start, xb, &weight, codebook)
+                    && score > best
+                {
+                    (best, d) = (score, this_d);
+                    is_shifted = shift;
+                }
+            }
+        }
+        scales[ib] = d;
+        if is_shifted {
+            extra |= 1 << ib;
+        }
+    }
+    extra
+}
+
+// a super-block against the row scale `d`, from its scales and their first `ls`: into `block` (its codebook bits in
+// place already), its fit added to `lanes`, each value's level into `levels`
+#[allow(clippy::too_many_arguments)]
+fn iq2_ks_encode(
+    xbl: &[f32],
+    qw: Option<&[f32]>,
+    scales: &[f32],
+    ls: &[i32],
+    d: f32,
+    block: &mut [u8],
+    lanes: &mut [[f32; LANES]; 2],
+    levels: &mut [f32],
+) {
+    let (values, shifted) = IQ2NL_VALUES.split_at(4);
+    let sigma2 = iq2_ks_sigma2(xbl);
+    let mut weight = [0f32; IQ2_KS_BLOCK];
+    let mut codes = [[0u8; 32]; 4];
+    for ib in 0..QK_K / IQ2_KS_BLOCK {
+        let extra = u16::from_le_bytes([block[0], block[1]]);
+        let codebook = if extra & (1 << ib) != 0 {
+            shifted
+        } else {
+            values
+        };
+        let xb = &xbl[IQ2_KS_BLOCK * ib..][..IQ2_KS_BLOCK];
+        let qw = qw.map(|w| &w[IQ2_KS_BLOCK * ib..][..IQ2_KS_BLOCK]);
+        iq2_k_weights(xb, qw, sigma2, &mut weight);
+        let (mut ls, scale) = (ls[ib], scales[ib]);
+        let dl = d * (ls - IQ2_KS_LEVELS) as f32;
+        let (mut c, rmse1) = iq2ks_rmse(dl, xb, &weight, codebook);
+        if ls > 0 && dl > scale {
+            let (c2, rmse2) = iq2ks_rmse(d * (ls - 17) as f32, xb, &weight, codebook);
+            if rmse2 < rmse1 {
+                ls -= 1;
+                c = c2;
+            }
+        } else if ls < 15 && dl < scale {
+            let (c2, rmse2) = iq2ks_rmse(d * (ls - 15) as f32, xb, &weight, codebook);
+            if rmse2 < rmse1 {
+                ls += 1;
+                c = c2;
+            }
+        }
+        let level = (ls - IQ2_KS_LEVELS) as f32;
+        lane_fit(xb, &weight, codebook, &c, level, lanes);
+        for (l, &c) in levels[IQ2_KS_BLOCK * ib..].iter_mut().zip(&c) {
+            *l = level * f32::from(codebook[usize::from(c)]);
+        }
+        block[2 + ib / 2] |= ((ls & 0xf) as u8) << (4 * (ib % 2));
+        let extra = extra | (((ls >> 4) as u16) << (8 + ib));
+        block[..2].copy_from_slice(&extra.to_le_bytes());
+        codes[ib % 4] = c;
+        if ib % 4 == 3 {
+            let qs = &mut block[6 + 32 * (ib / 4)..][..32];
+            for j in 0..32 {
+                qs[j] = codes[0][j] | (codes[1][j] << 2) | (codes[2][j] << 4) | (codes[3][j] << 6);
+            }
+        }
+    }
+}
+
 /// One IQ2_KS row (`quantize_row_iq2_ks_fast_impl`, what ik's quantize runs unless told `--slow-iq2ks`): per 32
 /// values the best scale over both codebooks; the scales as 5-bit multiples of one row scale, each nudged a step
 /// where that lowers the error; then the row scale refit to the codes.
 fn quantize_iq2_ks_row(x: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
-    const BLOCK: usize = 32;
     let (header, blocks) = out.split_at_mut(F16_ROW_SCALE);
     header.fill(0);
     blocks.fill(0);
-    let (values, shifted) = IQ2NL_VALUES.split_at(4);
-    let nblock = x.len() / QK_K;
-    let mut all_scales = vec![0f32; nblock * QK_K / BLOCK];
-    let mut all_sw = vec![0f32; nblock * QK_K / BLOCK];
-    let mut weight = [0f32; BLOCK];
-    let weights_of = |ibl: usize, ib: usize, sigma2: f32, weight: &mut [f32; BLOCK]| {
-        let xb = &x[ibl * QK_K + BLOCK * ib..][..BLOCK];
-        iq2_k_weights(
-            xb,
-            qw.map(|w| &w[ibl * QK_K + BLOCK * ib..][..BLOCK]),
-            sigma2,
-            weight,
+    let blocks = blocks.as_chunks_mut::<BLOCK_IQ2_KS>().0;
+    let mut scales = vec![0f32; blocks.len() * 8];
+    let mut sw = vec![0f32; blocks.len() * 8];
+    let super_qw = |i: usize| qw.map(|w| &w[i * QK_K..][..QK_K]);
+    for (i, block) in blocks.iter_mut().enumerate() {
+        let extra = iq2_ks_search(
+            &x[i * QK_K..][..QK_K],
+            super_qw(i),
+            &mut scales[8 * i..][..8],
+            &mut sw[8 * i..][..8],
         );
-    };
-    for ibl in 0..nblock {
-        let xbl = &x[ibl * QK_K..][..QK_K];
-        let sigma2 = 1.5 * sum_squares(xbl) / QK_K as f32;
-        let mut extra = 0u16;
-        for ib in 0..QK_K / BLOCK {
-            let xb = &xbl[BLOCK * ib..][..BLOCK];
-            weights_of(ibl, ib, sigma2, &mut weight);
-            let (mut amax, mut max, mut sumw) = (0f32, 0f32, 0f32);
-            for j in 0..BLOCK {
-                if xb[j].abs() > amax {
-                    (amax, max) = (xb[j].abs(), xb[j]);
-                }
-                sumw += weight[j];
-            }
-            all_sw[ibl * 8 + ib] = sumw;
-            if amax < IQ2_KS_EPS {
-                continue;
-            }
-            let mut d = max / f32::from(IQ2NL_VALUES[7]);
-            let mut best = 0f32;
-            if let Some((_, this_d, score)) = iq2ks_block(d, xb, &weight, values) {
-                (best, d) = (score, this_d);
-            }
-            let mut is_shifted = false;
-            for (codebook, shift) in [(values, false), (shifted, true)] {
-                for itry in -IQ2_KS_TRIES..=IQ2_KS_TRIES {
-                    let start = max / (f32::from(codebook[0]) + 0.5 * itry as f32);
-                    if let Some((_, this_d, score)) = iq2ks_block(start, xb, &weight, codebook)
-                        && score > best
-                    {
-                        (best, d) = (score, this_d);
-                        is_shifted = shift;
-                    }
-                }
-            }
-            all_scales[ibl * 8 + ib] = d;
-            if is_shifted {
-                extra |= 1 << ib;
-            }
-        }
-        blocks[ibl * BLOCK_IQ2_KS..][..2].copy_from_slice(&extra.to_le_bytes());
+        block[..2].copy_from_slice(&extra.to_le_bytes());
     }
-    let (d, mut all_ls) = make_qx_quants(16, &all_scales, &all_sw);
+    let (d, ls) = make_qx_quants(IQ2_KS_LEVELS, &scales, &sw);
     if d == 0.0 {
         return;
     }
     let mut lanes = [[0f32; LANES]; 2];
-    for ibl in 0..nblock {
-        let xbl = &x[ibl * QK_K..][..QK_K];
-        let sigma2 = 1.5 * sum_squares(xbl) / QK_K as f32;
-        let block = &mut blocks[ibl * BLOCK_IQ2_KS..][..BLOCK_IQ2_KS];
-        let mut codes = [[0u8; 32]; 4];
-        for ib in 0..QK_K / BLOCK {
-            let extra = u16::from_le_bytes([block[0], block[1]]);
-            let codebook = if extra & (1 << ib) != 0 {
-                shifted
-            } else {
-                values
-            };
-            let xb = &xbl[BLOCK * ib..][..BLOCK];
-            weights_of(ibl, ib, sigma2, &mut weight);
-            let ls = &mut all_ls[ibl * 8 + ib];
-            let scale = all_scales[ibl * 8 + ib];
-            let dl = d * (*ls - 16) as f32;
-            let (mut c, rmse1) = iq2ks_rmse(dl, xb, &weight, codebook);
-            if *ls > 0 && dl > scale {
-                let (c2, rmse2) = iq2ks_rmse(d * (*ls - 17) as f32, xb, &weight, codebook);
-                if rmse2 < rmse1 {
-                    *ls -= 1;
-                    c = c2;
-                }
-            } else if *ls < 15 && dl < scale {
-                let (c2, rmse2) = iq2ks_rmse(d * (*ls - 15) as f32, xb, &weight, codebook);
-                if rmse2 < rmse1 {
-                    *ls += 1;
-                    c = c2;
-                }
-            }
-            lane_fit(xb, &weight, codebook, &c, (*ls - 16) as f32, &mut lanes);
-            block[2 + ib / 2] |= ((*ls & 0xf) as u8) << (4 * (ib % 2));
-            let extra = extra | (((*ls >> 4) as u16) << (8 + ib));
-            block[..2].copy_from_slice(&extra.to_le_bytes());
-            codes[ib % 4] = c;
-            if ib % 4 == 3 {
-                let qs = &mut block[6 + 32 * (ib / 4)..][..32];
-                for j in 0..32 {
-                    qs[j] =
-                        codes[0][j] | (codes[1][j] << 2) | (codes[2][j] << 4) | (codes[3][j] << 6);
-                }
-            }
-        }
+    let mut levels = [0f32; QK_K];
+    for (i, block) in blocks.iter_mut().enumerate() {
+        iq2_ks_encode(
+            &x[i * QK_K..][..QK_K],
+            super_qw(i),
+            &scales[8 * i..][..8],
+            &ls[8 * i..][..8],
+            d,
+            block,
+            &mut lanes,
+            &mut levels,
+        );
     }
     let (sumqx, sumq2) = (hsum8(&lanes[0]), hsum8(&lanes[1]));
     let scale = if sumq2 > 0.0 { sumqx / sumq2 } else { d };
     header.copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+}
+
+fn iq2_ks_row_scale(row: &[f32], qw: Option<&[f32]>) -> f32 {
+    let n = row.len() / QK_K;
+    let (mut scales, mut sw) = (vec![0f32; 8 * n], vec![0f32; 8 * n]);
+    for i in 0..n {
+        iq2_ks_search(
+            &row[i * QK_K..][..QK_K],
+            qw.map(|w| &w[i * QK_K..][..QK_K]),
+            &mut scales[8 * i..][..8],
+            &mut sw[8 * i..][..8],
+        );
+    }
+    make_qx_quants(IQ2_KS_LEVELS, &scales, &sw).0
+}
+
+fn iq2_ks_super_block(
+    xbl: &[f32],
+    qw: Option<&[f32]>,
+    d: f32,
+    out: &mut [u8],
+    sums: &mut (f32, f32),
+    levels: &mut [f32],
+) {
+    let (mut scales, mut sw) = ([0f32; 8], [0f32; 8]);
+    let extra = iq2_ks_search(xbl, qw, &mut scales, &mut sw);
+    out[..2].copy_from_slice(&extra.to_le_bytes());
+    if d == 0.0 {
+        return;
+    }
+    let ls =
+        scales.map(|s| nearest_int(s / d).clamp(-IQ2_KS_LEVELS, IQ2_KS_LEVELS - 1) + IQ2_KS_LEVELS);
+    let mut lanes = [[0f32; LANES]; 2];
+    iq2_ks_encode(xbl, qw, &scales, &ls, d, out, &mut lanes, levels);
+    sums.0 += hsum8(&lanes[0]);
+    sums.1 += hsum8(&lanes[1]);
 }
 
 // `best_index_iq3nl`: the nearest code of the 3-bit codebook
@@ -667,145 +743,200 @@ fn pair_sum(sum: f32, a: [f32; 2], b: [f32; 2]) -> f32 {
     sum + fma(a[0], b[0], a[1] * b[1])
 }
 
-/// One IQ2_KL row (`quantize_row_iq2_kl_impl`): per 32 values a scale over pairs of the 3-bit codebook (both signs,
-/// eleven steps); 6-bit multiples of the row's largest over 32, each the best of it and its neighbours; the row
-/// scale refit to the pair codes.
-fn quantize_iq2_kl_row(x: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
-    const BLOCK: usize = 32;
-    let grid = iq2_kl_grid();
-    let (header, blocks) = out.split_at_mut(F16_ROW_SCALE);
-    header.fill(0);
-    blocks.fill(0);
-    let nblock = x.len() / QK_K;
-    let mut all_scales = vec![0f32; nblock * QK_K / BLOCK];
-    let mut weight = [0f32; BLOCK];
-    let sigma2_of = |xbl: &[f32]| sum_squares(xbl) * (IQ2_KL_SIGMA_FACTOR / QK_K as f32);
-    let weights_of = |ibl: usize, ib: usize, sigma2: f32, weight: &mut [f32; BLOCK]| {
-        let xb = &x[ibl * QK_K + BLOCK * ib..][..BLOCK];
-        for j in 0..BLOCK {
-            weight[j] = match qw {
-                Some(qw) => qw[ibl * QK_K + BLOCK * ib + j] * fma(xb[j], xb[j], sigma2).sqrt(),
-                None => xb[j].abs(),
-            };
-        }
-    };
+const IQ2_KL_BLOCK: usize = 32;
+
+fn iq2_kl_weights(xbl: &[f32], qw: Option<&[f32]>) -> [f32; QK_K] {
+    let sigma2 = sum_squares(xbl) * (IQ2_KL_SIGMA_FACTOR / QK_K as f32);
+    std::array::from_fn(|j| match qw {
+        Some(qw) => qw[j] * fma(xbl[j], xbl[j], sigma2).sqrt(),
+        None => xbl[j].abs(),
+    })
+}
+
+// a super-block's eight block scales; its blocks of all but zeros keep 0
+fn iq2_kl_search(grid: &[(f32, f32); 32], xbl: &[f32], qw: Option<&[f32]>, scales: &mut [f32]) {
+    let weights = iq2_kl_weights(xbl, qw);
     let values0 = f32::from(IQ3NL_VALUES[0]);
+    for ib in 0..QK_K / IQ2_KL_BLOCK {
+        let xb = &xbl[IQ2_KL_BLOCK * ib..][..IQ2_KL_BLOCK];
+        let weight = &weights[IQ2_KL_BLOCK * ib..][..IQ2_KL_BLOCK];
+        let (mut amax, mut max) = (0f32, 0f32);
+        for &v in xb {
+            if v.abs() > amax {
+                (amax, max) = (v.abs(), v);
+            }
+        }
+        if amax < IQ2_K_EPS {
+            continue;
+        }
+        // the fit at `id` and at `-id`
+        let fits = |id: f32| {
+            let (mut p, mut m) = ([0f32; 2], [0f32; 2]);
+            for j in (0..IQ2_KL_BLOCK).step_by(2) {
+                let (xs, w) = ([xb[j], xb[j + 1]], [weight[j], weight[j + 1]]);
+                for (sign, sums) in [(1.0, &mut p), (-1.0, &mut m)] {
+                    let (q1, q2) = grid[iq2_kl_index(grid, sign * id, xs, w)];
+                    let wq = [w[0] * q1, w[1] * q2];
+                    sums[0] = pair_sum(sums[0], wq, xs);
+                    sums[1] = pair_sum(sums[1], wq, [q1, q2]);
+                }
+            }
+            (p, m)
+        };
+        let mut d = -max / values0;
+        let (p, m) = fits(1.0 / d);
+        d = p[0] / p[1];
+        let mut best = d * p[0];
+        if m[1] > 0.0 && m[0] * m[0] > best * m[1] {
+            d = m[0] / m[1];
+            best = d * m[0];
+        }
+        for itry in -IQ2_KL_TRIES..=IQ2_KL_TRIES {
+            let (p, m) = fits((itry as f32 + values0) / max);
+            for s in [p, m] {
+                if s[1] > 0.0 && s[0] * s[0] > best * s[1] {
+                    d = s[0] / s[1];
+                    best = d * s[0];
+                }
+            }
+        }
+        scales[ib] = d;
+    }
+}
+
+// a super-block against the row scale `d`: into `block`, its fit chained onto `sums`, each value's level into `levels`
+#[allow(clippy::too_many_arguments)]
+fn iq2_kl_encode(
+    grid: &[(f32, f32); 32],
+    xbl: &[f32],
+    qw: Option<&[f32]>,
+    scales: &[f32],
+    d: f32,
+    block: &mut [u8],
+    sums: &mut (f32, f32),
+    levels: &mut [f32],
+) {
+    let weights = iq2_kl_weights(xbl, qw);
+    let id = 1.0 / d;
+    for ib in 0..QK_K / IQ2_KL_BLOCK {
+        let xb = &xbl[IQ2_KL_BLOCK * ib..][..IQ2_KL_BLOCK];
+        let weight = &weights[IQ2_KL_BLOCK * ib..][..IQ2_KL_BLOCK];
+        let ls = nearest_int(id * scales[ib]).clamp(-32, 31);
+        let (mut best_score, mut best_ls) = (f32::MAX, ls);
+        for ils in (ls - 1).max(-32)..=(ls + 1).min(31) {
+            let dl = d * ils as f32;
+            let idl = if dl != 0.0 { 1.0 / dl } else { 0.0 };
+            let mut score = 0f32;
+            for j in 0..IQ2_KL_BLOCK / 2 {
+                let (xs, w) = (
+                    [xb[2 * j], xb[2 * j + 1]],
+                    [weight[2 * j], weight[2 * j + 1]],
+                );
+                let (g1, g2) = grid[iq2_kl_index(grid, idl, xs, w)];
+                let diff1 = fma(dl, g1, -xs[0]);
+                let diff2 = fma(dl, g2, -xs[1]);
+                score += fma(w[0] * diff1, diff1, w[1] * diff2 * diff2);
+            }
+            if score < best_score {
+                (best_score, best_ls) = (score, ils);
+            }
+        }
+        let ls = best_ls;
+        let uls = (ls + 32) as u16;
+        block[2 + ib % 4] |= ((uls & 0xf) as u8) << (4 * (ib / 4));
+        let scales_h = u16::from_le_bytes([block[0], block[1]]) | ((uls >> 4) << (2 * ib));
+        block[..2].copy_from_slice(&scales_h.to_le_bytes());
+        let levels = &mut levels[IQ2_KL_BLOCK * ib..][..IQ2_KL_BLOCK];
+        if ls == 0 {
+            levels.fill(0.0);
+            continue;
+        }
+        let dl = d * ls as f32;
+        let idl = 1.0 / dl;
+        for j in 0..IQ2_KL_BLOCK / 2 {
+            let (xs, w) = (
+                [xb[2 * j], xb[2 * j + 1]],
+                [weight[2 * j], weight[2 * j + 1]],
+            );
+            let idx = iq2_kl_index(grid, idl, xs, w);
+            block[6 + 16 * (ib / 2) + j] |= ((idx & 0xf) as u8) << (4 * (ib % 2));
+            block[70 + j] |= ((idx >> 4) as u8) << ib;
+            let (g1, g2) = grid[idx];
+            let (q1, q2) = (ls as f32 * g1, ls as f32 * g2);
+            let wq = [w[0] * q1, w[1] * q2];
+            levels[2 * j..2 * j + 2].copy_from_slice(&[q1, q2]);
+            sums.0 = pair_sum(sums.0, wq, xs);
+            sums.1 = pair_sum(sums.1, wq, [q1, q2]);
+        }
+    }
+}
+
+// the block scale of largest magnitude, over -32
+fn iq2_kl_row_scale(row: &[f32], qw: Option<&[f32]>, all_scales: &mut [f32]) -> f32 {
+    let grid = iq2_kl_grid();
+    let blocks = row.as_chunks::<QK_K>().0.iter();
+    let blocks = blocks.zip(all_scales.as_chunks_mut::<8>().0);
     let (mut max_scale, mut max_abs_scale) = (0f32, 0f32);
-    for ibl in 0..nblock {
-        let xbl = &x[ibl * QK_K..][..QK_K];
-        let sigma2 = sigma2_of(xbl);
-        for ib in 0..QK_K / BLOCK {
-            let xb = &xbl[BLOCK * ib..][..BLOCK];
-            weights_of(ibl, ib, sigma2, &mut weight);
-            let (mut amax, mut max) = (0f32, 0f32);
-            for &v in xb {
-                if v.abs() > amax {
-                    (amax, max) = (v.abs(), v);
-                }
-            }
-            if amax < IQ2_K_EPS {
-                continue;
-            }
-            // the fit at `id` and at `-id`
-            let fits = |id: f32| {
-                let (mut p, mut m) = ([0f32; 2], [0f32; 2]);
-                for j in (0..BLOCK).step_by(2) {
-                    let (xs, w) = ([xb[j], xb[j + 1]], [weight[j], weight[j + 1]]);
-                    for (sign, sums) in [(1.0, &mut p), (-1.0, &mut m)] {
-                        let (q1, q2) = grid[iq2_kl_index(&grid, sign * id, xs, w)];
-                        let wq = [w[0] * q1, w[1] * q2];
-                        sums[0] = pair_sum(sums[0], wq, xs);
-                        sums[1] = pair_sum(sums[1], wq, [q1, q2]);
-                    }
-                }
-                (p, m)
-            };
-            let mut d = -max / values0;
-            let (p, m) = fits(1.0 / d);
-            d = p[0] / p[1];
-            let mut best = d * p[0];
-            if m[1] > 0.0 && m[0] * m[0] > best * m[1] {
-                d = m[0] / m[1];
-                best = d * m[0];
-            }
-            for itry in -IQ2_KL_TRIES..=IQ2_KL_TRIES {
-                let (p, m) = fits((itry as f32 + values0) / max);
-                for s in [p, m] {
-                    if s[1] > 0.0 && s[0] * s[0] > best * s[1] {
-                        d = s[0] / s[1];
-                        best = d * s[0];
-                    }
-                }
-            }
-            all_scales[ibl * 8 + ib] = d;
+    for (i, (xbl, scales)) in blocks.enumerate() {
+        iq2_kl_search(&grid, xbl, qw.map(|w| &w[i * QK_K..][..QK_K]), scales);
+        for &d in scales.iter() {
             if d.abs() > max_abs_scale {
                 (max_abs_scale, max_scale) = (d.abs(), d);
             }
         }
     }
-    if max_abs_scale == 0.0 {
+    -max_scale / 32.0
+}
+
+/// One IQ2_KL row (`quantize_row_iq2_kl_impl`): per 32 values a scale over pairs of the 3-bit codebook (both signs,
+/// eleven steps); 6-bit multiples of the row's largest over 32, each the best of it and its neighbours; the row
+/// scale refit to the pair codes.
+fn quantize_iq2_kl_row(x: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
+    let grid = iq2_kl_grid();
+    let (header, blocks) = out.split_at_mut(F16_ROW_SCALE);
+    header.fill(0);
+    blocks.fill(0);
+    let blocks = blocks.as_chunks_mut::<BLOCK_IQ2_KL>().0;
+    let mut scales = vec![0f32; blocks.len() * 8];
+    let mut d = iq2_kl_row_scale(x, qw, &mut scales);
+    if d == 0.0 {
         return;
     }
-    let mut d = -max_scale / 32.0;
-    let id = 1.0 / d;
-    let (mut sumqx, mut sumq2) = (0f32, 0f32);
-    for ibl in 0..nblock {
-        let xbl = &x[ibl * QK_K..][..QK_K];
-        let sigma2 = sigma2_of(xbl);
-        let block = &mut blocks[ibl * BLOCK_IQ2_KL..][..BLOCK_IQ2_KL];
-        for ib in 0..QK_K / BLOCK {
-            let xb = &xbl[BLOCK * ib..][..BLOCK];
-            weights_of(ibl, ib, sigma2, &mut weight);
-            let ls = nearest_int(id * all_scales[ibl * 8 + ib]).clamp(-32, 31);
-            let (mut best_score, mut best_ls) = (f32::MAX, ls);
-            for ils in (ls - 1).max(-32)..=(ls + 1).min(31) {
-                let dl = d * ils as f32;
-                let idl = if dl != 0.0 { 1.0 / dl } else { 0.0 };
-                let mut score = 0f32;
-                for j in 0..BLOCK / 2 {
-                    let (xs, w) = (
-                        [xb[2 * j], xb[2 * j + 1]],
-                        [weight[2 * j], weight[2 * j + 1]],
-                    );
-                    let (g1, g2) = grid[iq2_kl_index(&grid, idl, xs, w)];
-                    let diff1 = fma(dl, g1, -xs[0]);
-                    let diff2 = fma(dl, g2, -xs[1]);
-                    score += fma(w[0] * diff1, diff1, w[1] * diff2 * diff2);
-                }
-                if score < best_score {
-                    (best_score, best_ls) = (score, ils);
-                }
-            }
-            let ls = best_ls;
-            let uls = (ls + 32) as u16;
-            block[2 + ib % 4] |= ((uls & 0xf) as u8) << (4 * (ib / 4));
-            let scales_h = u16::from_le_bytes([block[0], block[1]]) | ((uls >> 4) << (2 * ib));
-            block[..2].copy_from_slice(&scales_h.to_le_bytes());
-            if ls == 0 {
-                continue;
-            }
-            let dl = d * ls as f32;
-            let idl = 1.0 / dl;
-            for j in 0..BLOCK / 2 {
-                let (xs, w) = (
-                    [xb[2 * j], xb[2 * j + 1]],
-                    [weight[2 * j], weight[2 * j + 1]],
-                );
-                let idx = iq2_kl_index(&grid, idl, xs, w);
-                block[6 + 16 * (ib / 2) + j] |= ((idx & 0xf) as u8) << (4 * (ib % 2));
-                block[70 + j] |= ((idx >> 4) as u8) << ib;
-                let (g1, g2) = grid[idx];
-                let (q1, q2) = (ls as f32 * g1, ls as f32 * g2);
-                let wq = [w[0] * q1, w[1] * q2];
-                sumqx = pair_sum(sumqx, wq, xs);
-                sumq2 = pair_sum(sumq2, wq, [q1, q2]);
-            }
-        }
+    let mut sums = (0f32, 0f32);
+    let mut levels = [0f32; QK_K];
+    for (i, block) in blocks.iter_mut().enumerate() {
+        iq2_kl_encode(
+            &grid,
+            &x[i * QK_K..][..QK_K],
+            qw.map(|w| &w[i * QK_K..][..QK_K]),
+            &scales[8 * i..][..8],
+            d,
+            block,
+            &mut sums,
+            &mut levels,
+        );
     }
-    if sumq2 > 0.0 {
-        d = sumqx / sumq2;
+    if sums.1 > 0.0 {
+        d = sums.0 / sums.1;
     }
     header.copy_from_slice(&half::f16::from_f32(IQ2_KL_FUDGE * d).to_le_bytes());
+}
+
+fn iq2_kl_super_block(
+    xbl: &[f32],
+    qw: Option<&[f32]>,
+    d: f32,
+    out: &mut [u8],
+    sums: &mut (f32, f32),
+    levels: &mut [f32],
+) {
+    if d == 0.0 {
+        return;
+    }
+    let grid = iq2_kl_grid();
+    let mut scales = [0f32; 8];
+    iq2_kl_search(&grid, xbl, qw, &mut scales);
+    iq2_kl_encode(&grid, xbl, qw, &scales, d, out, sums, levels);
 }
 
 // `best_index_avx2`: the value nearest `id * x` and nearest its negation, from the simple index table and the next
@@ -1123,17 +1254,15 @@ fn quantize_iq3_ks_row(x: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
     }
 }
 
-#[cfg(feature = "cuda")]
-/// IQ3_KS's row scale from a row's first pass (its block scale of largest magnitude over -16), `imatrix` reweighed.
-pub(super) fn iq3_ks_row_scale(row: &[f32], imatrix: Option<&[f32]>) -> f32 {
-    let weights = imatrix.map(|w| row_weights(row, w, IQ3_KS_BLOCK));
+// the block scale of largest magnitude, over -16
+fn iq3_ks_row_scale(row: &[f32], qw: Option<&[f32]>) -> f32 {
     let (mut amax_scale, mut max_scale) = (0f32, 0f32);
     for (ibl, xbl) in row.as_chunks::<QK_K>().0.iter().enumerate() {
         let mut scales = [0f32; QK_K / IQ3_KS_BLOCK];
         let mut extra = 0u16;
         iq3_ks_search(
             xbl,
-            weights.as_deref().map(|w| &w[ibl * QK_K..][..QK_K]),
+            qw.map(|w| &w[ibl * QK_K..][..QK_K]),
             &mut scales,
             &mut extra,
         );
@@ -1146,28 +1275,21 @@ pub(super) fn iq3_ks_row_scale(row: &[f32], imatrix: Option<&[f32]>) -> f32 {
     -max_scale / 16.0
 }
 
-#[cfg(feature = "cuda")]
-/// One IQ3_KS super-block of `xbl` (its own search) against the row scale `d`, into `out` (102 bytes); its fit chained
-/// onto `sums`, each value's level into `levels`.
-pub(super) fn iq3_ks_super_block(
+fn iq3_ks_super_block(
     xbl: &[f32],
-    imatrix: Option<&[f32]>,
+    qw: Option<&[f32]>,
     d: f32,
     out: &mut [u8],
     sums: &mut (f32, f32),
     levels: &mut [f32],
 ) {
-    out.fill(0);
-    let weights = imatrix.map(|w| row_weights(xbl, w, IQ3_KS_BLOCK));
     let mut scales = [0f32; QK_K / IQ3_KS_BLOCK];
     let mut extra = 0u16;
-    iq3_ks_search(xbl, weights.as_deref(), &mut scales, &mut extra);
+    iq3_ks_search(xbl, qw, &mut scales, &mut extra);
     out[..2].copy_from_slice(&extra.to_le_bytes());
-    if d == 0.0 {
-        levels.fill(0.0);
-        return;
+    if d != 0.0 {
+        iq3_ks_encode(xbl, qw, &scales, d, out, sums, levels);
     }
-    iq3_ks_encode(xbl, weights.as_deref(), &scales, d, out, sums, levels);
 }
 
 /// One row of `ty`, the imatrix reweighed as `QHelper` does for the type's block size.
@@ -1491,103 +1613,181 @@ fn quantize_iq6_k(xbl: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
     }
 }
 
+// a super-block's eight block scales, and its codebook bits into `block`
+fn iq5_ks_search(xbl: &[f32], qw: Option<&[f32]>, scales: &mut [f32], block: &mut [u8]) {
+    let fvals = IQ5NL_VALUES.map(f32::from);
+    let table = &SIMPLE_INDEX_IQ5NL[..=IQ5_SIMPLE_MAX];
+    let sigma2 = sum_squares_unfused(xbl) * (2.0 / QK_K as f32);
+    let mut weight = [0f32; IQ5_KS_BLOCK];
+    for ib in 0..QK_K / IQ5_KS_BLOCK {
+        let xb = &xbl[IQ5_KS_BLOCK * ib..][..IQ5_KS_BLOCK];
+        let qw = qw.map(|w| &w[IQ5_KS_BLOCK * ib..][..IQ5_KS_BLOCK]);
+        search_weights(xb, qw, sigma2, &mut weight);
+        let (mut amax, mut max) = (0f32, 0f32);
+        for &v in xb {
+            if v.abs() > amax {
+                (amax, max) = (v.abs(), v);
+            }
+        }
+        if amax < IQ2_K_EPS {
+            continue;
+        }
+        let codebooks = fvals.split_at(32);
+        let (d, is_shifted) =
+            find_best_scale_for(codebooks, table, xb, &weight, max, IQ5_KS_TRIES, 1.0);
+        if is_shifted {
+            block[ib] = 0x01;
+        }
+        scales[ib] = d;
+    }
+}
+
+// a super-block against the row scale `d`: into `block` (its codebook bits in place already), its fit chained onto
+// `sums`, each value's level into `levels`
+fn iq5_ks_encode(
+    xbl: &[f32],
+    qw: Option<&[f32]>,
+    scales: &[f32],
+    d: f32,
+    block: &mut [u8],
+    sums: &mut (f32, f32),
+    levels: &mut [f32],
+) {
+    let (values, shifted) = IQ5NL_VALUES.split_at(32);
+    let sigma2 = sum_squares_unfused(xbl) * (2.0 / QK_K as f32);
+    let mut weight = [0f32; IQ5_KS_BLOCK];
+    let id = 1.0 / d;
+    for ib in 0..QK_K / IQ5_KS_BLOCK {
+        let codebook = if block[ib] & 0x01 != 0 {
+            shifted
+        } else {
+            values
+        };
+        let l = nearest_int_fused(0.5, fma(id, scales[ib], IQ5_KS_SCALE_MAX as f32))
+            .clamp(0, IQ5_KS_SCALE_MAX)
+            << 1;
+        block[ib] |= l as u8;
+        let l = l - IQ5_KS_SCALE_MAX;
+        let dl = d * l as f32;
+        let idl = if dl != 0.0 { 1.0 / dl } else { 0.0 };
+        let xb = &xbl[IQ5_KS_BLOCK * ib..][..IQ5_KS_BLOCK];
+        let qw = qw.map(|w| &w[IQ5_KS_BLOCK * ib..][..IQ5_KS_BLOCK]);
+        search_weights(xb, qw, sigma2, &mut weight);
+        for j in 0..IQ5_KS_BLOCK {
+            let idx = best_index_iq5nl(codebook, idl * xb[j]);
+            block[8 + IQ5_KS_BLOCK * (ib / 2) + j] |= ((idx & 0xf) as u8) << (4 * (ib % 2));
+            block[136 + j] |= ((idx >> 4) as u8) << ib;
+            let q = (i32::from(codebook[idx]) * l) as f32;
+            levels[IQ5_KS_BLOCK * ib + j] = q;
+            sums.0 = fma(weight[j] * q, xb[j], sums.0);
+            sums.1 = fma(weight[j] * q, q, sums.1);
+        }
+    }
+}
+
 /// One IQ5_KS row (`quantize_row_iq5_ks_impl`, AVX2 search): per 32 values a 7-bit odd scale and codebook pick
 /// against one f32 row scale, 5-bit indices, the row scale refit to the indices.
 fn quantize_iq5_ks_row(x: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
     let (header, blocks) = out.split_at_mut(F32_ROW_SCALE);
     header.fill(0);
     blocks.fill(0);
-    let (values, shifted) = IQ5NL_VALUES.split_at(32);
-    let fvals = IQ5NL_VALUES.map(f32::from);
-    let (f_values, f_shifted) = fvals.split_at(32);
-    let table = &SIMPLE_INDEX_IQ5NL[..=IQ5_SIMPLE_MAX];
-    let nblock = x.len() / QK_K;
-    let mut all_scales = vec![0f32; nblock * (QK_K / IQ5_KS_BLOCK)];
-    let mut weight = [0f32; IQ5_KS_BLOCK];
+    let blocks = blocks.as_chunks_mut::<BLOCK_IQ5_KS>().0;
+    let mut all_scales = vec![0f32; blocks.len() * 8];
     let mut amax_scale = 0f32;
-    for ibl in 0..nblock {
-        let xbl = &x[ibl * QK_K..][..QK_K];
-        let sigma2 = sum_squares_unfused(xbl) * (2.0 / QK_K as f32);
-        let scales = &mut all_scales[ibl * 8..][..8];
-        let block = &mut blocks[ibl * BLOCK_IQ5_KS..][..BLOCK_IQ5_KS];
-        for ib in 0..QK_K / IQ5_KS_BLOCK {
-            let xb = &xbl[IQ5_KS_BLOCK * ib..][..IQ5_KS_BLOCK];
-            search_weights(
-                xb,
-                qw.map(|w| &w[ibl * QK_K + IQ5_KS_BLOCK * ib..][..IQ5_KS_BLOCK]),
-                sigma2,
-                &mut weight,
-            );
-            let (mut amax, mut max) = (0f32, 0f32);
-            for &v in xb {
-                if v.abs() > amax {
-                    (amax, max) = (v.abs(), v);
-                }
-            }
-            if amax < IQ2_K_EPS {
-                continue;
-            }
-            let (d, is_shifted) = find_best_scale_for(
-                (f_values, f_shifted),
-                table,
-                xb,
-                &weight,
-                max,
-                IQ5_KS_TRIES,
-                1.0,
-            );
-            if is_shifted {
-                block[ib] = 0x01;
-            }
-            scales[ib] = d;
-            amax_scale = amax_scale.max(d.abs());
-        }
+    let super_qw = |i: usize| qw.map(|w| &w[i * QK_K..][..QK_K]);
+    for (i, block) in blocks.iter_mut().enumerate() {
+        let scales = &mut all_scales[8 * i..][..8];
+        iq5_ks_search(&x[i * QK_K..][..QK_K], super_qw(i), scales, block);
+        amax_scale = scales.iter().fold(amax_scale, |a, d| a.max(d.abs()));
     }
     let d = amax_scale / IQ5_KS_SCALE_MAX as f32;
     header.copy_from_slice(&d.to_le_bytes());
     if d == 0.0 {
         return;
     }
-    let id = 1.0 / d;
-    let (mut sumqx, mut sumq2) = (0f32, 0f32);
-    for ibl in 0..nblock {
-        let xbl = &x[ibl * QK_K..][..QK_K];
-        let sigma2 = sum_squares_unfused(xbl) * (2.0 / QK_K as f32);
-        let scales = &all_scales[ibl * 8..][..8];
-        let block = &mut blocks[ibl * BLOCK_IQ5_KS..][..BLOCK_IQ5_KS];
-        for ib in 0..QK_K / IQ5_KS_BLOCK {
-            let codebook = if block[ib] & 0x01 != 0 {
-                shifted
-            } else {
-                values
-            };
-            let l = nearest_int_fused(0.5, fma(id, scales[ib], IQ5_KS_SCALE_MAX as f32))
-                .clamp(0, IQ5_KS_SCALE_MAX)
-                << 1;
-            block[ib] |= l as u8;
-            let l = l - IQ5_KS_SCALE_MAX;
-            let dl = d * l as f32;
-            let idl = if dl != 0.0 { 1.0 / dl } else { 0.0 };
-            let xb = &xbl[IQ5_KS_BLOCK * ib..][..IQ5_KS_BLOCK];
-            search_weights(
-                xb,
-                qw.map(|w| &w[ibl * QK_K + IQ5_KS_BLOCK * ib..][..IQ5_KS_BLOCK]),
-                sigma2,
-                &mut weight,
-            );
-            for j in 0..IQ5_KS_BLOCK {
-                let idx = best_index_iq5nl(codebook, idl * xb[j]);
-                block[8 + IQ5_KS_BLOCK * (ib / 2) + j] |= ((idx & 0xf) as u8) << (4 * (ib % 2));
-                block[136 + j] |= ((idx >> 4) as u8) << ib;
-                let q = (i32::from(codebook[idx]) * l) as f32;
-                sumqx = fma(weight[j] * q, xb[j], sumqx);
-                sumq2 = fma(weight[j] * q, q, sumq2);
-            }
-        }
+    let mut sums = (0f32, 0f32);
+    let mut levels = [0f32; QK_K];
+    for (i, block) in blocks.iter_mut().enumerate() {
+        iq5_ks_encode(
+            &x[i * QK_K..][..QK_K],
+            super_qw(i),
+            &all_scales[8 * i..][..8],
+            d,
+            block,
+            &mut sums,
+            &mut levels,
+        );
     }
-    if sumq2 > 0.0 {
-        header.copy_from_slice(&(sumqx / sumq2).to_le_bytes());
+    if sums.1 > 0.0 {
+        header.copy_from_slice(&(sums.0 / sums.1).to_le_bytes());
     }
+}
+
+fn iq5_ks_row_scale(row: &[f32], qw: Option<&[f32]>) -> f32 {
+    let mut amax_scale = 0f32;
+    for (i, xbl) in row.as_chunks::<QK_K>().0.iter().enumerate() {
+        let (mut scales, mut bits) = ([0f32; 8], [0u8; 8]);
+        iq5_ks_search(
+            xbl,
+            qw.map(|w| &w[i * QK_K..][..QK_K]),
+            &mut scales,
+            &mut bits,
+        );
+        amax_scale = scales.iter().fold(amax_scale, |a, d| a.max(d.abs()));
+    }
+    amax_scale / IQ5_KS_SCALE_MAX as f32
+}
+
+fn iq5_ks_super_block(
+    xbl: &[f32],
+    qw: Option<&[f32]>,
+    d: f32,
+    out: &mut [u8],
+    sums: &mut (f32, f32),
+    levels: &mut [f32],
+) {
+    let mut scales = [0f32; 8];
+    iq5_ks_search(xbl, qw, &mut scales, out);
+    if d != 0.0 {
+        iq5_ks_encode(xbl, qw, &scales, d, out, sums, levels);
+    }
+}
+
+/// The row scale of a type whose rows share one, from a row's first pass, `imatrix` reweighed.
+pub(super) fn row_scale(ty: GgufType, row: &[f32], imatrix: Option<&[f32]>) -> f32 {
+    let weights = imatrix.map(|w| row_weights(row, w, ROW_SCALED_BLOCK));
+    let weights = weights.as_deref();
+    match ty {
+        GgufType::Iq2Ks => iq2_ks_row_scale(row, weights),
+        GgufType::Iq2Kl => iq2_kl_row_scale(row, weights, &mut vec![0f32; row.len() / QK_K * 8]),
+        GgufType::Iq3Ks => iq3_ks_row_scale(row, weights),
+        GgufType::Iq5Ks => iq5_ks_row_scale(row, weights),
+        other => unreachable!("{other:?}'s rows share no scale"),
+    }
+}
+
+/// One super-block of such a type (`xbl`, its own search) against the row scale `d`, into `out`; its fit added to
+/// `sums`, each value's level into `levels`.
+pub(super) fn row_scaled_super_block(
+    ty: GgufType,
+    xbl: &[f32],
+    imatrix: Option<&[f32]>,
+    d: f32,
+    out: &mut [u8],
+    sums: &mut (f32, f32),
+    levels: &mut [f32],
+) {
+    out.fill(0);
+    levels.fill(0.0);
+    let weights = imatrix.map(|w| row_weights(xbl, w, ROW_SCALED_BLOCK));
+    let encode = match ty {
+        GgufType::Iq2Ks => iq2_ks_super_block,
+        GgufType::Iq2Kl => iq2_kl_super_block,
+        GgufType::Iq3Ks => iq3_ks_super_block,
+        GgufType::Iq5Ks => iq5_ks_super_block,
+        other => unreachable!("{other:?}'s rows share no scale"),
+    };
+    encode(xbl, weights.as_deref(), d, out, sums, levels);
 }
 
 pub(super) fn quantize_row(ty: GgufType, row: &[f32], imatrix: Option<&[f32]>, out: &mut [u8]) {

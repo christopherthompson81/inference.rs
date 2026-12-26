@@ -10,7 +10,7 @@ use inference::{
 };
 use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
 use inference_quant::requantize::{
-    DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source,
+    DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_gguf, requantize_source, writable_type,
 };
 use inference_tensor::{DType, Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
@@ -42,6 +42,8 @@ const WEIGHT_STD: f32 = 0.15;
 const WEIGHT_SEED: u64 = 0x6866_636f;
 const PROMPT_TOKENS: usize = 16;
 const LOGPROB_TOLERANCE: f32 = 1e-4;
+const HESSIAN_SAMPLES: usize = 48;
+const HESSIAN_SEED: u64 = 0x6865_7373;
 
 fn float_plan() -> RequantizePlan {
     RequantizePlan {
@@ -181,6 +183,93 @@ async fn assert_converted_matches_checkpoint(
         anyhow::ensure!(
             (a - b).abs() < LOGPROB_TOLERANCE,
             "token {i}: checkpoint {a}, converted GGUF {b}"
+        );
+    }
+    Ok(())
+}
+
+// an input Hessian for every matrix of the checkpoint but the embedding, as `quantize hessians` names and packs them
+fn write_hessians(checkpoint: &Path, out: &Path) -> anyhow::Result<()> {
+    let weights =
+        inference_tensor::safetensors::load(checkpoint.join("model.safetensors"), &Device::Cpu)?;
+    let mut keys = weights
+        .iter()
+        .filter(|(name, w)| w.rank() == 2 && !name.ends_with("embed_tokens.weight"))
+        .filter_map(|(name, w)| Some((name.strip_suffix(".weight")?, w.dim(1).ok()?)))
+        .collect::<Vec<_>>();
+    keys.sort();
+    let rng = &mut StdRng::seed_from_u64(HESSIAN_SEED);
+    for &(key, cols) in &keys {
+        let x = random(rng, &[HESSIAN_SAMPLES, cols])?;
+        let rows = x.t()?.matmul(&x)?.to_vec2::<f32>()?;
+        let upper = rows
+            .iter()
+            .enumerate()
+            .flat_map(|(i, row)| row[i..].iter().copied())
+            .collect::<Vec<_>>();
+        let upper = Tensor::new(upper, &Device::Cpu)?;
+        inference_tensor::safetensors::save(
+            &HashMap::from([("hin_upper", upper)]),
+            out.join(format!("{key}.safetensors")),
+        )?;
+    }
+    Ok(())
+}
+
+// a checkpoint quantized with Hessians writes the bytes its float GGUF does, where the conversion permutes rows,
+// reorders a projection's columns and stacks experts
+#[test]
+fn hessians_bind_to_a_checkpoint_as_to_its_float_gguf() -> anyhow::Result<()> {
+    use inference_api::gguf_requantize::{hessians_for_checkpoint, hessians_for_gguf};
+    // the dense feed-forwards' 48 outputs are not whole blocks for `ffn_down`, which stays float
+    let rule =
+        regex::Regex::new(r"(attn_\w+|ssm_out|ssm_in|ffn_(gate|up)(_exps)?|output)\.weight$")?;
+    for (name, checkpoint) in [
+        ("llama3", llama3()?),
+        ("qwen35", qwen35()?),
+        ("qwen3moe", qwen3moe()?),
+    ] {
+        let dir = checkpoint.path();
+        let hessians = tempfile::tempdir()?;
+        write_hessians(dir, hessians.path())?;
+        let options = ConvertOptions {
+            outtype: Some(FloatType::F32),
+            tokenizer_pre: Some(DEFAULT_PRE_TOKENIZER.to_string()),
+        };
+        let source = HfGgufSource::open(dir, &options)?;
+        let out = tempfile::tempdir()?;
+        let float = out.path().join(CONVERTED_GGUF);
+        requantize_source(&source, &float, &float_plan(), |_, _, _| {})?;
+        let ty = writable_type("q4_0")?;
+        let plan = |hessians| RequantizePlan {
+            rules: vec![(rule.clone(), ty)],
+            hessians: Some(Box::new(hessians)),
+            ..float_plan()
+        };
+        let bound = hessians_for_checkpoint(hessians.path(), &source)?;
+        anyhow::ensure!(bound.unmatched.is_empty(), "{name}: {:?}", bound.unmatched);
+        let direct = out.path().join("direct.gguf");
+        let summary = requantize_source(&source, &direct, &plan(bound), |_, _, _| {})?;
+        anyhow::ensure!(
+            summary.gptq > 0 && summary.gptq == summary.quantized,
+            "{name}: {summary:?}"
+        );
+        let through = out.path().join("through.gguf");
+        let bound = hessians_for_gguf(hessians.path(), &float)?;
+        requantize_gguf(&float, &through, &plan(bound), |_, _, _| {})?;
+        anyhow::ensure!(
+            std::fs::read(&direct)? == std::fs::read(&through)?,
+            "{name}: the checkpoint's bytes differ from its float GGUF's"
+        );
+        let plain = out.path().join("plain.gguf");
+        let without = RequantizePlan {
+            hessians: None,
+            ..plan(hessians_for_gguf(hessians.path(), &float)?)
+        };
+        requantize_gguf(&float, &plain, &without, |_, _, _| {})?;
+        anyhow::ensure!(
+            std::fs::read(&direct)? != std::fs::read(&plain)?,
+            "{name}: the Hessians changed nothing"
         );
     }
     Ok(())
@@ -622,7 +711,7 @@ async fn converted_qwen1_gguf_scores_as_its_checkpoint() -> anyhow::Result<()> {
 pub(crate) fn qwen35() -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     write_common_files(dir.path())?;
-    let (lk, lv, lkd, lvd, ck, hd) = (2usize, 4usize, 8usize, 8usize, 4usize, 16usize);
+    let (lk, lv, lkd, lvd, ck, hd) = (2usize, 4usize, 8usize, 16usize, 4usize, 16usize);
     let conv_dim = 2 * lk * lkd + lv * lvd;
     let config = serde_json::json!({
         "architectures": ["Qwen3_5ForCausalLM"],

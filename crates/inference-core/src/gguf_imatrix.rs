@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use inference_gguf::hf_convert::HfGgufSource;
+use inference_quant::requantize::RequantizeSource;
 
 // llama.cpp's stand-in for an expert that saw no tokens
 const UNSEEN_EXPERT_IMPORTANCE: f32 = 1.0;
@@ -22,6 +24,8 @@ const TOKEN_EMBD_TENSOR: &str = "token_embd.weight";
 const SSM_GROUP_COUNT: &str = "ssm.group_count";
 const SSM_TIME_STEP_RANK: &str = "ssm.time_step_rank";
 const SSM_OUT_SUFFIX: &str = ".ssm_out.weight";
+const TEXT_ROOT: &str = "model.";
+const MULTIMODAL_TEXT_ROOT: &str = "model.language_model.";
 const UP_PROJ_SUFFIX: &str = ".up_proj.weight";
 const GATE_PROJ_SUFFIX: &str = ".gate_proj.weight";
 
@@ -94,6 +98,21 @@ impl HessianDir {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    // the file of tensor `name`'s Hessian, or of its expert `expert`'s
+    fn file(&self, name: &str, expert: Option<usize>) -> Option<&PathBuf> {
+        match expert {
+            None => self.dense.get(name),
+            Some(e) => self.experts.get(name)?.get(&e),
+        }
+    }
+
+    // the order tensor `name`'s columns take from the checkpoint's, where the converter moves them
+    fn order(&self, name: &str) -> Option<&[usize]> {
+        self.ssm_out_order
+            .as_deref()
+            .filter(|_| name.ends_with(SSM_OUT_SUFFIX))
+    }
 }
 
 // the full matrix from its packed upper triangle
@@ -147,42 +166,40 @@ fn load_hessian(path: &Path, order: Option<&[usize]>) -> inference_tensor::Resul
 }
 
 impl inference_quant::requantize::HessianSource for HessianDir {
+    fn covers(&self, name: &str) -> bool {
+        self.dense.contains_key(name) || self.experts.contains_key(name)
+    }
+
     fn hessian(
         &self,
         name: &str,
         expert: Option<usize>,
     ) -> inference_tensor::Result<Option<Vec<f32>>> {
-        let order = name
-            .ends_with(SSM_OUT_SUFFIX)
-            .then_some(())
-            .and(self.ssm_out_order.as_deref());
-        let path = match expert {
-            None => self.dense.get(name),
-            Some(e) => self.experts.get(name).and_then(|m| m.get(&e)),
-        };
-        path.map(|p| load_hessian(p, order)).transpose()
+        self.file(name, expert)
+            .map(|path| load_hessian(path, self.order(name)))
+            .transpose()
     }
 
-    fn cross(&self, name: &str) -> inference_tensor::Result<Option<Vec<f32>>> {
-        let Some(path) = self.dense.get(name) else {
+    fn cross(
+        &self,
+        name: &str,
+        expert: Option<usize>,
+    ) -> inference_tensor::Result<Option<Vec<f32>>> {
+        let Some(path) = self.file(name, expert) else {
             return Ok(None);
         };
-        let order = name
-            .ends_with(SSM_OUT_SUFFIX)
-            .then_some(())
-            .and(self.ssm_out_order.as_deref());
-        let Some(cross) =
-            inference_tensor::safetensors::load(path, &inference_tensor::Device::Cpu)?
-                .remove(CROSS_TENSOR)
-        else {
+        // SAFETY: the file is only read while it is open here
+        let file = unsafe { inference_tensor::safetensors::MmapedSafetensors::new(path)? };
+        if file.get(CROSS_TENSOR).is_err() {
             return Ok(None);
-        };
+        }
+        let cross = file.load(CROSS_TENSOR, &inference_tensor::Device::Cpu)?;
         let n = cross.dim(0)?;
         let values = cross
             .to_dtype(inference_tensor::DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
-        Ok(Some(match order.filter(|o| o.len() == n) {
+        Ok(Some(match self.order(name).filter(|o| o.len() == n) {
             Some(order) => (0..n * n)
                 .map(|i| values[order[i / n] * n + order[i % n]])
                 .collect(),
@@ -208,8 +225,17 @@ fn v_head_order(num_k_heads: usize, num_v_heads: usize, n: usize) -> Vec<usize> 
 /// tensor its weight does, `<stack>.<e>.<proj>` to expert `e` of the stack, `lm_head` to the output (or, tied, the
 /// token embedding). A GDN output projection's Hessian follows the converter's V-head order.
 pub fn hessians_for_gguf(dir: &Path, gguf: &Path) -> Result<HessianDir> {
-    let archive = inference_quant::GgufArchive::open([gguf])?;
-    let names = crate::pipeline::gguf_tensor_names(&archive)?;
+    hessians_for_archive(dir, &inference_quant::GgufArchive::open([gguf])?)
+}
+
+/// [`hessians_for_gguf`] for the GGUF a checkpoint converts to, before any is written.
+pub fn hessians_for_checkpoint(dir: &Path, source: &HfGgufSource) -> Result<HessianDir> {
+    let archive = inference_quant::GgufArchive::from_header(source.header());
+    hessians_for_archive(dir, &archive)
+}
+
+fn hessians_for_archive(dir: &Path, archive: &inference_quant::GgufArchive) -> Result<HessianDir> {
+    let names = crate::pipeline::gguf_tensor_names(archive)?;
     let tensors = archive.tensors();
     let mut out = HessianDir {
         dense: HashMap::new(),
@@ -241,6 +267,13 @@ pub fn hessians_for_gguf(dir: &Path, gguf: &Path) -> Result<HessianDir> {
         let cols = *info.shape().last().unwrap_or(&0);
         out.ssm_out_order = Some(v_head_order(k, v, cols));
     }
+    // a text-only checkpoint's layers sit at the root its multimodal sibling's (which the names follow) has them under
+    let bound = |native: &str| {
+        names.get(native).or_else(|| {
+            let layer = native.strip_prefix(TEXT_ROOT)?;
+            names.get(&format!("{MULTIMODAL_TEXT_ROOT}{layer}"))
+        })
+    };
     let mut entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -267,7 +300,7 @@ pub fn hessians_for_gguf(dir: &Path, gguf: &Path) -> Result<HessianDir> {
             }
             continue;
         }
-        if let Some(gguf_name) = names.get(&format!("{key}.weight")) {
+        if let Some(gguf_name) = bound(&format!("{key}.weight")) {
             out.dense.insert(gguf_name.clone(), path);
             continue;
         }
@@ -276,7 +309,7 @@ pub fn hessians_for_gguf(dir: &Path, gguf: &Path) -> Result<HessianDir> {
             let (stack, e) = rest.rsplit_once('.')?;
             Some((format!("{stack}.{proj}.weight"), e.parse::<usize>().ok()?))
         });
-        match expert.and_then(|(native, e)| Some((names.get(&native)?.clone(), e))) {
+        match expert.and_then(|(native, e)| Some((bound(&native)?.clone(), e))) {
             Some((gguf_name, e)) => {
                 out.experts.entry(gguf_name).or_default().insert(e, path);
             }
