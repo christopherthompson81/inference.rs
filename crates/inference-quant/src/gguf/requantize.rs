@@ -245,6 +245,16 @@ pub trait CheckpointSource: Send + Sync {
     fn values(&self, tensor: &str) -> Result<Vec<f32>>;
 }
 
+/// Whether a tensor with a Hessian can be written as `ty`: with GPTQ's error feedback, or a float type that needs none.
+pub fn takes_hessians(ty: GgufType) -> bool {
+    // F8_E4M3 rounds each value alone, so nothing it could feed back is lost
+    let float = matches!(
+        ty,
+        GgufType::F32 | GgufType::F16 | GgufType::BF16 | GgufType::F8E4M3
+    );
+    float || super::gptq::supports(ty)
+}
+
 /// The rules for which tensors become which type, in order: the first pattern matching a name wins, and a tensor
 /// no pattern matches is copied as it is.
 pub struct RequantizePlan {
@@ -1097,15 +1107,8 @@ pub fn requantize_source(
         kv_bytes = gguf_file::metadata_bytes(&metadata)?;
         kv_count = metadata.len();
     }
-    // F8_E4M3 rounds each value alone, so nothing it could feed back is lost
     let fed_nothing = tensors.iter().find_map(|t| {
-        let ty = t.target.filter(|ty| {
-            !super::gptq::supports(*ty)
-                && !matches!(
-                    ty,
-                    GgufType::F32 | GgufType::F16 | GgufType::BF16 | GgufType::F8E4M3
-                )
-        })?;
+        let ty = t.target.filter(|ty| !takes_hessians(*ty))?;
         let covered = plan.hessians.as_ref()?.covers(t.name);
         covered.then_some((t.name, ty))
     });

@@ -10,7 +10,7 @@ pub use inference_core::{
 };
 pub use inference_quant::requantize::{
     CheckpointSource, DEFAULT_GPTQ_DAMP, HessianFile, HessianSource, Quantizer, RequantizePlan,
-    RequantizeSummary, load_imatrix, save_legacy_imatrix, writable_type,
+    RequantizeSummary, load_imatrix, save_legacy_imatrix, takes_hessians, writable_type,
 };
 
 use std::path::{Path, PathBuf};
