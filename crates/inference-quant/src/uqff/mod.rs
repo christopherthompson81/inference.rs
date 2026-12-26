@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use inference_tensor::nn::var_builder::{Backend, VarBuilderArgs};
 use inference_tensor::{DType, Device, Result, Shape, Tensor};
@@ -432,8 +433,11 @@ impl StoredLayout {
     }
 }
 
+static NEXT_LOAD_ID: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Clone)]
 pub struct ShardedVarBuilder {
+    load_id: u64,
     base: VarBuilderArgs<'static, ShardedSafeTensors>,
     tracker: Tracker,
     weight_source: Option<Arc<dyn QuantizedWeightSource>>,
@@ -448,6 +452,7 @@ pub struct ShardedVarBuilder {
 impl ShardedVarBuilder {
     pub fn from_varbuilder(base: VarBuilderArgs<'static, ShardedSafeTensors>) -> Self {
         Self {
+            load_id: NEXT_LOAD_ID.fetch_add(1, Ordering::Relaxed),
             base,
             tracker: Tracker::new(),
             weight_source: None,
@@ -458,6 +463,11 @@ impl ShardedVarBuilder {
             moe_expert_cache: None,
             stored_layouts: Arc::default(),
         }
+    }
+
+    /// The same for every builder derived from one root: the layers of one model.
+    pub fn load_id(&self) -> u64 {
+        self.load_id
     }
 
     /// Token embedding tables built from this builder go to pinned host memory the GPU reads over the bus.
@@ -531,6 +541,7 @@ impl ShardedVarBuilder {
 
     pub fn from_self(&self, base: VarBuilderArgs<'static, ShardedSafeTensors>) -> Self {
         Self {
+            load_id: self.load_id,
             base,
             tracker: self.tracker.clone(),
             weight_source: self.weight_source.clone(),

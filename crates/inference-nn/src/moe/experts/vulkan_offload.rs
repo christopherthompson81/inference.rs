@@ -70,7 +70,7 @@ pub(super) struct Layer {
     slots: usize,
     topk: usize,
     state: Mutex<Lru>,
-    // the offloaded layer built after this one on the device, whose experts a prompt stages while this one computes
+    // the layer the same load built after this one on the device, whose experts a prompt stages while this one computes
     next: Mutex<Weak<Layer>>,
     // this layer's uncached experts, staged by the layer before it
     prefetched: Mutex<Option<Staged>>,
@@ -97,8 +97,11 @@ struct Lru {
     captured: VecDeque<(u64, Tensor, bool)>,
 }
 
-// Each device's offloaded layers in the order they were built, the last one's next to be linked
-static LAST_LAYER: Mutex<Vec<(DeviceLocation, Weak<Layer>)>> = Mutex::new(Vec::new());
+// a model load's id and one of its devices
+type LoadDevice = (u64, DeviceLocation);
+
+// The last offloaded layer each load built on a device, its next to be linked
+static LAST_LAYERS: Mutex<Vec<(LoadDevice, Weak<Layer>)>> = Mutex::new(Vec::new());
 // The stream a prompt's staging copies record on where the device has no transfer queue: any key no model takes
 const STAGING_STREAM_KEY: usize = usize::MAX - 1;
 
@@ -115,8 +118,10 @@ fn stacks(experts: &VulkanExperts) -> [&BlockWeight; 3] {
 }
 
 impl VulkanOffloadedExperts {
-    /// `host` holds the layer's `[gate, up, down]` stacks; `slots` experts of each stay cached on `device`.
+    /// `host` holds the layer's `[gate, up, down]` stacks; `slots` experts of each stay cached on `device`. The layers
+    /// of one `load_id` stage each other's experts.
     pub(super) fn new(
+        load_id: u64,
         host: [HostStack<'_>; 3],
         slots: usize,
         topk: usize,
@@ -187,17 +192,18 @@ impl VulkanOffloadedExperts {
         layer.offer_victims(&mut lru)?;
         drop(lru);
         let layer = Arc::new(layer);
-        let mut last = LAST_LAYER.lock().expect("offloaded layers poisoned");
-        let location = device.location();
-        match last.iter_mut().find(|(l, _)| *l == location) {
-            Some((_, previous)) => {
-                if let Some(previous) = previous.upgrade() {
+        let mut last = LAST_LAYERS.lock().expect("offloaded layers poisoned");
+        last.retain(|(_, previous)| previous.strong_count() > 0);
+        let load = (load_id, device.location());
+        match last.iter_mut().find(|(l, _)| *l == load) {
+            Some((_, last)) => {
+                if let Some(previous) = last.upgrade() {
                     *previous.next.lock().expect("offloaded layers poisoned") =
                         Arc::downgrade(&layer);
                 }
-                *previous = Arc::downgrade(&layer);
+                *last = Arc::downgrade(&layer);
             }
-            None => last.push((location, Arc::downgrade(&layer))),
+            None => last.push((load, Arc::downgrade(&layer))),
         }
         Ok(Self(layer))
     }
@@ -582,7 +588,7 @@ mod tests {
 
     // decode steps whose misses fill the cache between them, then a prompt: every output as resident experts give it
     // the same experts resident on the device and offloaded with SLOTS cached
-    fn layers(vk: &Device) -> Result<(VulkanExperts, VulkanOffloadedExperts)> {
+    fn layers(vk: &Device, load_id: u64) -> Result<(VulkanExperts, VulkanOffloadedExperts)> {
         // a scale per expert and projection (checkpoint NVFP4's second level), unlike across both, so a route that
         // takes a slot's or a staged place's scale instead of its expert's shows
         let scale = |p: usize| -> Result<Option<Tensor>> {
@@ -617,6 +623,7 @@ mod tests {
             bytes: &bytes[p],
         };
         let offloaded = VulkanOffloadedExperts::new(
+            load_id,
             [host(0), host(1), host(2)],
             SLOTS,
             TOPK,
@@ -632,7 +639,7 @@ mod tests {
         let Ok(vk) = Device::new_vulkan(0) else {
             return Ok(());
         };
-        let (resident, offloaded) = layers(&vk)?;
+        let (resident, offloaded) = layers(&vk, 0)?;
         let resident = |f: &MoEForward, c| resident.forward(f, c);
         let offload = |f: &MoEForward, c| offloaded.forward(f, c);
 
@@ -682,7 +689,7 @@ mod tests {
         let Ok(vk) = Device::new_vulkan(0) else {
             return Ok(());
         };
-        let (resident, offloaded) = layers(&vk)?;
+        let (resident, offloaded) = layers(&vk, 0)?;
         let resident = |f: &MoEForward, c| resident.forward(f, c);
         let offload = |f: &MoEForward, c| offloaded.forward(f, c);
         // every input uploaded first and nothing read back until the prompt has run: either would wait for the
@@ -722,6 +729,67 @@ mod tests {
         Ok(())
     }
 
+    // two models built layer by layer in turn, each reading staged prompts on a stream of its own at the same time
+    #[test]
+    fn models_loaded_together_stage_only_their_own_experts() -> Result<()> {
+        const PROMPTS: usize = 4;
+        const MODELS: [u64; 2] = [1, 2];
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let firsts = MODELS.map(|model| layers(&vk, model));
+        let seconds = MODELS.map(|model| layers(&vk, model));
+        let mut models = Vec::new();
+        for (first, second) in firsts.into_iter().zip(seconds) {
+            models.push([first?, second?]);
+        }
+        for [(_, first), (_, second)] in &models {
+            let next = |layer: &Layer| {
+                let next = layer.next.lock().expect("offloaded layers poisoned");
+                next.upgrade()
+            };
+            assert!(next(first).is_some_and(|next| Arc::ptr_eq(&next, &second.0)));
+            assert!(next(second).is_none(), "linked to the other model");
+        }
+        vk.synchronize()?;
+
+        let start = std::sync::Barrier::new(models.len());
+        let read = |stream: usize, model: &[(VulkanExperts, VulkanOffloadedExperts); 2]| {
+            let _stream = inference_tensor::vulkan::stream_scope(&vk, stream);
+            start.wait();
+            for prompt in 0..PROMPTS {
+                let ids: Vec<u32> = (0..STAGED_TOKENS * TOPK)
+                    .map(|i| expert_id((i * 7 + i / 3 + prompt) % EXPERTS))
+                    .collect();
+                let ids = Tensor::from_vec(ids, (STAGED_TOKENS, TOPK), &vk)?;
+                let xs = Tensor::randn(0f32, 1., (STAGED_TOKENS, HIDDEN), &vk)?;
+                let run_all = |offloaded: bool| {
+                    model
+                        .iter()
+                        .map(|(resident, offload)| match offloaded {
+                            true => run(&|f: &MoEForward, c| offload.forward(f, c), &xs, &ids),
+                            false => run(&|f: &MoEForward, c| resident.forward(f, c), &xs, &ids),
+                        })
+                        .collect::<Result<Vec<_>>>()
+                };
+                for (got, want) in run_all(true)?.iter().zip(&run_all(false)?) {
+                    assert_same(got, want, "a prompt beside the other model's")?;
+                }
+            }
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            let readers = models
+                .iter()
+                .enumerate()
+                .map(|(stream, model)| scope.spawn(move || read(stream, model)))
+                .collect::<Vec<_>>();
+            readers
+                .into_iter()
+                .try_for_each(|reader| reader.join().expect("a prompt panicked"))
+        })
+    }
+
     // a captured decode step replayed with new routes: each replay matches the resident experts, and an expert every
     // replay routes to, uncached at first, is admitted by the hooks around the replays
     #[cfg(feature = "vulkan")]
@@ -731,7 +799,7 @@ mod tests {
             return Ok(());
         };
         const HOT: usize = EXPERTS - 1;
-        let (resident, offloaded) = layers(&vk)?;
+        let (resident, offloaded) = layers(&vk, 0)?;
         let resident = |f: &MoEForward, c| resident.forward(f, c);
         let offload = |f: &MoEForward, c| offloaded.forward(f, c);
         let ids_at = |step: usize| -> Vec<u32> {
@@ -786,8 +854,8 @@ mod tests {
         let Ok(vk) = Device::new_vulkan(0) else {
             return Ok(());
         };
-        let (resident_a, offloaded_a) = layers(&vk)?;
-        let (resident_b, offloaded_b) = layers(&vk)?;
+        let (resident_a, offloaded_a) = layers(&vk, 0)?;
+        let (resident_b, offloaded_b) = layers(&vk, 0)?;
         let ids: Vec<u32> = (0..STAGED_TOKENS * TOPK)
             .map(|i| expert_id((i * 7 + i / 3) % EXPERTS))
             .collect();
