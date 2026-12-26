@@ -732,13 +732,13 @@ pub(super) fn metal_tag(ty: GgufType) -> Result<&'static str> {
         GgufType::Iq5Ks => "iq5_ks",
         GgufType::Iq3Ks => "iq3_ks",
         GgufType::Iq2Kl => "iq2_kl",
+        GgufType::Q1_0 => "q1_0",
+        GgufType::Q2_0 => "q2_0",
+        GgufType::Tq1_0 => "tq1_0",
+        GgufType::Tq2_0 => "tq2_0",
+        GgufType::Ptq1_0 => "ptq1_0",
         GgufType::Nvfp4 => inference_tensor::bail!("NVFP4 GGUF tensors have no Metal kernel"),
         GgufType::Mxfp4 => inference_tensor::bail!("MXFP4 GGUF tensors have no Metal kernel"),
-        GgufType::Tq1_0 => inference_tensor::bail!("TQ1_0 GGUF tensors have no Metal kernel"),
-        GgufType::Tq2_0 => inference_tensor::bail!("TQ2_0 GGUF tensors have no Metal kernel"),
-        GgufType::Q1_0 => inference_tensor::bail!("Q1_0 GGUF tensors have no Metal kernel"),
-        GgufType::Q2_0 => inference_tensor::bail!("Q2_0 GGUF tensors have no Metal kernel"),
-        GgufType::Ptq1_0 => inference_tensor::bail!("PTQ1_0 GGUF tensors have no Metal kernel"),
         ty if ty.is_agention() => {
             inference_tensor::bail!("{ty:?} GGUF tensors have no Metal kernel")
         }
@@ -1592,9 +1592,10 @@ mod tests {
     }
 
     // The CPU and whichever GPUs this build and machine have
-    // Metal has no MXFP4 or Agention kernel
+    // Metal has no NVFP4, MXFP4 or Agention kernel
     fn has_gpu_kernels(ty: GgufType) -> bool {
-        !(ty == GgufType::Mxfp4 || ty.is_agention()) || !cfg!(feature = "metal")
+        !(matches!(ty, GgufType::Nvfp4 | GgufType::Mxfp4) || ty.is_agention())
+            || !cfg!(feature = "metal")
     }
 
     fn devices() -> Vec<Device> {
@@ -2787,6 +2788,17 @@ mod tests {
         Ok(())
     }
 
+    // Rows the kernels' 256-value steps do not divide, and one shorter than a step
+    #[cfg(feature = "metal")]
+    const PARTIAL_STEPS: [(GgufType, usize); 6] = [
+        (GgufType::Q1_0, 384),
+        (GgufType::Q1_0, 128),
+        (GgufType::Q2_0, 320),
+        (GgufType::Q2_0, 64),
+        (GgufType::Ptq1_0, 384),
+        (GgufType::Ptq1_0, 128),
+    ];
+
     // Batches up to 8 take the matvec, larger ones a dequantized dense matmul; activations stay in their dtype
     #[cfg(feature = "metal")]
     #[test]
@@ -2799,10 +2811,11 @@ mod tests {
         let metal = Device::new_metal(0)?;
         for (ty, cols) in GgufType::RAW_BLOCKS
             .into_iter()
-            .filter(|&ty| !matches!(ty, GgufType::Nvfp4 | GgufType::Mxfp4))
+            .filter(|&ty| has_gpu_kernels(ty))
             .map(|ty| (ty, COLS))
             .chain([(GgufType::Iq4Nl, NL_COLS)])
             .chain([GgufType::Iq3Kt, GgufType::Iq4Kt].map(|ty| (ty, 480)))
+            .chain(PARTIAL_STEPS)
         {
             let bytes = random_rows(ty, ROWS, cols, 7);
             let cpu = RawGgufTensor::new(ty, &[ROWS, cols], bytes.clone(), &Device::Cpu)?;
@@ -2847,9 +2860,10 @@ mod tests {
         let metal = Device::new_metal(0)?;
         let cases = GgufType::RAW_BLOCKS
             .into_iter()
-            .filter(|&ty| !matches!(ty, GgufType::Nvfp4 | GgufType::Mxfp4))
+            .filter(|&ty| has_gpu_kernels(ty))
             .map(|ty| (ty, COLS))
-            .chain([GgufType::Iq3Kt, GgufType::Iq4Kt].map(|ty| (ty, 480)));
+            .chain([GgufType::Iq3Kt, GgufType::Iq4Kt].map(|ty| (ty, 480)))
+            .chain(PARTIAL_STEPS);
         for (ty, cols) in cases {
             let bytes = random_rows(ty, ROWS, cols, 11);
             let expected = RawGgufTensor::new(ty, &[ROWS, cols], bytes.clone(), &Device::Cpu)?
@@ -2875,6 +2889,108 @@ mod tests {
             let past = gpu.embedding(&Tensor::new(&[0u32, ROWS as u32], &metal)?)?;
             let past = past.get(1)?.abs()?.max_all()?.to_scalar::<f32>()?;
             assert_eq!(past, 0.0, "{ty:?}");
+        }
+        Ok(())
+    }
+
+    // Over the rows, each byte of a block takes every value, under scales from zero to the largest
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_reads_every_low_bit_byte_in_every_place_as_the_cpu() -> Result<()> {
+        const BYTES: usize = 256;
+        const COLS: usize = 768;
+        // odd, so the bytes of a row differ
+        const BYTE_STEP: usize = 37;
+        const SCALES: [half::f16; 6] = [
+            half::f16::ONE,
+            half::f16::ZERO,
+            half::f16::MAX,
+            half::f16::MIN,
+            half::f16::MIN_POSITIVE_SUBNORMAL,
+            half::f16::from_f32_const(0.0137),
+        ];
+        let metal = Device::new_metal(0)?;
+        let one_hot = Tensor::eye(COLS, DType::F32, &metal)?;
+        for ty in [
+            GgufType::Q1_0,
+            GgufType::Q2_0,
+            GgufType::Tq1_0,
+            GgufType::Tq2_0,
+            GgufType::Ptq1_0,
+        ] {
+            let size = ty.type_size();
+            let blocks = COLS / ty.block_size();
+            let bytes = (0..BYTES * blocks)
+                .flat_map(|at| {
+                    let (row, block) = (at / blocks, at % blocks);
+                    let byte = |i: usize| (row + i * BYTE_STEP) as u8;
+                    let mut bytes = (0..size).map(byte).collect::<Vec<_>>();
+                    let scale = if ty.scale_ends_block() { size - 2 } else { 0 };
+                    bytes[scale..scale + 2]
+                        .copy_from_slice(&SCALES[(row + block) % SCALES.len()].to_le_bytes());
+                    bytes
+                })
+                .collect::<Vec<_>>();
+            let expected = dequantize_rows(ty, COLS, &bytes)?;
+            let weight = RawGgufTensor::new(ty, &[BYTES, COLS], bytes, &metal)?;
+            let read = weight.dequantize(&metal)?.flatten_all()?.to_vec1::<f32>()?;
+            assert!(read == expected, "{ty:?} dequantized");
+            let batches = (0..COLS)
+                .step_by(crate::metal_kernels::GGUF_RAW_MV_MAX_BATCH)
+                .map(|at| {
+                    let batch = crate::metal_kernels::GGUF_RAW_MV_MAX_BATCH;
+                    weight.metal_matvec(&one_hot.narrow(0, at, batch)?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let columns = Tensor::cat(&batches, 0)?.t()?.flatten_all()?;
+            assert!(columns.to_vec1::<f32>()? == expected, "{ty:?} multiplied");
+        }
+        Ok(())
+    }
+
+    // A dense 8B's projection beside the types nearest in size: a decode step, a verify batch and the prompt's dequantize
+    #[cfg(feature = "metal")]
+    #[test]
+    #[ignore = "a benchmark"]
+    fn metal_low_bit_kernel_times() -> Result<()> {
+        const DIM: usize = 4096;
+        const LAUNCHES: u32 = 50;
+        let metal = Device::new_metal(0)?;
+        let timed = |launch: &dyn Fn() -> Result<Tensor>| -> Result<f64> {
+            let round = || -> Result<f64> {
+                let start = std::time::Instant::now();
+                for _ in 0..LAUNCHES {
+                    launch()?;
+                }
+                metal.synchronize()?;
+                Ok((start.elapsed() / LAUNCHES).as_secs_f64() * 1e3)
+            };
+            // the first round brings the GPU up to speed
+            round()?;
+            round()
+        };
+        for ty in [
+            GgufType::Iq1S,
+            GgufType::Iq2Xxs,
+            GgufType::Iq2K,
+            GgufType::Q1_0,
+            GgufType::Q2_0,
+            GgufType::Tq1_0,
+            GgufType::Tq2_0,
+            GgufType::Ptq1_0,
+        ] {
+            let bytes = random_rows(ty, DIM, DIM, 3);
+            let mib = bytes.len() as f64 / f64::from(1 << 20);
+            let weight = RawGgufTensor::new(ty, &[DIM, DIM], bytes, &metal)?;
+            let [one, eight] = [1, 8].map(|batch| {
+                let x = Tensor::randn(0f32, 1f32, (batch, DIM), &metal)?.to_dtype(DType::BF16)?;
+                timed(&|| weight.metal_matvec(&x))
+            });
+            let dense = timed(&|| weight.metal_dequantize(DType::BF16, None))?;
+            println!(
+                "{ty:?} {mib:.1} MiB: 1 row {:.3} ms, 8 rows {:.3} ms, dequantize {dense:.3} ms",
+                one?, eight?
+            );
         }
         Ok(())
     }
