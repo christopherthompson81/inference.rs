@@ -102,3 +102,69 @@ pub fn cpu_indexed_moe_forward(qmatmul: &QMatMul, x: &Tensor, ids: &Tensor) -> R
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use inference_tensor::quantized::{CPU_EXACT_ENV, GgmlDType, QTensor};
+    use inference_tensor::{Device, Result, Tensor};
+
+    use crate::gguf::GgufMatMul;
+    use crate::gguf::cpu_experts::supports_resident;
+    use crate::{GgufType, QuantMethod, gguf_linear};
+
+    const ROWS: usize = 64;
+    const COLS: usize = 512;
+    const OUTLIER_EVERY: usize = 64;
+    const OUTLIER: f32 = 60.0;
+    // rounded activations miss by 1e-2 with these outliers
+    const TOLERANCE: f32 = 1e-5;
+
+    // one test: the variable is read once a process
+    #[test]
+    fn exact_cpu_matmuls_round_no_activations() -> Result<()> {
+        unsafe { std::env::set_var(CPU_EXACT_ENV, "1") };
+        let dev = Device::Cpu;
+        let w = Tensor::randn(0f32, 1., (ROWS, COLS), &dev)?;
+        let mut layers: Vec<(String, Arc<dyn QuantMethod>, Tensor)> = Vec::new();
+        for dtype in [GgmlDType::Q4K, GgmlDType::Q6K, GgmlDType::Q8_0] {
+            let q = QTensor::quantize(&w, dtype)?;
+            // `dequantize_w` rounds these to f16
+            let dense = q.dequantize(&dev)?;
+            let layer = Arc::new(GgufMatMul::from_qtensor(q, None)?);
+            layers.push((format!("{dtype:?}"), layer, dense));
+        }
+        for ty in [GgufType::Tq2_0, GgufType::Iq4Nl] {
+            let bytes = crate::requantize::quantize_matrix(
+                ty,
+                COLS,
+                &w.flatten_all()?.to_vec1::<f32>()?,
+                Some(&[1.0; COLS]),
+                ROWS,
+                crate::requantize::Quantizer::default(),
+            )?;
+            let layer = gguf_linear(ty, &[ROWS, COLS], bytes, &dev, false)?;
+            let dense = layer.dequantize_w()?;
+            layers.push((format!("{ty:?}"), layer, dense));
+            assert!(!supports_resident(ty, COLS), "{ty:?} experts round");
+        }
+        for rows in [1, 8, 40] {
+            let mut x = Tensor::randn(0f32, 1., rows * COLS, &dev)?.to_vec1::<f32>()?;
+            x.iter_mut()
+                .step_by(OUTLIER_EVERY)
+                .for_each(|v| *v *= OUTLIER);
+            let x = Tensor::from_vec(x, (1, rows, COLS), &dev)?;
+            for (name, layer, dense) in &layers {
+                let want = x.squeeze(0)?.matmul(&dense.t()?)?.unsqueeze(0)?;
+                let off = (layer.forward(&x)? - &want)?.abs()?.max_all()?;
+                let most = want.abs()?.max_all()?.to_scalar::<f32>()?;
+                let off = off.to_scalar::<f32>()? / most;
+                assert!(off < TOLERANCE, "{name}, {rows} rows: off by {off}");
+            }
+            let (q, k) = (layers[0].1.as_ref(), layers[0].1.as_ref());
+            assert!(crate::try_fused_gemv_shared_lhs_cpu(&x, &[q, k])?.is_none());
+        }
+        Ok(())
+    }
+}

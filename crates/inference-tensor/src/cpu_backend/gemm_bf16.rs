@@ -40,6 +40,11 @@ std::thread_local! {
     static IN_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// the exact CPU path is a reference, so it keeps f32 inputs too
+fn refused() -> bool {
+    std::env::var_os(NO_BF16_ENV).is_some() || crate::quantized::cpu_exact()
+}
+
 /// Whether this thread's large f32 matmuls take bf16 inputs: inside [`with_bf16_matmuls`], on a CPU that multiplies
 /// bf16 pairs, with [`NO_BF16_ENV`] unset.
 pub fn enabled() -> bool {
@@ -49,21 +54,21 @@ pub fn enabled() -> bool {
 /// Whether a scope may take bf16 matmul inputs here: a CPU that multiplies bf16 pairs, with [`NO_BF16_ENV`] unset.
 pub fn allowed() -> bool {
     static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ALLOWED.get_or_init(|| available() && std::env::var_os(NO_BF16_ENV).is_none())
+    *ALLOWED.get_or_init(|| available() && !refused())
 }
 
 /// Whether a model measured under bf16 may keep bf16 weights on a CPU without bf16 pairs (widened as its products pack
 /// them): [`NO_BF16_ENV`] unset.
 pub fn weights_allowed() -> bool {
     static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ALLOWED.get_or_init(|| std::env::var_os(NO_BF16_ENV).is_none())
+    *ALLOWED.get_or_init(|| !refused())
 }
 
 /// Whether this thread is inside a model's bf16 scope ([`with_bf16_matmuls`]) with [`NO_BF16_ENV`] unset, whatever
 /// the CPU multiplies: bf16-held weights that widen to f32 for the products need no bf16 pairs.
 pub fn in_scope() -> bool {
     static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    IN_SCOPE.get() && *ALLOWED.get_or_init(|| std::env::var_os(NO_BF16_ENV).is_none())
+    IN_SCOPE.get() && *ALLOWED.get_or_init(|| !refused())
 }
 
 /// Runs `f` with this thread's large f32 CPU matmuls taking bf16 inputs, where the CPU multiplies bf16 pairs and
