@@ -5966,6 +5966,10 @@ fn build_lfm3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     if let JsonValue::Object(lfm3) = lfm3 {
         config.extend(lfm3);
     }
+    // decision checkpoints whose full-attention layers see the whole prompt
+    if metadata.optional_bool("attention.causal")? == Some(false) {
+        config.insert("is_causal".into(), json!(false));
+    }
     Ok(JsonValue::Object(config))
 }
 

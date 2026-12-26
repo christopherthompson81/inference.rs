@@ -814,6 +814,81 @@ async fn lfm3() -> anyhow::Result<()> {
     .await
 }
 
+#[derive(serde::Deserialize)]
+struct BothWays {
+    rows: Vec<usize>,
+    logits: Vec<Vec<f32>>,
+}
+
+/// The d1 decision models' reading: every row of the full attention sees the whole prompt, from either format, and a
+/// causal reading is far off (scripts/lfm3_d1_tiny_reference.py).
+#[tokio::test]
+async fn lfm3_reads_a_prompt_both_ways() -> anyhow::Result<()> {
+    const CPU_TOL: f32 = 1e-4;
+    const CUDA_TOL: f32 = 5e-3;
+    const VISIBLE: f32 = 0.5;
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let prompt = golden("lfm3")?.prompt;
+    let expected = std::fs::read_to_string(format!("{FIXTURES}/lfm3/both_ways.json"))?;
+    let expected: BothWays = serde_json::from_str(&expected)?;
+    let gguf = tempfile::tempdir()?;
+    let mut file = std::fs::File::open(Path::new(FIXTURES).join("lfm3").join(GGUF))?;
+    let content = gguf_file::Content::read(&mut file)?;
+    let one_way = gguf_file::Value::Bool(false);
+    let metadata = content.metadata.iter();
+    let metadata: Vec<_> = metadata
+        .map(|(key, value)| (key.as_str(), value))
+        .chain([("lfm3.attention.causal", &one_way)])
+        .collect();
+    let tensors = content.tensor_infos.keys();
+    let tensors = tensors
+        .map(|name| {
+            Ok((
+                name.as_str(),
+                content.tensor(&mut file, name, &Device::Cpu)?,
+            ))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let tensors: Vec<_> = tensors
+        .iter()
+        .map(|(name, tensor)| (*name, tensor))
+        .collect();
+    gguf_file::write(
+        &mut std::fs::File::create(gguf.path().join(GGUF))?,
+        &metadata,
+        &tensors,
+    )?;
+    let off = async |model: Model| -> anyhow::Result<f32> {
+        let logits = prompt_logits(&model, &prompt).await?;
+        let vocab = expected.logits[0].len();
+        let rows = expected.rows.iter().zip(&expected.logits);
+        Ok(rows
+            .map(|(row, expected)| max_abs_diff(&logits[row * vocab..][..vocab], expected))
+            .fold(0.0, f32::max))
+    };
+    let two_way = checkpoint("lfm3", Some(&json!({"is_causal": false})))?;
+    let causal = checkpoint("lfm3", None)?;
+    for device in devices() {
+        let tol = if device.is_some() { CUDA_TOL } else { CPU_TOL };
+        for paged in [false, true] {
+            for (format, model) in [
+                (
+                    "safetensors",
+                    load_safetensors(two_way.path(), device, paged).await?,
+                ),
+                ("gguf", load_gguf(gguf.path(), device, paged).await?),
+            ] {
+                let off = off(model).await?;
+                eprintln!("{format} {device:?} paged={paged}: {off}");
+                assert!(off < tol, "{format} {device:?} paged={paged}: {off}");
+            }
+        }
+        let off = off(load_safetensors(causal.path(), device, true).await?).await?;
+        assert!(off > VISIBLE, "a causal reading is off by {off}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn lfm3_no_sandwich() -> anyhow::Result<()> {
     check_published(Published {

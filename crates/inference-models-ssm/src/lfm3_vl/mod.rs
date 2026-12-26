@@ -208,6 +208,10 @@ impl MultimodalModel for Lfm3VlModel {
         self.text.supports_packed_prefill()
     }
 
+    fn bidirectional_prompt(&self) -> bool {
+        NormalModel::bidirectional_prompt(&self.text)
+    }
+
     fn supports_mixed_media_batches(&self) -> bool {
         true
     }

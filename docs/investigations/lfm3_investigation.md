@@ -186,3 +186,44 @@ turns it off now.
 
 llama.cpp's converter writes the same 139 projector tensors to the byte. It also puts the checkpoint's sampling defaults in
 the projector file, for every family, which ours left out; it writes them now.
+
+## Run 12 - 2026-12-26 15:15
+
+**Command:** our GGUF of `LFM3-VL-2B` with the published BF16 projector (CUDA, bf16) against the published code's answers of
+Run 11, then against llama.cpp serving the same two files
+
+**Question:** does the GGUF pair answer as the checkpoint does, and as llama.cpp does?
+
+**Finding:** the images and the video get the published code's 40 tokens. The text question leaves them at token 22, where
+bf16 rounding (0.15) turns a near tie, and llama.cpp takes the published side of it. The images get llama.cpp's 40 tokens
+too. Its video prompt is 3075 tokens for our 2525: that build samples more frames than the published processor, whose
+count is ours.
+
+**Implies:** vision is done. Next: the decision models.
+
+## Run 13 - 2026-12-26 16:20
+
+**Command:** `scripts/lfm3_d1_tiny_reference.py`, then the test that reads its golden, whole and with the code broken on
+purpose
+
+**Question:** does the full attention read the prompt both ways, and only it?
+
+**Finding:** the test passes from safetensors and from a GGUF with `lfm3.attention.causal` false, on the CPU and CUDA, paged
+and not. Read causally the logits are off by 2.18, and with the sliding layers reading ahead too by 5.75: both fail it. On
+CUDA, telling the flash kernels that the prompt is causal changes nothing here, since an f32 model does not use them; the
+real model does.
+
+The first real run refused images: the processor did not say how the template writes one. It does now.
+
+## Run 14 - 2026-12-26 16:39
+
+**Command:** `scripts/decision_parity.py` over the published `d1-2B` Q8_0 pair, against llama.cpp: four states, three
+questions each, and two images, first as they come and then with `--alone`
+
+**Question:** does the real model answer as the reference does?
+
+**Finding:** llama.cpp puts the questions of a request into one prompt for this family, which moves the answers a little. One
+question a request, the prompts are as long as ours and every probability is within 0.012, 0.0053 with images. Only the score
+differed: this family answers its median level where we gave the expected one. It does now.
+
+**Implies:** the decision model is done but for the packed prompt and its new kinds of question, which would add to the API.

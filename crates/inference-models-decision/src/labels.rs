@@ -931,7 +931,10 @@ pub fn answer(
             }
         }
         QuestionKind::Score => DecisionAnswer::Score {
-            score: p.iter().enumerate().map(|(i, p)| i as f64 * p).sum(),
+            score: match profile.family.median_score() {
+                true => median_level(&p) as f64,
+                false => p.iter().enumerate().map(|(i, p)| i as f64 * p).sum(),
+            },
             legend: question
                 .options
                 .iter()
@@ -950,6 +953,17 @@ pub fn answer(
             probabilities: keys().zip(p).collect(),
         },
     }
+}
+
+/// The first level by which half of the probability is reached.
+fn median_level(p: &[f64]) -> usize {
+    let mut mass = 0.0;
+    p.iter()
+        .position(|p| {
+            mass += p;
+            mass >= 0.5
+        })
+        .unwrap_or(p.len() - 1)
 }
 
 /// TypeSafe's published confidences, or one minus the normalized entropy for the families that report that.
@@ -1517,6 +1531,24 @@ mod tests {
             panic!()
         };
         assert!((noul - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_d1_score_is_its_median_level() {
+        let levels = json!(["low", "middle", "high"]);
+        let logits = [0.3, 0.3, 0.4].map(f32::ln).to_vec();
+        for (family, expected) in [(LabelFamily::Lfm2D1, 1.1), (LabelFamily::Lfm3D1, 1.0)] {
+            let mut profile = profile(family, "");
+            let digits = (0..3).map(|digit| (digit.to_string(), digit));
+            profile.single_tokens.extend(digits);
+            let q = question(&profile, DecisionQuestionType::Score, levels.clone());
+            let DecisionAnswer::Score { score, .. } =
+                answer(&profile, &q, std::slice::from_ref(&logits), false)
+            else {
+                panic!()
+            };
+            assert!((score - expected).abs() < 1e-6, "{family:?}: {score}");
+        }
     }
 
     #[test]

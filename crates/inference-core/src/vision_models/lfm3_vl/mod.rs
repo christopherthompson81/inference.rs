@@ -5,9 +5,13 @@ use inference_models_ssm::{
 use inference_nn::media_inputs::image_prompt::ImagePromptProcessor;
 
 use crate::pipeline::MessagesAction;
-use crate::vision_models::media_host::media_processor;
+use crate::vision_models::media_host::media_processor_with_placeholder;
+
+/// One image as the chat template writes it.
+const IMAGE: &str = "<|vision_start|><|image|><|vision_end|>";
 
 processor_factory!(Lfm3VlLoader => |model_config, _, _, _| {
     let cfg = Config::from_json(model_config)?;
-    media_processor(ImagePromptProcessor(Box::new(Lfm3ImagePrompt::new(&cfg))), &[], MessagesAction::Keep)
+    let inputs = ImagePromptProcessor(Box::new(Lfm3ImagePrompt::new(&cfg)));
+    media_processor_with_placeholder(inputs, &[], MessagesAction::Keep, Some(IMAGE.to_string()))
 });

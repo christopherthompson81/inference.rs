@@ -26,7 +26,7 @@ Julia-1 is uncalibrated, and its score and noul answers move noticeably under 8-
 
 ### Chat models with a decision profile
 
-Some decision models are chat models fine-tuned to answer with the code of an option. Their GGUFs, as llama.cpp's converter writes them, carry a decision profile: `<arch>.decision.type`, a `systemone` chat template that renders a question as a prompt, and temperatures. Such a GGUF loads like any other, and `/v1/decisions` then renders each question with that template and reads the next-token logits of one label token per option (no text is generated). These types are supported: `nimble`, `openjev`, `lev`, `pplx-decider`, `vllm-d3`, `h2o-lightning`, `lfm2-d1`, `kev`, `clef`, `vllm-decision2`, `lfm2-d1-omni` and `granite-switch`.
+Some decision models are chat models fine-tuned to answer with the code of an option. Their GGUFs, as llama.cpp's converter writes them, carry a decision profile: `<arch>.decision.type`, a `systemone` chat template that renders a question as a prompt, and temperatures. Such a GGUF loads like any other, and `/v1/decisions` then renders each question with that template and reads the next-token logits of one label token per option (no text is generated). These types are supported: `nimble`, `openjev`, `lev`, `pplx-decider`, `vllm-d3`, `h2o-lightning`, `lfm2-d1`, `lfm3-d1`, `kev`, `clef`, `vllm-decision2`, `lfm2-d1-omni` and `granite-switch`.
 
 ```bash
 inference serve --format gguf -m <repo or folder> -f <file>.gguf
@@ -42,6 +42,8 @@ inference serve --format gguf -m <repo or folder> -f <file>.gguf
 
 `lfm2-d1` chooses each question's labels from its type and keys (a choice's single-letter keys, else `A`, `B`, ...; a score's level digits; `yes` / `no` for a noul) and scores each by its best spelling. It and `vllm-d3` accept a null `state`.
 
+`lfm3-d1` (LiquidAI's d1-2B, e.g. `LiquidAI/d1-2B-GGUF`) asks as `lfm2-d1` does; a `score` is its median level, not the expected one. Its full-attention layers read the prompt both ways, so the whole prompt runs in one pass and the server keeps no prefix cache for it. The `multiple`, `number`, `text`, `date` and `box` questions that LiquidAI's own code also asks are not part of the API here. The [LFM Open License](/guides/models/model-family-notes/#lfm3) limits its commercial use.
+
 `clef` (its own `clef` architecture over Qwen3.5) decides every question of a request together: one prompt lists them all, and a joint head scores each option from the question and option spans of that prompt. Like `kev`, it answers decisions only.
 
 `vllm-decision2` (its own architecture over Qwen3) scores each question in its own prompt with an option head at the end of each option and of the question, and checks requests as its reference does (a state, instructions and descriptions that are text, an object or an array; at least two choice options). Load it from llama.cpp's conversion of the safetensors checkpoint (`convert_hf_to_gguf.py`): the GGUFs vllm-sr publishes use another layout, which llama.cpp does not load either. Like `kev` and `clef`, it answers decisions only.
@@ -52,7 +54,7 @@ inference serve --format gguf -m <repo or folder> -f <file>.gguf
 
 ### Images and audio
 
-`openjev`, `pplx-decider`, `vllm-d3`, `lfm2-d1`, `h2o-lightning`, `clef` and `lfm2-d1-omni` read images when the model loads with its projector (an `mmproj*.gguf` beside the model, or `--mmproj`). Send them as data URLs in `files` (or `images`), or as `image_url` parts of a chat-message `state`, which leave the state:
+`openjev`, `pplx-decider`, `vllm-d3`, `lfm2-d1`, `lfm3-d1`, `h2o-lightning`, `clef` and `lfm2-d1-omni` read images when the model loads with its projector (an `mmproj*.gguf` beside the model, or `--mmproj`). Send them as data URLs in `files` (or `images`), or as `image_url` parts of a chat-message `state`, which leave the state:
 
 ```json
 {"state": "A photo from the street.",

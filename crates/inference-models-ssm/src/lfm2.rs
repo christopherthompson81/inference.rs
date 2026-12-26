@@ -25,7 +25,7 @@ use crate::model::NormalLoadingMetadata;
 use crate::model::{LayerStream, NormalModel, StreamedLayer};
 use crate::{
     amoe::AnyMoeBaseModelMixin,
-    attention::{AttentionMask, SdpaParams},
+    attention::{AttentionMask, FlashParams, SdpaParams},
     decoder::{GateAct, GateShape, LoadedGate, OutputGate},
     device_map::{DeviceMappedMask, DeviceMapper, DummyDeviceMapper},
     kv_cache::{
@@ -122,6 +122,9 @@ pub struct Config {
     pub sliding_window: Option<usize>,
     #[serde(default)]
     pub use_sandwich_norm: bool,
+    /// whether the full-attention layers see only what came before; the sliding ones and the convolutions always do
+    #[serde(default = "default_true")]
+    pub is_causal: bool,
     #[serde(default = "default_max_position_embeddings")]
     pub max_position_embeddings: usize,
     #[serde(default = "default_norm_eps")]
@@ -600,6 +603,14 @@ impl FeedForward {
     }
 }
 
+/// What a layer's tokens may attend to.
+#[derive(Clone, Copy)]
+struct Sight<'a> {
+    mask: &'a AttentionMask,
+    /// the pass's own when absent
+    flash_params: Option<&'a FlashParams>,
+}
+
 struct Attention {
     q_proj: Arc<dyn QuantMethod>,
     k_proj: Arc<dyn QuantMethod>,
@@ -722,7 +733,7 @@ impl Attention {
     fn forward(
         &self,
         x: &Tensor,
-        attention_mask: &AttentionMask,
+        sight: Sight<'_>,
         kv_cache: &mut KvCache,
         ctx: &mut ModelForwardContext<'_>,
         layer_idx: usize,
@@ -761,6 +772,8 @@ impl Attention {
             rope_positions,
         )?;
 
+        let attention_mask = sight.mask;
+        let flash_params = sight.flash_params.unwrap_or(ctx.flash_params());
         let metadata = ctx.paged_layer(layer_idx);
         let y = match &self.paged_attn {
             Some(paged_attn) => match metadata {
@@ -773,7 +786,7 @@ impl Attention {
                     Some(value_cache),
                     input_metadata,
                     &self.sdpa_params,
-                    Some(ctx.flash_params()),
+                    Some(flash_params),
                 )?,
                 None => {
                     let input_metadata = PagedAttentionInputMetadata::dummy(q.device())?;
@@ -786,7 +799,7 @@ impl Attention {
                         None,
                         &input_metadata,
                         &self.sdpa_params,
-                        Some(ctx.flash_params()),
+                        Some(flash_params),
                     )?
                 }
             },
@@ -797,7 +810,7 @@ impl Attention {
                     &k,
                     &v,
                     attention_mask,
-                    Some(ctx.flash_params()),
+                    Some(flash_params),
                     &self.sdpa_params,
                 )?
             }
@@ -1190,7 +1203,7 @@ impl DecoderLayer {
     fn forward_attention(
         &self,
         x: &Tensor,
-        attention_mask: &AttentionMask,
+        sight: Sight<'_>,
         kv_cache: &mut KvCache,
         ctx: &mut ModelForwardContext<'_>,
         layer_idx: usize,
@@ -1200,7 +1213,7 @@ impl DecoderLayer {
         };
         let attn_out = attn.forward(
             &self.operator_norm.forward(x)?,
-            attention_mask,
+            sight,
             kv_cache,
             ctx,
             layer_idx,
@@ -1233,6 +1246,7 @@ impl DecoderLayer {
 }
 
 pub struct Model {
+    bidirectional_prompt: bool,
     embed_tokens: Arc<dyn QuantMethod>,
     layers: Vec<DecoderLayer>,
     layer_types: Vec<LayerType>,
@@ -1344,12 +1358,16 @@ impl StreamedLayer for LoneLayer {
             vec![(0, tokens); batch],
             vec![tokens; batch],
         );
-        let flash = crate::attention::FlashParams::empty(true);
+        let flash = FlashParams::empty(true);
         let mut ctx =
             ModelForwardContext::new(&offsets, &context_lens, &position_ids, None, &flash);
         let mut kv_cache = KvCache::new_normal(KV_SEQ_DIM, tokens, tokens);
+        let sight = Sight {
+            mask: &mask,
+            flash_params: None,
+        };
         self.layer
-            .forward_attention(xs, &mask, &mut kv_cache, &mut ctx, 0)
+            .forward_attention(xs, sight, &mut kv_cache, &mut ctx, 0)
     }
 
     fn modules(&self) -> &[inference_quant::TrackedModule] {
@@ -1556,6 +1574,7 @@ impl Model {
             cfg: base,
             mapper,
             max_seq_len: cfg.max_position_embeddings,
+            bidirectional_prompt: !cfg.is_causal,
             rebuild,
         })
     }
@@ -1657,7 +1676,24 @@ impl Model {
             };
             DeviceMappedMask::new(mask, &*self.mapper)
         };
-        let full_mask = mask(None)?;
+        let reads_ahead = self.bidirectional_prompt && x.dim(1)? > 1;
+        let full_mask = if reads_ahead {
+            // every row sees the whole prompt, which must then arrive in one pass with nothing cached before it
+            if !ctx.is_first_prompt_chunk() || ctx.seqlen_offsets().iter().any(|&past| past > 0) {
+                inference_tensor::bail!(
+                    "a bidirectional LFM3 prompt runs in one pass, without a cached prefix or chunks"
+                );
+            }
+            let tokens = x.dim(1)?;
+            let all = Tensor::zeros((tokens, tokens), x.dtype(), x.device())?;
+            DeviceMappedMask::new(AttentionMask::Custom(all), &*self.mapper)?
+        } else {
+            mask(None)?
+        };
+        let reading_ahead = reads_ahead.then(|| FlashParams {
+            causal: false,
+            ..ctx.flash_params().clone()
+        });
         let sliding_mask = self
             .sliding_window
             .map(|window| mask(Some(window)))
@@ -1674,13 +1710,16 @@ impl Model {
                             "Hybrid cache layer {layer_idx} is not attention for LFM2"
                         );
                     };
-                    let mask = match (&self.layer_types[layer_idx], &sliding_mask) {
-                        (LayerType::SlidingAttention, Some(mask)) => mask,
-                        _ => &full_mask,
+                    let (mask, flash_params) = match (&self.layer_types[layer_idx], &sliding_mask) {
+                        (LayerType::SlidingAttention, Some(mask)) => (mask, None),
+                        _ => (&full_mask, reading_ahead.as_ref()),
                     };
                     x = layer.forward_attention(
                         &x,
-                        &mask.get(x.device()),
+                        Sight {
+                            mask: &mask.get(x.device()),
+                            flash_params,
+                        },
                         kv_cache,
                         ctx,
                         layer_idx,
@@ -1847,7 +1886,7 @@ impl NormalModel for Model {
     }
 
     fn layer_stream(&self) -> Option<&dyn LayerStream> {
-        Some(self)
+        (!self.bidirectional_prompt).then_some(self as &dyn LayerStream)
     }
 
     fn max_seq_len(&self) -> usize {
@@ -1863,7 +1902,11 @@ impl NormalModel for Model {
     }
 
     fn supports_packed_prefill(&self) -> bool {
-        true
+        !self.bidirectional_prompt
+    }
+
+    fn bidirectional_prompt(&self) -> bool {
+        self.bidirectional_prompt
     }
 }
 

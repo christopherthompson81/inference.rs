@@ -336,6 +336,8 @@ pub enum LabelFamily {
     H2oLightning,
     /// labels chosen per question (codes by question type), each scored by its best spelling
     Lfm2D1,
+    /// as `Lfm2D1`, with an empty thought before the answer and full attention that reads the prompt both ways
+    Lfm3D1,
     /// one prompt for every question, scored together by a joint head over the question and option spans
     Clef,
     /// one prompt per question, scored by an option head at the end of each option span and of the question span
@@ -358,6 +360,7 @@ impl LabelFamily {
             "kev" => Self::Kev,
             "h2o-lightning" => Self::H2oLightning,
             "lfm2-d1" => Self::Lfm2D1,
+            "lfm3-d1" | "lfm3-d1-omni" => Self::Lfm3D1,
             "clef" => Self::Clef,
             "vllm-decision2" => Self::VllmDecision2,
             "lfm2-d1-omni" => Self::Lfm2D1Omni,
@@ -380,6 +383,7 @@ impl LabelFamily {
             Self::Kev
             | Self::H2oLightning
             | Self::Lfm2D1
+            | Self::Lfm3D1
             | Self::Clef
             | Self::VllmDecision2
             | Self::Lfm2D1Omni => (Vec::new(), false),
@@ -397,7 +401,12 @@ impl LabelFamily {
     pub fn noul_true_first(self) -> bool {
         matches!(
             self,
-            Self::OpenJev | Self::H2oLightning | Self::Lfm2D1 | Self::Clef | Self::GraniteSwitch
+            Self::OpenJev
+                | Self::H2oLightning
+                | Self::Lfm2D1
+                | Self::Lfm3D1
+                | Self::Clef
+                | Self::GraniteSwitch
         )
     }
 
@@ -434,12 +443,20 @@ impl LabelFamily {
 
     /// The labels follow each question's type and keys (d1's `prompt.py`), so they are chosen per question.
     pub fn labels_per_question(self) -> bool {
-        self == Self::Lfm2D1
+        matches!(self, Self::Lfm2D1 | Self::Lfm3D1)
+    }
+
+    /// A score question answers with its median level rather than the expected one.
+    pub fn median_score(self) -> bool {
+        self == Self::Lfm3D1
     }
 
     /// The prompt reads without a state, for example to ask about images only.
     pub fn accepts_null_state(self) -> bool {
-        matches!(self, Self::VllmD3 | Self::Lfm2D1 | Self::Lfm2D1Omni)
+        matches!(
+            self,
+            Self::VllmD3 | Self::Lfm2D1 | Self::Lfm3D1 | Self::Lfm2D1Omni
+        )
     }
 
     /// The prompt's pieces are cut to token budgets and each option's `[MASK]` marker scored by the model (d1-omni).
@@ -456,6 +473,7 @@ impl LabelFamily {
                 | Self::PplxDecider
                 | Self::VllmD3
                 | Self::Lfm2D1
+                | Self::Lfm3D1
                 | Self::Lfm2D1Omni
                 | Self::H2oLightning
         )
@@ -505,7 +523,7 @@ impl LabelFamily {
     /// The checkpoint reads its prompt with non-causal full attention (`noncausal_full_attention` in its decision
     /// config), whether or not its GGUF says so.
     pub fn non_causal(self) -> bool {
-        matches!(self, Self::PplxDecider | Self::VllmD3)
+        matches!(self, Self::PplxDecider | Self::VllmD3 | Self::Lfm3D1)
     }
 
     /// The model's output rows are a decision head's `[q | k]`, read at the option end tokens and the last token, not
@@ -1124,6 +1142,22 @@ mod tests {
             encode_codes,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn lfm3_d1_asks_as_lfm2_d1_does_and_reads_both_ways() {
+        let before = LabelFamily::from_name("lfm2-d1").unwrap();
+        for kind in ["lfm3-d1", "lfm3-d1-omni"] {
+            let family = LabelFamily::from_name(kind).unwrap();
+            for asks in [
+                LabelFamily::labels_per_question,
+                LabelFamily::noul_true_first,
+                LabelFamily::accepts_null_state,
+            ] {
+                assert!(asks(family) && asks(before), "{kind}");
+            }
+            assert!(family.non_causal() && !before.non_causal(), "{kind}");
+        }
     }
 
     #[test]
