@@ -260,13 +260,24 @@ fn float_list(value: &serde_json::Value, key: &str) -> Result<Value> {
 /// Nano Omni's projector, as `bind_vision` and the Parakeet binding read it back: C-RADIO with its full position table
 /// under projector type `nemotron_omni` (Bolt's), the sound tower as llama.cpp's `parakeet`.
 pub fn nano_omni_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
+    with_sound(checkpoint, radio_spec(checkpoint, RadioFile::NanoOmni)?)
+}
+
+/// Bolt's projector as llama.cpp's `nemotron_omni` has it: a fused qkv and the full position table. llama.cpp describes no
+/// sound tower in the metadata; here it is described as Nano Omni's.
+pub fn omni_v3_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
+    with_sound(checkpoint, radio_spec(checkpoint, RadioFile::Omni)?)
+}
+
+fn has_sound(checkpoint: &Checkpoint) -> bool {
+    let sound = checkpoint.config.get("sound_config");
+    sound.is_some_and(|sound| !sound.is_null())
+}
+
+fn with_sound(checkpoint: &Checkpoint, mut spec: MmprojSpec) -> Result<MmprojSpec> {
     let config = &checkpoint.config;
-    let mut spec = radio_spec(checkpoint, RadioFile::Omni)?;
     let lm_hidden = json_usize(&config["llm_config"], "hidden_size")?;
-    if config
-        .get("sound_config")
-        .is_some_and(|sound| !sound.is_null())
-    {
+    if has_sound(checkpoint) {
         let audio = parakeet::audio_spec(
             checkpoint,
             &config["sound_config"],
@@ -288,6 +299,7 @@ pub fn nano_vl_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RadioFile {
+    NanoOmni,
     Omni,
     V2Vl,
 }
@@ -310,8 +322,15 @@ fn radio_spec(checkpoint: &Checkpoint, file: RadioFile) -> Result<MmprojSpec> {
         ))
     };
     let projector = match file {
-        RadioFile::Omni => PROJECTOR,
+        RadioFile::NanoOmni | RadioFile::Omni => PROJECTOR,
         RadioFile::V2Vl => V2_VL_PROJECTOR,
+    };
+    // a file with an audio tower too names each one's projector
+    let projector_key = match file {
+        RadioFile::Omni if !has_sound(checkpoint) => {
+            super::multimodal_binding_utils::PROJECTOR_TYPE
+        }
+        _ => super::multimodal_binding_utils::VISION_PROJECTOR_TYPE,
     };
     let tile = config["force_image_size"]
         .as_u64()
@@ -319,10 +338,7 @@ fn radio_spec(checkpoint: &Checkpoint, file: RadioFile) -> Result<MmprojSpec> {
     let mut spec = MmprojSpec {
         metadata: vec![
             ("clip.has_vision_encoder".into(), Value::Bool(true)),
-            (
-                super::multimodal_binding_utils::VISION_PROJECTOR_TYPE.into(),
-                Value::String(projector.into()),
-            ),
+            (projector_key.into(), Value::String(projector.into())),
             (
                 "clip.vision.projection_dim".into(),
                 Value::U32(lm_hidden as u32),
@@ -359,9 +375,12 @@ fn radio_spec(checkpoint: &Checkpoint, file: RadioFile) -> Result<MmprojSpec> {
         ],
         tensors: Vec::new(),
     };
+    if file == RadioFile::NanoOmni {
+        spec.metadata
+            .push(("clip.vision.nemotron_omni".into(), Value::Bool(true)));
+    }
     match file {
-        RadioFile::Omni => spec.metadata.extend([
-            ("clip.vision.nemotron_omni".into(), Value::Bool(true)),
+        RadioFile::NanoOmni | RadioFile::Omni => spec.metadata.extend([
             (
                 "clip.vision.image_min_pixels".into(),
                 pixels("min_num_patches")?,
@@ -394,7 +413,7 @@ fn radio_spec(checkpoint: &Checkpoint, file: RadioFile) -> Result<MmprojSpec> {
     ));
     let video = format!("{patches}.video_embedder.weight");
     // llama.cpp's `nemotron_v2_vl` takes no video
-    if file == RadioFile::Omni && checkpoint.contains(&video) {
+    if file != RadioFile::V2Vl && checkpoint.contains(&video) {
         spec.tensors.push(MmprojTensor::new(
             VIDEO_PATCH_EMBED,
             kernel(&video)?,
@@ -404,7 +423,8 @@ fn radio_spec(checkpoint: &Checkpoint, file: RadioFile) -> Result<MmprojSpec> {
     let positions = format!("{patches}.pos_embed");
     let grid = checkpoint.shape(&positions)?;
     let positions = match file {
-        RadioFile::Omni => Source::tensor(positions).reshape(vec![grid[grid.len() - 2], h]),
+        RadioFile::NanoOmni => Source::tensor(positions).reshape(vec![grid[grid.len() - 2], h]),
+        RadioFile::Omni => Source::tensor(positions),
         RadioFile::V2Vl => Source::tensor(positions).grid(tile / patch),
     };
     spec.tensors
@@ -425,7 +445,7 @@ fn radio_spec(checkpoint: &Checkpoint, file: RadioFile) -> Result<MmprojSpec> {
                     Role::Float
                 };
                 let name = format!("{ours}.{native}.{suffix}");
-                if source.is_empty() && file == RadioFile::V2Vl {
+                if source.is_empty() && file != RadioFile::NanoOmni {
                     spec.tensors.push(MmprojTensor::new(
                         format!("{theirs}.{FUSED_QKV}.{suffix}"),
                         Source::tensor(name),

@@ -1,5 +1,5 @@
 //! Tiny checkpoints whose GGUFs llama.cpp's converter wrote, against our conversion of them: the same metadata, less
-//! the model card's, and the same tensors, byte for byte.
+//! the model card's and a projector's chat template, and the same tensors, byte for byte.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -8,13 +8,16 @@ use std::path::{Path, PathBuf};
 use inference_quant::GgufDType;
 
 use super::*;
+use crate::mmproj_writer::{CHAT_TEMPLATE_KEY, write_mmproj};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../inference/tests/fixtures");
 const REFERENCE: &str = "model.gguf";
+const PROJECTOR: &str = "mmproj.gguf";
 const PRE: &str = "tokenizer.ggml.pre";
 const FILE_TYPE: &str = "general.file_type";
-// what llama.cpp derives from the directory's name and the model card
-const UNCOMPARED: [&str; 3] = [
+// what llama.cpp derives from the directory's name and the model card, and a template only we write
+const UNCOMPARED: [&str; 4] = [
+    CHAT_TEMPLATE_KEY,
     "general.name",
     "general.size_label",
     "general.quantization_version",
@@ -124,6 +127,15 @@ fn text_differences(name: &str) -> Result<Vec<String>> {
     Ok(differences(&ours, &theirs))
 }
 
+fn projector_differences(name: &str) -> Result<Vec<String>> {
+    let fixture = PathBuf::from(FIXTURES).join(name);
+    let (_, theirs) = read_gguf(&fixture.join(PROJECTOR))?;
+    let written = tempfile::tempdir()?;
+    let written = written.path().join(PROJECTOR);
+    write_mmproj(&fixture, &written, None)?;
+    Ok(differences(&read_gguf(&written)?.1, &theirs))
+}
+
 fn assert_same(models: &[&str], differences: fn(&str) -> Result<Vec<String>>) {
     let mut found = Vec::new();
     for model in models {
@@ -154,4 +166,14 @@ fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
         ],
         text_differences,
     );
+}
+
+#[test]
+fn a_tiny_projector_is_written_as_llama_cpp_writes_it() {
+    let models = [
+        "small_vlm_tiny/glm5v",
+        "small_vlm_tiny/kimi_k3",
+        "small_vlm_tiny/ling3_vl",
+    ];
+    assert_same(&models, projector_differences);
 }

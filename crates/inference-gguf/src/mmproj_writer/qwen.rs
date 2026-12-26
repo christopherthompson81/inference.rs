@@ -8,12 +8,15 @@ use serde_json::Value as Json;
 use super::whisper::push_whisper_encoder;
 use super::{
     AudioHeader, Checkpoint, MmprojSpec, MmprojTensor, Role, Source, VisionHeader, bool_array,
-    opt_f64, opt_usize, preproc_f32_array, push_audio_header, push_linear, push_vision_header,
-    req_usize, text_hidden_size,
+    opt_f64, opt_usize, preproc_f32_array, push_audio_header, push_linear, push_linears,
+    push_vision_header, req_usize, require_all_written, text_hidden_size,
 };
 
 const QWEN2_FAMILY: &str = "Qwen2-VL";
 const QWEN3_FAMILY: &str = "Qwen3-VL";
+const LING3_FAMILY: &str = "Ling 3.0 VL";
+const LING3_TOWER: &str = "model.visual";
+const LING3_MERGER: &str = "model.visual.merger.";
 const EXAONE45_FAMILY: &str = "EXAONE 4.5";
 const DEFAULT_QWEN2_IMAGE_SIZE: usize = 560;
 const DEFAULT_QWEN3_NUM_POS: usize = 2304;
@@ -50,7 +53,7 @@ fn validated_wa_pattern(vision: &Json, family: &str) -> Result<Option<usize>> {
     Ok(Some(pattern))
 }
 
-fn push_conv3d_patch_split(
+pub(super) fn push_conv3d_patch_split(
     checkpoint: &Checkpoint,
     tensors: &mut Vec<MmprojTensor>,
     src_weight: &str,
@@ -610,6 +613,46 @@ pub fn qwen3_vl_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
         "visual"
     };
     push_qwen3_vision_tensors(checkpoint, &mut spec.tensors, root, depth, &deepstack)?;
+    Ok(spec)
+}
+
+/// Ling 3.0 VL: Qwen3-VL's tower with a norm for a merger, and the projection beside the text model.
+pub fn ling3_vl_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
+    let vision = &checkpoint.config["vision_config"];
+    if vision["disable_merger_proj"].as_bool() != Some(true) {
+        bail!("{LING3_FAMILY}: only a tower with `disable_merger_proj` has a projector layout");
+    }
+    let text_hidden = text_hidden_size(&checkpoint.config, LING3_FAMILY)?;
+    let mut spec = MmprojSpec::default();
+    let (depth, deepstack) =
+        push_qwen3_vision_metadata(checkpoint, vision, text_hidden, true, &mut spec)?;
+    if !deepstack.is_empty() {
+        bail!("{LING3_FAMILY}: its projector layout has no deepstack mergers");
+    }
+    spec.metadata
+        .retain(|(key, _)| key != "clip.vision.is_deepstack_layers");
+    spec.metadata.push((
+        "clip.projector_type".into(),
+        Value::String("ling3vl".into()),
+    ));
+    push_qwen3_vision_tensors(checkpoint, &mut spec.tensors, LING3_TOWER, depth, &[])?;
+    let merger = format!("{LING3_TOWER}.merger.norm");
+    spec.tensors
+        .retain(|tensor| !tensor.source.root_tensor().starts_with(LING3_MERGER));
+    push_linear(
+        checkpoint,
+        &mut spec.tensors,
+        "mm.input_norm",
+        &merger,
+        Role::Float,
+    );
+    push_linears(
+        checkpoint,
+        &mut spec.tensors,
+        ("mm", "linear_proj"),
+        &[("0", "0", Role::Matrix), ("2", "2", Role::Matrix)],
+    );
+    require_all_written(checkpoint, &spec, &[LING3_TOWER, "linear_proj."])?;
     Ok(spec)
 }
 

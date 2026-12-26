@@ -23,9 +23,9 @@ use rand::{SeedableRng, rngs::StdRng};
 
 use crate::qwen_omni_tiny::{prompt_tokens, video};
 use crate::tiny_harness::{
-    GlmMmprojExportSpec, assert_max_diff, assert_trace_matches, chat_request, export_glm_vl_gguf,
-    near_one as near_one_std, patchify_rgb_frames, rand_tensor, run_transformers_reference, trace,
-    transformers_golden, write_extended_tokenizer,
+    assert_max_diff, assert_trace_matches, chat_request, gguf_pair, near_one as near_one_std,
+    patchify_rgb_frames, rand_tensor, run_transformers_reference, trace, transformers_golden,
+    write_extended_tokenizer,
 };
 
 const BASE_TOKENIZER: &str = concat!(
@@ -683,28 +683,6 @@ fn build_tiny_glm4v_moe(
     Ok((dir, weights, config))
 }
 
-fn export_glm4v_gguf(
-    hf_dir: &Path,
-    tensors: &HashMap<String, Tensor>,
-    is_glm_ocr: bool,
-) -> anyhow::Result<(tempfile::TempDir, String, String)> {
-    export_glm_vl_gguf(
-        hf_dir,
-        tensors,
-        &GlmMmprojExportSpec {
-            projector_type: "glm4v",
-            v_hidden: V_HIDDEN,
-            v_ffn: MERGER_INTER,
-            v_depth: V_DEPTH,
-            v_heads: V_HEADS,
-            v_patch: V_PATCH,
-            v_merge: V_MERGE,
-            swiglu_clamp: None,
-            include_post_conv_and_pos_emb: !is_glm_ocr,
-        },
-    )
-}
-
 fn load_raw_dense(tensors: HashMap<String, Tensor>, config: &str) -> anyhow::Result<Glm4vModel> {
     let cfg = Glm4vConfig::from_json(config)?;
     let vb = inference_quant::ShardedSafeTensors::wrap(tensors, DType::F32, Device::Cpu);
@@ -1013,7 +991,7 @@ async fn glm4v_cpu_eager_paged_cache_sensitivity_and_gguf() -> anyhow::Result<()
     );
 
     // 1. GLM-4V
-    let (dir4, t4, _) = build_tiny_glm4v(false, 0x4100_0011)?;
+    let (dir4, _, _) = build_tiny_glm4v(false, 0x4100_0011)?;
     let eager4 = MultimodalModelBuilder::new(dir4.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
         .with_force_cpu()
@@ -1096,7 +1074,7 @@ async fn glm4v_cpu_eager_paged_cache_sensitivity_and_gguf() -> anyhow::Result<()
     );
     assert_trace_matches("glm4v video eager vs paged", &e4v, &p4v, LOGPROB_TOL);
 
-    let (gguf4_dir, tf4, mm4) = export_glm4v_gguf(dir4.path(), &t4, false)?;
+    let (gguf4_dir, tf4, mm4) = gguf_pair(dir4.path(), "default")?;
     let gguf4 = GgufModelBuilder::new(gguf4_dir.path().to_string_lossy(), vec![tf4.clone()])
         .with_mmproj_files(vec![mm4])
         .with_tokenizer_json(dir4.path().join("tokenizer.json").to_string_lossy())
@@ -1142,7 +1120,7 @@ async fn glm4v_cpu_eager_paged_cache_sensitivity_and_gguf() -> anyhow::Result<()
     );
 
     // 2. GLM-OCR (with NextN layer 2 skipped cleanly in both HF and GGUF)
-    let (dir_ocr, t_ocr, _) = build_tiny_glm4v(true, 0x4200_0022)?;
+    let (dir_ocr, _, _) = build_tiny_glm4v(true, 0x4200_0022)?;
     let eager_ocr = MultimodalModelBuilder::new(dir_ocr.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
         .with_force_cpu()
@@ -1166,7 +1144,7 @@ async fn glm4v_cpu_eager_paged_cache_sensitivity_and_gguf() -> anyhow::Result<()
     );
     assert_trace_matches("glm_ocr eager vs paged", &eo, &po, LOGPROB_TOL);
 
-    let (gguf_ocr_dir, tf_ocr, mm_ocr) = export_glm4v_gguf(dir_ocr.path(), &t_ocr, true)?;
+    let (gguf_ocr_dir, tf_ocr, mm_ocr) = gguf_pair(dir_ocr.path(), "default")?;
     let gguf_ocr = GgufModelBuilder::new(gguf_ocr_dir.path().to_string_lossy(), vec![tf_ocr])
         .with_mmproj_files(vec![mm_ocr])
         .with_tokenizer_json(dir_ocr.path().join("tokenizer.json").to_string_lossy())
@@ -1182,7 +1160,7 @@ async fn glm4v_cpu_eager_paged_cache_sensitivity_and_gguf() -> anyhow::Result<()
     assert_trace_matches("glm_ocr gguf image vs hf", &eo, &go, LOGPROB_TOL);
 
     // 3. GLM-4.5V MoE
-    let (dir_moe, t_moe, _) = build_tiny_glm4v_moe(0x4500_0033)?;
+    let (dir_moe, _, _) = build_tiny_glm4v_moe(0x4500_0033)?;
     let eager_moe = MultimodalModelBuilder::new(dir_moe.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
         .with_force_cpu()
@@ -1217,7 +1195,7 @@ async fn glm4v_cpu_eager_paged_cache_sensitivity_and_gguf() -> anyhow::Result<()
     );
     assert_trace_matches("glm4v_moe video eager vs paged", &emv, &pmv, LOGPROB_TOL);
 
-    let (gguf_moe_dir, tf_moe, mm_moe) = export_glm4v_gguf(dir_moe.path(), &t_moe, false)?;
+    let (gguf_moe_dir, tf_moe, mm_moe) = gguf_pair(dir_moe.path(), "default")?;
     let gguf_moe = GgufModelBuilder::new(gguf_moe_dir.path().to_string_lossy(), vec![tf_moe])
         .with_mmproj_files(vec![mm_moe])
         .with_tokenizer_json(dir_moe.path().join("tokenizer.json").to_string_lossy())

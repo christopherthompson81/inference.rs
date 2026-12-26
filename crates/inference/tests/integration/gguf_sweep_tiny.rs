@@ -69,21 +69,10 @@ const F16_CONVOLUTIONS: &[&str] = &[
 const F16_TOLERANCE: f32 = 5e-3;
 
 const LLAVA: &str = "only llama.cpp's legacy LLaVA scripts write the class, and our reader does not read their layout";
-const NO_PROJECTOR: &str = "our converter has no projector writer for the class";
 const TINY_CONFIG: &str = "the tiny config or checkpoint leaves out what the published one states";
 const TINY_NAMES: &str = "the tiny tensors are named otherwise than the published ones";
 
 const GAPS: &[(&str, &str)] = &[
-    ("deepseek_v4_vl write", NO_PROJECTOR),
-    ("glm4v write", NO_PROJECTOR),
-    ("glm5_next_vl write", NO_PROJECTOR),
-    ("glm5v_built write", NO_PROJECTOR),
-    ("glm_ocr write", NO_PROJECTOR),
-    ("kimi_k25 write", NO_PROJECTOR),
-    ("kimi_k3 write", NO_PROJECTOR),
-    ("kimi_vl write", NO_PROJECTOR),
-    ("nemotron_omni write", NO_PROJECTOR),
-    ("small_vlm/internvl_hf write", NO_PROJECTOR),
     (
         "llama4 read",
         "our converter writes no Llama 4 projector, and the reader wants one",

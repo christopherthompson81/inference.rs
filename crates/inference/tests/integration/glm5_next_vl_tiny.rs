@@ -25,9 +25,9 @@ use crate::glm5_next_tiny::{glm5_next_text_config, insert_glm5_next_text_weights
 #[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 use crate::tiny_harness::total_drafts;
 use crate::tiny_harness::{
-    GlmMmprojExportSpec, assert_max_diff, assert_trace_matches, export_glm_vl_gguf,
-    near_one as near_one_std, patchify_rgb_frames, rand_tensor, run_transformers_reference,
-    synthetic_image, trace, transformers_golden, write_extended_tokenizer,
+    assert_max_diff, assert_trace_matches, gguf_pair, near_one as near_one_std,
+    patchify_rgb_frames, rand_tensor, run_transformers_reference, synthetic_image, trace,
+    transformers_golden, write_extended_tokenizer,
 };
 
 const BASE_TOKENIZER: &str = concat!(
@@ -276,27 +276,6 @@ fn normalize_and_patchify(frames: &[&image::DynamicImage]) -> anyhow::Result<Ten
     .0)
 }
 
-fn export_glm5_next_vl_gguf(
-    hf_dir: &Path,
-    tensors: &HashMap<String, Tensor>,
-) -> anyhow::Result<(tempfile::TempDir, String, String)> {
-    export_glm_vl_gguf(
-        hf_dir,
-        tensors,
-        &GlmMmprojExportSpec {
-            projector_type: "glm5v",
-            v_hidden: V_HIDDEN,
-            v_ffn: V_INTER,
-            v_depth: V_LAYERS,
-            v_heads: V_HEADS,
-            v_patch: V_PATCH,
-            v_merge: V_MERGE,
-            swiglu_clamp: Some(V_SWIGLU_LIMIT as f32),
-            include_post_conv_and_pos_emb: false,
-        },
-    )
-}
-
 fn load_raw_vl_model(
     tensors: HashMap<String, Tensor>,
     config: &str,
@@ -474,7 +453,7 @@ fn glm5_next_vl_tiny_matches_transformers_image_and_video() -> anyhow::Result<()
 
 #[tokio::test]
 async fn glm5_next_vl_tiny_cpu_media_sensitivity_cache_gguf_and_mtp() -> anyhow::Result<()> {
-    let (hf_dir, tensors, _config) = build_tiny_glm5_next_vl(true)?;
+    let (hf_dir, _, _) = build_tiny_glm5_next_vl(true)?;
     let eager = MultimodalModelBuilder::new(hf_dir.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
         .with_force_cpu()
@@ -642,7 +621,7 @@ async fn glm5_next_vl_tiny_cpu_media_sensitivity_cache_gguf_and_mtp() -> anyhow:
     );
 
     // Native GGUF `glm5-next` + `glm5v` mmproj round-trip without a base config JSON.
-    let (gguf_dir, text_file, mmproj_file) = export_glm5_next_vl_gguf(hf_dir.path(), &tensors)?;
+    let (gguf_dir, text_file, mmproj_file) = gguf_pair(hf_dir.path(), "default")?;
     let gguf = GgufModelBuilder::new(gguf_dir.path().to_string_lossy(), vec![text_file])
         .with_mmproj_files(vec![mmproj_file])
         .with_tokenizer_json(hf_dir.path().join("tokenizer.json").to_string_lossy())
