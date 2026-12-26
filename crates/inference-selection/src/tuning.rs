@@ -8,13 +8,13 @@ use serde::Serialize;
 
 use crate::ModelSelected;
 use crate::model_loader::{get_auto_device_map_params, get_model_dtype};
-use inference_core::build_api_with_cache;
 use inference_core::{
     AutoDeviceMapParams, AutoEmbeddingLoader, AutoMultimodalLoader, AutoNormalLoader,
     EmbeddingLoaderType, MultimodalLoaderType, NormalLoaderType, TokenSource,
 };
 use inference_core::{DeviceLayerMapMetadata, DeviceMapMetadata};
 use inference_core::{GLOBAL_HF_CACHE, IsqType, Topology, TryIntoDType, paged_attn_supported};
+use inference_core::{build_api_with_cache, parse_isq_value};
 use inference_nn::loaders::{
     AutoDeviceMapQuantization, DeviceMappedModelLoader, MultimodalModelLoader, companion_model_id,
 };
@@ -326,15 +326,18 @@ fn infer_kind(config: &str, sentence_transformers: bool) -> Result<TuneKind> {
     Ok(TuneKind::Normal)
 }
 
-/// Get all candidates to evaluate (in order from highest to lowest quality)
-fn all_candidates(backend: TuneBackend) -> Vec<Option<IsqType>> {
+/// The types worth a choice between: every other ISQ type is larger than one of these or diverges more.
+fn table_candidates(backend: TuneBackend) -> Vec<Option<IsqType>> {
     match backend {
         TuneBackend::Metal => vec![
             None, // No quantization
             Some(IsqType::AFQ8),
             Some(IsqType::AFQ6),
+            Some(IsqType::Q5K),
             Some(IsqType::AFQ4),
             Some(IsqType::AFQ3),
+            // under half of AFQ3's divergence at its size
+            Some(IsqType::Q3K),
             Some(IsqType::AFQ2),
         ],
         _ => vec![
@@ -347,6 +350,24 @@ fn all_candidates(backend: TuneBackend) -> Vec<Option<IsqType>> {
             Some(IsqType::Q2K),
         ],
     }
+}
+
+/// The table's types and the one asked for, which the table may leave out, where `device` runs them.
+fn candidates(
+    backend: TuneBackend,
+    device: &Device,
+    requested: Option<IsqType>,
+) -> Result<Vec<Option<IsqType>>> {
+    let runs = |ty: IsqType| parse_isq_value(&ty.to_string(), Some(device));
+    if let Some(ty) = requested {
+        runs(ty).map_err(anyhow::Error::msg)?;
+    }
+    let mut candidates = table_candidates(backend);
+    if !candidates.contains(&requested) {
+        candidates.push(requested);
+    }
+    candidates.retain(|ty| ty.is_none_or(|ty| runs(ty).is_ok()));
+    Ok(candidates)
 }
 
 fn default_candidates(profile: TuneProfile, backend: TuneBackend) -> Vec<IsqType> {
@@ -373,23 +394,18 @@ fn default_candidates(profile: TuneProfile, backend: TuneBackend) -> Vec<IsqType
     }
 }
 
-/// Map ISQ type to quality tier
+/// Map ISQ type to quality tier, by the KL divergence measured on a small model: at most 0.002, 0.03, 0.15 and above
 fn quality_tier(isq: Option<IsqType>) -> QualityTier {
+    use IsqType::{
+        AFQ2, AFQ3, AFQ4, AFQ6, AFQ8, F8E4M3, F8Q8, HQQ4, HQQ8, MXFP4, Q2K, Q3K, Q4_0, Q4_1, Q4K,
+        Q5_0, Q5_1, Q5K, Q6K, Q8_0, Q8_1, Q8K,
+    };
     match isq {
         None => QualityTier::Baseline,
-        Some(t) => match t {
-            IsqType::Q8_0 | IsqType::Q8_1 | IsqType::Q8K | IsqType::AFQ8 | IsqType::HQQ8 => {
-                QualityTier::NearLossless
-            }
-            IsqType::Q6K | IsqType::AFQ6 => QualityTier::Good,
-            IsqType::Q5_0 | IsqType::Q5_1 | IsqType::Q5K => QualityTier::Good,
-            IsqType::Q4_0 | IsqType::Q4_1 | IsqType::Q4K | IsqType::AFQ4 | IsqType::HQQ4 => {
-                QualityTier::Acceptable
-            }
-            IsqType::Q3K | IsqType::AFQ3 => QualityTier::Degraded,
-            IsqType::Q2K | IsqType::AFQ2 => QualityTier::Degraded,
-            _ => QualityTier::Acceptable,
-        },
+        Some(Q8_0 | Q8_1 | Q8K | AFQ8 | HQQ8) => QualityTier::NearLossless,
+        Some(F8E4M3 | F8Q8 | Q6K | AFQ6 | Q5K | Q5_1 | Q5_0) => QualityTier::Good,
+        Some(Q4K | Q4_1 | Q4_0 | AFQ4 | HQQ4) => QualityTier::Acceptable,
+        Some(Q3K | AFQ3 | MXFP4 | Q2K | AFQ2) => QualityTier::Degraded,
     }
 }
 
@@ -397,7 +413,7 @@ fn quality_tier(isq: Option<IsqType>) -> QualityTier {
 fn isq_display_name(isq: Option<IsqType>) -> String {
     match isq {
         None => "None (FP16)".to_string(),
-        Some(t) => format!("{t:?}"),
+        Some(t) => t.to_string().to_uppercase(),
     }
 }
 
@@ -628,7 +644,7 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
     let avail_vram_bytes = available_vram(&devices);
 
     // Evaluate ALL candidates
-    let all_isq_candidates = all_candidates(backend);
+    let all_isq_candidates = candidates(backend, &devices[0], req.requested_isq)?;
     let mut tune_candidates: Vec<TuneCandidate> = Vec::new();
     let mut recommended_idx: Option<usize> = None;
 
@@ -711,6 +727,8 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
         tune_candidates.push(candidate);
     }
 
+    tune_candidates.sort_by_key(|c| std::cmp::Reverse(c.estimated_size_bytes));
+
     // Mark the recommended candidate (first from preferred list that fits)
     for pref in &preferred_candidates {
         if let Some(idx) = tune_candidates.iter().position(|c| {
@@ -736,10 +754,7 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
     let (recommended_isq, device_layers, device_layers_cli, recommended_command) =
         if let Some(idx) = recommended_idx {
             let rec = &tune_candidates[idx];
-            let isq_flag = rec
-                .isq
-                .map(|i| format!(" --isq {:?}", i).to_lowercase())
-                .unwrap_or_default();
+            let isq_flag = rec.isq.map(|i| format!(" --isq {i}")).unwrap_or_default();
             let cmd = format!("inference serve -m {model_id}{isq_flag}");
             (rec.isq, None, rec.device_layers_cli.clone(), cmd)
         } else {
@@ -803,5 +818,55 @@ mod tests {
             let artifacts = load_config_artifacts(model, &TokenSource::None, None, None).unwrap();
             assert_eq!(artifacts.preprocessor.max_soft_tokens, Some(1120));
         }
+    }
+
+    #[test]
+    fn a_requested_type_joins_the_table_where_the_device_runs_it() {
+        let on_cpu = |ty| candidates(TuneBackend::Cpu, &Device::Cpu, ty);
+        let table = on_cpu(None).unwrap();
+        assert_eq!(table, table_candidates(TuneBackend::Cpu));
+        assert_eq!(on_cpu(Some(IsqType::Q4K)).unwrap(), table);
+        let with = on_cpu(Some(IsqType::HQQ4)).unwrap();
+        assert_eq!(with, [&table[..], &[Some(IsqType::HQQ4)]].concat());
+        #[cfg(feature = "cuda")]
+        if let Ok(cuda) = Device::new_cuda(0) {
+            let refused = candidates(TuneBackend::Cuda, &cuda, Some(IsqType::F8Q8));
+            assert!(refused.unwrap_err().to_string().contains("CPU-only"));
+        }
+    }
+
+    #[test]
+    fn a_requested_type_is_recommended_by_a_name_that_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = serde_json::json!({
+            "architectures": ["LlamaForCausalLM"], "model_type": "llama", "hidden_act": "silu",
+            "hidden_size": 512, "intermediate_size": 1024, "num_hidden_layers": 2,
+            "num_attention_heads": 4, "num_key_value_heads": 4, "vocab_size": 1000,
+            "rms_norm_eps": 1e-5, "rope_theta": 10000.0, "max_position_embeddings": 512,
+            "tie_word_embeddings": false,
+        });
+        std::fs::write(dir.path().join(CONFIG_FILE), config.to_string()).unwrap();
+        let tuned = |requested_isq| {
+            let model = serde_json::json!({"Plain": {"model_id": dir.path().to_str().unwrap()}});
+            auto_tune(AutoTuneRequest {
+                model: serde_json::from_value(model).unwrap(),
+                token_source: TokenSource::None,
+                hf_revision: None,
+                force_cpu: true,
+                profile: TuneProfile::Balanced,
+                requested_isq,
+            })
+            .unwrap()
+        };
+        assert_eq!(tuned(None).recommended_isq, Some(IsqType::Q6K));
+        let fp8 = tuned(Some(IsqType::F8E4M3));
+        assert_eq!(fp8.recommended_isq, Some(IsqType::F8E4M3));
+        let name = fp8.recommended_command.rsplit_once(' ').unwrap().1;
+        assert_eq!(parse_isq_value(name, None), Ok(IsqType::F8E4M3));
+        let tier = |ty| quality_tier(Some(ty));
+        assert_eq!(tier(IsqType::MXFP4), QualityTier::Degraded);
+        assert_eq!(tier(IsqType::F8E4M3), QualityTier::Good);
+        let sizes = fp8.candidates.iter().map(|c| c.estimated_size_bytes);
+        assert!(sizes.is_sorted_by(|a, b| a >= b));
     }
 }

@@ -71,9 +71,10 @@ runtime ISQ and skip the UQFF lookup. For GGUF, `--quant` selects an existing va
 inference run --quant auto -m google/gemma-4-E4B-it
 ```
 
-It runs the same analysis as `inference tune` with the balanced profile. If the model fits at
-full precision, no quantization is applied; otherwise the recommended type is resolved like an
-explicit `--quant` value (prebuilt UQFF preferred, ISQ fallback).
+It runs the same analysis as `inference tune` with the balanced profile, which takes the most
+precise of the 6-, 5-, 4- and 3-bit types that fits (6, 4 and 3 bits on Metal). That type is then
+resolved like an explicit `--quant` value (prebuilt UQFF preferred, ISQ fallback). It quantizes a
+model that would fit at full precision too: leave `--quant` out to load one as it is.
 
 `--quant auto` does not select a GGUF file. For a GGUF repository, pass an explicit bit width or
 format name.
@@ -93,13 +94,27 @@ CPU), or `Too Large`. A recommended command line is printed below the table.
 `tune` is a config-based estimator, not a benchmark. It downloads only the model's config files,
 computes per-quantization sizes from the architecture, and checks them against detected VRAM.
 No weights are downloaded, no model is loaded, and the quality column is a fixed tier per format
-(`Baseline`, `Near-lossless`, `Good`, `Acceptable`, `Degraded`), not a measurement.
+(`Baseline`, `Near-lossless`, `Good`, `Acceptable`, `Degraded`), not a measurement of your model.
+
+The table lists only the types worth a choice: the K-quants and `q8_0`, and on Metal the AFQ types
+with `q5k` between `afq6` and `afq4` and `q3k` beside `afq3`. The other ISQ types are left out
+because each is larger than one listed or diverges more. `--isq <type>` adds any type the device runs to the
+table and recommends it if it fits. The tiers follow the KL divergence each type costs a 0.8B
+model, quantized whole without an importance matrix (larger models lose less, in about the same
+order):
+
+| Tier | Types, with bits per weight and KL divergence |
+|---|---|
+| Near-lossless | `hqq8` 9.0 0.0013, `q8_0` 8.5 0.0017, `afq8` 8.5 0.0017 |
+| Good | `q6k` 6.6 0.006, `afq6` 6.5 0.007, `q5k` 5.5 0.018, `q5_1` 6.0 0.020, `q5_0` 5.5 0.026 |
+| Acceptable | `q4k` 4.5 0.070, `q4_1` 5.0 0.080, `q4_0` 4.5 0.107, `afq4` 4.5 0.113, `hqq4` 5.0 0.136 |
+| Degraded | `q3k` 3.4 0.34, `mxfp4` 4.3 0.79, `afq3` 3.5 0.88, `q2k` 2.6 2.5, `afq2` 2.5 6.2 |
 
 Variations:
 
 ```bash
 inference tune --profile quality -m google/gemma-4-E4B-it     # quality, balanced (default), fast
-inference tune --isq q4k -m google/gemma-4-E4B-it             # bias toward a specific target
+inference tune --isq q4_0 -m google/gemma-4-E4B-it            # estimate and recommend one type
 inference tune --json -m google/gemma-4-E4B-it                # machine-readable output
 inference tune --emit-config gemma.toml -m google/gemma-4-E4B-it
 ```
