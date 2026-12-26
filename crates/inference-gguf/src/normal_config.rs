@@ -2,7 +2,7 @@ mod routed_decoders;
 
 use self::routed_decoders::{
     build_afmoe_family, build_bailing_moe, build_bailing_moe_v3, build_flint, build_grovemoe,
-    build_k2_horizon, build_smallthinker, build_spark2_5,
+    build_k2_horizon, build_mellum, build_smallthinker, build_spark2_5,
 };
 use super::normal_registry::{
     CanonicalGgufArchitecture, GGUF_LOADER_COUNT, GgufDescriptor, schema_for,
@@ -365,6 +365,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     NormalConfigBuilder {
         loader: NormalLoaderType::Flint,
         build: build_flint,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Mellum,
+        build: build_mellum,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::K2Horizon,
@@ -6232,7 +6236,7 @@ mod tests {
         };
         pub use inference_models_other::{
             afmoe, bailing_moe, beam, bitnet, cohere, ernie4_5, exaone, exaone_moe, exaone4, flint,
-            gpt_oss, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2, k2_horizon, maple,
+            gpt_oss, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2, k2_horizon, maple, mellum,
             mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo, plamo, plamo3, seed_oss,
             smallthinker, spark2_5, starcoder2, step3p5, t5,
         };
@@ -6338,6 +6342,7 @@ mod tests {
                 | NormalLoaderType::Qwen3Moe
                 | NormalLoaderType::GroveMoe
                 | NormalLoaderType::Flint
+                | NormalLoaderType::Mellum
                 | NormalLoaderType::LladaMoe
                 | NormalLoaderType::Rnd1
                 | NormalLoaderType::GptOss
@@ -7274,6 +7279,9 @@ mod tests {
             }
             NormalLoaderType::Flint => {
                 assert_deserializes(loader, config, models::flint::FlintConfig::from_json)
+            }
+            NormalLoaderType::Mellum => {
+                assert_deserializes(loader, config, models::mellum::MellumConfig::from_json)
             }
             NormalLoaderType::K2Horizon => assert_deserializes(
                 loader,

@@ -472,6 +472,13 @@ macro_rules! normal_loader_table {
                 loader: FlintLoader,
                 feature: "models-other",
             },
+            Mellum {
+                cli: "mellum",
+                hf: "MellumForCausalLM",
+                model_type: "mellum",
+                loader: MellumLoader,
+                feature: "models-other",
+            },
             K2Horizon {
                 cli: "k2_horizon",
                 hf: "K2HorizonForCausalLM",

@@ -192,6 +192,10 @@ K-EXAONE (`ExaoneMoeForCausalLM`, e.g. `LGAI-EXAONE/K-EXAONE-236B-A23B`) loads t
 
 Flint (`FlintForCausalLM`, e.g. `RecursiveSI/flint`) loads from safetensors or llama.cpp's `flint` GGUFs: sliding-window layers beside NoPE global ones, a learned attention sink on every head, and experts with sigmoid routing beside a shared one.
 
+## Mellum 2
+
+JetBrains' Mellum 2 (`MellumForCausalLM`, e.g. `JetBrains/Mellum2-12B-A2.5B-Instruct`) loads from safetensors or llama.cpp's `mellum` GGUFs. `--mtp` drafts with the MTP layer of the checkpoints that have one (Mellum 2.1).
+
 ## T5
 
 T5 v1.0 and v1.1, FLAN-T5, mT5 and UMT5 (`T5ForConditionalGeneration`, `MT5ForConditionalGeneration`, `UMT5ForConditionalGeneration`, e.g. `google/flan-t5-small`) load through auto-detection, from safetensors or a PyTorch `.bin`, with `tokenizer.json` or the `spiece.model` some of them have alone. These are encoder-decoders: the prompt goes to the encoder and the reply is the decoder's. They have no chat template, so use `/v1/completions`. The usage counts one prompt token more than the text has, the decoder's start token.

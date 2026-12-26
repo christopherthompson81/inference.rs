@@ -616,6 +616,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("RecursiveSI/flint")],
             },
+            Self::Mellum => ArchMetadata {
+                families: &["Mellum 2"],
+                modalities: m,
+                examples: &[ex!("JetBrains/Mellum2-12B-A2.5B-Instruct")],
+            },
             Self::K2Horizon => ArchMetadata {
                 families: &["K2 Horizon"],
                 modalities: m,

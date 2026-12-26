@@ -41,6 +41,7 @@ mod jais;
 mod jais2;
 mod k2_horizon;
 mod maple;
+mod mellum;
 mod mimo_v2;
 mod mimo_v2_mm;
 mod minimax_01;
@@ -87,6 +88,7 @@ pub use jais::*;
 pub use jais2::*;
 pub use k2_horizon::*;
 pub use maple::*;
+pub use mellum::*;
 pub use mimo_v2::*;
 pub use mimo_v2_mm::*;
 pub use minimax_01::*;
@@ -132,6 +134,7 @@ inference_nn::boxed_loaders!(
     JaisLoader,
     K2HorizonLoader,
     MapleLoader,
+    MellumLoader,
     MimoV2Loader,
     Minimax01Loader,
     MinimaxM2Loader,

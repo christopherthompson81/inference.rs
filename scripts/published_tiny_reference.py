@@ -1647,6 +1647,45 @@ def flint_model(checkpoint):
 
 
 # the window's layers rotate by a base of their own, unscaled, where the published ones share it
+MELLUM = IDS | {
+    "architectures": ["MellumForCausalLM"], "attention_bias": False, "attention_dropout": 0.0, "dtype": "bfloat16",
+    "head_dim": 16, "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": 96,
+    "layer_types": [SLIDING] * 3 + [FULL], "max_position_embeddings": 512, "max_window_layers": 0,
+    "mlp_layer_types": ["sparse"] * 4, "model_type": "mellum", "moe_intermediate_size": 24, "norm_topk_prob": True,
+    "num_attention_heads": 4, "num_experts": 6, "num_experts_per_tok": 2, "num_hidden_layers": 4,
+    "num_key_value_heads": 2, "num_nextn_predict_layers": 1, "output_router_logits": False, "rms_norm_eps": 1e-06,
+    "rope_parameters": {
+        FULL: {"attention_factor": 1.2772588722239782, "beta_fast": 32.0, "beta_slow": 1.0, "factor": 16.0,
+               "original_max_position_embeddings": 32, "rope_theta": 500000.0, "rope_type": "yarn"},
+        SLIDING: {"rope_theta": 20000.0, "rope_type": "default"}},
+    "router_aux_loss_coef": 0.001, "sliding_window": 6, "tie_word_embeddings": False, "use_cache": True,
+    "use_sliding_window": True,
+}
+MELLUM_MTP_NAMES = {"eh_proj": "fc", "enorm": "pre_fc_norm_embedding", "hnorm": "pre_fc_norm_hidden"}
+
+
+def mellum_weights(c):
+    hidden, tensors = c["hidden_size"], model_ends(c)
+    for p in [*(f"model.layers.{layer}" for layer in range(c["num_hidden_layers"])), "mtp.layers.0"]:
+        tensors |= norms(p, hidden, PRE_NORMS)
+        tensors |= split_attention(
+            f"{p}.self_attn", hidden, c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"])
+        tensors |= linears(f"{p}.mlp", {"gate": (c["num_experts"], hidden)}, std=0.3)
+        for e in range(c["num_experts"]):
+            tensors |= gated_mlp(f"{p}.mlp.experts.{e}", hidden, c["moe_intermediate_size"])
+    tensors |= linears("mtp", {"fc": (hidden, 2 * hidden)})
+    return tensors | norms("mtp", hidden, ["pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm"])
+
+
+def mellum_model(checkpoint):
+    from transformers import MellumForCausalLM
+
+    model, info = MellumForCausalLM.from_pretrained(
+        checkpoint, dtype=torch.float32, attn_implementation="eager", output_loading_info=True)
+    assert all(name.startswith("mtp.") for name in info.pop("unexpected_keys")) and not any(info.values()), info
+    return model.eval()
+
+
 def k2_auto_map():
     return {"AutoConfig": "configuration_k2_horizon.K2HorizonConfig", "AutoModel": "modeling_k2_horizon.K2HorizonModel",
             "AutoModelForCausalLM": "modeling_k2_horizon.K2HorizonForCausalLM"}
@@ -2350,6 +2389,7 @@ CASES = {
     "afmoe": (AFMOE, afmoe_weights, transformers_model, "afmoe"),
     "kolibri": (KOLIBRI, kolibri_weights, kolibri_model, "llama-bpe"),
     "flint": (FLINT, flint_weights, flint_model, "flint"),
+    "mellum": (MELLUM, mellum_weights, mellum_model, "mellum2"),
     "laguna": (LAGUNA, laguna_weights, transformers_model, "laguna"),
     "laguna_m": (LAGUNA_M, laguna_weights, transformers_model, "laguna"),
     "k2_horizon": (K2_HORIZON, k2_horizon_weights, remote_model, "k2-horizon"),
@@ -2394,7 +2434,7 @@ LLAMA_CPP_DROPS_MTP = {"hy4", "dots3"}
 RAW_CONFIG = {"dots3", "step3p5", "mimo_v2_flash"}
 # whose seed is the first where no token's last chosen expert is this close to the next one: half-precision attention moves
 # the router's logits by about a tenth of it, and the other expert's answer is another answer
-CLEAR_ROUTES = {"cohere2_moe", "dots3", "afmoe", "kolibri", "flint", "laguna", "laguna_m", "k2_horizon_moe",
+CLEAR_ROUTES = {"cohere2_moe", "dots3", "afmoe", "kolibri", "flint", "mellum", "laguna", "laguna_m", "k2_horizon_moe",
                 "k2_horizon_mova", "smallthinker", "smallthinker_4b", "grove_moe", "kolibri_fp8", "laguna_fp8", "qwen3_moe_fp8",
                 "qwen3_moe_modelopt_fp8",
                 "hy3", "hy4", "step3p5", "ling", "ling2", "sarvam_mla", "ling3", "ling3_flash", "ling3_fp8",
@@ -2504,6 +2544,27 @@ def ling3_mtp_blocks(checkpoint, model):
     return [model.model.layers[-1]], run
 
 
+def mellum_mtp_blocks(checkpoint, model):
+    """The MTP layer as the last one of a deeper stack."""
+    config = json.loads((checkpoint / "config.json").read_text())
+    last = config["num_hidden_layers"]
+    config |= {"num_hidden_layers": last + 1, "layer_types": [*config["layer_types"], SLIDING],
+               "mlp_layer_types": [*config["mlp_layer_types"], "sparse"]}
+    tensors = {name.replace("mtp.layers.0", f"model.layers.{last}"): value
+               for name, value in load_file(checkpoint / "model.safetensors").items()}
+    with tempfile.TemporaryDirectory() as folder:
+        deeper = Path(folder)
+        save_file(tensors, deeper / "model.safetensors", metadata={"format": "pt"})
+        (deeper / "config.json").write_text(json.dumps(config))
+        stack = mellum_model(deeper).model
+
+    def run(layer, xs, positions, mask):
+        rope = stack.rotary_emb(xs, positions, SLIDING)
+        return layer(xs, attention_mask=mask, position_ids=positions, position_embeddings=rope)
+
+    return [stack.layers[-1]], run
+
+
 def mimo_v2_mtp_blocks(checkpoint, model):
     """The MTP layers as the last ones of a deeper stack."""
     config = json.loads((checkpoint / "config.json").read_text())
@@ -2535,6 +2596,8 @@ MIMO_V2_MTP = published_tiny_mtp.Heads(
 MTP = {
     "mimo_v2": (mimo_v2_mtp_blocks, MIMO_V2_MTP),
     "mimo_v2_fp8": (lambda checkpoint, model: mimo_v2_mtp_blocks(plain_beside(checkpoint), model), MIMO_V2_MTP),
+    "mellum": (mellum_mtp_blocks, published_tiny_mtp.Heads(
+        "norm", None, False, MELLUM["sliding_window"], False, 2, "mtp", names=MELLUM_MTP_NAMES)),
     "hy4": (hy4_mtp_blocks, published_tiny_mtp.Heads("final_layernorm", None, False, None, True, 2, HY4_MTP)),
     "dots3": (dots3_mtp_blocks, published_tiny_mtp.Heads(
         "shared_head.norm", None, False, DOTS3["sliding_window_size"], True, 2, embeddings="model.mtp.embed_tokens")),
@@ -2641,7 +2704,7 @@ def bf16_linears_are_harmless(name, checkpoint, prompt):
 
 def choices_are_clear(name, model, prompt):
     selections = SELECTIONS_ARE_CLEAR.get(name, lambda *_: True)
-    margin = LING_ROUTER_MARGIN if name.startswith(("ling", "sarvam", "qwen3_moe")) else ROUTER_MARGIN
+    margin = LING_ROUTER_MARGIN if name.startswith(("ling", "sarvam", "qwen3_moe", "mellum")) else ROUTER_MARGIN
     return routes_are_clear(model, prompt, margin) and selections(model, prompt)
 
 

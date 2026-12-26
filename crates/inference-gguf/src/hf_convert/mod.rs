@@ -764,6 +764,7 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
             Some(Architecture::Gated(gated_decoders::GatedFamily::Kolibri))
         }
         "FlintForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Flint)),
+        "MellumForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Mellum)),
         "LagunaForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Laguna)),
         "BailingMoeV3ForCausalLM" | "BailingMoeV3VLForConditionalGeneration" => {
             Some(Architecture::Gated(gated_decoders::GatedFamily::Ling3))

@@ -791,14 +791,13 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             normalize_nfc: true,
         },
         // granite-docling, olmo, exaone4 and jais share llama.cpp's GPT-2 case
-        "gpt-2" | "phi-2" | "modern-bert" | "granite-docling" | "olmo" | "exaone4" | "jais" => {
-            BpePreTokenizerSpec {
-                kind: BpePreTokenizerKind::Gpt2,
-                regexes: &[GPT2_REGEX],
-                ignore_merges: false,
-                normalize_nfc: false,
-            }
-        }
+        "gpt-2" | "phi-2" | "modern-bert" | "mellum" | "granite-docling" | "olmo" | "exaone4"
+        | "jais" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Gpt2,
+            regexes: &[GPT2_REGEX],
+            ignore_merges: false,
+            normalize_nfc: false,
+        },
         "jais-2" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Llama3,
             regexes: &[JAIS2_REGEX],
@@ -806,7 +805,7 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             normalize_nfc: false,
         },
         // Granite 3.x / 4.1 convert as refact and EXAONE 3 as exaone: llama.cpp splits both exactly as starcoder
-        "starcoder" | "smollm" | "refact" | "exaone" => BpePreTokenizerSpec {
+        "starcoder" | "smollm" | "refact" | "exaone" | "mellum2" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Starcoder,
             regexes: &["\\p{N}", GPT2_REGEX],
             ignore_merges: false,

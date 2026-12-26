@@ -1,4 +1,4 @@
-//! Configs of AFMoE, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE, Flint, Spark 2.5 and Ling
+//! Configs of AFMoE, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE, Flint, Mellum 2, Spark 2.5 and Ling
 //! from their GGUFs' metadata.
 
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
@@ -413,6 +413,54 @@ pub(super) fn build_flint(metadata: &MetadataView<'_>) -> SynthesisResult<JsonVa
             (
                 "router_expert_bias",
                 json!(metadata.has_tensor_marker(".exp_probs_b.")),
+            ),
+        ],
+    );
+    Ok(JsonValue::Object(config))
+}
+
+pub(super) fn build_mellum(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    if metadata.expert_gating()? == Some(ExpertGating::Sigmoid) {
+        return error("Mellum 2's router scores with a softmax, not a sigmoid".to_string());
+    }
+    let layers = fields.num_hidden_layers;
+    let blocks = metadata.required_usize("block_count")?;
+    let slides = match (fields.sliding_window, metadata.sliding_pattern(blocks)?) {
+        (None, _) => vec![false; blocks],
+        (Some(_), Some(slides)) => slides,
+        (Some(_), None) => (1..=blocks)
+            .map(|nth| !nth.is_multiple_of(FULL_EVERY))
+            .collect(),
+    };
+    let mut types = layer_type_names(slides);
+    let mtp_types = types.split_off(layers);
+    let head_dim = fields.head_dim;
+    let full_scaling = linear_or_yarn_scaling(metadata, "Mellum 2")?;
+    let mut config = fields.rms_json();
+    insert_experts(metadata, &mut config)?;
+    extend(
+        &mut config,
+        [
+            ("hidden_act", json!("silu")),
+            ("head_dim", json!(head_dim)),
+            ("layer_types", json!(types)),
+            (
+                "norm_topk_prob",
+                json!(
+                    metadata
+                        .optional_bool("expert_weights_norm")?
+                        .unwrap_or(true)
+                ),
+            ),
+            ("num_nextn_predict_layers", json!(blocks - layers)),
+            ("mtp_layer_types", json!(mtp_types)),
+            (
+                "rope_parameters",
+                json!({
+                    "full_attention": layer_rope(metadata, "", head_dim, full_scaling)?,
+                    "sliding_attention": layer_rope(metadata, "_swa", head_dim, JsonValue::Null)?,
+                }),
             ),
         ],
     );

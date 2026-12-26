@@ -195,6 +195,7 @@ async fn mtp_heads_draft_as_trained() -> anyhow::Result<()> {
         ("step3p5", &both),
         ("hy4", &both[..1]),
         ("dots3", &both),
+        ("mellum", &both),
         ("mimo_v2", &both),
         ("mimo_v2_fp8", &both[..1]),
         ("ling3_flash", &both),
@@ -372,6 +373,7 @@ async fn uqff_reloads_with_its_heads() -> anyhow::Result<()> {
         "step3p5",
         "hy4",
         "dots3",
+        "mellum",
         "mimo_v2",
         "mimo_v2_fp8",
         "ling3_flash",
@@ -536,6 +538,7 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "afmoe",
         "kolibri",
         "flint",
+        "mellum",
         "laguna",
         "k2_horizon_moe",
         "k2_horizon_mova",
@@ -1028,6 +1031,24 @@ async fn flint() -> anyhow::Result<()> {
             json!({"sliding_window": 9}),
             json!({"no_rope_layer_indices": [0, 1]}),
             json!({"layer_types": vec!["sliding_attention"; 5]}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn mellum() -> anyhow::Result<()> {
+    let sliding_rope = json!({"rope_theta": 20_000.0, "rope_type": "default"});
+    check_published(Published {
+        name: "mellum",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"norm_topk_prob": false}),
+            json!({"sliding_window": 9}),
+            json!({"use_sliding_window": false}),
+            json!({"rope_parameters": {"full_attention": sliding_rope, "sliding_attention": sliding_rope}}),
         ],
     })
     .await

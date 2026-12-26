@@ -118,7 +118,10 @@ pub fn build_normal_bindings(
         )?;
     }
     bind_composite_tensors(archive, loader, architecture, block_count, &mut bindings)?;
-    if matches!(loader, NormalLoaderType::ExaoneMoe) {
+    if matches!(
+        loader,
+        NormalLoaderType::ExaoneMoe | NormalLoaderType::Mellum
+    ) {
         bind_root_mtp(archive, loader, architecture, block_count, &mut bindings)?;
     }
     let nextn_tensors = match loader {
@@ -1179,7 +1182,7 @@ fn falcon_h1_name(name: &str) -> String {
     renamed
 }
 
-// llama.cpp's `nextn` block after the stack, under the checkpoint's root-level `mtp.*` (K-EXAONE's)
+// llama.cpp's `nextn` block after the stack, under the checkpoint's root-level `mtp.*` (K-EXAONE's and Mellum 2's)
 const ROOT_MTP_TENSORS: &[(&str, &str)] = &[
     ("nextn.eh_proj.weight", "mtp.fc.weight"),
     ("nextn.enorm.weight", "mtp.pre_fc_norm_embedding.weight"),

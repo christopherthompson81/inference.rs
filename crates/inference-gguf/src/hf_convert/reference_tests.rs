@@ -157,6 +157,7 @@ fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
             "published_tiny/laguna_m",
             "published_tiny/ling3",
             "published_tiny/ling3_flash",
+            "published_tiny/mellum",
             "published_tiny/mimo_v2",
             "published_tiny/mimo_v2_flash",
             "published_tiny/spark2_5",

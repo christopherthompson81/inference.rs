@@ -1,5 +1,5 @@
-//! Kolibri, Laguna, Flint, Ling 3, MiMo V2 and Spark X2.5 HF-to-GGUF converters matching llama.cpp's
-//! `conversion/{bienenelfe1,laguna,flint,bailingmoe3,mimo,spark2_5}.py`.
+//! Kolibri, Laguna, Flint, Mellum 2, Ling 3, MiMo V2 and Spark X2.5 HF-to-GGUF converters matching llama.cpp's
+//! `conversion/{bienenelfe1,laguna,flint,mellum,bailingmoe3,mimo,spark2_5}.py`.
 
 use std::collections::BTreeMap;
 
@@ -21,6 +21,13 @@ const FILE_TYPE_MXFP4_MOE: usize = 38;
 const EXPERT_GATING_SIGMOID: usize = 2;
 const LAGUNA_TURN_END: &str = "</assistant>";
 const MIMO_MTP_PREFIX: &str = "model.mtp.layers.";
+const MELLUM_MTP_PREFIX: &str = "mtp.layers.";
+const MELLUM_MTP_TENSORS: [(&str, &str); 4] = [
+    ("mtp.fc.weight", "nextn.eh_proj.weight"),
+    ("mtp.pre_fc_norm_embedding.weight", "nextn.enorm.weight"),
+    ("mtp.pre_fc_norm_hidden.weight", "nextn.hnorm.weight"),
+    ("mtp.norm.weight", "nextn.shared_head_norm.weight"),
+];
 const EXPERT_BIAS: &str = "mlp.gate.expert_bias";
 const MIMO_NORM_EPS: f64 = 1e-5;
 const LAYERS_PREFIX: &str = "model.layers.";
@@ -118,6 +125,7 @@ pub(super) enum GatedFamily {
     Kolibri,
     Laguna,
     Flint,
+    Mellum,
     Ling3,
     MimoV2,
     Spark25,
@@ -129,6 +137,7 @@ impl GatedFamily {
             Self::Kolibri => "bienenelfe1",
             Self::Laguna => "laguna",
             Self::Flint => "flint",
+            Self::Mellum => "mellum",
             Self::Ling3 => "bailingmoe3",
             Self::MimoV2 => "mimo2",
             Self::Spark25 => "spark2_5",
@@ -157,6 +166,9 @@ pub(super) fn convert(
     let hp = Hparams::new(config, &[]);
     let layers = hp.count("num_hidden_layers")?;
     let mtp_layers = match family {
+        GatedFamily::Mellum => hp
+            .find_count(&["num_nextn_predict_layers", "num_mtp_layers"])?
+            .unwrap_or(0),
         GatedFamily::Ling3 => hp.find_count(&["num_nextn_predict_layers"])?.unwrap_or(0),
         // the published configs do not say how many there are
         GatedFamily::MimoV2 => published_mtp_layers(checkpoint),
@@ -178,6 +190,7 @@ pub(super) fn convert(
         GatedFamily::Kolibri => decoder.kolibri(&mut w)?,
         GatedFamily::Laguna => decoder.laguna(&mut w)?,
         GatedFamily::Flint => decoder.flint(&mut w)?,
+        GatedFamily::Mellum => decoder.mellum(&mut w)?,
         GatedFamily::Ling3 => decoder.ling3(&mut w)?,
         GatedFamily::MimoV2 => decoder.mimo(&mut w)?,
         GatedFamily::Spark25 => decoder.spark(&mut w)?,
@@ -333,6 +346,40 @@ impl Decoder<'_> {
         let no_rope = self.indices("no_rope_layer_indices")?;
         let rotates: Vec<_> = (0..self.layers).map(|i| !no_rope.contains(&i)).collect();
         w.bool_array(self.key("attention.rope_pattern"), &rotates);
+        Ok(())
+    }
+
+    fn mellum(&self, w: &mut MetadataWriter) -> Result<()> {
+        let hp = &self.hp;
+        for key in ["mlp_layer_types", "mtp_mlp_layer_types"] {
+            let types = hp.get(key).unwrap_or(Json::Null);
+            anyhow::ensure!(
+                types
+                    .as_array()
+                    .is_none_or(|types| types.iter().all(|kind| kind == "sparse")),
+                "Mellum 2's GGUF layout has experts in every layer, the config's `{key}` {types}"
+            );
+        }
+        if let Some(moe) = hp.find_count(&["moe_intermediate_size"])? {
+            w.u32(self.key("expert_feed_forward_length"), moe)?;
+        }
+        if let Some(window) = hp.find_count(&["sliding_window"])?
+            && hp.get("use_sliding_window") != Some(Json::Bool(false))
+        {
+            w.u32(self.key("attention.sliding_window"), window)?;
+            let mut sliding = self.sliding_layers()?;
+            match self.array("mtp_layer_types", self.mtp_layers)? {
+                Some(types) => sliding.extend(types.iter().map(|kind| kind == SLIDING)),
+                None => sliding.resize(self.blocks(), true),
+            }
+            w.bool_array(self.key("attention.sliding_window_pattern"), &sliding);
+        }
+        if let Some(norm) = hp.get("norm_topk_prob").and_then(|norm| norm.as_bool()) {
+            w.bool(self.key("expert_weights_norm"), norm);
+        }
+        if self.mtp_layers > 0 {
+            w.u32(self.key("nextn_predict_layers"), self.mtp_layers)?;
+        }
         Ok(())
     }
 
@@ -631,9 +678,14 @@ impl Decoder<'_> {
             }
             let mtp = match self.family {
                 GatedFamily::MimoV2 => source.strip_prefix(MIMO_MTP_PREFIX),
+                GatedFamily::Mellum => source.strip_prefix(MELLUM_MTP_PREFIX),
                 _ => None,
             };
             let base = if mtp.is_some() { self.layers } else { 0 };
+            if let Some((_, gguf)) = MELLUM_MTP_TENSORS.iter().find(|(from, _)| from == source) {
+                out.push(self.whole(source, format!("blk.{}.{gguf}", self.layers))?);
+                continue;
+            }
             let Some(rest) = mtp.or_else(|| source.strip_prefix(LAYERS_PREFIX)) else {
                 let root = ROOT_TENSORS.iter().find(|(from, _)| from == source);
                 let (_, gguf) = root.with_context(|| format!("can not map tensor `{source}`"))?;

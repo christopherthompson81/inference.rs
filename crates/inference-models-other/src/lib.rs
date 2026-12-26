@@ -1,4 +1,4 @@
-//! Models from other families: BERT-family, Jina v3, ModernBERT, NeoBERT and Nomic BERT encoders; MiniMax-Text-01/M1/M2/M3/M3-VL; ERNIE 4.5, EXAONE 3.x/4.0/K-EXAONE, Flint, GPT-OSS, Hunyuan, OLMo/OLMoE, PaddleOCR-VL, Seed-OSS, and StarCoder2.
+//! Models from other families: BERT-family, Jina v3, ModernBERT, NeoBERT and Nomic BERT encoders; MiniMax-Text-01/M1/M2/M3/M3-VL; ERNIE 4.5, EXAONE 3.x/4.0/K-EXAONE, Flint, GPT-OSS, Hunyuan, Mellum 2, OLMo/OLMoE, PaddleOCR-VL, Seed-OSS, and StarCoder2.
 #![deny(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use inference_nn::serde_default_fn;
@@ -35,6 +35,7 @@ pub mod jina_v3;
 pub mod k2_horizon;
 pub mod loaders;
 pub mod maple;
+pub mod mellum;
 pub mod mimo_v2;
 pub mod minimax_01;
 mod minimax_common;
@@ -85,6 +86,7 @@ inference_nn::json_config!(
     jina_v3::Config,
     k2_horizon::K2HorizonConfig,
     maple::MapleConfig,
+    mellum::MellumConfig,
     mimo_v2::MimoV2Config,
     mimo_v2::multimodal::MimoMediaConfig,
     minimax_01::Config,

@@ -100,11 +100,12 @@ const FIXTURES: &str = concat!(
 /// projection quantized but the routers and the embeddings.
 #[test]
 fn decoder_specs_account_for_their_checkpoints() {
-    let loaders: [(&str, &dyn NormalModelLoader); 8] = [
+    let loaders: [(&str, &dyn NormalModelLoader); 9] = [
         ("hy3", &Hy3Loader),
         ("step3p5", &Step3p5Loader),
         ("kolibri", &AfmoeLoader),
         ("flint", &FlintLoader),
+        ("mellum", &MellumLoader),
         ("laguna", &AfmoeLoader),
         ("k2_horizon_mova", &K2HorizonLoader),
         ("smallthinker", &SmallThinkerLoader),
