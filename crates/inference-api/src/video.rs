@@ -48,6 +48,9 @@ const PLAIN_PIXEL_FORMATS: [&str; 10] = [
 const MAX_GIF_DIMENSION: u32 = 8192;
 const MAX_GIF_FRAMES: usize = 4096;
 const MAX_DECODED_GIF_BYTES: u64 = 1 << 30;
+// ffmpeg's option for writing only the selected frames: from 5.1, and before it (9 no longer takes the old one)
+const FPS_MODE: &str = "-fps_mode";
+const OLD_FPS_MODE: &str = "-vsync";
 const RGBA_BYTES_PER_PIXEL: u64 = 4;
 
 const FFMPEG_INSTALL_HELP: &str = "\
@@ -199,6 +202,28 @@ fn select_expression(frames: &[usize]) -> String {
     terms.collect::<Vec<_>>().join("+")
 }
 
+// Writes the `count` frames `filter` selects beside `input`, as PNGs numbered from 1
+async fn extract_frames(
+    input: &Path,
+    filter: &str,
+    count: usize,
+    fps_mode: &str,
+) -> Result<std::process::ExitStatus> {
+    tokio::process::Command::new("ffmpeg")
+        .arg("-i")
+        .arg(input)
+        .args(["-vf", filter, fps_mode, "vfr", "-frames:v"])
+        .arg(count.to_string())
+        .arg(input.with_file_name("frame_%010d.png"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .context("Failed to run ffmpeg")
+}
+
 /// Decode a video file's sampled frames with `ffprobe` and `ffmpeg`, scaled down where they would pass `budget` bytes.
 async fn decode_video_ffmpeg(
     bytes: &[u8],
@@ -249,19 +274,10 @@ async fn decode_video_ffmpeg(
         let scale = format!("sqrt({}/(iw*ih))", width * height);
         filter += &format!(",scale=w='trunc(iw*{scale})':h='trunc(ih*{scale})',format=rgb24");
     }
-    let status = tokio::process::Command::new("ffmpeg")
-        .arg("-i")
-        .arg(&input_path)
-        .args(["-vf", &filter, "-vsync", "vfr", "-frames:v"])
-        .arg(indices.len().to_string())
-        .arg(dir.path().join("frame_%010d.png"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .status()
-        .await
-        .context("Failed to run ffmpeg")?;
+    let mut status = extract_frames(&input_path, &filter, indices.len(), FPS_MODE).await?;
+    if !status.success() {
+        status = extract_frames(&input_path, &filter, indices.len(), OLD_FPS_MODE).await?;
+    }
     if !status.success() {
         bail!(
             "FFmpeg failed to extract frames from '{source_hint}' (exit code: {:?})",
