@@ -293,3 +293,22 @@ started from, so the embeddings may stay at Q4_K in the middle column.
 
 Implication: the wide ladder is worth its time when a recipe is meant for a GPU and will be kept; the default is for a first
 look. No more types to try.
+
+## Run 19 - 2026-12-25 20:45
+
+Why does `--isq fp8` stop at the first prompt on an sm_86 GPU with "named symbol not found"? One FP8 layer against its
+dequantized weight, as a CUDA test: a forward of 1 and of 20 rows and an embedding lookup.
+
+```
+cargo nextest run -p inference-quant --features cuda --profile cuda -E 'test(/fp8::.*cuda_cases/)'
+case cuda_fp8_layer_matches_its_dequantized_weight: FAILED in 737.38ms: DriverError(CUDA_ERROR_NOT_FOUND, "named symbol not found")
+```
+
+- The missing kernel is the index select over E4M3 rows that an embedding lookup uses. It was compiled for sm_89 and
+  later only, with the FP8 arithmetic, though it copies bytes. Compiled from sm_80 the case passes.
+- The first tolerance, 0.005 of the largest value, failed for BF16 (0.0246 of 4.4 at 20 rows): that is BF16's own rounding,
+  which the test now allows for by dtype.
+- Up to 8 rows now go through the per-tensor FP8 GEMV with one scale for the whole weight, as published per-tensor FP8
+  checkpoints do. More rows (a prompt) still dequantize the weight at each forward.
+
+Implication: Run 20 checks a whole model.

@@ -323,14 +323,14 @@ SA_OP(__nv_bfloat16, uint8_t, sa_u8_bf16)
 S_OP(__nv_bfloat16, int64_t, s_i64_bf16)
 S_OP(__nv_bfloat16, uint32_t, s_u32_bf16)
 S_OP(__nv_bfloat16, uint8_t, s_u8_bf16)
-#endif
-
-#if __CUDA_ARCH__ >= 890
 IS_OP(__nv_fp8_e4m3, int16_t, is_i16_f8_e4m3)
 IS_OP(__nv_fp8_e4m3, int32_t, is_i32_f8_e4m3)
 IS_OP(__nv_fp8_e4m3, int64_t, is_i64_f8_e4m3)
 IS_OP(__nv_fp8_e4m3, uint32_t, is_u32_f8_e4m3)
 IS_OP(__nv_fp8_e4m3, uint8_t, is_u8_f8_e4m3)
+#endif
+
+#if __CUDA_ARCH__ >= 890
 GATHER_OP(__nv_fp8_e4m3, int16_t, gather_i16_f8_e4m3)
 GATHER_OP(__nv_fp8_e4m3, int32_t, gather_i32_f8_e4m3)
 GATHER_OP(__nv_fp8_e4m3, int64_t, gather_i64_f8_e4m3)
