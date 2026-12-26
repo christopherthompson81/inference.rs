@@ -14,7 +14,7 @@ use inference_nn::{kv_cache::CPU_KV_F32_ENV, loaders::encode_non_finite_floats};
 use serde_json::Value;
 
 use crate::hf_convert_tiny::{write_spm, write_synthetic_rwkv_vocab};
-use crate::local_attention_tiny::tiny_gemma4;
+use crate::local_attention_tiny::{tiny_gemma4, tiny_llama4};
 use crate::tiny_harness::convert_hf_to_gguf;
 use crate::tiny_models::{
     Fault, Load, Medium, Steps, TinyModel, apart, assert_no_new_faults, media_answer, prompt,
@@ -46,6 +46,7 @@ const WITH_CONFIG: &[&str] = &[
     "gemma4",
     "granite4_vision",
     "granite_speech",
+    "llama4",
     "muse_glimmer",
     "paddleocr_vl",
     "plamo2",
@@ -73,10 +74,6 @@ const TINY_CONFIG: &str = "the tiny config or checkpoint leaves out what the pub
 const TINY_NAMES: &str = "the tiny tensors are named otherwise than the published ones";
 
 const GAPS: &[(&str, &str)] = &[
-    (
-        "llama4 read",
-        "our converter writes no Llama 4 projector, and the reader wants one",
-    ),
     (
         "audio_flamingo3 read",
         "the tiny tokenizer and config give `<sound>` different ids",
@@ -300,23 +297,23 @@ async fn a_gguf_answers_as_its_checkpoint() -> anyhow::Result<()> {
     assert_no_new_faults(AT_ONCE, GAPS, faults).await
 }
 
-/// Gemma 4's text half loads without its projector, from a directory and from a cached repository.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_text_gguf_loads_without_its_projector() -> anyhow::Result<()> {
-    unsafe { std::env::set_var(HF_HUB_OFFLINE_ENV, "1") };
-    let checkpoint = tiny_gemma4()?;
-    let hub = tempfile::tempdir()?;
-    let repository = hub.path().join("models--acme--tiny-gemma4");
+async fn load_text_half(
+    checkpoint: tempfile::TempDir,
+    name: &str,
+    hub: &Path,
+) -> anyhow::Result<()> {
+    let repository = hub.join(format!("models--acme--tiny-{name}"));
     let snapshot = repository.join("snapshots/abc123");
     std::fs::create_dir_all(&snapshot)?;
     std::fs::create_dir_all(repository.join("refs"))?;
     std::fs::write(repository.join("refs/main"), "abc123")?;
-    complete_tokenizer("gemma4", checkpoint.path())?;
+    complete_tokenizer(name, checkpoint.path())?;
     convert_hf_to_gguf(checkpoint.path(), &snapshot.join(TEXT_GGUF), PRE_TOKENIZER)?;
-    for name in [&*snapshot.to_string_lossy(), "acme/tiny-gemma4"] {
+    let mut answers = Vec::new();
+    for source in [&*snapshot.to_string_lossy(), &format!("acme/tiny-{name}")] {
         let tokenizer = checkpoint.path().join(TOKENIZER);
-        let model = GgufModelBuilder::new(name, vec![TEXT_GGUF])
-            .from_hf_cache_path(hub.path().to_path_buf())
+        let model = GgufModelBuilder::new(source, vec![TEXT_GGUF])
+            .from_hf_cache_path(hub.to_path_buf())
             .with_dtype(ModelDType::F32)
             .with_load_recipes(false)
             .with_force_cpu()
@@ -324,9 +321,26 @@ async fn a_text_gguf_loads_without_its_projector() -> anyhow::Result<()> {
             .with_tok_model_id(checkpoint.path().to_string_lossy())
             .build()
             .await
-            .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
-        let (logits, _) = scored(&model, Medium::Nothing).await?;
-        assert!(logits.iter().all(|logit| logit.is_finite()), "{name}");
+            .map_err(|e| anyhow::anyhow!("{source}: {e}"))?;
+        answers.push(scored(&model, Medium::Nothing).await?.0);
+    }
+    let whole = crate::tiny_models::load(checkpoint.path(), Medium::Left, Load::default()).await?;
+    let (whole, _) = scored(&whole, Medium::Nothing).await?;
+    for answer in answers {
+        let pairs = whole.iter().zip(&answer);
+        let worst = pairs.map(|(a, b)| (a - b).abs()).max_by(f32::total_cmp);
+        assert!(worst.unwrap_or(f32::NAN) < TOLERANCE, "{name}: {worst:?}");
     }
     Ok(())
+}
+
+/// Gemma 4's and Llama 4's text halves load without their projectors, from a directory and from a cached repository.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_gguf_loads_without_its_projector() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(HF_HUB_OFFLINE_ENV, "1") };
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    // the first load sets the process's cache
+    let hub = tempfile::tempdir()?;
+    load_text_half(tiny_gemma4()?, "gemma4", hub.path()).await?;
+    load_text_half(tiny_llama4()?, "llama4", hub.path()).await
 }

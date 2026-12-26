@@ -7,10 +7,13 @@ use super::multimodal_binding_utils::{
 };
 
 const FAMILY: &str = "Llama 4";
+const VISION_PATCHES: &str = "v.patch_embd.weight";
 
 pub fn build_llama4_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
     validate_architecture(archive, "llama4")?;
-    validate_projector(archive, "llama4")?;
+    if archive.contains_tensor(VISION_PATCHES) {
+        validate_projector(archive, "llama4")?;
+    }
     build_llama4_bindings_from_inventory(&TensorInventory::from_archive(archive))
 }
 
@@ -38,7 +41,9 @@ fn build_llama4_bindings_from_inventory(inventory: &TensorInventory<'_>) -> Resu
     for layer in inventory.require_layers("blk.", FAMILY)? {
         bind_text_layer(inventory, &mut bindings, layer)?;
     }
-    bind_vision(inventory, &mut bindings)?;
+    if inventory.contains(VISION_PATCHES) {
+        bind_vision(inventory, &mut bindings)?;
+    }
     Ok(bindings)
 }
 
@@ -180,7 +185,7 @@ fn bind_vision(inventory: &TensorInventory<'_>, bindings: &mut GgufBindingMap) -
         inventory,
         bindings,
         "vision_model.patch_embedding.linear.weight",
-        "v.patch_embd.weight",
+        VISION_PATCHES,
     )?;
     bind_required(
         inventory,

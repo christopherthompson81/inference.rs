@@ -89,7 +89,9 @@ impl VisionConfig {
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct Llama4Config {
     pub text_config: TextConfig,
-    pub vision_config: VisionConfig,
+    /// Absent when the text half runs alone.
+    #[serde(default)]
+    pub vision_config: Option<VisionConfig>,
     pub image_token_index: usize,
     /// Top-level quantization config that should be applied to text_config
     #[serde(default)]

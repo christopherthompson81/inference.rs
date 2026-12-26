@@ -51,9 +51,13 @@ impl MultimodalModelLoader for VLlama4Loader {
     fn prefixer(&self, _config: &str) -> Arc<dyn MultimodalPromptPrefixer> {
         Arc::new(VLlama4Prefixer)
     }
-    fn modalities(&self, _config: &str) -> Result<Modalities> {
+    fn modalities(&self, config: &str) -> Result<Modalities> {
+        let mut input = vec![SupportedModality::Text];
+        if Llama4Config::from_json(config)?.vision_config.is_some() {
+            input.push(SupportedModality::Vision);
+        }
         Ok(Modalities {
-            input: vec![SupportedModality::Text, SupportedModality::Vision],
+            input,
             output: vec![SupportedModality::Text],
         })
     }
@@ -122,14 +126,12 @@ impl VLlama4Loader {
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     fn run_dummy_processing(
         &self,
-        cfg: &Llama4Config,
+        cfg: &VisionConfig,
         height: usize,
         width: usize,
         max_num_images: usize,
         max_batch_size: usize,
     ) -> Result<(usize, usize)> {
-        let cfg = &cfg.vision_config;
-
         let img_processor =
             Llama4ImageProcessor::new(Some(cfg.patch_size), Some(cfg.pixel_shuffle_ratio));
         let image = DynamicImage::new(width as u32, height as u32, ColorType::Rgb8);
@@ -177,8 +179,19 @@ impl DeviceMappedModelLoader for VLlama4Loader {
 
         let cfg = Llama4Config::from_json(config)?;
 
-        let (_pixels_batch_size, num_text_image_toks) =
-            self.run_dummy_processing(&cfg, *height, *width, *max_num_images, *max_batch_size)?;
+        let num_text_image_toks = match &cfg.vision_config {
+            Some(vision) => {
+                self.run_dummy_processing(
+                    vision,
+                    *height,
+                    *width,
+                    *max_num_images,
+                    *max_batch_size,
+                )?
+                .1
+            }
+            None => 0,
+        };
 
         let max_seq_len = max_seq_len.min(&ATTENTION_CHUNK_SIZE) + num_text_image_toks;
 
@@ -201,12 +214,15 @@ impl DeviceMappedModelLoader for VLlama4Loader {
 
         let cfg = Llama4Config::from_json(config)?;
 
+        let Some(vision) = &cfg.vision_config else {
+            return Ok(0);
+        };
         let (pixels_batch_size, _num_text_image_toks) =
-            self.run_dummy_processing(&cfg, *height, *width, *max_num_images, *max_batch_size)?;
-        let max_seq_len = cfg.vision_config.num_patches();
+            self.run_dummy_processing(vision, *height, *width, *max_num_images, *max_batch_size)?;
+        let max_seq_len = vision.num_patches();
 
         Ok((max_batch_size * pixels_batch_size)
-            * cfg.vision_config.num_attention_heads
+            * vision.num_attention_heads
             * max_seq_len
             * max_seq_len)
     }
@@ -241,9 +257,7 @@ impl DeviceMappedModelLoader for VLlama4Loader {
             embed_tokens + lm_head + norm
         };
 
-        let vision_elems = {
-            let cfg = &cfg.vision_config;
-
+        let vision_elems = cfg.vision_config.as_ref().map_or(0, |cfg| {
             let num_patches = cfg.num_patches();
 
             let unfold_elems =
@@ -290,7 +304,7 @@ impl DeviceMappedModelLoader for VLlama4Loader {
                 + layernorm_pre_elems
                 + pixel_shuffle_elems
                 + encoder_layer * cfg.num_hidden_layers
-        };
+        });
 
         let elems = text_elems + vision_elems;
         Ok(elems * dtype.size_in_bytes())

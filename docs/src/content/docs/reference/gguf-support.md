@@ -201,7 +201,7 @@ convolutions and embeddings stay f32, as llama.cpp's converter keeps them.
 (BF16 by default). It refuses LLaVA 1.5 and LLaVA-NeXT, CogVLM2, Sarvam's MLA model and Ultravox's text half (use the text
 model's own GGUF).
 
-Text GGUFs of Gemma 4 and Muse Glimmer also load without their projector, as text models; their configuration
+Text GGUFs of Gemma 4, Llama 4 and Muse Glimmer also load without their projector, as text models; their configuration
 comes from the base model (`--tok-model-id`).
 
 For images, Muse Glimmer GGUFs require a companion `muse-glimmer` projector. Current published GGUF

@@ -740,9 +740,13 @@ fn family_from_names(
     architecture: &str,
     projector: Option<&str>,
 ) -> Result<Option<NativeMultimodalGgufFamily>> {
-    // Muse Glimmer's text GGUF can also load standalone without a vision projector
-    if projector.is_none() && architecture == "muse-glimmer" {
-        return Ok(Some(NativeMultimodalGgufFamily::MuseGlimmer));
+    // text GGUFs that also load without their projector
+    if projector.is_none() {
+        match architecture {
+            "llama4" => return Ok(Some(NativeMultimodalGgufFamily::Llama4)),
+            "muse-glimmer" => return Ok(Some(NativeMultimodalGgufFamily::MuseGlimmer)),
+            _ => {}
+        }
     }
     // a checkpoint projector pairs with several text architectures, so the pair picks the family
     let Some((projector, expected, family)) = projector.and_then(|projector| {
