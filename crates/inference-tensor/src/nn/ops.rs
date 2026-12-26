@@ -1229,6 +1229,12 @@ pub fn layer_norm(xs: &Tensor, alpha: &Tensor, beta: &Tensor, eps: f32) -> Resul
 
 // https://pytorch.org/docs/stable/generated/torch.nn.ReplicationPad2d.html
 
+/// Whether the tiles of Metal's full (more than one query) attention kernel fit its 32 KB of threadgroup memory.
+pub fn metal_full_sdpa_fits(head_dim: usize, dtype: crate::DType) -> bool {
+    const F32_MAX_HEAD_DIM: usize = 128;
+    dtype != crate::DType::F32 || head_dim <= F32_MAX_HEAD_DIM
+}
+
 #[allow(dead_code)]
 struct Sdpa {
     scale: f32,
@@ -1311,8 +1317,7 @@ impl crate::CustomOp3 for Sdpa {
             || q_head == 512;
 
         let supports_sdpa_full_mask = self.mask.is_none() || q_seq <= k_seq;
-        // F32 full attention at head_dim=512 exceeds 32KB Metal threadgroup memory
-        let supports_sdpa_full_dtype = !(q_head == 512 && q.dtype() == DType::F32);
+        let supports_sdpa_full_dtype = metal_full_sdpa_fits(q_head, q.dtype());
         let supports_sdpa_full =
             q_seq > 1 && supported_head_dim && supports_sdpa_full_mask && supports_sdpa_full_dtype;
         // the vector kernels take no mask
