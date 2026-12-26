@@ -32,6 +32,8 @@ mod ernie4_5_tiny;
 mod exaone_tiny;
 mod falcon_h1_tiny;
 mod gemma3_tiny;
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+mod gemma_audio_tiny;
 mod ggml_tiny;
 mod gguf_embedding_tiny;
 mod gguf_iq;
