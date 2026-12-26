@@ -1,8 +1,8 @@
 mod routed_decoders;
 
 use self::routed_decoders::{
-    build_afmoe_family, build_bailing_moe, build_bailing_moe_v3, build_grovemoe, build_k2_horizon,
-    build_smallthinker, build_spark2_5,
+    build_afmoe_family, build_bailing_moe, build_bailing_moe_v3, build_flint, build_grovemoe,
+    build_k2_horizon, build_mellum, build_smallthinker, build_spark2_5,
 };
 use super::normal_registry::{
     CanonicalGgufArchitecture, GGUF_LOADER_COUNT, GgufDescriptor, schema_for,
@@ -361,6 +361,22 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     NormalConfigBuilder {
         loader: NormalLoaderType::GroveMoe,
         build: build_grovemoe,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Gpt2,
+        build: build_gpt2,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::GptNeoX,
+        build: build_gpt_neox,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Flint,
+        build: build_flint,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Mellum,
+        build: build_mellum,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::K2Horizon,
@@ -1833,6 +1849,41 @@ fn build_jais(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     if let Some(bias) = metadata.optional_f64("attention.max_alibi_bias")? {
         config.insert("max_alibi_bias".into(), json!(bias));
     }
+    Ok(JsonValue::Object(config))
+}
+
+// one with no RoPE of its own to read
+fn layer_norm_fields(
+    metadata: &MetadataView<'_>,
+) -> SynthesisResult<(usize, JsonMap<String, JsonValue>)> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let mut config = fields.rms_json();
+    config.remove("rms_norm_eps");
+    config.insert("layer_norm_eps".into(), json!(fields.norm_epsilon));
+    Ok((fields.head_dim, config))
+}
+
+fn build_gpt2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let (_, mut config) = layer_norm_fields(metadata)?;
+    config.insert("hidden_act".into(), json!("gelu_new"));
+    Ok(JsonValue::Object(config))
+}
+
+fn build_gpt_neox(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let (head_dim, mut config) = layer_norm_fields(metadata)?;
+    // as the published configs have it; llama.cpp runs the tanh form
+    config.insert("hidden_act".into(), json!("gelu"));
+    let rotated = metadata.optional_usize("rope.dimension_count")?;
+    config.insert("rotary_ndims".into(), json!(rotated.unwrap_or(head_dim)));
+    let parallel = metadata.optional_bool("use_parallel_residual")?;
+    config.insert(
+        "use_parallel_residual".into(),
+        json!(parallel.unwrap_or(true)),
+    );
+    config.insert(
+        "rope_scaling".into(),
+        linear_or_yarn_scaling(metadata, "GPT-NeoX")?,
+    );
     Ok(JsonValue::Object(config))
 }
 
@@ -6227,10 +6278,10 @@ mod tests {
             apertus, arcee, chameleon, llada, llama, minicpm, mistral, mixtral, nanbeige, smollm3,
         };
         pub use inference_models_other::{
-            afmoe, bailing_moe, beam, bitnet, cohere, ernie4_5, exaone, exaone_moe, exaone4,
-            gpt_oss, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2, k2_horizon, maple,
-            mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo, plamo, plamo3, seed_oss,
-            smallthinker, spark2_5, starcoder2, step3p5, t5,
+            afmoe, bailing_moe, beam, bitnet, cohere, ernie4_5, exaone, exaone_moe, exaone4, flint,
+            gpt_neox, gpt_oss, gpt2, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2,
+            k2_horizon, maple, mellum, mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo, plamo,
+            plamo3, seed_oss, smallthinker, spark2_5, starcoder2, step3p5, t5,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -6333,6 +6384,8 @@ mod tests {
                 | NormalLoaderType::Qwen2Moe
                 | NormalLoaderType::Qwen3Moe
                 | NormalLoaderType::GroveMoe
+                | NormalLoaderType::Flint
+                | NormalLoaderType::Mellum
                 | NormalLoaderType::LladaMoe
                 | NormalLoaderType::Rnd1
                 | NormalLoaderType::GptOss
@@ -6488,6 +6541,25 @@ mod tests {
                 architecture,
                 "attention.sliding_window_pattern",
                 4,
+            );
+        }
+        if matches!(loader, NormalLoaderType::Flint) {
+            insert_u32(&mut metadata, architecture, "attention.sliding_window", 513);
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "attention.sliding_window_pattern",
+                4,
+            );
+            metadata.insert(
+                format!("{}.attention.rope_pattern", architecture.as_str()),
+                GgufValue::Array(vec![GgufValue::Bool(true); LAYER_COUNT]),
+            );
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "expert_shared_feed_forward_length",
+                128,
             );
         }
         if matches!(loader, NormalLoaderType::GroveMoe) {
@@ -7247,6 +7319,18 @@ mod tests {
             ),
             NormalLoaderType::GroveMoe => {
                 assert_deserializes(loader, config, models::grove_moe::GroveMoeConfig::from_json)
+            }
+            NormalLoaderType::Gpt2 => {
+                assert_deserializes(loader, config, models::gpt2::Gpt2Config::from_json)
+            }
+            NormalLoaderType::GptNeoX => {
+                assert_deserializes(loader, config, models::gpt_neox::GptNeoXConfig::from_json)
+            }
+            NormalLoaderType::Flint => {
+                assert_deserializes(loader, config, models::flint::FlintConfig::from_json)
+            }
+            NormalLoaderType::Mellum => {
+                assert_deserializes(loader, config, models::mellum::MellumConfig::from_json)
             }
             NormalLoaderType::K2Horizon => assert_deserializes(
                 loader,

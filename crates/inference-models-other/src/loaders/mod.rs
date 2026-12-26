@@ -31,6 +31,9 @@ mod ernie4_5;
 mod exaone;
 mod exaone4;
 mod exaone_moe;
+mod flint;
+mod gpt2;
+mod gpt_neox;
 mod gpt_oss;
 mod hunyuan_v1_dense;
 mod hunyuan_v1_moe;
@@ -40,6 +43,7 @@ mod jais;
 mod jais2;
 mod k2_horizon;
 mod maple;
+mod mellum;
 mod mimo_v2;
 mod mimo_v2_mm;
 mod minimax_01;
@@ -76,7 +80,10 @@ pub use ernie4_5::*;
 pub use exaone::*;
 pub use exaone_moe::*;
 pub use exaone4::*;
+pub use flint::*;
+pub use gpt_neox::*;
 pub use gpt_oss::*;
+pub use gpt2::*;
 pub use hunyuan_v1_dense::*;
 pub use hunyuan_v1_moe::*;
 pub use hunyuan_vl::*;
@@ -85,6 +92,7 @@ pub use jais::*;
 pub use jais2::*;
 pub use k2_horizon::*;
 pub use maple::*;
+pub use mellum::*;
 pub use mimo_v2::*;
 pub use mimo_v2_mm::*;
 pub use minimax_01::*;
@@ -121,6 +129,9 @@ inference_nn::boxed_loaders!(
     ExaoneLoader,
     Exaone4Loader,
     ExaoneMoeLoader,
+    FlintLoader,
+    Gpt2Loader,
+    GptNeoXLoader,
     GptOssLoader,
     HunYuanDenseV1Loader,
     HunYuanMoEV1Loader,
@@ -129,6 +140,7 @@ inference_nn::boxed_loaders!(
     JaisLoader,
     K2HorizonLoader,
     MapleLoader,
+    MellumLoader,
     MimoV2Loader,
     Minimax01Loader,
     MinimaxM2Loader,

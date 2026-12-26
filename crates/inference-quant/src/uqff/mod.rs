@@ -396,6 +396,11 @@ pub enum StoredLayout {
 }
 
 impl StoredLayout {
+    // the others say how a weight alone is stored
+    fn covers_bias(self) -> bool {
+        matches!(self, Self::QkvByKvHead { .. })
+    }
+
     fn read(self, stored: &Tensor) -> Result<Tensor> {
         match self {
             Self::Transposed => stored.t(),
@@ -415,14 +420,14 @@ impl StoredLayout {
                     .reshape(dims)
             }
             Self::QkvByKvHead { kv_heads, queries } => {
-                let (rows, input) = stored.dims2()?;
+                let (rows, input) = (stored.dim(0)?, &stored.dims()[1..]);
                 let head_dim = rows / (kv_heads * (queries + 2));
-                let heads = stored.reshape((kv_heads, queries + 2, head_dim, input))?;
+                let heads = stored.reshape([&[kv_heads, queries + 2, head_dim], input].concat())?;
                 let part = |start, len| {
                     heads
                         .narrow(1, start, len)?
                         .contiguous()?
-                        .reshape((kv_heads * len * head_dim, input))
+                        .reshape([&[kv_heads * len * head_dim], input].concat())
                 };
                 Tensor::cat(
                     &[part(0, queries)?, part(queries, 1)?, part(queries + 1, 1)?],
@@ -502,10 +507,13 @@ impl ShardedVarBuilder {
             return None;
         }
         let name = crate::safetensors::full_tensor_name(self, name);
-        let module = name.strip_suffix(".weight")?.rsplit('.').next()?;
-        self.stored_layouts
+        let (module, kind) = name.rsplit_once('.')?;
+        let module = module.rsplit('.').next()?;
+        let (_, layout) = *self
+            .stored_layouts
             .iter()
-            .find_map(|(stored, layout)| (*stored == module).then_some(*layout))
+            .find(|(stored, _)| *stored == module)?;
+        (kind == "weight" || kind == "bias" && layout.covers_bias()).then_some(layout)
     }
 
     pub(crate) fn with_shapes(mut self, shapes: HashMap<String, Vec<usize>>) -> Self {
@@ -812,6 +820,29 @@ mod tests {
             layout.read(&stored)?.flatten_all()?.to_vec1::<f32>()?,
             [0., 1., 4., 5., 2., 6., 3., 7.]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_bias_is_stored_by_heads_as_its_weight_is() -> Result<()> {
+        // two one-wide heads
+        let stored = Tensor::arange(0f32, 6., &Device::Cpu)?;
+        let backend = HashMap::from([
+            ("qkv.weight".to_string(), stored.reshape((6, 1))?),
+            ("qkv.bias".to_string(), stored.clone()),
+            ("fc.bias".to_string(), stored),
+        ]);
+        let by_head = StoredLayout::QkvByKvHead {
+            kv_heads: 2,
+            queries: 1,
+        };
+        let vb = ShardedSafeTensors::wrap(backend, DType::F32, Device::Cpu)
+            .with_stored_layouts(&[("qkv", by_head), ("fc", StoredLayout::Transposed)]);
+        let bias = |module: &str| vb.pp(module).get(6, "bias")?.to_vec1::<f32>();
+        let weight = vb.pp("qkv").get((6, 1), "weight")?.flatten_all()?;
+        assert_eq!(weight.to_vec1::<f32>()?, [0., 3., 1., 4., 2., 5.]);
+        assert_eq!(bias("qkv")?, [0., 3., 1., 4., 2., 5.]);
+        assert_eq!(bias("fc")?, [0., 1., 2., 3., 4., 5.]);
         Ok(())
     }
 

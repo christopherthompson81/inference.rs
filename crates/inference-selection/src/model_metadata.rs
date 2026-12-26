@@ -611,6 +611,26 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("inclusionAI/GroveMoE-Inst")],
             },
+            Self::Gpt2 => ArchMetadata {
+                families: &["GPT-2"],
+                modalities: m,
+                examples: &[ex!("openai-community/gpt2")],
+            },
+            Self::GptNeoX => ArchMetadata {
+                families: &["GPT-NeoX", "Pythia"],
+                modalities: m,
+                examples: &[ex!("EleutherAI/pythia-160m")],
+            },
+            Self::Flint => ArchMetadata {
+                families: &["Flint"],
+                modalities: m,
+                examples: &[ex!("RecursiveSI/flint")],
+            },
+            Self::Mellum => ArchMetadata {
+                families: &["Mellum 2"],
+                modalities: m,
+                examples: &[ex!("JetBrains/Mellum2-12B-A2.5B-Instruct")],
+            },
             Self::K2Horizon => ArchMetadata {
                 families: &["K2 Horizon"],
                 modalities: m,

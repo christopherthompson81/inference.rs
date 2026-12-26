@@ -82,6 +82,12 @@ const AFMOE_REGEXES: &[&str] = &[
 // Laguna's tokenizer.json starts a piece at each run of newlines, then splits as Qwen2
 const LAGUNA_REGEXES: &[&str] = &[r"(?:\r?\n)+(?:[^\r\n]|\r(?!\n))*", QWEN2_REGEX];
 const K2_HORIZON_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}\x{200c}\x{200d}]+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+// DeepSeek V3's split with GPT-4o's case-split words in place of its own
+const FLINT_REGEXES: &[&str] = &[
+    "\\p{N}{1,3}",
+    DEEPSEEK_V3_CJK,
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+];
 const SPARK2_5_REGEXES: &[&str] = &[
     r"\p{N}",
     DEEPSEEK_V3_CJK,
@@ -785,14 +791,13 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             normalize_nfc: true,
         },
         // granite-docling, olmo, exaone4 and jais share llama.cpp's GPT-2 case
-        "gpt-2" | "phi-2" | "modern-bert" | "granite-docling" | "olmo" | "exaone4" | "jais" => {
-            BpePreTokenizerSpec {
-                kind: BpePreTokenizerKind::Gpt2,
-                regexes: &[GPT2_REGEX],
-                ignore_merges: false,
-                normalize_nfc: false,
-            }
-        }
+        "gpt-2" | "mpt" | "phi-2" | "modern-bert" | "mellum" | "granite-docling" | "olmo"
+        | "exaone4" | "jais" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Gpt2,
+            regexes: &[GPT2_REGEX],
+            ignore_merges: false,
+            normalize_nfc: false,
+        },
         "jais-2" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Llama3,
             regexes: &[JAIS2_REGEX],
@@ -800,7 +805,7 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             normalize_nfc: false,
         },
         // Granite 3.x / 4.1 convert as refact and EXAONE 3 as exaone: llama.cpp splits both exactly as starcoder
-        "starcoder" | "smollm" | "refact" | "exaone" => BpePreTokenizerSpec {
+        "starcoder" | "smollm" | "refact" | "exaone" | "mellum2" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Starcoder,
             regexes: &["\\p{N}", GPT2_REGEX],
             ignore_merges: false,
@@ -860,6 +865,12 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
         "falcon" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Falcon,
             regexes: FALCON_REGEXES,
+            ignore_merges: false,
+            normalize_nfc: false,
+        },
+        "flint" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::DeepSeekV3,
+            regexes: FLINT_REGEXES,
             ignore_merges: false,
             normalize_nfc: false,
         },

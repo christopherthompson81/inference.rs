@@ -118,7 +118,10 @@ pub fn build_normal_bindings(
         )?;
     }
     bind_composite_tensors(archive, loader, architecture, block_count, &mut bindings)?;
-    if matches!(loader, NormalLoaderType::ExaoneMoe) {
+    if matches!(
+        loader,
+        NormalLoaderType::ExaoneMoe | NormalLoaderType::Mellum
+    ) {
         bind_root_mtp(archive, loader, architecture, block_count, &mut bindings)?;
     }
     let nextn_tensors = match loader {
@@ -148,6 +151,7 @@ pub fn build_normal_bindings(
         NormalLoaderType::Qwen => Some(QWEN1_RENAMES),
         NormalLoaderType::Exaone => Some(EXAONE_RENAMES),
         NormalLoaderType::Jais => Some(JAIS_RENAMES),
+        NormalLoaderType::Gpt2 => Some(GPT2_RENAMES),
         _ => None,
     };
     if let Some(renames) = checkpoint_names {
@@ -162,10 +166,15 @@ pub fn build_normal_bindings(
             .map(|(name, binding)| (llada_name(name), binding.clone()))
             .collect());
     }
-    if matches!(loader, NormalLoaderType::Apertus) {
+    let renames = match loader {
+        NormalLoaderType::Apertus => Some(APERTUS_RENAMES),
+        NormalLoaderType::GptNeoX => Some(GPT_NEOX_RENAMES),
+        _ => None,
+    };
+    if let Some(renames) = renames {
         return Ok(bindings
             .iter()
-            .map(|(name, binding)| (renamed(name, APERTUS_RENAMES), binding.clone()))
+            .map(|(name, binding)| (renamed(name, renames), binding.clone()))
             .collect());
     }
     let plamo = match loader {
@@ -1179,7 +1188,7 @@ fn falcon_h1_name(name: &str) -> String {
     renamed
 }
 
-// llama.cpp's `nextn` block after the stack, under the checkpoint's root-level `mtp.*` (K-EXAONE's)
+// llama.cpp's `nextn` block after the stack, under the checkpoint's root-level `mtp.*` (K-EXAONE's and Mellum 2's)
 const ROOT_MTP_TENSORS: &[(&str, &str)] = &[
     ("nextn.eh_proj.weight", "mtp.fc.weight"),
     ("nextn.enorm.weight", "mtp.pre_fc_norm_embedding.weight"),
@@ -1342,7 +1351,7 @@ fn bind_mtp_layers(
     Ok(())
 }
 
-// Qwen 1, EXAONE 3 and Jais 1 keep their checkpoints' names (`transformer.h.N.attn.c_attn`), where the bindings above write
+// Qwen 1, EXAONE 3, Jais 1 and GPT-2 keep their checkpoints' names (`transformer.h.N.attn.c_attn`), where the bindings above write
 // Llama's
 const QWEN1_RENAMES: &[(&str, &str)] = &[
     (".input_layernorm.", ".ln_1."),
@@ -1387,6 +1396,26 @@ fn llada_name(name: &str) -> String {
         .unwrap_or_else(|| name.to_string());
     renamed(&name, LLADA_RENAMES)
 }
+
+const GPT2_RENAMES: &[(&str, &str)] = &[
+    (".input_layernorm.", ".ln_1."),
+    (".post_attention_layernorm.", ".ln_2."),
+    (".self_attn.qkv_proj.", ".attn.c_attn."),
+    (".self_attn.o_proj.", ".attn.c_proj."),
+    (".mlp.up_proj.", ".mlp.c_fc."),
+    (".mlp.down_proj.", ".mlp.c_proj."),
+];
+
+const GPT_NEOX_RENAMES: &[(&str, &str)] = &[
+    ("model.embed_tokens.", "gpt_neox.embed_in."),
+    ("model.norm.", "gpt_neox.final_layer_norm."),
+    ("lm_head.", "embed_out."),
+    ("model.layers.", "gpt_neox.layers."),
+    (".self_attn.qkv_proj.", ".attention.query_key_value."),
+    (".self_attn.o_proj.", ".attention.dense."),
+    (".mlp.up_proj.", ".mlp.dense_h_to_4h."),
+    (".mlp.down_proj.", ".mlp.dense_4h_to_h."),
+];
 
 // as the checkpoint's SwiGLU applies SiLU to `c_fc2`
 const JAIS_RENAMES: &[(&str, &str)] = &[
@@ -1525,6 +1554,14 @@ fn bind_root_tensors(
                 "output_norm.bias",
             );
         }
+        NormalLoaderType::Gpt2 => {
+            let table = "position_embd.weight";
+            bind(archive, bindings, "model.wpe.weight", table);
+            for kind in ["weight", "bias"] {
+                let gguf = format!("output_norm.{kind}");
+                bind(archive, bindings, &format!("model.norm.{kind}"), &gguf);
+            }
+        }
         NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe => bind(
             archive,
             bindings,
@@ -1624,6 +1661,8 @@ fn bind_block_tensor(
                     | NormalLoaderType::Qwen
                     | NormalLoaderType::Minimax01
                     | NormalLoaderType::Jais
+                    | NormalLoaderType::Gpt2
+                    | NormalLoaderType::GptNeoX
                     | NormalLoaderType::Plamo3
                     | NormalLoaderType::MimoV2
             ) =>
@@ -1679,6 +1718,9 @@ fn bind_block_tensor(
         "attn_sinks" if matches!(loader, NormalLoaderType::MimoV2) => {
             Some(format!("{p}.self_attn.attention_sink_bias"))
         }
+        "attn_sinks" if matches!(loader, NormalLoaderType::Flint) => {
+            Some(format!("{p}.self_attn.softmax_offset"))
+        }
         "attn_sinks" => Some(format!("{p}.self_attn.sinks")),
         "hc_attn_fn" | "hc_attn_base" | "hc_attn_scale"
             if matches!(loader, NormalLoaderType::Hy4) =>
@@ -1722,6 +1764,7 @@ fn bind_block_tensor(
                 format!("{p}.feed_forward.expert_bias")
             }
             NormalLoaderType::Ernie4_5Moe => format!("{p}.mlp.moe_statics.e_score_correction_bias"),
+            NormalLoaderType::Flint => format!("{p}.mlp.gate.expert_bias"),
             NormalLoaderType::ExaoneMoe => format!("{p}.mlp.e_score_correction_bias"),
             NormalLoaderType::Hy3 => format!("{p}.mlp.expert_bias"),
             NormalLoaderType::Step3p5 => format!("{p}.moe.router_bias"),
@@ -2400,7 +2443,9 @@ fn shared_expert_target(
     let module = match loader {
         NormalLoaderType::GLM4Moe | NormalLoaderType::GLM4MoeLite => "shared_experts",
         NormalLoaderType::HunYuanMoEV1 | NormalLoaderType::Hy3 => "shared_mlp",
-        NormalLoaderType::Qwen2Moe | NormalLoaderType::Qwen3Next => "shared_expert",
+        NormalLoaderType::Qwen2Moe | NormalLoaderType::Qwen3Next | NormalLoaderType::Flint => {
+            "shared_expert"
+        }
         _ => "shared_experts",
     };
     format!("{p}.mlp.{module}.{projection}_proj.{suffix}")

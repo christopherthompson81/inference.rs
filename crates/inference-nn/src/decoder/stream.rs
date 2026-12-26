@@ -10,7 +10,10 @@ use inference_quant::{
 };
 use inference_tensor::{DType, Device, Result, Tensor};
 
-use super::{CausalLm, DecoderLayer, LayerAttention, LayerFfn, LayerLoad, ModuleNames};
+use super::{
+    CausalLm, DecoderLayer, LayerAttention, LayerFfn, LayerLoad, ModuleNames, PositionTable,
+    add_positions,
+};
 use crate::device_map::{DeviceMapper, DummyDeviceMapper};
 use crate::layers::embedding;
 use crate::model::{LayerStream, StreamedLayer, WholeRun};
@@ -51,6 +54,7 @@ pub(super) struct LayerRebuild<A, F> {
     pub quantization_config: Option<QuantizedConfig>,
     pub vocab_size: usize,
     pub embed_dim: usize,
+    pub learned_positions: Option<PositionTable>,
     pub hidden_size: usize,
     /// The untied head's prefix, and whether it has a bias.
     pub head: Option<(String, bool)>,
@@ -160,6 +164,16 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
     }
 }
 
+// the embeddings of a batch of whole runs
+fn from_the_start(xs: Tensor, table: Option<&Tensor>) -> Result<Tensor> {
+    let Some(table) = table else {
+        return Ok(xs);
+    };
+    let (batch, tokens, _) = xs.dims3()?;
+    let positions = Tensor::arange(0, tokens as u32, xs.device())?.repeat((batch, 1))?;
+    add_positions(&xs, table, &positions)
+}
+
 impl<A: LayerAttention, F: LayerFfn> LayerStream for CausalLm<A, F> {
     fn num_layers(&self) -> usize {
         self.stack
@@ -176,7 +190,9 @@ impl<A: LayerAttention, F: LayerFfn> LayerStream for CausalLm<A, F> {
     }
 
     fn embed(&self, ids: &Tensor) -> Result<Tensor> {
-        self.stack.spread(self.stack.embed(ids)?)
+        let table = self.stack.learned_positions.as_ref();
+        let xs = from_the_start(self.stack.embed(ids)?, table.map(|(_, table)| table))?;
+        self.stack.spread(xs)
     }
 
     fn build_layer(&self, layer: usize, device: &Device) -> Result<Box<dyn StreamedLayer>> {
@@ -197,8 +213,15 @@ impl<A: LayerAttention, F: LayerFfn> LayerStream for CausalLm<A, F> {
     fn embed_from(&self, ids: &[Tensor], weights: &ShardedVarBuilder) -> Result<Vec<Tensor>> {
         let rebuild = self.rebuild()?;
         let table = rebuild.embedding(weights)?;
+        let positions = rebuild
+            .learned_positions
+            .map(|table| table.load(rebuild.hidden_size, &weights.pp(rebuild.vb_m.prefix())))
+            .transpose()?;
         ids.iter()
-            .map(|ids| self.stack.spread(self.stack.embed_with(&*table, ids)?))
+            .map(|ids| {
+                let xs = self.stack.embed_with(&*table, ids)?;
+                self.stack.spread(from_the_start(xs, positions.as_ref())?)
+            })
             .collect()
     }
 

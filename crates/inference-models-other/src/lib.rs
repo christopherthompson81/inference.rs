@@ -1,4 +1,4 @@
-//! Models from other families: BERT-family, Jina v3, ModernBERT, NeoBERT and Nomic BERT encoders; MiniMax-Text-01/M1/M2/M3/M3-VL; ERNIE 4.5, EXAONE 3.x/4.0/K-EXAONE, GPT-OSS, Hunyuan, OLMo/OLMoE, PaddleOCR-VL, Seed-OSS, and StarCoder2.
+//! Models from other families: BERT-family, Jina v3, ModernBERT, NeoBERT and Nomic BERT encoders; MiniMax-Text-01/M1/M2/M3/M3-VL; ERNIE 4.5, EXAONE 3.x/4.0/K-EXAONE, Flint, GPT-2, GPT-NeoX, GPT-OSS, Hunyuan, Mellum 2, OLMo/OLMoE, PaddleOCR-VL, Seed-OSS, and StarCoder2.
 #![deny(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use inference_nn::serde_default_fn;
@@ -20,6 +20,9 @@ mod ernie4_5_tests;
 pub mod exaone;
 pub mod exaone4;
 pub mod exaone_moe;
+pub mod flint;
+pub mod gpt2;
+pub mod gpt_neox;
 pub mod gpt_oss;
 #[cfg(test)]
 mod hunyuan_dense_tests;
@@ -34,6 +37,7 @@ pub mod jina_v3;
 pub mod k2_horizon;
 pub mod loaders;
 pub mod maple;
+pub mod mellum;
 pub mod mimo_v2;
 pub mod minimax_01;
 mod minimax_common;
@@ -74,6 +78,9 @@ inference_nn::json_config!(
     ernie4_5::MoeConfig,
     exaone::Config,
     exaone_moe::Config,
+    flint::FlintConfig,
+    gpt2::Gpt2Config,
+    gpt_neox::GptNeoXConfig,
     gpt_oss::Config,
     hunyuan_v1_dense::Config,
     hunyuan_v1_moe::Config,
@@ -83,6 +90,7 @@ inference_nn::json_config!(
     jina_v3::Config,
     k2_horizon::K2HorizonConfig,
     maple::MapleConfig,
+    mellum::MellumConfig,
     mimo_v2::MimoV2Config,
     mimo_v2::multimodal::MimoMediaConfig,
     minimax_01::Config,

@@ -66,6 +66,10 @@ Fine-tunes and model sizes within a family use the same entry.
 | EXAONE 3.0 and 3.5 | `exaone` |
 | EXAONE 4.0 | `exaone4` |
 | K-EXAONE | `exaone-moe` |
+| GPT-2 and ruGPT-3 XL | `gpt2` |
+| GPT-NeoX and Pythia | `gptneox` |
+| Flint | `flint` |
+| Mellum 2 | `mellum` |
 | InternLM 2 and 2.5 | `internlm2` |
 | InternLM 3 | `llama` |
 | MiniCPM 1, 2 and 4 | `minicpm` |

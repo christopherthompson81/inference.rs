@@ -7,6 +7,7 @@ mod deepseek_v4;
 mod fp8;
 mod gated_decoders;
 mod gemma;
+mod gpt;
 mod granite;
 mod inkling2;
 mod metadata;
@@ -560,6 +561,7 @@ enum Architecture {
     Decoder(moe_decoders::DecoderFamily),
     Deepseek(deepseek::DeepseekFamily),
     Gated(gated_decoders::GatedFamily),
+    Gpt(gpt::GptFamily),
     DeepseekV4,
     Ssm(ssm::SsmFamily),
     Rwkv(rwkv::RwkvFamily),
@@ -763,6 +765,11 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "Bienenelfe1ForCausalLM" | "Kolibri1ForCausalLM" => {
             Some(Architecture::Gated(gated_decoders::GatedFamily::Kolibri))
         }
+        "GPT2LMHeadModel" => Some(Architecture::Gpt(gpt::GptFamily::Gpt2)),
+        "RuGPT3XLForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::RuGpt3Xl)),
+        "GPTNeoXForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::NeoX)),
+        "FlintForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Flint)),
+        "MellumForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Mellum)),
         "LagunaForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Laguna)),
         "BailingMoeV3ForCausalLM" | "BailingMoeV3VLForConditionalGeneration" => {
             Some(Architecture::Gated(gated_decoders::GatedFamily::Ling3))
@@ -948,6 +955,7 @@ impl HfGgufSource {
             Architecture::Gated(family) => {
                 gated_decoders::convert(&checkpoint, family, outtype, options)?
             }
+            Architecture::Gpt(family) => gpt::convert(&checkpoint, family, outtype, options)?,
             Architecture::DeepseekV4 => deepseek_v4::convert(&checkpoint, outtype, options)?,
             Architecture::Ssm(family) => ssm::convert(&checkpoint, family, outtype, options)?,
             Architecture::Rwkv(family) => rwkv::convert(&checkpoint, family, outtype, options)?,

@@ -117,6 +117,10 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Spark2_5ForCausalLM` | Spark 2.5 and 2.6 | <details><summary><code>XHToken/Spark-X2.5-4B</code></summary><code>inference run -m XHToken/Spark-X2.5-4B</code></details> |
 | `SmallThinkerForCausalLM` | SmallThinker | <details><summary><code>Tiiny/SmallThinker-21BA3B-Instruct</code></summary><code>inference run -m Tiiny/SmallThinker-21BA3B-Instruct</code></details> |
 | `GroveMoeForCausalLM` | GroveMoE | <details><summary><code>inclusionAI/GroveMoE-Inst</code></summary><code>inference run -m inclusionAI/GroveMoE-Inst</code></details> |
+| `GPT2LMHeadModel` | GPT-2 | <details><summary><code>openai-community/gpt2</code></summary><code>inference run -m openai-community/gpt2</code></details> |
+| `GPTNeoXForCausalLM` | GPT-NeoX, Pythia | <details><summary><code>EleutherAI/pythia-160m</code></summary><code>inference run -m EleutherAI/pythia-160m</code></details> |
+| `FlintForCausalLM` | Flint | <details><summary><code>RecursiveSI/flint</code></summary><code>inference run -m RecursiveSI/flint</code></details> |
+| `MellumForCausalLM` | Mellum 2 | <details><summary><code>JetBrains/Mellum2-12B-A2.5B-Instruct</code></summary><code>inference run -m JetBrains/Mellum2-12B-A2.5B-Instruct</code></details> |
 | `K2HorizonForCausalLM` | K2 Horizon | <details><summary><code>IFM/K2-Horizon-7B</code></summary><code>inference run -m IFM/K2-Horizon-7B</code></details> |
 | `PlamoForCausalLM` | PLaMo 1 | <details><summary><code>pfnet/plamo-13b</code></summary><code>inference run -m pfnet/plamo-13b</code></details> |
 | `Plamo2ForCausalLM` | PLaMo 2 | <details><summary><code>pfnet/plamo-2-1b</code></summary><code>inference run -m pfnet/plamo-2-1b</code></details> |

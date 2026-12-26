@@ -188,6 +188,22 @@ EXAONE 4.5 (`Exaone4_5_ForConditionalGeneration`, e.g. `LGAI-EXAONE/EXAONE-4.5-3
 
 K-EXAONE (`ExaoneMoeForCausalLM`, e.g. `LGAI-EXAONE/K-EXAONE-236B-A23B`) loads the same way (safetensors or llama.cpp's `exaone-moe` GGUFs): EXAONE 4's attention in pre-norm layers over 128 experts with sigmoid routing and a shared expert. At 236B it needs its experts in host memory on one GPU (`--moe-expert-cache`). `--mtp` drafts with its MTP layer.
 
+## Flint
+
+Flint (`FlintForCausalLM`, e.g. `RecursiveSI/flint`) loads from safetensors or llama.cpp's `flint` GGUFs: sliding-window layers beside NoPE global ones, a learned attention sink on every head, and experts with sigmoid routing beside a shared one.
+
+## Mellum 2
+
+JetBrains' Mellum 2 (`MellumForCausalLM`, e.g. `JetBrains/Mellum2-12B-A2.5B-Instruct`) loads from safetensors or llama.cpp's `mellum` GGUFs. `--mtp` drafts with the MTP layer of the checkpoints that have one (Mellum 2.1).
+
+## GPT-2
+
+GPT-2 (`GPT2LMHeadModel`, e.g. `openai-community/gpt2`) and ruGPT-3 XL (`RuGPT3XLForCausalLM`) load from safetensors or llama.cpp's `gpt2` GGUFs. They are base models with no chat template: use `/v1/completions`. Their positions are a table, so a sequence stops at its context length (1024 tokens for the original). ruGPT-3 XL's sparse attention layers attend in full, as in llama.cpp, so past 128 tokens its scores differ from the published code's.
+
+## GPT-NeoX and Pythia
+
+GPT-NeoX models (`GPTNeoXForCausalLM`, e.g. `EleutherAI/pythia-160m`) load from safetensors or llama.cpp's `gptneox` GGUFs. They are base models with no chat template: use `/v1/completions`. Run Pythia with `--dtype f32`: its attention keys do not survive bf16, which a GPU picks by default (Pythia 160M scores a perplexity of 37 in it and 24 in f32).
+
 ## T5
 
 T5 v1.0 and v1.1, FLAN-T5, mT5 and UMT5 (`T5ForConditionalGeneration`, `MT5ForConditionalGeneration`, `UMT5ForConditionalGeneration`, e.g. `google/flan-t5-small`) load through auto-detection, from safetensors or a PyTorch `.bin`, with `tokenizer.json` or the `spiece.model` some of them have alone. These are encoder-decoders: the prompt goes to the encoder and the reply is the decoder's. They have no chat template, so use `/v1/completions`. The usage counts one prompt token more than the text has, the decoder's start token.

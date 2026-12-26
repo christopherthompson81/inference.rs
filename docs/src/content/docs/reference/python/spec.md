@@ -879,6 +879,10 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.SPARK2_5` | `'spark2_5'` |
 | `NormalLoaderType.SMALLTHINKER` | `'smallthinker'` |
 | `NormalLoaderType.GROVEMOE` | `'grovemoe'` |
+| `NormalLoaderType.GPT2` | `'gpt2'` |
+| `NormalLoaderType.GPT_NEOX` | `'gpt_neox'` |
+| `NormalLoaderType.FLINT` | `'flint'` |
+| `NormalLoaderType.MELLUM` | `'mellum'` |
 | `NormalLoaderType.K2_HORIZON` | `'k2_horizon'` |
 | `NormalLoaderType.PLAMO` | `'plamo'` |
 | `NormalLoaderType.PLAMO2` | `'plamo2'` |
