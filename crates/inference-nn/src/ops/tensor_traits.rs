@@ -17,11 +17,11 @@ impl TopKLastDimOp for Tensor {
         // Use optimized parallel topk kernel on CUDA
         // Single kernel call, no post-processing overhead
         #[cfg(feature = "cuda")]
-        if self.device().is_cuda() {
+        if self.device().is_cuda() && self.dim(D::Minus1)? <= CUDA_TOPK_MAX_COLUMNS {
             return cuda_topk(self, topk);
         }
 
-        // Fallback: full sort (CPU or non-CUDA)
+        // Fallback: full sort
         let (values, sorted_indices) = self.sort_last_dim(false)?;
 
         let topk_indices = sorted_indices.narrow(D::Minus1, 0, topk)?.contiguous()?;
