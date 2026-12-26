@@ -233,6 +233,7 @@ impl PipelineCache {
             device.executable_properties.as_ref(),
             device.features().statistics,
             device.pack_half_rounds_even(),
+            device.features().fused_fma,
             self.cache,
             specs,
         )
@@ -383,6 +384,7 @@ impl Pipeline {
         props: Option<&ash::khr::pipeline_executable_properties::Device>,
         every: bool,
         pack_half_rte: bool,
+        fused_fma: bool,
         cache: vk::PipelineCache,
         specs: &[PipelineSpec],
     ) -> Result<Vec<Self>> {
@@ -409,7 +411,7 @@ impl Pipeline {
                             let props = props.filter(|_| every || spec.resident);
                             out.push((
                                 index,
-                                Self::build(device, props, pack_half_rte, cache, spec),
+                                Self::build(device, props, pack_half_rte, fused_fma, cache, spec),
                             ));
                         }
                     })
@@ -434,6 +436,7 @@ impl Pipeline {
         device: &ash::Device,
         props: Option<&ash::khr::pipeline_executable_properties::Device>,
         pack_half_rte: bool,
+        fused_fma: bool,
         cache: vk::PipelineCache,
         spec: &PipelineSpec,
     ) -> Result<Self> {
@@ -447,6 +450,11 @@ impl Pipeline {
         } = *spec;
         let code = ash::util::read_spv(&mut std::io::Cursor::new(spirv))
             .map_err(|err| Error::Invalid(format!("embedded SPIR-V: {err}")))?;
+        let code = if fused_fma {
+            crate::fma::fuse(code)
+        } else {
+            code
+        };
         let writes = writable_bindings(&code);
         let unit = crate::Unit::of_spirv(&code);
         let values = spec.values();

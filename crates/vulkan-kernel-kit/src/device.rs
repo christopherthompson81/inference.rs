@@ -221,6 +221,9 @@ pub struct Features {
     pub shader_int8: bool,
     /// f16 arithmetic in shaders (shaderFloat16), wherever the device has it.
     pub shader_float16: bool,
+    /// Every shader's f32 `fma` rounds once (VK_KHR_shader_fma), wherever the device has it; elsewhere a driver may split
+    /// one into a multiply and an add.
+    pub fused_fma: bool,
     /// With `cooperative_matrix`, wherever the device has them: bf16 (VK_KHR_shader_bfloat16) and fp8
     /// (VK_EXT_shader_float8) types and matrices.
     pub bfloat16_matrix: bool,
@@ -532,6 +535,11 @@ impl Device {
         if has_fp8 {
             extensions.push(SHADER_FLOAT8_NAME.as_ptr());
         }
+        let fused_fma = fused_f32_fma(&instance, physical);
+        if fused_fma {
+            extensions.push(SHADER_FMA_NAME.as_ptr());
+        }
+        let mut fma_features = ShaderFmaFeatures::with(vk::TRUE);
         let mut bf16_features = Bfloat16Features::with(vk::TRUE);
         let mut fp8_features = Float8Features::with(vk::TRUE);
         let mut size_control =
@@ -573,6 +581,9 @@ impl Device {
         }
         if has_fp8 {
             create = create.push_next(&mut fp8_features);
+        }
+        if fused_fma {
+            create = create.push_next(&mut fma_features);
         }
         let mut executable_features =
             vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
@@ -624,6 +635,7 @@ impl Device {
             statistics,
             shader_int8: has_int8_coop || shader_int8,
             shader_float16,
+            fused_fma,
             bfloat16_matrix: has_bf16,
             float8_matrix: has_fp8,
             matrix_subgroup: options.cooperative_matrix.filter(|_| has_coop),
@@ -2373,6 +2385,54 @@ fn matrix_types(instance: &ash::Instance, physical: vk::PhysicalDevice) -> (bool
         bf16.types == vk::TRUE && bf16.matrix == vk::TRUE,
         fp8.types == vk::TRUE && fp8.matrix == vk::TRUE,
     )
+}
+
+const SHADER_FMA_NAME: &CStr = c"VK_KHR_shader_fma";
+// VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR, past ash's headers
+const SHADER_FMA_FEATURES: vk::StructureType = vk::StructureType::from_raw(1_000_579_000);
+
+// VkPhysicalDeviceShaderFmaFeaturesKHR
+#[repr(C)]
+struct ShaderFmaFeatures {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    float16: vk::Bool32,
+    float32: vk::Bool32,
+    float64: vk::Bool32,
+}
+
+impl ShaderFmaFeatures {
+    fn with(float32: vk::Bool32) -> Self {
+        Self {
+            s_type: SHADER_FMA_FEATURES,
+            p_next: std::ptr::null_mut(),
+            float16: vk::FALSE,
+            float32,
+            float64: vk::FALSE,
+        }
+    }
+}
+
+// SAFETY: a repr(C) Vulkan structure led by its sType and pNext
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for ShaderFmaFeatures {}
+unsafe impl vk::ExtendsDeviceCreateInfo for ShaderFmaFeatures {}
+
+// whether the device has an f32 fma its driver may not split
+fn fused_f32_fma(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    // SAFETY: `physical` came from this instance
+    let extensions =
+        unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+    if !extensions
+        .iter()
+        .any(|ext| ext.extension_name_as_c_str() == Ok(SHADER_FMA_NAME))
+    {
+        return false;
+    }
+    let mut fma = ShaderFmaFeatures::with(vk::FALSE);
+    let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut fma);
+    // SAFETY: as above, and the chained struct outlives the call
+    unsafe { instance.get_physical_device_features2(physical, &mut features) };
+    fma.float32 == vk::TRUE
 }
 
 const PCI_BUS_INFO_NAME: &CStr = c"VK_EXT_pci_bus_info";
