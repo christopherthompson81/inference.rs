@@ -131,3 +131,23 @@ Command: the same with a candidate's embedding also taken as the head where the 
 
 Implication: candidates scored before on models with tied embeddings that replaced the embedding understated its cost. The
 candidate test now has a tied model too.
+
+## Run 11 - 2026-12-25 18:09
+
+Can the K/V cache layer sweep keep one loaded model and change each layer's cache type in place? The script loaded the
+model once a layer through a running server.
+
+Tiny llama, paged, CUDA and Vulkan: the KL scores of every decode step equal those of a model loaded with the same
+`--pa-cache-layers`, exactly, and going back to the base gives the base's scores exactly.
+
+Then the published 0.6B Qwen3 on CUDA, 4 chunks of 512, `quantize kv-layers` at the default q3 K, q8 V probe:
+
+| layer | 0 | 5 | 4 | 7 | 1 | 10 | every other |
+|---|---|---|---|---|---|---|---|
+| perplexity, relative change | +19.6% | +6.1% | +2.9% | +2.0% | +1.9% | +1.1% | under 1% |
+
+152 s for 28 layers and one load (5.4 s a layer, decoding 2044 tokens each time). A fresh load with
+`quantize kld --resident --decode --pa-cache-layers 0=q3/q8` scores 0.21748 against the sweep's 0.217478 for layer 0.
+
+Implication: the script goes. The two worst layers, 0 and 5, are the two its profile already protects. Four chunks leave about 1% of noise (layer 3 comes out at -1.2%), so a profile to keep
+wants more of them.

@@ -6,7 +6,8 @@ use futures::future::BoxFuture;
 pub use inference_core::{CalibrationAction, CalibrationStatus, SerializedSession};
 use inference_core::{
     CalibrationRequest, ControlVectorRequest, DetokenizationRequest, InferenceRsError,
-    RequantizeRequest, Request, TokenizationRequest, parse_isq_value,
+    PagedCacheLayers, PagedCacheLayersRequest, PagedCacheLayersState, RequantizeRequest, Request,
+    TokenizationRequest, parse_isq_value,
 };
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -20,6 +21,7 @@ const INVALID_ISQ: &str = "invalid_isq";
 const CALIBRATION_FAILED: &str = "calibration_failed";
 const REQUANTIZE_FAILED: &str = "requantize_failed";
 const CONTROL_VECTORS_FAILED: &str = "control_vectors_failed";
+const PAGED_CACHE_LAYERS_FAILED: &str = "paged_cache_layers_failed";
 const TOKENIZATION_FAILED: &str = "tokenization_failed";
 
 #[derive(Debug, Clone, inference_json::FromJson, Serialize, ToSchema)]
@@ -305,6 +307,20 @@ pub(crate) async fn control_vectors(
     Ok(ControlVectorsResponse {
         vectors: ControlVectors::of(&state.set),
     })
+}
+
+/// Stores the default model's paged K/V by `layers`' types, or with `None` reads what each layer stores.
+pub(crate) async fn paged_cache_layers(
+    state: &SharedInferenceRsState,
+    layers: Option<PagedCacheLayers>,
+) -> Result<PagedCacheLayersState, ApiError> {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let request = Request::PagedCacheLayers(Box::new(PagedCacheLayersRequest {
+        layers,
+        response: tx,
+    }));
+    send(state, None, request).await?;
+    answer(rx, PAGED_CACHE_LAYERS_FAILED).await
 }
 
 pub(crate) async fn re_isq(

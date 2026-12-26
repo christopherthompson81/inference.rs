@@ -424,7 +424,7 @@ impl Engine {
                 metadata
                     .cache_engine
                     .as_ref()
-                    .map(|engine| engine.fa3_prefill_num_sm_by_layer().to_vec())
+                    .map(|engine| engine.fa3_prefill_num_sm_by_layer())
                     .unwrap_or_default(),
                 metadata
                     .prompt_activation_bytes_per_token

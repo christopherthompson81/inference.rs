@@ -8,7 +8,11 @@ use inference::{
     ModelDType,
 };
 use inference_api::engine::EngineSpec;
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+use inference_api::engine::{Engine, PagedCacheLayers, PagedCacheSpec, PagedCacheType};
 use inference_api::engine_logits::{KldBaseWriter, KldRun};
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+use inference_api::measure::{KvSweepConfig, cache_layers, sweep_kv_layers};
 use inference_api::measure::{Placement, ScoringPath, measure, score_bases};
 use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
@@ -24,6 +28,10 @@ use crate::tiny_models::{
 };
 #[cfg(feature = "vulkan")]
 use crate::tiny_models::{VULKAN, vulkan_at_once};
+
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+#[path = "../support/llama_tiny.rs"]
+mod support;
 
 const AT_ONCE: usize = 8;
 // two bases of different chunk lengths, scored in one pass
@@ -42,6 +50,11 @@ const CALIBRATION_CHUNK: usize = 32;
 const CALIBRATION_TEXT: &str =
     "The quick brown fox jumps over the lazy dog, then naps beside the warm stove. ";
 const CALIBRATION_REPEATS: usize = 2;
+// a quantized cache's rows are blocks of 64 values
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+const QUANT_KV_HEAD_DIM: usize = 64;
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+const KV_CONTEXT: usize = 512;
 const SCORES: &str = "scores.json";
 const PRE_TOKENIZER: &str = "default";
 const GGUF: &str = "model.gguf";
@@ -486,4 +499,92 @@ async fn a_model_that_does_not_stream_is_measured_whole() -> anyhow::Result<()> 
     assert_eq!(runs[0].scores.len(), BASES.len());
     assert!(runs[0].scores.iter().all(|score| score.kld > 0.0));
     Ok(())
+}
+
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+async fn layers_change_in_place_as_a_reload_does(device: &str) -> anyhow::Result<()> {
+    let patch = serde_json::json!({ "head_dim": QUANT_KV_HEAD_DIM });
+    let checkpoint = support::tiny_llama_checkpoint_with(patch)?;
+    let dir = tempfile::tempdir()?;
+    let bases = write_bases(
+        &builder(checkpoint.path()).with_force_cpu().build().await?,
+        dir.path(),
+    )
+    .await?;
+    let spec = |layers: PagedCacheLayers| {
+        let (mut spec, _) = builder(checkpoint.path()).with_device(device).into_spec();
+        spec.runtime.paged_attn = Some(true);
+        spec.runtime.paged_cache = PagedCacheSpec {
+            context_len: Some(KV_CONTEXT),
+            cache_type: PagedCacheType::Quant { k: 8, v: 8 },
+            cache_layers: layers,
+            ..Default::default()
+        };
+        spec
+    };
+    let config = KvSweepConfig {
+        bases: bases.clone(),
+        probe: PagedCacheType::Quant { k: 2, v: 2 },
+        layers: None,
+        threshold: 0.0,
+        name: "tiny".to_string(),
+    };
+    let sweep = sweep_kv_layers(spec(PagedCacheLayers::default()), &config).await?;
+    assert!(sweep.layers.len() > 1);
+    for probed in &sweep.layers {
+        let layers = probed.run.name.parse().map_err(anyhow::Error::msg)?;
+        let engine = Engine::load(spec(layers)).await?;
+        let reloaded = score_bases(&engine, String::new(), &bases, ScoringPath::Decode).await?;
+        // back to the base type everywhere, as the sweep's first score had it
+        cache_layers(&engine, Some(PagedCacheLayers::default())).await?;
+        let plain = score_bases(&engine, String::new(), &bases, ScoringPath::Decode).await?;
+        engine.shutdown().await.map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            scores_apart(&reloaded, &probed.run),
+            0.0,
+            "{}",
+            probed.layer
+        );
+        assert_eq!(
+            scores_apart(&plain, &sweep.unprobed),
+            0.0,
+            "{}",
+            probed.layer
+        );
+        assert!(
+            scores_apart(&sweep.unprobed, &probed.run) > 0.0,
+            "{}",
+            probed.layer
+        );
+    }
+    let kept = serde_json::to_value(&sweep.profile)?["floors"].clone();
+    let costly = sweep.layers.iter().filter(|probed| probed.cost > 0.0);
+    let costly: serde_json::Map<_, _> = costly
+        .map(|probed| {
+            (
+                probed.layer.to_string(),
+                serde_json::json!({"k": 8, "v": 8}),
+            )
+        })
+        .collect();
+    assert_eq!(kept, serde_json::Value::Object(costly));
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread")]
+async fn kv_layers_change_in_place_on_cuda() -> anyhow::Result<()> {
+    if Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    layers_change_in_place_as_a_reload_does(CUDA).await
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test(flavor = "multi_thread")]
+async fn kv_layers_change_in_place_on_vulkan() -> anyhow::Result<()> {
+    if Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    layers_change_in_place_as_a_reload_does(VULKAN).await
 }

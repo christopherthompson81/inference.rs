@@ -1825,6 +1825,19 @@ impl Pipeline for DecoderPipeline {
         self.model.control_vectors()
     }
 
+    fn set_paged_cache_layers(
+        &mut self,
+        layers: &crate::paged_attention::PagedCacheLayers,
+    ) -> Result<()> {
+        let metadata = self.core.metadata.clone();
+        let (Some(engine), Some(model)) = (&metadata.cache_engine, &metadata.model_metadata) else {
+            anyhow::bail!("this model runs without a paged KV cache");
+        };
+        // the captured graphs hold the former caches' addresses
+        self.cleanup_cuda_graphs();
+        engine.set_layer_types(&**model, layers)
+    }
+
     fn derived_vector_key(&self) -> String {
         match &self.core.config_overrides {
             Some(overrides) => format!("{} {}", self.core.model_id, serde_json::json!(overrides)),

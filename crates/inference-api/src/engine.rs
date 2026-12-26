@@ -76,9 +76,9 @@ pub use inference_core::{
     DEFAULT_MAX_PREFILL_CHUNK_TOKENS, DEFAULT_MAX_TOOL_ROUNDS, DEFAULT_SHELL_TIMEOUT_SECS,
     DiffusionLoaderType, HfConfigOverrides, IsqOrganization, IsqType, LoraAdapterSpec,
     LoraRuntimeConfig, MAX_LORA_ALIAS_BYTES, McpClientConfig, ModelDType, NetworkMode,
-    NormalLoaderType, PagedCacheLayers, PagedCacheType, SandboxMode, SandboxProfile,
-    SearchEmbeddingModel, ShellConfig, SpeechLoaderType, TokenSource, TranscriptionLoaderType,
-    UqffWriteConfig, expand_isq_value, parse_isq_value,
+    NormalLoaderType, PagedCacheLayers, PagedCacheLayersState, PagedCacheType, SandboxMode,
+    SandboxProfile, SearchEmbeddingModel, ShellConfig, SpeechLoaderType, TokenSource,
+    TranscriptionLoaderType, UqffWriteConfig, expand_isq_value, parse_isq_value,
 };
 pub use inference_core::{
     DEFAULT_CALIBRATION_CHUNK, Exl3WriteConfig, HessiansConfig, KldScoreConfig, MeasureConfig,

@@ -1,6 +1,6 @@
 use std::{
     str::FromStr,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard},
 };
 
 use inference_tensor::{DType, Device, Result, Tensor};
@@ -437,15 +437,26 @@ impl CacheConfig {
 
 pub type KVCache = (Tensor, Tensor);
 
-pub struct CacheEngine {
+// what the registries that find a cache by its tensors hold of it
+#[derive(Default)]
+struct Registrations {
     #[cfg(all(feature = "cuda", target_family = "unix"))]
-    _fa3_prefill_workspaces: Fa3PrefillWorkspaceRegistration,
+    _fa3_prefill_workspaces: Option<Fa3PrefillWorkspaceRegistration>,
     // the host K/V layers' caches of QSA's kept blocks, found through their K caches
     #[cfg(feature = "cuda")]
     _qsa_block_caches: Option<crate::cuda::qsa_cache::QsaBlockCacheRegistration>,
     _vulkan_qsa_block_caches: Option<crate::paged_attention::vulkan_qsa_cache::Registration>,
     fa3_prefill_num_sm_by_layer: Vec<Option<usize>>,
-    gpu_cache: Arc<Mutex<Vec<KVCache>>>,
+}
+
+pub struct CacheEngine {
+    registrations: Mutex<Registrations>,
+    gpu_cache: Mutex<Vec<KVCache>>,
+    cache_config: Mutex<CacheConfig>,
+    dtype: DType,
+    device: Device,
+    layer_devices: Vec<Option<Device>>,
+    kv_on_host: bool,
 }
 
 impl CacheEngine {
@@ -464,65 +475,129 @@ impl CacheEngine {
             .cache_type
             .validate(dtype, model_config, device, &layer_devices)
             .map_err(inference_tensor::Error::msg)?;
+        let engine = Self {
+            registrations: Mutex::default(),
+            gpu_cache: Mutex::default(),
+            cache_config: Mutex::new(cache_config.clone()),
+            dtype,
+            device: device.clone(),
+            layer_devices,
+            kv_on_host,
+        };
+        engine.allocate(model_config, cache_config)?;
+        Ok(engine)
+    }
+
+    fn allocate(
+        &self,
+        model_config: &dyn ModelConfigLike,
+        cache_config: &CacheConfig,
+    ) -> Result<()> {
+        // the caches this one replaces leave the device first
+        *self
+            .registrations
+            .lock()
+            .expect("KV registrations poisoned") = Registrations::default();
+        self.get_kv_cache().clear();
         let gpu_cache = Self::allocate_gpu_cache(
             model_config,
             cache_config,
-            dtype,
-            device,
-            layer_devices,
-            kv_on_host,
+            self.dtype,
+            &self.device,
+            &self.layer_devices,
+            self.kv_on_host,
         )?;
-        #[cfg(all(feature = "cuda", target_family = "unix"))]
-        let fa3_prefill_workspaces = register_fa3_prefill_caches(&gpu_cache)?;
-        #[cfg(feature = "cuda")]
-        let qsa_block_caches = (kv_on_host
-            && device.is_cuda()
-            && model_config.gathers_kept_cells())
-        .then(|| {
+        let registrations = self.register(model_config, cache_config, &gpu_cache)?;
+        *self
+            .registrations
+            .lock()
+            .expect("KV registrations poisoned") = registrations;
+        *self.get_kv_cache() = gpu_cache;
+        Ok(())
+    }
+
+    fn register(
+        &self,
+        model_config: &dyn ModelConfigLike,
+        cache_config: &CacheConfig,
+        gpu_cache: &[KVCache],
+    ) -> Result<Registrations> {
+        let gathered = self.kv_on_host && model_config.gathers_kept_cells();
+        let own_caches = || {
             let own_layers = model_config.num_layers() - model_config.auxiliary_paged_layers();
-            let layers = gpu_cache
+            gpu_cache
                 .iter()
                 .take(own_layers)
                 .enumerate()
                 .filter(|(idx, _)| model_config.layer_has_paged_kv_cache(*idx))
                 .map(|(_, cache)| cache)
-                .collect::<Vec<_>>();
-            crate::cuda::qsa_cache::register(&layers)
-        })
-        .transpose()?;
-        let vulkan_qsa_block_caches = (kv_on_host
-            && inference_tensor::vulkan::is_discrete(device)
-            && model_config.gathers_kept_cells())
-        .then(|| {
-            let own_layers = model_config.num_layers() - model_config.auxiliary_paged_layers();
-            let layers = gpu_cache
-                .iter()
-                .take(own_layers)
-                .enumerate()
-                .filter(|(idx, _)| model_config.layer_has_paged_kv_cache(*idx))
-                .map(|(_, cache)| cache)
-                .collect::<Vec<_>>();
-            crate::paged_attention::vulkan_qsa_cache::register(&layers)
-        })
-        .transpose()?;
+                .collect::<Vec<_>>()
+        };
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         let fa3_prefill_num_sm_by_layer =
-            Self::fa3_prefill_cache_coverage(model_config, cache_config, &gpu_cache)?;
+            Self::fa3_prefill_cache_coverage(model_config, cache_config, gpu_cache)?;
         #[cfg(not(all(feature = "cuda", target_family = "unix")))]
-        let fa3_prefill_num_sm_by_layer = vec![None; model_config.num_layers()];
-        Ok(Self {
+        let fa3_prefill_num_sm_by_layer = {
+            let _ = cache_config;
+            vec![None; model_config.num_layers()]
+        };
+        Ok(Registrations {
             #[cfg(all(feature = "cuda", target_family = "unix"))]
-            _fa3_prefill_workspaces: fa3_prefill_workspaces,
+            _fa3_prefill_workspaces: Some(register_fa3_prefill_caches(gpu_cache)?),
             #[cfg(feature = "cuda")]
-            _qsa_block_caches: qsa_block_caches,
-            _vulkan_qsa_block_caches: vulkan_qsa_block_caches,
+            _qsa_block_caches: (gathered && self.device.is_cuda())
+                .then(|| crate::cuda::qsa_cache::register(&own_caches()))
+                .transpose()?,
+            _vulkan_qsa_block_caches: (gathered
+                && inference_tensor::vulkan::is_discrete(&self.device))
+            .then(|| crate::paged_attention::vulkan_qsa_cache::register(&own_caches()))
+            .transpose()?,
             fa3_prefill_num_sm_by_layer,
-            gpu_cache: Arc::new(Mutex::new(gpu_cache)),
         })
     }
 
-    pub fn fa3_prefill_num_sm_by_layer(&self) -> &[Option<usize>] {
-        &self.fa3_prefill_num_sm_by_layer
+    /// Stores each layer's K/V as `layers` say over the base type the cache was made with, in as many blocks as before
+    /// and emptied: no sequence may hold blocks. The former cache is made again when the new one does not fit.
+    pub fn set_layer_types(
+        &self,
+        model_config: &dyn ModelConfigLike,
+        layers: &super::PagedCacheLayers,
+    ) -> anyhow::Result<()> {
+        let former = self.config();
+        let plan = super::checked_cache_plan(
+            former.cache_type,
+            layers,
+            model_config,
+            self.dtype,
+            &self.device,
+            &self.layer_devices,
+        )?;
+        let config = CacheConfig {
+            layer_types: plan.layers,
+            ..former.clone()
+        };
+        if let Err(error) = self.allocate(model_config, &config) {
+            self.allocate(model_config, &former)?;
+            return Err(error.into());
+        }
+        *self.cache_config.lock().expect("KV config poisoned") = config;
+        Ok(())
+    }
+
+    /// The configuration the caches are allocated by now.
+    pub fn config(&self) -> CacheConfig {
+        self.cache_config
+            .lock()
+            .expect("KV config poisoned")
+            .clone()
+    }
+
+    pub fn fa3_prefill_num_sm_by_layer(&self) -> Vec<Option<usize>> {
+        self.registrations
+            .lock()
+            .expect("KV registrations poisoned")
+            .fa3_prefill_num_sm_by_layer
+            .clone()
     }
 
     pub fn get_kv_cache(&self) -> MutexGuard<'_, Vec<KVCache>> {
@@ -536,7 +611,7 @@ impl CacheEngine {
         cache_config: &CacheConfig,
         model_dtype: DType,
         device: &Device,
-        layer_devices: Vec<Option<Device>>,
+        layer_devices: &[Option<Device>],
         kv_on_host: bool,
     ) -> Result<Vec<KVCache>> {
         let mut gpu_cache = Vec::new();
@@ -1030,7 +1105,7 @@ mod tests {
             let mut own = model_config(layout);
             own.v_head_dim = v_head_dim;
             let config = AuxiliaryPagedKvCacheConfig::new(
-                Arc::new(own),
+                std::sync::Arc::new(own),
                 AuxiliaryPagedLayers {
                     count: 1,
                     num_attn_heads: 1,

@@ -5,7 +5,7 @@ use super::{parse_arch, parse_dtype};
 use clap::{Args, Subcommand, ValueEnum};
 use inference_api::engine::{
     AutoDeviceMapParams, DEFAULT_CALIBRATION_CHUNK, IsqOrganization, ModelDType, NormalLoaderType,
-    PagedCacheType,
+    PagedCacheLayers, PagedCacheType,
 };
 use std::path::PathBuf;
 
@@ -50,7 +50,11 @@ pub enum QuantizeCommand {
 
     /// A model's KL divergence from llama-perplexity bases (`--kl-divergence-base`) over each base's own chunks, a
     /// layer at a time through the device with the model on the host: models too large for the GPU score in minutes
-    Kld(KldOptions),
+    Kld(Box<KldOptions>),
+
+    /// Which layers' K/V cache a low bit width hurts, scored as decoding reads the cache over llama-perplexity bases:
+    /// each layer in turn at `--probe`, the model loaded once. Prints the model's KV cache profile
+    KvLayers(KvLayersOptions),
 }
 
 #[derive(Args, Clone)]
@@ -147,6 +151,10 @@ pub struct KldOptions {
     #[arg(long = "pa-cache-type", requires = "resident", value_parser = |s: &str| s.parse::<PagedCacheType>())]
     pub cache_type: Option<PagedCacheType>,
 
+    /// With `--pa-cache-type`, layers stored otherwise: `0=q8,20-27=q6`, or `uniform` for no profile or default rule
+    #[arg(long = "pa-cache-layers", requires = "cache_type", value_parser = |s: &str| s.parse::<PagedCacheLayers>())]
+    pub cache_layers: Option<PagedCacheLayers>,
+
     /// The device to run on (`cuda:N`, `vulkan:N`, `cpu`, ...) [default: the best available]
     #[arg(long)]
     pub device: Option<String>,
@@ -165,6 +173,74 @@ pub struct KldOptions {
     /// model's choice]
     #[arg(long, value_name = "true|false")]
     pub residual_activations: Option<bool>,
+}
+
+#[derive(Args, Clone)]
+pub struct KvLayersOptions {
+    /// Hugging Face model ID, local model directory or GGUF file (a split one's shards `;`-separated)
+    #[arg(short = 'm', long)]
+    pub model_id: String,
+
+    /// For a GGUF, the original model whose `config.json` and tokenizer a multimodal GGUF needs
+    #[arg(long)]
+    pub tok_model_id: Option<String>,
+
+    /// The llama-perplexity KL divergence base whose rows are scored (`quantize kld --text` writes one). Repeatable
+    #[arg(long, required = true)]
+    pub kld_base: Vec<PathBuf>,
+
+    /// What the layers not being probed store
+    #[arg(long = "pa-cache-type", default_value = "q8", value_parser = |s: &str| s.parse::<PagedCacheType>())]
+    pub cache_type: PagedCacheType,
+
+    /// What the probed layer stores
+    #[arg(long, default_value = "q3/q8", value_parser = |s: &str| s.parse::<PagedCacheType>())]
+    pub probe: PagedCacheType,
+
+    /// Layers to probe, such as `0-27` or `3,7,11` [default: every layer with a K/V cache]
+    #[arg(long, value_parser = parse_layers)]
+    pub layers: Option<LayerList>,
+
+    /// The perplexity cost past which the profile keeps a layer at 8 bits, as a share of the unprobed perplexity
+    #[arg(long, default_value_t = 0.01)]
+    pub threshold: f64,
+
+    /// The profile's name [default: the model ID]
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Write every score and the profile to this file as JSON: `{unprobed, layers: [{layer, cost, run}], profile}`
+    #[arg(short = 'o', long = "output")]
+    pub output_path: Option<PathBuf>,
+
+    /// The device to run on (`cuda:N`, `vulkan:N`, `cpu`, ...) [default: the best available]
+    #[arg(long)]
+    pub device: Option<String>,
+
+    /// The activation dtype to score in [default: the engine's for the device]
+    #[arg(long, default_value = "auto", value_parser = |s: &str| s.parse::<ModelDType>())]
+    pub dtype: ModelDType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerList(pub Vec<usize>);
+
+fn parse_layers(s: &str) -> Result<LayerList, String> {
+    let mut layers = Vec::new();
+    for item in s.split(',') {
+        let (first, last) = item.split_once('-').unwrap_or((item, item));
+        let layer = |n: &str| {
+            n.trim()
+                .parse::<usize>()
+                .map_err(|_| format!("`{item}` is not a layer or a range of them"))
+        };
+        let (first, last) = (layer(first)?, layer(last)?);
+        if first > last {
+            return Err(format!("the layer range `{item}` is empty"));
+        }
+        layers.extend(first..=last);
+    }
+    Ok(LayerList(layers))
 }
 
 #[derive(Args, Clone)]
@@ -836,6 +912,7 @@ pub fn resolve_quantize_command(
             | QuantizeCommand::Mmproj(_)
             | QuantizeCommand::Exl3(_)
             | QuantizeCommand::Hessians(_)
+            | QuantizeCommand::KvLayers(_)
             | QuantizeCommand::Kld(_)),
         ) => {
             return Ok(other);
@@ -906,6 +983,7 @@ mod tests {
             | QuantizeCommand::Mmproj(_)
             | QuantizeCommand::Exl3(_)
             | QuantizeCommand::Hessians(_)
+            | QuantizeCommand::KvLayers(_)
             | QuantizeCommand::Kld(_) => {
                 unreachable!("these tests quantize UQFF")
             }
@@ -1037,6 +1115,36 @@ mod tests {
             unreachable!()
         };
         Ok(model_type.expect("a quantize subcommand"))
+    }
+
+    #[test]
+    fn kv_layers_takes_a_list_of_layers() {
+        let args = [
+            "kv-layers",
+            "-m",
+            "org/m",
+            "--kld-base",
+            "a",
+            "--layers",
+            "0-2,5",
+        ];
+        let QuantizeCommand::KvLayers(options) = measured(&args).unwrap() else {
+            panic!("a kv-layers command")
+        };
+        assert_eq!(options.layers, Some(LayerList(vec![0, 1, 2, 5])));
+        assert_eq!(options.probe, "q3/q8".parse().unwrap());
+        for layers in ["", "3-1", "a"] {
+            let args = [
+                "kv-layers",
+                "-m",
+                "org/m",
+                "--kld-base",
+                "a",
+                "--layers",
+                layers,
+            ];
+            assert!(measured(&args).is_err(), "{layers}");
+        }
     }
 
     #[test]

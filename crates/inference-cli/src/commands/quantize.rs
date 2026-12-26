@@ -15,7 +15,7 @@ use inference_api::{
     },
     engine_logits::{KldBase, KldBaseJob},
     gguf_requantize, hidream_gguf, initialize_logging,
-    measure::{Placement, ScoringPath, measure, run_load},
+    measure::{KvSweepConfig, Placement, ScoringPath, measure, run_load, sweep_kv_layers},
     uqff::{QuantPolicy, resolve_model_source},
 };
 
@@ -23,11 +23,11 @@ use super::serve::{self, extract_device_settings};
 use crate::args::{
     AdapterOptions, AsrQuantizeOptions, CacheOptions, DeviceOptions, Exl3QuantizeOptions,
     FormatOptions, GgufQuantizeOptions, GlobalOptions, HessiansOptions, HiDreamQuantizeOptions,
-    ImatrixConvertOptions, KldOptions, MatformerSelection, MmprojOptions, ModelSourceOptions,
-    ModelType, MultimodalAdapterOptions, MultimodalOptions, NemotronTranscribeAudioOptions,
-    OuttypeChoice, QuantizationOptions, QuantizeDeviceOptions, QuantizeModelSourceOptions,
-    QuantizeModelType, QuantizeMultimodalOptions, QuantizeQuantizationOptions, QuantizerChoice,
-    WorldgenQuantizeOptions,
+    ImatrixConvertOptions, KldOptions, KvLayersOptions, MatformerSelection, MmprojOptions,
+    ModelSourceOptions, ModelType, MultimodalAdapterOptions, MultimodalOptions,
+    NemotronTranscribeAudioOptions, OuttypeChoice, QuantizationOptions, QuantizeDeviceOptions,
+    QuantizeModelSourceOptions, QuantizeModelType, QuantizeMultimodalOptions,
+    QuantizeQuantizationOptions, QuantizerChoice, WorldgenQuantizeOptions,
 };
 
 // between a split GGUF's shards in one argument, as `-f` takes them
@@ -470,10 +470,7 @@ pub async fn run_kld(options: KldOptions, global: GlobalOptions) -> Result<()> {
             (MeasureConfig::WriteBase(job), options.ctx)
         }
         None => {
-            let mut longest = 0;
-            for base in &options.kld_base {
-                longest = longest.max(KldBase::open(base)?.n_ctx);
-            }
+            let longest = longest_chunk(&options.kld_base)?;
             let score = KldScoreConfig {
                 bases: options.kld_base,
                 candidates: options.candidate,
@@ -488,8 +485,9 @@ pub async fn run_kld(options: KldOptions, global: GlobalOptions) -> Result<()> {
     // steps score (generation's path); then it is sized for a chunk
     spec.runtime.paged_attn = Some(paged);
     spec.runtime.paged_cache = PagedCacheSpec {
-        context_len: paged.then(|| (n_ctx + KLD_PAGED_SLACK).max(KLD_PAGED_CONTEXT)),
+        context_len: paged.then(|| paged_context(n_ctx)),
         cache_type: options.cache_type.unwrap_or_default(),
+        cache_layers: options.cache_layers.unwrap_or_default(),
         ..Default::default()
     };
     let path = if options.decode {
@@ -498,6 +496,51 @@ pub async fn run_kld(options: KldOptions, global: GlobalOptions) -> Result<()> {
         ScoringPath::Prompt
     };
     measure(spec, config, placement(options.resident), path).await
+}
+
+fn longest_chunk(bases: &[PathBuf]) -> Result<usize> {
+    let mut longest = 0;
+    for base in bases {
+        longest = longest.max(KldBase::open(base)?.n_ctx);
+    }
+    Ok(longest)
+}
+
+fn paged_context(chunk: usize) -> usize {
+    (chunk + KLD_PAGED_SLACK).max(KLD_PAGED_CONTEXT)
+}
+
+/// Sweep which layers' K/V cache a low bit width hurts.
+pub async fn run_kv_layers(options: KvLayersOptions, global: GlobalOptions) -> Result<()> {
+    initialize_logging();
+    let name = options.name.unwrap_or_else(|| options.model_id.clone());
+    let model = measured_model(
+        options.model_id,
+        options.tok_model_id,
+        options.dtype,
+        &global,
+    )
+    .await?;
+    let mut spec = measuring_spec(model, options.device, &global);
+    spec.runtime.paged_attn = Some(true);
+    spec.runtime.paged_cache = PagedCacheSpec {
+        context_len: Some(paged_context(longest_chunk(&options.kld_base)?)),
+        cache_type: options.cache_type,
+        ..Default::default()
+    };
+    let config = KvSweepConfig {
+        bases: options.kld_base,
+        probe: options.probe,
+        layers: options.layers.map(|layers| layers.0),
+        threshold: options.threshold,
+        name,
+    };
+    let sweep = sweep_kv_layers(spec, &config).await?;
+    if let Some(output) = options.output_path {
+        std::fs::write(output, serde_json::to_string_pretty(&sweep)?)?;
+    }
+    println!("{}", serde_json::to_string_pretty(&sweep.profile)?);
+    Ok(())
 }
 
 // `model_id` (a GGUF file or a model) resolved to load in `dtype`
@@ -1175,6 +1218,7 @@ mod tests {
             | QuantizeCommand::Mmproj(_)
             | QuantizeCommand::Exl3(_)
             | QuantizeCommand::Hessians(_)
+            | QuantizeCommand::KvLayers(_)
             | QuantizeCommand::Kld(_) => {
                 unreachable!("these tests quantize UQFF")
             }

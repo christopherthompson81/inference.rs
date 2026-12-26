@@ -185,8 +185,9 @@ The web UI's slot settings show the plan a quantized cache will get under **Per 
 shape matches (the model manager's inventory reads it from the GGUF metadata or `config.json`), or the default rule;
 **Uniform** and **Custom...** (typed overrides) set the rest. The load logs the plan it chose (`PagedAttention KV
 cache type is q4, with the Qwen3 0.6B profile`). Quantized widths
-can differ by layer; `auto` and `f8e4m3` cannot be mixed with them. `scripts/kv_layer_sweep.py` measures a model's
-layers against a running server and prints its profile entry.
+can differ by layer; `auto` and `f8e4m3` cannot be mixed with them. `inference quantize kv-layers -m <model>
+--kld-base <base>` measures a model's layers, loading it once, and prints its profile entry; `quantize kld --text`
+writes the base it scores.
 
 Quantized caches run on CUDA with fattn's kernels (Turing or newer) and the HND layout, for models whose K and V
 heads have equal sizes that are a multiple of 64; other models fail to load with the reason. MLA models (DeepSeek)

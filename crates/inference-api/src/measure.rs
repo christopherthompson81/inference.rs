@@ -2,14 +2,17 @@
 //! it, its linears' input Hessians. The model streams a layer at a time through the device from the host, so it may be
 //! larger than the device; one that cannot stream, or `Placement::Resident`, loads whole onto it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use inference_core::logits_reference::{KldTally, base_chunks};
-use inference_core::{GGUF_MULTI_FILE_DELIMITER, LayersNotStreamed, MODEL_RUN, report_kld_runs};
+use inference_core::{
+    GGUF_MULTI_FILE_DELIMITER, KvProfile, LayersNotStreamed, MODEL_RUN, report_kld_runs,
+};
 use tracing::{info, warn};
 
 use crate::engine::{
     Engine, EngineLoadError, EngineSpec, KldScoreConfig, MeasureConfig, ModelSelected,
+    PagedCacheLayers, PagedCacheLayersState, PagedCacheType,
 };
 use crate::engine_logits::{
     KldBase, KldBaseJob, KldBaseWriter, KldRun, LogitsOutput, LogitsReference, PromptInput,
@@ -161,6 +164,92 @@ pub async fn score_bases(
         run.scores.push(tally.finish(base_path, base.n_ctx)?);
     }
     Ok(run)
+}
+
+/// Which layers' K/V a sweep stores as `probe` in turn, the rest as the model was loaded, and what earns one a floor.
+#[derive(Debug, Clone)]
+pub struct KvSweepConfig {
+    pub bases: Vec<PathBuf>,
+    pub probe: PagedCacheType,
+    /// Every layer with a paged K/V cache when unset.
+    pub layers: Option<Vec<usize>>,
+    /// The perplexity cost over the unprobed model's, as a share of it, past which a layer keeps 8 bits.
+    pub threshold: f64,
+    /// The profile's name.
+    pub name: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct KvLayerCost {
+    pub layer: usize,
+    /// The mean over the bases of the perplexity's relative change.
+    pub cost: f64,
+    pub run: KldRun,
+}
+
+/// A sweep's scores and the KV cache profile they make, an entry of `kv_profiles.json`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct KvSweep {
+    pub unprobed: KldRun,
+    pub layers: Vec<KvLayerCost>,
+    pub profile: KvProfile,
+}
+
+/// Loads `spec`'s model once and scores it, as decoding reads its paged cache, with each layer in turn at the probe.
+pub async fn sweep_kv_layers(spec: EngineSpec, config: &KvSweepConfig) -> anyhow::Result<KvSweep> {
+    let engine = Engine::load(spec).await?;
+    let sweep = sweep_loaded(&engine, config).await;
+    engine.shutdown().await.map_err(anyhow::Error::msg)?;
+    sweep
+}
+
+async fn sweep_loaded(engine: &Engine, config: &KvSweepConfig) -> anyhow::Result<KvSweep> {
+    let loaded = cache_layers(engine, None).await?;
+    let probed = match &config.layers {
+        Some(layers) => layers.clone(),
+        None => loaded.layers.keys().copied().collect(),
+    };
+    if let Some(layer) = probed.iter().find(|l| !loaded.layers.contains_key(l)) {
+        anyhow::bail!("layer {layer} keeps no paged K/V cache");
+    }
+    let score = |name| score_bases(engine, name, &config.bases, ScoringPath::Decode);
+    let unprobed = score(MODEL_RUN.to_string()).await?;
+    info!("{unprobed}");
+    let mut layers = Vec::with_capacity(probed.len());
+    for layer in probed {
+        let name = format!("{layer}={}", config.probe);
+        let types: PagedCacheLayers = name.parse().map_err(anyhow::Error::msg)?;
+        cache_layers(engine, Some(types)).await?;
+        let run = score(name).await?;
+        let changes = run.scores.iter().zip(&unprobed.scores);
+        let cost = changes
+            .map(|(probed, plain)| probed.ppl / plain.ppl - 1.0)
+            .sum::<f64>()
+            / run.scores.len() as f64;
+        info!("{run}, a perplexity {:+.2}%", 100.0 * cost);
+        layers.push(KvLayerCost { layer, cost, run });
+    }
+    let sensitive = layers
+        .iter()
+        .filter(|probed| probed.cost > config.threshold)
+        .map(|probed| probed.layer);
+    let profile = KvProfile::protecting(config.name.clone(), loaded.fingerprint, sensitive);
+    Ok(KvSweep {
+        unprobed,
+        layers,
+        profile,
+    })
+}
+
+/// What each layer of a loaded engine's model stores its paged K/V as, after setting it by `layers` over the base type
+/// the model was loaded with. The weights stay and the cache is emptied, so no request may be running.
+pub async fn cache_layers(
+    engine: &Engine,
+    layers: Option<PagedCacheLayers>,
+) -> anyhow::Result<PagedCacheLayersState> {
+    crate::operations::paged_cache_layers(engine.state(), layers)
+        .await
+        .map_err(anyhow::Error::msg)
 }
 
 /// Writes a base from a loaded engine's model, its records encoded where the head computes them.

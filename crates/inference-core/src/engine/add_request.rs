@@ -318,6 +318,37 @@ fn first_unknown_token_id(tokenizer: &tokenizers::Tokenizer, token_ids: &[u32]) 
 }
 
 impl Engine {
+    // reads what each layer's paged K/V is stored as, changing it first when `layers` are given
+    fn paged_cache_layers(
+        &self,
+        layers: Option<&crate::paged_attention::PagedCacheLayers>,
+    ) -> anyhow::Result<crate::request::PagedCacheLayersState> {
+        if let Some(layers) = layers {
+            let manager = {
+                let mut scheduler = get_mut_arcmutex!(self.scheduler);
+                self.free_finished_scheduler_sequences(&mut *scheduler);
+                scheduler
+                    .kv_cache_manager()
+                    .ok_or_else(|| anyhow::anyhow!("this model runs without a paged KV cache"))?
+            };
+            {
+                let mut prefixes = get_mut_arcmutex!(self.prefix_cacher);
+                if prefixes.disk_tier().is_some() {
+                    anyhow::bail!(
+                        "a prefix cache on disk holds K/V in the types the model was loaded with"
+                    );
+                }
+                prefixes.evict_all_caches()?;
+            }
+            self.prune_revoked_paged_recurrent_prefixes();
+            if !get_mut_arcmutex!(manager).reset_prefix_cache() {
+                anyhow::bail!("the KV cache is in use; change its layers when no request runs");
+            }
+            get_mut_arcmutex!(self.pipeline).set_paged_cache_layers(layers)?;
+        }
+        get_mut_arcmutex!(self.pipeline).paged_cache_layers()
+    }
+
     pub async fn handle_request(self: Arc<Self>, request: Request) {
         match request {
             Request::Normal(mut request) => {
@@ -431,6 +462,13 @@ impl Engine {
                 };
                 if let Err(e) = &result {
                     warn!("Setting control vectors failed: {e:?}");
+                }
+                let _ = req.response.send(result).await;
+            }
+            Request::PagedCacheLayers(req) => {
+                let result = self.paged_cache_layers(req.layers.as_ref());
+                if let Err(e) = &result {
+                    warn!("Setting the paged KV cache's layers failed: {e:?}");
                 }
                 let _ = req.response.send(result).await;
             }
