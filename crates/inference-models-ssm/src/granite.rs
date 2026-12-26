@@ -2018,8 +2018,10 @@ impl MambaLayer {
         // Apply convolution: sum(conv_state * weight)
         // weight: (conv_dim, 1, kernel_size) -> squeeze to (conv_dim, kernel_size)
         let weight = self.conv1d_weight.squeeze(1)?;
-        let mut hidden_states_b_c =
-            (cache.conv_state.clone() * weight.unsqueeze(0)?)?.sum(inference_tensor::D::Minus1)?;
+        let mut hidden_states_b_c = cache
+            .conv_state
+            .broadcast_mul(&weight.unsqueeze(0)?)?
+            .sum(inference_tensor::D::Minus1)?;
 
         if let Some(ref bias) = self.conv1d_bias {
             hidden_states_b_c = hidden_states_b_c.broadcast_add(bias)?;
@@ -2093,7 +2095,9 @@ impl MambaLayer {
             let mut conv_outputs = Vec::with_capacity(seq_len);
             for i in 0..seq_len {
                 let window = padded_t.narrow(2, i, self.conv_kernel_size)?;
-                let out = (window * weight.unsqueeze(0)?)?.sum(inference_tensor::D::Minus1)?;
+                let out = window
+                    .broadcast_mul(&weight.unsqueeze(0)?)?
+                    .sum(inference_tensor::D::Minus1)?;
                 conv_outputs.push(out);
             }
             Tensor::stack(&conv_outputs, 1)? // (batch, seq_len, conv_dim)
@@ -5586,7 +5590,8 @@ mod tests {
     const INTERMEDIATE_SIZE: usize = 4;
     const NUM_HEADS: usize = 2;
     const HEAD_DIM: usize = 2;
-    const STATE_SIZE: usize = 2;
+    // Metal's scan runs whole SIMD groups of 32 states
+    const STATE_SIZE: usize = 32;
     const NUM_GROUPS: usize = 1;
     const CONV_WIDTH: usize = 3;
     const CONV_DIM: usize = INTERMEDIATE_SIZE + 2 * NUM_GROUPS * STATE_SIZE;
@@ -5958,6 +5963,43 @@ mod tests {
         assert_close(&one_shot, &Tensor::cat(&[first, second], 1)?)?;
         assert_close(&one_shot_cache.conv_state, &chunked_cache.conv_state)?;
         assert_close(&one_shot_cache.ssm_state, &chunked_cache.ssm_state)
+    }
+
+    #[test]
+    fn a_mamba_batch_matches_its_rows_alone() -> Result<()> {
+        const SEQ_LEN: usize = 5;
+        let mut devices = vec![Device::Cpu];
+        if cfg!(feature = "metal") {
+            devices.push(Device::new_metal(0)?);
+        }
+        for device in devices {
+            let layer = mamba_layer(&device)?;
+            for (kind, seq_len) in [
+                (RecurrentBatchKind::Prefill, SEQ_LEN),
+                (RecurrentBatchKind::Decode, 1),
+            ] {
+                let x = Tensor::from_vec(
+                    patterned(2 * seq_len * HIDDEN_SIZE, 15, 0.2, 0.01),
+                    (2, seq_len, HIDDEN_SIZE),
+                    &device,
+                )?;
+                let mut cache = mamba_cache(&device)?;
+                let batched = layer.forward(&x, &mut cache, kind, None)?;
+                for row in 0..2 {
+                    // the scan advances the state it is handed in place
+                    let initial = mamba_cache(&device)?;
+                    let mut alone = MambaLayerCache {
+                        conv_state: initial.conv_state.narrow(0, row, 1)?.copy()?,
+                        ssm_state: initial.ssm_state.narrow(0, row, 1)?.copy()?,
+                    };
+                    let out = layer.forward(&x.narrow(0, row, 1)?, &mut alone, kind, None)?;
+                    assert_close(&batched.narrow(0, row, 1)?, &out)?;
+                    assert_close(&cache.conv_state.narrow(0, row, 1)?, &alone.conv_state)?;
+                    assert_close(&cache.ssm_state.narrow(0, row, 1)?, &alone.ssm_state)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

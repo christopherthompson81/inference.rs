@@ -497,6 +497,45 @@ async fn an_mtp_head_drafts_on_metal_without_changing_greedy_output() -> anyhow:
     .await
 }
 
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn requests_decoded_together_on_metal_answer_as_alone() -> anyhow::Result<()> {
+    let dir = checkpoint()?;
+    let request =
+        |text| RequestBuilder::from(TextMessages::new().add_message(TextMessageRole::User, text));
+    let (first, second) = ("say something long", "count to ten, then say why");
+    for paged in [true, false] {
+        let mut builder = TextModelBuilder::new(dir.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_prefix_cache_n(None);
+        if paged {
+            builder =
+                builder.with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?);
+        }
+        let model = builder.build().await?;
+        let (first_alone, _) = traces::greedy(&model, request(first), MTP_MAX_LEN).await?;
+        let (second_alone, _) = traces::greedy(&model, request(second), MTP_MAX_LEN).await?;
+        let (started, decoding) = tokio::sync::oneshot::channel();
+        let (first_beside, second_beside) = tokio::join!(
+            traces::greedy_streamed(&model, request(first), MTP_MAX_LEN, started),
+            async {
+                decoding.await?;
+                traces::greedy(&model, request(second), MTP_MAX_LEN).await
+            }
+        );
+        for (alone, beside) in [
+            (first_alone, first_beside?),
+            (second_alone, second_beside?.0),
+        ] {
+            anyhow::ensure!(
+                traces::close(&alone, &beside, METAL_LOGPROB_TOLERANCE),
+                "paged {paged}: alone {alone:?}, beside another {beside:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 // on CUDA in BF16 with quantized experts, whose scan advances the state it is handed in place: a verify step's replay
 // starts from a copy of the state before it, and the verify steps replay as graphs carrying the Mamba stash
 #[tokio::test]
@@ -1047,9 +1086,11 @@ async fn streamed_base_matches_the_host_model(from_gguf: bool) -> anyhow::Result
         "{} chunks written",
         score.chunk_klds.len()
     );
+    // a base of NaN rows has a KLD of 0
     anyhow::ensure!(
-        score.kld < STREAMED_KLD_TOLERANCE,
-        "the streamed base sits {} from the host model",
+        score.base_ppl.is_finite() && score.kld.abs() < STREAMED_KLD_TOLERANCE,
+        "the streamed base, of perplexity {}, sits {} from the host model",
+        score.base_ppl,
         score.kld
     );
     Ok(())
