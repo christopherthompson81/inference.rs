@@ -227,7 +227,8 @@ activations; everywhere else they are dequantized while loading. Activations sta
 not read. `Q1_0` and `Q2_0`
 run on CUDA, on Vulkan and on the CPU kernels (offloaded experts included), and so do `TQ1_0`, `TQ2_0`
 and `PTQ1_0`; Metal has no kernel for these five yet. The Ternary-Bonsai 2 and 2.5 files store Hadamard-rotated weights
-(`prism.hadamard.*` metadata), which is not supported yet: they are refused. Tensor parallelism cannot split the rows of the trellis and `IQ*_KS` / `_KSS` / `_KL` types, since each of their rows keeps one
+(`prism.hadamard.*` metadata): their layers rotate the activations to match, on every backend, and tensor parallelism
+cannot split such a weight by its columns. Tensor parallelism cannot split the rows of the trellis and `IQ*_KS` / `_KSS` / `_KL` types, since each of their rows keeps one
 scale. llama-quantize's IQ mixes (`IQ2_M`, `IQ3_XS`, `IQ3_M`) and ik_llama.cpp's default mixes use only the types above.
 ik_llama.cpp's CPU-repacked `_R4` / `_R8` layouts of the types above are unpacked while loading, except `IQ1_S_R4` and
 `IQ1_M_R4`, and so are `BF16_R16`, `IQ4_KS_R16` and `IQ5_KS_R16`. `IQ4_KS_R16` takes rows of any whole number of 32-value

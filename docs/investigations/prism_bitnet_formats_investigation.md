@@ -192,3 +192,58 @@ until more files use them.
 Whole-crate runs after it: 619 passed (inference-quant and inference-tensor, CUDA) and 1260 passed (inference-gguf, inference-quant and inference-nn,
 Vulkan). Each of these made its test fail: dropping I2_S's residual scale, the row scales of a layer's output, the table bit of
 IQ4_KS_R16, and one of the trellis ids.
+
+## Run 11 - 2026-12-25 18:02
+
+**Question:** do the files with Hadamard-rotated weights give the reference's logits once their layers rotate the activations?
+
+**Commands:** the metadata of the published Ternary-Bonsai 2 and 2.5 files (range requests); the `hadamard_tiny` and
+`gguf::hadamard` tests; `inference quantize kld --resident` on Ternary-Bonsai-2-2B against ik_llama.cpp's CPU logits (4
+chunks of 512, 1020 positions; its log says `PrismML Hadamard enabled: 150 rotated weights`).
+
+**Finding:** the files come in three shapes: 2B with blocks of 512 and a tied head, 9B with 4096 and 27B with 1024, both of these
+with `gdn_v_grouped` (the input of `ssm_out` is regrouped by key head before the signs). A tied table is folded once and read
+two ways: a matmul rotates its activations, a lookup unfolds the rows it takes. One wrapper around the loaded layer does both.
+
+| Ternary-Bonsai-2-2B | CUDA | Vulkan | CPU |
+|---|---|---|---|
+| PTQ1_0, mean KLD | 0.00048 | 0.00021 | 0.00011 |
+| PQ2_0, Q2_0 | 0.00048 | | |
+
+Perplexity 20.82 against 20.79. These are the figures of the unrotated 1.7B in Run 5, so the rotation adds nothing.
+
+A tiny Qwen3.5 GGUF with rotated weights against the same weights stored plainly, largest difference of any logit: 2.3e-4 in F32
+(3.7e-6 on Vulkan) and 0.038 in Q8_0, where the two weights' activations round to 8 bits differently; tied and untied alike.
+
+**Break probes, all caught:** no rotation of the activations, a rotation in place of the unfolding for lookups, no regrouping of the value
+heads, a dense load that keeps the folded weight (these four by the tiny model, on every backend), and the regrouping
+in the wrong direction (by the unit test; the tiny model has 2 by 2 heads and cannot see it).
+
+Ternary-Bonsai-2-9B PTQ1_0, for the shapes the 2B lacks (blocks of 4096, 32 value heads to 16 key heads; 2 chunks, 510 positions): 0.00051
+on CUDA, 0.00022 on Vulkan, 0.00011 on the CPU, perplexity 14.75 against 14.73. The 27B files, over the size limit for these runs, were
+not run; the unit test covers three value heads to a key head.
+
+**Implies:** the layer is right. What it costs is the next question.
+
+## Run 13 - 2026-12-25 18:11
+
+**Question:** how much of a token is the rotation?
+
+**Command:** `inference bench` on Ternary-Bonsai-2-2B PTQ1_0, 1024 prompt tokens, 128 decoded, CUDA (3090), alternating
+between builds; the first build skips the rotation of matmuls and so answers noise at the same shapes.
+
+| | time to first token | a decoded token |
+|---|---|---|
+| no rotation | 84 ms | 4.85 ms |
+| two small matmuls a block (the Kronecker factors) | 161 ms | 8.13 ms |
+| one matmul with the whole matrix | 147 ms | 7.53 ms |
+
+**Finding:** the rotation is 35 to 40 % of a decoded token, though its arithmetic is next to nothing: about 150 rotations of five
+to nine small ops each. One matmul in place of two and their transposes gains 8 %, so GPUs take the whole matrix up to
+blocks of 1024 (4 MiB); at 4096 it would be 64 MiB read for every rotation. The CPU keeps the factors. No time for the CPU: the
+unoptimized build did not finish within 200 s.
+
+**Implies:** a fused kernel (signs and butterflies in one pass, or inside the matvec) could win back up to a third of the token. Not
+started; it is a decision for later.
+
+The 2B scored again with the whole matrix: 0.00047, 0.00022 and 0.00011.

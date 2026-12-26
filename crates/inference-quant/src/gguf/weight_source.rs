@@ -11,6 +11,7 @@ use super::{
         GGML_F8_E4M3_B128, GGML_F8_E4M3_KS, GGML_NVFP4_KS, GgufArchive, GgufDType, GgufEndian,
         qtensor_from_gguf_data,
     },
+    hadamard::{HadamardFolds, HadamardLayer},
     kernel::GgufType,
     raw::{GgufRawMatMul, RawGgufTensor},
 };
@@ -29,8 +30,8 @@ const FP8_BLOCK_COLS: usize = 128;
 // the language model's token embedding and output head, by the end of their bound names
 const EMBEDDING_SUFFIX: &str = "embed_tokens.weight";
 const HEAD_SUFFIX: &str = "lm_head.weight";
-// No per-rank column count is a multiple of this, so tensor parallelism replicates row-scaled weights
-const ROW_SCALED_SHARD_ALIGNMENT: usize = usize::MAX;
+// No per-rank column count is a multiple of this, so tensor parallelism replicates row-scaled and folded weights
+const REPLICATED_SHARD_ALIGNMENT: usize = usize::MAX;
 const DIRECT_GGUF_DTYPES: &str = "F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K through Q8_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, NVFP4, NVFP4_KS, MXFP4, F8_E4M3, F8_E4M3_KS, F8_E4M3_B128, IQ1_KT through IQ4_KT, IQ2_K through IQ6_K, and the IQ*_KS / IQ4_KSS / IQ2_KL types";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -312,6 +313,7 @@ pub struct GgufWeightSource {
     output_dtypes: HashMap<String, DType>,
     dtype: DType,
     multi_row_decode: bool,
+    folds: Option<HadamardFolds>,
     // where the weights are meant to go, for sizing them before they load
     device: Device,
 }
@@ -432,7 +434,9 @@ impl GgufWeightSource {
             shapes.insert(native_name.clone(), shape);
             output_dtypes.insert(native_name, output_dtype);
         }
+        let folds = HadamardFolds::read(&archive)?;
         Ok(Self {
+            folds,
             archive,
             bindings,
             shapes,
@@ -524,6 +528,12 @@ impl GgufWeightSource {
         })
     }
 
+    fn is_folded(&self, name: &str) -> bool {
+        self.folds
+            .as_ref()
+            .is_some_and(|folds| folds.contains(name))
+    }
+
     // a file may store the parts of one tensor in different types
     fn materialize_parts(
         &self,
@@ -544,6 +554,17 @@ impl GgufWeightSource {
     }
 
     fn materialize_binding(&self, binding: &GgufTensorBinding, device: &Device) -> Result<Tensor> {
+        let stored = self.materialize_stored(binding, device)?;
+        let (Some(folds), Some(name)) = (&self.folds, binding.direct_tensor()) else {
+            return Ok(stored);
+        };
+        match folds.rotation(name, stored.dim(D::Minus1)?, device)? {
+            Some(rotation) => rotation.unfold(&stored),
+            None => Ok(stored),
+        }
+    }
+
+    fn materialize_stored(&self, binding: &GgufTensorBinding, device: &Device) -> Result<Tensor> {
         match binding {
             GgufTensorBinding::Tensor(name)
                 if self.archive.tensor_info(name)?.dtype().raw() == GGML_TYPE_I32 =>
@@ -836,6 +857,11 @@ impl GgufWeightSource {
     ) -> Result<Tensor> {
         let info = self.archive.tensor_info(name)?;
         validate_mxfp4(info.dtype().raw(), info.shape(), name)?;
+        if self.is_folded(name) {
+            inference_tensor::bail!(
+                "GGUF tensor `{name}` is folded, so its MXFP4 parts are not its weight's"
+            );
+        }
         let data = self.archive.tensor_data(name)?;
         let block_count = info.elem_count()? / 32;
         let mut values = Vec::with_capacity(block_count * if scales { 1 } else { 16 });
@@ -1001,6 +1027,7 @@ impl GgufWeightSource {
                 let info = self.archive.tensor_info(name)?;
                 if matches!(info.dtype().raw(), 0 | 1 | 30 | GGML_TYPE_F8_E4M3)
                     || stored_scales(info.dtype().raw()).is_some()
+                    || self.is_folded(name)
                 {
                     return Ok(None);
                 }
@@ -1055,6 +1082,7 @@ impl GgufWeightSource {
                 let info = self.archive.tensor_info(name)?;
                 if matches!(info.dtype().raw(), 0 | 1 | 30 | GGML_TYPE_F8_E4M3)
                     || stored_scales(info.dtype().raw()).is_some()
+                    || self.is_folded(name)
                 {
                     Ok(None)
                 } else {
@@ -1178,29 +1206,46 @@ impl QuantizedWeightSource for GgufWeightSource {
             .output_dtypes
             .get(&weight_name)
             .expect("every GGUF binding has an output dtype");
-        match binding.direct_tensor() {
-            Some(source_name) if self.loads_dense(source_name, dtype, device)? => self
-                .load_dense_linear(key, binding, device, shard)
-                .map(Some),
-            Some(source_name) if self.is_fp8(source_name)? => self
-                .load_fp8_linear(key, source_name, dtype, device, shard)
-                .map(Some),
-            Some(source_name)
-                if self.archive.tensor_info(source_name)?.dtype().raw() == GGML_NVFP4_KS =>
-            {
-                self.load_nvfp4_ks_linear(key, source_name, device, shard)
-                    .map(Some)
-            }
-            Some(source_name) => self
-                .load_direct_linear(key, source_name, device, shard)
-                .map(Some),
-            None => match self.load_structural_linear(key, binding, device, shard)? {
+        let Some(source_name) = binding.direct_tensor() else {
+            return match self.load_structural_linear(key, binding, device, shard)? {
                 Some(layer) => Ok(Some(layer)),
                 None => self
                     .load_dense_linear(key, binding, device, shard)
                     .map(Some),
-            },
+            };
+        };
+        // read through `materialize_binding`, which unfolds
+        if self.loads_dense(source_name, dtype, device)? {
+            return self
+                .load_dense_linear(key, binding, device, shard)
+                .map(Some);
         }
+        let layer = if self.is_fp8(source_name)? {
+            self.load_fp8_linear(key, source_name, dtype, device, shard)?
+        } else if self.archive.tensor_info(source_name)?.dtype().raw() == GGML_NVFP4_KS {
+            self.load_nvfp4_ks_linear(key, source_name, device, shard)?
+        } else {
+            self.load_direct_linear(key, source_name, device, shard)?
+        };
+        let Some(folds) = self
+            .folds
+            .as_ref()
+            .filter(|folds| folds.contains(source_name))
+        else {
+            return Ok(Some(layer));
+        };
+        let dims = at_least_rank(self.archive.tensor_info(source_name)?.shape().to_vec(), 2);
+        if shard_range(shard, &dims)?.is_some_and(|(dim, ..)| dim == dims.len() - 1) {
+            inference_tensor::bail!(
+                "the folded columns of GGUF tensor `{source_name}` cannot be split"
+            );
+        }
+        Ok(Some(
+            match folds.rotation(source_name, dims[dims.len() - 1], device)? {
+                Some(rotation) => Arc::new(HadamardLayer::new(layer, rotation)),
+                None => layer,
+            },
+        ))
     }
 
     fn load_optional_tensor(&self, name: &str, device: &Device) -> Result<Option<Tensor>> {
@@ -1217,8 +1262,9 @@ impl QuantizedWeightSource for GgufWeightSource {
             Ok(shard_unit(dtype))
         } else if let Some(source_name) = binding.direct_tensor() {
             let dtype = self.archive.tensor_info(source_name)?.dtype();
-            if dtype.gguf_type().is_some_and(GgufType::has_row_scale) {
-                return Ok(ROW_SCALED_SHARD_ALIGNMENT);
+            if dtype.gguf_type().is_some_and(GgufType::has_row_scale) || self.is_folded(source_name)
+            {
+                return Ok(REPLICATED_SHARD_ALIGNMENT);
             }
             dtype.block_size().ok_or_else(|| {
                 Error::msg(format!(
@@ -1340,6 +1386,9 @@ impl QuantizedWeightSource for GgufWeightSource {
     fn mapped_blocks(&self, key: &str) -> Option<crate::MappedBlocks> {
         let native = self.weight_name(key);
         let source = self.bindings.get(&native)?.direct_tensor()?;
+        if self.is_folded(source) {
+            return None;
+        }
         let (shard, range) = self.archive.mapped_range(source)?;
         let ty = self.archive.tensor_info(source).ok()?.dtype().gguf_type()?;
         let dims = self.shapes.get(&native)?.clone();
@@ -1366,7 +1415,7 @@ impl QuantizedWeightSource for GgufWeightSource {
         let ((source, 0, rows), (up_source, up_start, up_rows)) = (half(&gate)?, half(&up)?) else {
             return None;
         };
-        if up_source != source || up_start != rows || up_rows != rows {
+        if up_source != source || up_start != rows || up_rows != rows || self.is_folded(source) {
             return None;
         }
         let (shard, range) = self.archive.mapped_range(source)?;
@@ -1406,7 +1455,7 @@ impl QuantizedWeightSource for GgufWeightSource {
                 .gguf_type()
                 .zip(cols)
                 .is_some_and(|(ty, cols)| super::cpu_experts::supports(ty, cols));
-            if !runs_on_cpu {
+            if !runs_on_cpu || self.is_folded(source) {
                 return Ok(None);
             }
             if layers.len() <= layer {
@@ -1695,7 +1744,7 @@ pub fn gguf_linear_b(
 // A row-scaled row keeps one scale for its whole length, so no column split lines up with it
 fn shard_unit(dtype: GgufType) -> usize {
     if dtype.has_row_scale() {
-        ROW_SCALED_SHARD_ALIGNMENT
+        REPLICATED_SHARD_ALIGNMENT
     } else {
         dtype.block_size()
     }
@@ -2592,7 +2641,7 @@ mod tests {
             (dims.to_vec(), data.clone())
         );
         assert!(concat_packed_bindings(vec![half(0..240), half(240..480)], 1).is_err());
-        assert_eq!(shard_unit(dtype), ROW_SCALED_SHARD_ALIGNMENT);
+        assert_eq!(shard_unit(dtype), REPLICATED_SHARD_ALIGNMENT);
         Ok(())
     }
 

@@ -14,6 +14,7 @@ pub mod fast_mmq;
 pub mod fast_mmvq;
 #[cfg(feature = "cuda")]
 mod ffi;
+mod hadamard;
 #[cfg(feature = "cuda")]
 pub mod head_clusters;
 #[cfg(feature = "cuda")]
