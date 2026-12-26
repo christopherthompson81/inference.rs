@@ -120,7 +120,10 @@ filter = '(package(inference) & test(/^(paddleocr_vl|qwen3_5_mtp|qwen3_5_tool_ca
 test-group = 'gpu-model'
 
 # Metal keeps the default profile's filter; only the memory-hungry tests are held back.
+# A hung test is stopped so the run ends. The slowest to pass took 51 to 213 s in three full runs on an M5, and
+# INFERENCE_RS_METAL_PRECOMPILE=0 adds the shader compile (40 s for quant's alone) to test processes.
 [profile.metal]
+slow-timeout = { period = "60s", terminate-after = 10 }
 
 [[profile.metal.overrides]]
 filter = """

@@ -151,7 +151,8 @@ failed=0
 if [[ $metal -eq 1 ]]; then
     # Metal and the CPU suite share one chip, so this runs in series rather than beside them like the CUDA suite
     cargo "${CLIPPY[@]}" --features metal -- -D warnings || failed=1
-    nextest --no-fail-fast --profile metal --features metal "${TEST_TARGETS[@]}" || failed=1
+    nextest --no-fail-fast "${NO_TESTS[@]}" --profile metal --features metal "${TEST_TARGETS[@]}" \
+        -E "$(narrowed "all()")" || failed=1
 fi
 VULKAN_PACKAGES=(-p vulkan-kernel-kit -p inference-vulkan -p inference-tensor -p inference-paged-attn -p inference-nn -p inference-drafters -p inference)
 VULKAN_FEATURES=vulkan,vulkan-kernel-kit/device-tests
@@ -360,11 +361,14 @@ if [[ $builds -gt 0 ]]; then
         ledgers=("${recorded[@]}")
         sweep_args=()
     else
-        mapfile -t ledgers < <(find "$LEDGER" -name '*.json' -mtime -"$LEDGER_DAYS")
+        # no mapfile: macOS ships bash 3.2
+        ledgers=()
+        while IFS= read -r ledger; do ledgers+=("$ledger"); done \
+            < <(find "$LEDGER" -name '*.json' -mtime -"$LEDGER_DAYS")
         sweep_args=(--grace-hours "$GRACE_HOURS" --slack "$INCREMENTAL_SLACK")
     fi
     if [[ ${#ledgers[@]} -gt 0 ]]; then
-        cat "${ledgers[@]}" | scripts/sweep_target.py target/debug "${sweep_args[@]}" || true
+        cat "${ledgers[@]}" | scripts/sweep_target.py target/debug ${sweep_args[@]+"${sweep_args[@]}"} || true
     else
         scripts/sweep_target.py target/debug --superseded || true
     fi
