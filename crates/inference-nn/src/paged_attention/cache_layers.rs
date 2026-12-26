@@ -7,12 +7,16 @@ use serde::{Deserialize, Serialize};
 
 use super::{cache_engine::PagedCacheType, config::ModelConfigLike};
 
-// Measured profiles (docs/investigations/kv_cache_quant_investigation.md); `scripts/kv_layer_sweep.py` makes more.
+// Measured profiles (docs/investigations/kv_cache_quant_investigation.md); `inference quantize kv-layers` makes more.
 const PROFILES_JSON: &str = include_str!("kv_profiles.json");
 // Without a profile, a base K below this many bits keeps the first cached layer's K and V at `PROTECTED_BITS`: in
 // dense Qwen2/Qwen3 models layer 0 alone carries most of the cost of low K widths, and its V at 8 bits gains more.
 const RULE_BELOW_BITS: u32 = 6;
 const PROTECTED_BITS: u32 = 8;
+const PROTECTED: Floor = Floor {
+    k: Some(PROTECTED_BITS),
+    v: Some(PROTECTED_BITS),
+};
 const UNIFORM: &str = "uniform";
 // overrides live in a fixed array so the paged attention config stays `Copy`
 const MAX_OVERRIDES: usize = 16;
@@ -134,7 +138,7 @@ impl utoipa::PartialSchema for PagedCacheLayers {
 impl utoipa::ToSchema for PagedCacheLayers {}
 
 /// The shape a profile recognizes a model by, the same for every quantization of its weights.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, inference_json::FromJson)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, inference_json::FromJson)]
 pub struct KvFingerprint {
     pub layers: usize,
     pub hidden: usize,
@@ -144,7 +148,7 @@ pub struct KvFingerprint {
 }
 
 impl KvFingerprint {
-    fn of(model: &dyn ModelConfigLike) -> Self {
+    pub fn of(model: &dyn ModelConfigLike) -> Self {
         Self {
             layers: model.num_layers() - model.auxiliary_paged_layers(),
             hidden: model.hidden_size(),
@@ -156,28 +160,45 @@ impl KvFingerprint {
 }
 
 /// Lowest bits a layer's K and V take when the cache is quantized; unset keeps the base type's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, inference_json::FromJson)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, inference_json::FromJson)]
 #[serde(deny_unknown_fields)]
 struct Floor {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     k: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     v: Option<u32>,
 }
 
 /// A measured model's per-layer floors; an empty map means no layer needs one (and the general rule is not applied).
-#[derive(Debug, inference_json::FromJson)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, inference_json::FromJson)]
 #[serde(deny_unknown_fields)]
-struct Profile {
-    name: String,
-    fingerprint: KvFingerprint,
-    #[serde(default)]
+pub struct KvProfile {
+    pub name: String,
+    pub fingerprint: KvFingerprint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     sliding: Option<Floor>,
     floors: std::collections::BTreeMap<usize, Floor>,
 }
 
-fn profiles() -> &'static [Profile] {
-    static PROFILES: OnceLock<Vec<Profile>> = OnceLock::new();
+impl KvProfile {
+    /// A profile that keeps `layers`' K and V at 8 bits.
+    pub fn protecting(
+        name: String,
+        fingerprint: KvFingerprint,
+        layers: impl IntoIterator<Item = usize>,
+    ) -> Self {
+        let floors = layers.into_iter().map(|layer| (layer, PROTECTED));
+        Self {
+            name,
+            fingerprint,
+            sliding: None,
+            floors: floors.collect(),
+        }
+    }
+}
+
+fn profiles() -> &'static [KvProfile] {
+    static PROFILES: OnceLock<Vec<KvProfile>> = OnceLock::new();
     PROFILES.get_or_init(|| serde_json::from_str(PROFILES_JSON).expect("kv_profiles.json is valid"))
 }
 
@@ -260,11 +281,7 @@ pub fn plan(
                 if let (Some(first), PagedCacheType::Quant { k, .. }) = (first, base)
                     && k < RULE_BELOW_BITS
                 {
-                    let protected = Floor {
-                        k: Some(PROTECTED_BITS),
-                        v: Some(PROTECTED_BITS),
-                    };
-                    types[first] = raised(base, protected);
+                    types[first] = raised(base, PROTECTED);
                     source = format!(
                         "{source}, layer {first} at q{PROTECTED_BITS} (the first cached layer)"
                     );

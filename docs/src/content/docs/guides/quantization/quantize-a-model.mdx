@@ -296,6 +296,35 @@ convert the saved `.cimatrix` to llama.cpp's format under the GGUF's tensor name
 inference quantize imatrix --cimatrix collected.cimatrix --gguf model-BF16.gguf -o model.imatrix.dat
 ```
 
+#### Choosing the types by measurement
+
+`inference quantize recipe` finds which type each part of a model should take, by the KL divergence
+from the full-precision model. It scores a layer at a time, so a model larger than the GPU's memory
+works too.
+
+```bash
+# the full-precision model's logits over a text
+inference quantize kld -m <original> --text calibration.txt --chunks 40 --kld-base base.kld
+# the model's tensor groups, each with the types it may take: edit it to add, split or limit groups
+inference quantize recipe groups -m model-BF16.gguf -o start.json
+# what every type of every group costs
+inference quantize recipe sweep -m model-BF16.gguf --kld-base base.kld --recipe start.json -o sweep.json
+# the best choice of types within a size, by those prices
+inference quantize recipe allocate --sweep sweep.json --max-bytes 20000000000 -o recipe.json
+# better it a step at a time, each step scored in the recipe as it stands
+inference quantize recipe refine -m model-BF16.gguf --kld-base base.kld --recipe recipe.json \
+  --max-bytes 20000000000 -o refined.json
+inference quantize gguf -m model-BF16.gguf -o model.gguf --recipe refined.json
+```
+
+The prices of a sweep do not simply add up, so an allocation's predicted divergence is only a start
+for `refine`, and `measure` scores finished recipes side by side. `refine` takes a step only when its
+gain is more than twice its standard error over the text's chunks, so more chunks find smaller
+gains. It saves its state after every round; `--resume recipe-work/refine.json` goes on with a
+stopped run. All of them take `--imatrix`, `--hessians` and `--checkpoint` as `quantize gguf` does,
+and need free disk space for about two quantized models in `--work`. The draft head (MTP) takes no
+part in the scores, so its type is a rule in the recipe rather than a group.
+
 Full example: [Rust](/examples/rust/quantization/imatrix/),
 [Python](/examples/python/imatrix/).
 

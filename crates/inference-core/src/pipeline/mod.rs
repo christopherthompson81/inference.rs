@@ -1493,6 +1493,31 @@ pub trait Pipeline:
         anyhow::bail!("this pipeline takes no control vectors")
     }
 
+    /// Stores the paged K/V by `layers`' types from the next step; no sequence may hold blocks.
+    fn set_paged_cache_layers(
+        &mut self,
+        _layers: &crate::paged_attention::PagedCacheLayers,
+    ) -> Result<()> {
+        anyhow::bail!("this pipeline has no paged KV cache")
+    }
+
+    /// What each of the model's own layers stores its paged K/V as.
+    fn paged_cache_layers(&self) -> Result<crate::request::PagedCacheLayersState> {
+        let metadata = self.get_metadata();
+        let (Some(engine), Some(model)) = (&metadata.cache_engine, &metadata.model_metadata) else {
+            anyhow::bail!("this model runs without a paged KV cache");
+        };
+        let config = engine.config();
+        let own_layers = model.num_layers() - model.auxiliary_paged_layers();
+        Ok(crate::request::PagedCacheLayersState {
+            fingerprint: crate::paged_attention::KvFingerprint::of(&**model),
+            layers: (0..own_layers)
+                .filter(|&layer| model.layer_has_paged_kv_cache(layer))
+                .map(|layer| (layer, config.layer_type(layer)))
+                .collect(),
+        })
+    }
+
     /// What a vector derived on this model is cached under: its name, and whatever else changes its layer outputs.
     fn derived_vector_key(&self) -> String {
         self.name()

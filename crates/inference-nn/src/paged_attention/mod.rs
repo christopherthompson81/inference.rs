@@ -31,7 +31,8 @@ pub use cache_engine::{
     takes_quantized_cache,
 };
 pub use cache_layers::{
-    CachePlan, KvFingerprint, PagedCacheLayers, plan as cache_plan, profile_name as kv_profile_name,
+    CachePlan, KvFingerprint, KvProfile, PagedCacheLayers, plan as cache_plan,
+    profile_name as kv_profile_name,
 };
 pub use config::{
     AuxiliaryPagedKvCacheConfig, AuxiliaryPagedLayers, HybridPagedKvCacheConfig, KvCacheLayout,
@@ -693,27 +694,15 @@ pub fn calculate_cache_config(
     sized(None, silent)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sized_cache_config(
-    mem_gpu: MemoryGpuConfig,
-    memory_reservations: CacheMemoryReservations,
-    block_size: Option<usize>,
-    dtype: DType,
+// each layer's cache type, refused when the layers' types cannot be mixed or the device cannot store one
+fn checked_cache_plan(
     cache_type: PagedCacheType,
     cache_layers: &PagedCacheLayers,
     config: &dyn ModelConfigLike,
+    dtype: DType,
     device: &Device,
     layer_devices: &[Option<Device>],
-    silent: bool,
-    model_weight_size_in_bytes: Option<usize>,
-    max_num_tokens: Option<usize>,
-    kv_on_host: bool,
-) -> anyhow::Result<CacheConfig> {
-    let dtype = cache_engine::cache_activation_dtype(dtype, device);
-    let block_size = block_size.unwrap_or(DEFAULT_PAGED_ATTENTION_BLOCK_SIZE);
-    if !SUPPORTED_BLOCK_SIZE.contains(&block_size) {
-        anyhow::bail!("Block size must be in {SUPPORTED_BLOCK_SIZE:?}, got {block_size}");
-    }
+) -> anyhow::Result<CachePlan> {
     let plan = cache_plan(cache_type, cache_layers, config);
     // the model's own layers share one element type (only quantized widths, all u8 rows, differ); a drafter's
     // auxiliary layers keep the model dtype beside them
@@ -741,6 +730,38 @@ fn sized_cache_config(
             .validate(dtype, config, device, layer_devices)
             .map_err(anyhow::Error::msg)?;
     }
+    Ok(plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sized_cache_config(
+    mem_gpu: MemoryGpuConfig,
+    memory_reservations: CacheMemoryReservations,
+    block_size: Option<usize>,
+    dtype: DType,
+    cache_type: PagedCacheType,
+    cache_layers: &PagedCacheLayers,
+    config: &dyn ModelConfigLike,
+    device: &Device,
+    layer_devices: &[Option<Device>],
+    silent: bool,
+    model_weight_size_in_bytes: Option<usize>,
+    max_num_tokens: Option<usize>,
+    kv_on_host: bool,
+) -> anyhow::Result<CacheConfig> {
+    let dtype = cache_engine::cache_activation_dtype(dtype, device);
+    let block_size = block_size.unwrap_or(DEFAULT_PAGED_ATTENTION_BLOCK_SIZE);
+    if !SUPPORTED_BLOCK_SIZE.contains(&block_size) {
+        anyhow::bail!("Block size must be in {SUPPORTED_BLOCK_SIZE:?}, got {block_size}");
+    }
+    let plan = checked_cache_plan(
+        cache_type,
+        cache_layers,
+        config,
+        dtype,
+        device,
+        layer_devices,
+    )?;
     let model_dtype = dtype;
     let mem_gpu_requested = mem_gpu;
     if kv_on_host && !maps_host_kv(device) && !silent {

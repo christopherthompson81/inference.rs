@@ -2,20 +2,27 @@
 //! it, its linears' input Hessians. The model streams a layer at a time through the device from the host, so it may be
 //! larger than the device; one that cannot stream, or `Placement::Resident`, loads whole onto it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use inference_core::logits_reference::{KldTally, base_chunks};
-use inference_core::{GGUF_MULTI_FILE_DELIMITER, LayersNotStreamed, MODEL_RUN, report_kld_runs};
+use inference_core::{
+    GGUF_MULTI_FILE_DELIMITER, KvProfile, LayersNotStreamed, MODEL_RUN, report_kld_runs,
+};
 use tracing::{info, warn};
 
 use crate::engine::{
-    Engine, EngineLoadError, EngineSpec, KldScoreConfig, MeasureConfig, ModelSelected,
+    AutoDeviceMapParams, Engine, EngineLoadError, EngineSpec, KldScoreConfig, MeasureConfig,
+    MmprojSelection, ModelDType, ModelSelected, PagedCacheLayers, PagedCacheLayersState,
+    PagedCacheType, RuntimeSpec, TokenSource,
 };
 use crate::engine_logits::{
     KldBase, KldBaseJob, KldBaseWriter, KldRun, LogitsOutput, LogitsReference, PromptInput,
     PromptLogits, PromptLogitsRequest,
 };
 use crate::operations::TokenizeRequest;
+use crate::uqff::{QuantPolicy, resolve_model_source};
+
+const GGUF_EXTENSION: &str = "gguf";
 
 /// How a measurement holds the model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -163,6 +170,92 @@ pub async fn score_bases(
     Ok(run)
 }
 
+/// Which layers' K/V a sweep stores as `probe` in turn, the rest as the model was loaded, and what earns one a floor.
+#[derive(Debug, Clone)]
+pub struct KvSweepConfig {
+    pub bases: Vec<PathBuf>,
+    pub probe: PagedCacheType,
+    /// Every layer with a paged K/V cache when unset.
+    pub layers: Option<Vec<usize>>,
+    /// The perplexity cost over the unprobed model's, as a share of it, past which a layer keeps 8 bits.
+    pub threshold: f64,
+    /// The profile's name.
+    pub name: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct KvLayerCost {
+    pub layer: usize,
+    /// The mean over the bases of the perplexity's relative change.
+    pub cost: f64,
+    pub run: KldRun,
+}
+
+/// A sweep's scores and the KV cache profile they make, an entry of `kv_profiles.json`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct KvSweep {
+    pub unprobed: KldRun,
+    pub layers: Vec<KvLayerCost>,
+    pub profile: KvProfile,
+}
+
+/// Loads `spec`'s model once and scores it, as decoding reads its paged cache, with each layer in turn at the probe.
+pub async fn sweep_kv_layers(spec: EngineSpec, config: &KvSweepConfig) -> anyhow::Result<KvSweep> {
+    let engine = Engine::load(spec).await?;
+    let sweep = sweep_loaded(&engine, config).await;
+    engine.shutdown().await.map_err(anyhow::Error::msg)?;
+    sweep
+}
+
+async fn sweep_loaded(engine: &Engine, config: &KvSweepConfig) -> anyhow::Result<KvSweep> {
+    let loaded = cache_layers(engine, None).await?;
+    let probed = match &config.layers {
+        Some(layers) => layers.clone(),
+        None => loaded.layers.keys().copied().collect(),
+    };
+    if let Some(layer) = probed.iter().find(|l| !loaded.layers.contains_key(l)) {
+        anyhow::bail!("layer {layer} keeps no paged K/V cache");
+    }
+    let score = |name| score_bases(engine, name, &config.bases, ScoringPath::Decode);
+    let unprobed = score(MODEL_RUN.to_string()).await?;
+    info!("{unprobed}");
+    let mut layers = Vec::with_capacity(probed.len());
+    for layer in probed {
+        let name = format!("{layer}={}", config.probe);
+        let types: PagedCacheLayers = name.parse().map_err(anyhow::Error::msg)?;
+        cache_layers(engine, Some(types)).await?;
+        let run = score(name).await?;
+        let changes = run.scores.iter().zip(&unprobed.scores);
+        let cost = changes
+            .map(|(probed, plain)| probed.ppl / plain.ppl - 1.0)
+            .sum::<f64>()
+            / run.scores.len() as f64;
+        info!("{run}, a perplexity {:+.2}%", 100.0 * cost);
+        layers.push(KvLayerCost { layer, cost, run });
+    }
+    let sensitive = layers
+        .iter()
+        .filter(|probed| probed.cost > config.threshold)
+        .map(|probed| probed.layer);
+    let profile = KvProfile::protecting(config.name.clone(), loaded.fingerprint, sensitive);
+    Ok(KvSweep {
+        unprobed,
+        layers,
+        profile,
+    })
+}
+
+/// What each layer of a loaded engine's model stores its paged K/V as, after setting it by `layers` over the base type
+/// the model was loaded with. The weights stay and the cache is emptied, so no request may be running.
+pub async fn cache_layers(
+    engine: &Engine,
+    layers: Option<PagedCacheLayers>,
+) -> anyhow::Result<PagedCacheLayersState> {
+    crate::operations::paged_cache_layers(engine.state(), layers)
+        .await
+        .map_err(anyhow::Error::msg)
+}
+
 /// Writes a base from a loaded engine's model, its records encoded where the head computes them.
 pub async fn write_base(engine: &Engine, job: &KldBaseJob) -> anyhow::Result<()> {
     let bos = added_bos(engine).await?;
@@ -234,4 +327,108 @@ async fn tokenize(engine: &Engine, text: String) -> anyhow::Result<Vec<u32>> {
 // the BOS encoding adds, which llama-perplexity starts each chunk with
 async fn added_bos(engine: &Engine) -> anyhow::Result<Option<u32>> {
     Ok(tokenize(engine, String::new()).await?.first().copied())
+}
+
+/// `model_id` (a GGUF file, a split one's shards `;`-separated, or a model) resolved to load in `dtype`.
+pub async fn measured_model(
+    model_id: String,
+    tok_model_id: Option<String>,
+    dtype: ModelDType,
+    token_source: &TokenSource,
+) -> anyhow::Result<ModelSelected> {
+    // a split GGUF's shards `;`-separated, in one directory
+    let shards = model_id
+        .split(GGUF_MULTI_FILE_DELIMITER)
+        .map(Path::new)
+        .collect::<Vec<_>>();
+    let gguf = shards[0];
+    let model = if shards
+        .iter()
+        .all(|shard| shard.is_file() && shard.extension().is_some_and(|e| e == GGUF_EXTENSION))
+    {
+        ModelSelected::GGUF {
+            tok_model_id,
+            quantized_model_id: gguf
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map_or_else(|| ".".into(), |p| p.display().to_string()),
+            quantized_filename: shards
+                .iter()
+                .filter_map(|shard| shard.file_name())
+                .map(|f| f.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(GGUF_MULTI_FILE_DELIMITER),
+            quant: None,
+            tokenizer_json: None,
+            mmproj_filename: None,
+            // a multimodal-only architecture loads with the projector published beside its file
+            mmproj_selection: MmprojSelection::Any,
+            lora_adapters: Vec::new(),
+            lora_runtime_config: None,
+            dtype,
+            topology: None,
+            organization: None,
+            write_uqff: None,
+            imatrix: None,
+            calibration_file: None,
+            measure: None,
+            max_edge: None,
+            max_seq_len: AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN,
+            max_batch_size: AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE,
+            max_num_images: None,
+            max_image_length: None,
+            hf_cache_path: None,
+            matformer_config_path: None,
+            matformer_slice_name: None,
+        }
+    } else {
+        ModelSelected::Run {
+            model_id,
+            quant: None,
+            tokenizer_json: None,
+            dtype,
+            topology: None,
+            organization: None,
+            write_uqff: None,
+            from_uqff: None,
+            imatrix: None,
+            calibration_file: None,
+            measure: None,
+            exl3_out: None,
+            max_edge: None,
+            max_seq_len: AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN,
+            max_batch_size: AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE,
+            max_num_images: None,
+            max_image_length: None,
+            hf_cache_path: None,
+            matformer_config_path: None,
+            matformer_slice_name: None,
+        }
+    };
+    Ok(
+        resolve_model_source(model, token_source, false, QuantPolicy::GgufInput)
+            .await?
+            .model,
+    )
+}
+
+/// An engine over `model` that holds one sequence and no cache beside it.
+pub fn measuring_spec(
+    model: ModelSelected,
+    device: Option<String>,
+    token_source: &TokenSource,
+) -> EngineSpec {
+    EngineSpec {
+        model: Some(model),
+        model_id: None,
+        runtime: RuntimeSpec {
+            max_seqs: Some(1),
+            prefix_cache_n: Some(0),
+            paged_attn: Some(false),
+            token_source: Some(token_source.to_string()),
+            device,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }

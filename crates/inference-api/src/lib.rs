@@ -39,6 +39,7 @@ pub mod models;
 mod overlap_pass;
 pub use inference_protocol::openai;
 pub mod operations;
+pub mod quant_recipe;
 pub mod registry;
 pub mod request_body;
 pub use inference_protocol::responses_types;

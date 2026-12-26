@@ -18,37 +18,29 @@ use crate::tiny_models::{VULKAN, vulkan_at_once};
 #[cfg(feature = "cuda")]
 const CUDA_TOLERANCE: f32 = 1e-2;
 #[cfg(feature = "cuda")]
-const CUDA_TOLERANCES: Tolerances = &[
-    (
-        5e-2,
-        &[
-            "apertus",
-            "audio_flamingo3",
-            "ernie4_5_moe",
-            "gpt_oss",
-            "muse_glimmer",
-            "olmo",
-            "qwen2_5_vl",
-            "qwen2_vl",
-            "small_vlm/cogvlm",
-            "small_vlm/glm5v",
-            "small_vlm/internvl_internlm2",
-            "small_vlm/janus_pro",
-            "small_vlm/mistral_small4",
-            "small_vlm/muse_spark",
-            "small_vlm/phi4_vision",
-            "small_vlm/qwen3_omni",
-            "small_vlm/sarashina2_vision",
-            "spark2_5",
-        ],
-    ),
-    // the FP8 kernels read and write BF16
-    (
-        5e-2,
-        &["kolibri_fp8", "laguna_fp8", "ling3_fp8", "minimax_m2_fp8"],
-    ),
-    (2e-1, &["glm_moe_dsa_fp8", "spark2_5_fp8"]),
-];
+const CUDA_TOLERANCES: Tolerances = &[(
+    5e-2,
+    &[
+        "apertus",
+        "audio_flamingo3",
+        "ernie4_5_moe",
+        "gpt_oss",
+        "muse_glimmer",
+        "olmo",
+        "qwen2_5_vl",
+        "qwen2_vl",
+        "small_vlm/cogvlm",
+        "small_vlm/glm5v",
+        "small_vlm/internvl_internlm2",
+        "small_vlm/janus_pro",
+        "small_vlm/mistral_small4",
+        "small_vlm/muse_spark",
+        "small_vlm/phi4_vision",
+        "small_vlm/qwen3_omni",
+        "small_vlm/sarashina2_vision",
+        "spark2_5",
+    ],
+)];
 #[cfg(feature = "vulkan")]
 const VULKAN_TOLERANCE: f32 = 1e-3;
 // a chunk reads the ones before it from the f16 cache: these models move as far on the CPU between an f16 and an f32 one

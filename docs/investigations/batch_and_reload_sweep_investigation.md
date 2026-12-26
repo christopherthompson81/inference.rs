@@ -311,3 +311,39 @@ the Vulkan sweeps pass five times of five and the CUDA ones three of three.
 | chunks, CUDA | 18.5 to 22.5 s | |
 
 Six models at once on CUDA (12:57) are no faster: 20.2 and 22.8 s for chunks, 12.3 s for batches. It stays at four.
+
+## Run 26 - 2026-12-25 18:03
+
+The blockwise FP8 GLM model on CUDA: its mean KL divergence is 0.16 from the CPU's when the model is loaded whole
+(about 0.01 is the score itself), while the layer stream is within 5e-4. Is that BF16 rounding a random router
+amplifies, or a fault? One layer at a time, against the CPU's scores of the same tokens:
+
+| layers | sparse attention off, whole | sparse attention on, whole | on, streamed |
+|---|---|---|---|
+| 1 | 1.7e-3 | 6.4e-2 | 2.0e-4 |
+| 2 | 4.2e-3 | 1.4e-1 | 2.6e-4 |
+| 3 | 8.1e-3 | 1.2e-1 | 3.2e-4 |
+| 4 | 1.7e-2 | 1.6e-1 | 5.1e-4 |
+
+The first layer is dense, so it is not the experts. A trace of the linears shows the whole model's activations are F32
+and go through the FP8 matmul; the stream makes no FP8 matmul at all, as it dequantizes the layers it loads.
+`fp8_blockwise_matmul` had kernels for F16 and BF16 only, so it rounded F32 activations to BF16, summed in F32,
+rounded the sum to BF16 and gave it back as F32. The sparse attention's top-k then picks other tokens.
+
+So it is a fault: an F32 model computed every FP8 linear in BF16. The kernel now has an F32 instance. One layer whole:
+2.0e-4, as streamed. A kernel test holds the product to 1e-6 of its largest entry; BF16 leaves about 2e-3.
+
+What it was hiding, every FP8 model included:
+
+| check, on CUDA | allowed before | now |
+|---|---|---|
+| chunked prompts: Kolibri, Laguna, Ling 3, MiniMax M2 | 5e-2 | 1e-2, as every model |
+| chunked prompts: GLM, Spark 2.5 | 2e-1 | 1e-2 |
+| beside other requests: GLM; MiMo V2 | 5e-2; 5e-3 | 1e-3 |
+| kept prefixes, all | 1.5e-1 | 5e-2 |
+| streamed against whole, all | 1e-3 of the CPU | 1e-4 of CUDA's whole model |
+| GLM against transformers, F32 | 1.5e-1 | 1e-2 (1.9e-3 seen) |
+| MiniMax M2 against transformers, F32 | 5e-2 | 1e-2 (3.2e-3 seen) |
+| published configs and small vision models | 1.5e-1, 2.5e-1 | 2e-2, 6e-2 |
+
+A model loaded in BF16, the usual way to serve one, has BF16 activations with or without this and is unchanged.

@@ -94,9 +94,10 @@ const FP8_PROMPT: [u32; 12] = [11, 57, 203, 4, 98, 140, 33, 77, 19, 64, 222, 5];
 const FP8_INDEXER_TYPES: [&str; LAYERS] = ["full", "full", "full", "shared"];
 const FP8_DECODE_STEPS: usize = 5;
 const FP8_TOL: f32 = 1e-4;
-// the CUDA FP8 kernels read and write BF16; the F32 reference moves as far when its linears round to BF16
+// the prompt's attention kernel takes 16-bit operands
 #[cfg(feature = "cuda")]
-const FP8_CUDA_F32_TOL: f32 = 1.5e-1;
+const FP8_CUDA_F32_TOL: f32 = 1e-2;
+// the F32 reference moves as far when its linears round to BF16
 #[cfg(feature = "cuda")]
 const FP8_CUDA_BF16_TOL: f32 = 1.5e-1;
 // from here on a BF16 model quantizes its activations too, which the reference does not

@@ -1000,9 +1000,10 @@ impl Engine {
             | Request::WordTimestamps(_)
             | Request::TerminateAllSeqsNextStep => admission::AdmissionClass::BypassControl,
             Request::Terminate => admission::AdmissionClass::Shutdown,
-            Request::ReIsq(_) | Request::Calibration(_) | Request::ControlVectors(_) => {
-                admission::AdmissionClass::OrderedControl
-            }
+            Request::ReIsq(_)
+            | Request::Calibration(_)
+            | Request::ControlVectors(_)
+            | Request::PagedCacheLayers(_) => admission::AdmissionClass::OrderedControl,
         }
     }
 

@@ -97,7 +97,8 @@ pub fn checkpoint_id(model: &ModelSelected) -> Option<&str> {
     }
 }
 
-fn available_bytes(path: &Path) -> Option<u64> {
+/// Bytes free on the filesystem that holds the absolute `path`, when it is one the system lists.
+pub fn available_bytes(path: &Path) -> Option<u64> {
     let disks = Disks::new_with_refreshed_list();
     disks
         .list()

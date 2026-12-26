@@ -244,7 +244,7 @@ pub use inference_quant::parse_isq_value;
 pub use inference_quant::{IsqBits, IsqType};
 pub use inference_sandbox::{NetworkMode, SandboxMode, SandboxPolicy, SandboxProfile};
 pub use paged_attention::{
-    MemoryGpuConfig, PagedAttentionConfig, PagedCacheLayers, PagedCacheType,
+    KvProfile, MemoryGpuConfig, PagedAttentionConfig, PagedCacheLayers, PagedCacheType,
 };
 #[cfg(feature = "models-gemma")]
 pub use pipeline::GemmaLoader;
@@ -293,12 +293,13 @@ pub use request::{
     ApproximateUserLocation, AudioReplyFormat, CalibrationAction, CalibrationRequest, Constraint,
     ControlVectorRequest, DetokenizationRequest, DiarizationProgressHook, EmbeddingPart,
     FINISH_REASON_CANCELED, FINISH_REASON_LENGTH, ImageGenerationResponseFormat,
-    JointDecisionRequest, LlguidanceGrammar, MessageContent, NormalRequest, ReasoningEffort,
-    RequantizeRequest, Request, RequestCancellation, RequestMessage, SearchContextSize,
-    TeacherForcing, TokenizationRequest, TranscriptionProgressHook, TranscriptionStreamOp,
-    TranscriptionStreamRequest, TranscriptionStreamUpdate, WebSearchContentType, WebSearchFilters,
-    WebSearchImageSettings, WebSearchOptions, WebSearchReturnTokenBudget, WebSearchUserLocation,
-    WordTimestampsRequest, resolve_reasoning_controls,
+    JointDecisionRequest, LlguidanceGrammar, MessageContent, NormalRequest,
+    PagedCacheLayersRequest, PagedCacheLayersState, ReasoningEffort, RequantizeRequest, Request,
+    RequestCancellation, RequestMessage, SearchContextSize, TeacherForcing, TokenizationRequest,
+    TranscriptionProgressHook, TranscriptionStreamOp, TranscriptionStreamRequest,
+    TranscriptionStreamUpdate, WebSearchContentType, WebSearchFilters, WebSearchImageSettings,
+    WebSearchOptions, WebSearchReturnTokenBudget, WebSearchUserLocation, WordTimestampsRequest,
+    resolve_reasoning_controls,
 };
 pub use response::*;
 pub use sampler::{

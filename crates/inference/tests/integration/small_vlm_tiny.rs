@@ -79,8 +79,6 @@ const HISS_PERIOD: u64 = 1009;
 const VIDEO_FPS: f64 = 2.0;
 const CPU_TOL: f32 = 5e-3;
 const CUDA_TOL: f32 = 6e-2;
-// the blockwise FP8 kernels read and write BF16; the reference moves by 0.15 when its FP8 linears do
-const BLOCKWISE_FP8_CUDA_TOL: f32 = 2.5e-1;
 // its first video chat moves by 0.17 on the CPU when only the K/V cache is f16; the least mistake moves it by 10
 const LING3_VL: &str = "ling3_vl";
 const LING3_VL_CUDA_TOL: f32 = 2.5e-1;
@@ -445,8 +443,6 @@ async fn chats_as_published(fixture: &Path) -> anyhow::Result<()> {
     let golden = &golden;
     let has_cuda = cfg!(feature = "cuda") && Device::new_cuda(0).is_ok();
     let has_gguf = fixture.join(GGUF).exists();
-    let blockwise_fp8 =
-        std::fs::read_to_string(fixture.join("config.json"))?.contains("weight_block_size");
     let mut failures = Vec::new();
     for gguf in [false, true].into_iter().filter(|gguf| !gguf || has_gguf) {
         let checkpoint = copied(fixture, gguf)?;
@@ -456,7 +452,6 @@ async fn chats_as_published(fixture: &Path) -> anyhow::Result<()> {
         };
         for cuda in [false, true].into_iter().filter(|cuda| !cuda || has_cuda) {
             let tol = match cuda {
-                true if blockwise_fp8 && !gguf => BLOCKWISE_FP8_CUDA_TOL,
                 true if fixture.ends_with(LING3_VL) => LING3_VL_CUDA_TOL,
                 true => CUDA_TOL,
                 false => CPU_TOL,

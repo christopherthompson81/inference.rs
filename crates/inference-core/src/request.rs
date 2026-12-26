@@ -528,6 +528,22 @@ pub struct ControlVectorRequest {
     pub response: Sender<anyhow::Result<ControlVectorState>>,
 }
 
+/// Stores a model's paged K/V by other per-layer types over the base type it was loaded with (`Some`), its weights and
+/// blocks kept and its prefix cache emptied, or reads them (`None`); answered with the types in effect after.
+#[derive(Clone)]
+pub struct PagedCacheLayersRequest {
+    pub layers: Option<crate::paged_attention::PagedCacheLayers>,
+    pub response: Sender<anyhow::Result<PagedCacheLayersState>>,
+}
+
+/// What a loaded model's own layers store their paged K/V as.
+#[derive(Clone, Debug)]
+pub struct PagedCacheLayersState {
+    pub fingerprint: crate::paged_attention::KvFingerprint,
+    /// The layers with a paged K/V cache, by index.
+    pub layers: std::collections::BTreeMap<usize, crate::paged_attention::PagedCacheType>,
+}
+
 /// A model's control vectors, and the key a vector derived on it is kept under (its name and config overrides).
 #[derive(Clone, Debug)]
 pub struct ControlVectorState {
@@ -587,6 +603,8 @@ pub enum Request {
     #[serde(skip)]
     ControlVectors(ControlVectorRequest),
     #[serde(skip)]
+    PagedCacheLayers(Box<PagedCacheLayersRequest>),
+    #[serde(skip)]
     WordTimestamps(WordTimestampsRequest),
     // Sending a terminate request causes the `run` function to return to the thread created in `InferenceRs::new`,
     // and then Engine will be dropped.
@@ -621,6 +639,9 @@ impl Debug for Request {
             }
             Request::Detokenize(req) => {
                 write!(f, "Tokenization Request {:?}", req.tokens)
+            }
+            Request::PagedCacheLayers(req) => {
+                write!(f, "Paged Cache Layers Request {:?}", req.layers)
             }
             Request::ControlVectors(req) => {
                 write!(f, "Control Vectors Request {:?}", req.set)

@@ -282,6 +282,20 @@ inference_tensor::kernel_library! {
             stream: inference_tensor::cuda::cudarc::driver::sys::CUstream,
         );
 
+        pub(crate) fn launch_fp8_matmul_f32(
+            input: *const f32,
+            weight: *const F8E4M3,
+            weight_scale: *const f32,
+            output: *mut f32,
+            m: i32,
+            n: i32,
+            k: i32,
+            scale_row_stride: i32,
+            block_size_y: i32,
+            block_size_x: i32,
+            stream: inference_tensor::cuda::cudarc::driver::sys::CUstream,
+        );
+
         pub(crate) fn launch_fp8_w8a16_gemv_bf16(
             x: *const bf16,
             weight: *const F8E4M3,

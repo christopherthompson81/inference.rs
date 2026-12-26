@@ -20,8 +20,6 @@ use crate::{local_attention_tiny, published_tiny};
 const TOP: usize = 8;
 // the keys and values kept on the CPU are f16, as are the operands of CUDA's prompt attention
 pub(crate) const TOLERANCE: f64 = if cfg!(feature = "cuda") { 5e-2 } else { 1e-2 };
-// the FP8 kernels read and write bf16 on CUDA
-const FP8_CUDA_TOLERANCE: f64 = 1.5e-1;
 // past the tiny models' windows and the blocks a prefix is kept in
 pub(crate) const PROMPT_LEN: usize = 75;
 const TURN: usize = 20;
@@ -224,16 +222,11 @@ async fn text_faults(
     multimodal: bool,
 ) -> anyhow::Result<Vec<String>> {
     let mut found = Vec::new();
-    let tolerance = if cfg!(feature = "cuda") && name.ends_with("_fp8") {
-        FP8_CUDA_TOLERANCE
-    } else {
-        TOLERANCE
-    };
     // paged attention keeps whole blocks, and no recurrent state for prompts this short
     for (paged, keeps) in [(false, Keeps::Ends), (true, Keeps::Unchecked)] {
         let plain = load(dir.path(), multimodal, None, paged).await?;
         let keeping = load(dir.path(), multimodal, Some(KEPT_PREFIXES), paged).await?;
-        let faults = faults(&plain, &keeping, keeps, PROMPT_LEN, tolerance).await?;
+        let faults = faults(&plain, &keeping, keeps, PROMPT_LEN, TOLERANCE).await?;
         found.extend(
             faults
                 .iter()

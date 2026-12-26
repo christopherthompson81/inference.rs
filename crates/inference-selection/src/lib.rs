@@ -8,6 +8,7 @@ pub mod model_metadata;
 mod model_selected;
 pub mod quant;
 pub mod recipes;
+pub use recipes::available_bytes;
 pub mod resource_plan;
 mod tuning;
 

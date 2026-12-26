@@ -15,7 +15,13 @@ use inference_api::{
     },
     engine_logits::{KldBase, KldBaseJob},
     gguf_requantize, hidream_gguf, initialize_logging,
-    measure::{Placement, ScoringPath, measure, run_load},
+    measure::{
+        KvSweepConfig, Placement, ScoringPath, measure, measured_model, measuring_spec, run_load,
+        sweep_kv_layers,
+    },
+    quant_recipe::{
+        self, Recipe, RefineConfig, RefineStart, Scoring, SweepTable, Target, write_json,
+    },
     uqff::{QuantPolicy, resolve_model_source},
 };
 
@@ -23,21 +29,20 @@ use super::serve::{self, extract_device_settings};
 use crate::args::{
     AdapterOptions, AsrQuantizeOptions, CacheOptions, DeviceOptions, Exl3QuantizeOptions,
     FormatOptions, GgufQuantizeOptions, GlobalOptions, HessiansOptions, HiDreamQuantizeOptions,
-    ImatrixConvertOptions, KldOptions, MatformerSelection, MmprojOptions, ModelSourceOptions,
-    ModelType, MultimodalAdapterOptions, MultimodalOptions, NemotronTranscribeAudioOptions,
-    OuttypeChoice, QuantizationOptions, QuantizeDeviceOptions, QuantizeModelSourceOptions,
-    QuantizeModelType, QuantizeMultimodalOptions, QuantizeQuantizationOptions, QuantizerChoice,
-    WorldgenQuantizeOptions,
+    ImatrixConvertOptions, KldOptions, KvLayersOptions, MatformerSelection, MmprojOptions,
+    ModelSourceOptions, ModelType, MultimodalAdapterOptions, MultimodalOptions,
+    NemotronTranscribeAudioOptions, OuttypeChoice, QuantizationOptions, QuantizeDeviceOptions,
+    QuantizeModelSourceOptions, QuantizeModelType, QuantizeMultimodalOptions,
+    QuantizeQuantizationOptions, QuantizerChoice, RecipeCommand, RecipeScoringOptions,
+    RecipeSourceOptions, WorldgenQuantizeOptions,
 };
 
-// between a split GGUF's shards in one argument, as `-f` takes them
-const GGUF_SHARD_SEPARATOR: &str = ";";
 const MIB: f64 = (1u64 << 20) as f64;
-const GGUF_EXTENSION: &str = "gguf";
 // a KLD base's chunks are 512 tokens by default; the paged cache a quantized-cache score runs through takes a few
 const KLD_PAGED_CONTEXT: usize = 4096;
 // tokens past a chunk's the paged cache is sized for: the planner's context comes out a block short of what it is asked
 const KLD_PAGED_SLACK: usize = 64;
+const REFINE_STATE: &str = "refine.json";
 const REPORT_HESSIANS_ENV: &str = "INFERENCE_GPTQ_REPORT_HESSIANS";
 
 /// Extract ISQ values from the QuantizeModelType
@@ -129,175 +134,217 @@ pub fn run_hidream_quantize(options: HiDreamQuantizeOptions, global: GlobalOptio
 pub fn run_gguf_quantize(options: GgufQuantizeOptions) -> Result<()> {
     initialize_logging();
     let gpu = (!options.cpu || options.hessians.is_some())
-        .then(|| {
-            inference_tensor::Device::new_cuda(0).ok().or_else(|| {
-                options
-                    .hessians
-                    .is_none()
-                    .then(|| inference_tensor::Device::new_vulkan(0).ok())
-                    .flatten()
-            })
-        })
+        .then(|| gguf_requantize::quantizer_gpu(options.hessians.is_some()))
         .flatten();
-    // a checkpoint converted here, when no float GGUF is given
-    let converted = match options.model.clone() {
-        Some(model) => Source::Gguf(model),
-        None => {
-            let dir = options
-                .checkpoint
-                .clone()
-                .expect("clap requires a checkpoint without a model");
-            if gguf_requantize::is_inkling2_checkpoint(&dir)
-                && options.tensor_types.is_empty()
-                && options.outtype.is_none()
-            {
-                return write_inkling2_recipe(&options, &dir, gpu);
-            }
-            anyhow::ensure!(
-                options.hessians.is_none(),
-                "`--hessians` binds to a GGUF's tensors: convert the checkpoint to a float GGUF first, then quantize that"
-            );
-            let convert = gguf_requantize::ConvertOptions {
-                outtype: options.outtype.map(|t| match t {
-                    OuttypeChoice::F32 => gguf_requantize::FloatType::F32,
-                    OuttypeChoice::F16 => gguf_requantize::FloatType::F16,
-                    OuttypeChoice::Bf16 => gguf_requantize::FloatType::Bf16,
-                }),
-                tokenizer_pre: options.tokenizer_pre.clone(),
-            };
-            Source::Checkpoint(Box::new(gguf_requantize::HfGgufSource::open(
-                &dir, &convert,
-            )?))
-        }
-    };
-    let rules = options
-        .tensor_types
-        .iter()
-        .map(|rule| {
-            let Some((pattern, ty)) = rule.rsplit_once('=') else {
-                anyhow::bail!("`--tensor-type {rule}` is not `<regex>=<type>`");
-            };
-            Ok((
-                regex::Regex::new(pattern)?,
-                gguf_requantize::writable_type(ty)?,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let imatrix = options
-        .imatrix
-        .as_deref()
-        .map(gguf_requantize::load_imatrix)
-        .transpose()?;
-    if let Some(imatrix) = &imatrix {
-        info!("Loaded an imatrix of {} tensors", imatrix.len());
+    #[cfg(feature = "cuda")]
+    if let Some(inference_tensor::Device::Cuda(dev)) = &gpu {
+        // SAFETY: every quantizer runs on the device's one stream, so no use crosses streams; the
+        // per-buffer events otherwise cost a create and destroy each (most of a stack's GPTQ setup)
+        unsafe { dev.disable_event_tracking() };
     }
-    let quantizer = match options.quantizer {
-        QuantizerChoice::LlamaCpp => gguf_requantize::Quantizer::LlamaCpp,
-        QuantizerChoice::IkLlama => gguf_requantize::Quantizer::IkLlama,
-    };
-    let plan = gguf_requantize::RequantizePlan {
-        rules,
-        imatrix,
-        quantizer,
-        reuse: options.reuse.clone(),
-        only: options.only.as_deref().map(regex::Regex::new).transpose()?,
-        gpu: gpu.inspect(|device| {
-            #[cfg(feature = "cuda")]
-            if let inference_tensor::Device::Cuda(dev) = device {
-                // SAFETY: every quantizer runs on the device's one stream, so no use crosses streams; the
-                // per-buffer events otherwise cost a create and destroy each (most of a stack's GPTQ setup)
-                unsafe { dev.disable_event_tracking() };
-            }
-            #[cfg(not(feature = "cuda"))]
-            let _ = device;
-        }),
-        hessians: options
-            .hessians
-            .as_deref()
-            .map(|path| -> Result<Box<dyn gguf_requantize::HessianSource>> {
-                if path.is_dir() {
-                    let dir = gguf_requantize::hessians_for_gguf(path, converted.gguf()?)?;
-                    if !dir.unmatched.is_empty() {
-                        warn!(
-                            "{} Hessians bind to no tensor of the GGUF: {}",
-                            dir.unmatched.len(),
-                            dir.unmatched.join(", ")
-                        );
-                    }
-                    info!(
-                        "Hessians for {} tensors from `{}`",
-                        dir.len(),
-                        path.display()
-                    );
-                    Ok(Box::new(dir))
-                } else {
-                    Ok(Box::new(gguf_requantize::HessianFile::open(path)?))
-                }
-            })
-            .transpose()?,
+    let mut rules = options.tensor_types.clone();
+    if let Some(recipe) = &options.recipe {
+        rules.extend(Recipe::read(recipe)?.tensor_types());
+    }
+    if let (None, Some(dir)) = (&options.model, &options.checkpoint)
+        && gguf_requantize::is_inkling2_checkpoint(dir)
+        && rules.is_empty()
+        && options.outtype.is_none()
+    {
+        return write_inkling2_recipe(&options, dir, gpu);
+    }
+    let mut requantizer = gguf_requantize::Requantizer::open(&gguf_requantize::RequantizeInputs {
+        model: options.model,
+        checkpoint: options.checkpoint,
+        convert: gguf_requantize::ConvertOptions {
+            outtype: options.outtype.map(|t| match t {
+                OuttypeChoice::F32 => gguf_requantize::FloatType::F32,
+                OuttypeChoice::F16 => gguf_requantize::FloatType::F16,
+                OuttypeChoice::Bf16 => gguf_requantize::FloatType::Bf16,
+            }),
+            tokenizer_pre: options.tokenizer_pre,
+        },
+        imatrix: options.imatrix,
+        quantizer: options.quantizer.into(),
+        hessians: options.hessians,
         hessian_weights_only: options.hessian_weights_only,
         gptq_damp: options.gptq_damp,
         // a diagnostic: GPTQ's report measured over another calibration's Hessians
-        report_hessians: std::env::var_os(REPORT_HESSIANS_ENV)
-            .map(|dir| -> Result<Box<dyn gguf_requantize::HessianSource>> {
-                Ok(Box::new(gguf_requantize::hessians_for_gguf(
-                    Path::new(&dir),
-                    converted.gguf()?,
-                )?))
-            })
-            .transpose()?,
-        checkpoint: options
-            .checkpoint
-            .as_deref()
-            .filter(|_| options.model.is_some())
-            .map(
-                |dir| -> Result<Box<dyn gguf_requantize::CheckpointSource>> {
-                    let experts =
-                        gguf_requantize::official_checkpoint_experts(dir)?.ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "`{}` is no checkpoint whose expert stacks are known",
-                                dir.display()
-                            )
-                        })?;
-                    Ok(Box::new(experts))
-                },
-            )
-            .transpose()?,
-    };
+        report_hessians: std::env::var_os(REPORT_HESSIANS_ENV).map(PathBuf::from),
+        gpu,
+    })?;
+    requantizer.plan.rules = gguf_requantize::tensor_rules(&rules)?;
+    requantizer.plan.reuse = options.reuse;
+    requantizer.plan.only = options.only.as_deref().map(regex::Regex::new).transpose()?;
     let progress = |i: usize, n: usize, name: &str| info!("[{}/{n}] {name}", i + 1);
-    let requantize = || match &converted {
-        Source::Gguf(model) => {
-            gguf_requantize::requantize_gguf(model, &options.output_path, &plan, progress)
-        }
-        Source::Checkpoint(source) => gguf_requantize::requantize_source(
-            source.as_ref(),
-            &options.output_path,
-            &plan,
-            progress,
-        ),
-    };
-    // every logical CPU: the scale searches gain ~1.26x from the hyperthreads, the gemm pool's reason too
-    let summary = match inference_tensor::utils::smt_gemm_pool() {
-        Some(pool) => pool.install(requantize)?,
-        None => requantize()?,
-    };
+    let summary = requantizer.write(&options.output_path, progress)?;
     report_requantize(&options.output_path, &summary);
     Ok(())
 }
 
-/// What `quantize gguf` rewrites: a float GGUF, or a checkpoint converted as it is read.
-enum Source {
-    Gguf(PathBuf),
-    Checkpoint(Box<gguf_requantize::HfGgufSource>),
+impl From<QuantizerChoice> for gguf_requantize::Quantizer {
+    fn from(choice: QuantizerChoice) -> Self {
+        match choice {
+            QuantizerChoice::LlamaCpp => Self::LlamaCpp,
+            QuantizerChoice::IkLlama => Self::IkLlama,
+        }
+    }
 }
 
-impl Source {
-    fn gguf(&self) -> Result<&Path> {
-        match self {
-            Self::Gguf(path) => Ok(path),
-            Self::Checkpoint(_) => anyhow::bail!(
-                "Hessians bind to a GGUF's tensors: convert the checkpoint to a float GGUF first, then quantize that"
-            ),
+/// Finds a model's tensor groups, prices their types, allocates them, scores recipes and refines one.
+pub async fn run_recipe(command: RecipeCommand, global: GlobalOptions) -> Result<()> {
+    initialize_logging();
+    match command {
+        RecipeCommand::Groups { source, output } => {
+            let recipe = recipe_groups(&source.into())?;
+            write_json(&output, &recipe)
+        }
+        RecipeCommand::Sweep {
+            source,
+            scoring,
+            recipe,
+            output,
+        } => {
+            let inputs = source.into();
+            let recipe = recipe_or_groups(recipe.as_deref(), &inputs)?;
+            let table = quant_recipe::sweep(&inputs, &scoring.on(&global), &recipe).await?;
+            write_json(&output, &table)
+        }
+        RecipeCommand::Allocate {
+            sweep,
+            max_bytes,
+            max_kld,
+            output,
+        } => {
+            let table = SweepTable::read(&sweep)?;
+            let target = match (max_bytes, max_kld) {
+                (Some(bytes), _) => Target::MaxBytes(bytes),
+                (None, Some(kld)) => Target::MaxKld(kld),
+                (None, None) => unreachable!("clap requires a target"),
+            };
+            let Some((recipe, bytes, kld)) = quant_recipe::allocate(&table, target) else {
+                anyhow::bail!("no choice of the swept types meets the target");
+            };
+            info!("Predicted: {bytes} B, KLD {kld:.5}");
+            report_recipe(&recipe);
+            write_json(&output, &recipe)
+        }
+        RecipeCommand::Measure {
+            source,
+            scoring,
+            recipes,
+            output,
+        } => {
+            let named = recipes
+                .iter()
+                .map(|path| Ok((path.display().to_string(), Recipe::read(path)?)))
+                .collect::<Result<Vec<_>>>()?;
+            let scoring = scoring.on(&global);
+            let measured = quant_recipe::measure_recipes(&source.into(), &scoring, &named).await?;
+            for recipe in &measured {
+                info!(
+                    "{} B, KLD {:+.5} +/- {:.5} from the first: {}",
+                    recipe.bytes, recipe.delta, recipe.error, recipe.run
+                );
+            }
+            match output {
+                Some(output) => write_json(&output, &measured),
+                None => Ok(()),
+            }
+        }
+        RecipeCommand::Refine(options) => {
+            let inputs = options.source.into();
+            let scoring = options.scoring.on(&global);
+            let start = match &options.resume {
+                Some(state) => RefineStart::Resume(quant_recipe::RefineState::read(state)?),
+                None => RefineStart::Recipe(recipe_or_groups(options.recipe.as_deref(), &inputs)?),
+            };
+            let config = RefineConfig {
+                max_bytes: options.max_bytes,
+                rounds: options.rounds,
+                pairs: options.pairs,
+                state: options
+                    .state
+                    .or(options.resume)
+                    .unwrap_or_else(|| scoring.work.join(REFINE_STATE)),
+            };
+            let state = quant_recipe::refine(&inputs, &scoring, start, &config).await?;
+            report_recipe(&state.recipe);
+            if !state.settled {
+                info!(
+                    "The rounds ran out with moves still helping: `--resume {}` goes on",
+                    config.state.display()
+                );
+            }
+            write_json(&options.output, &state.recipe)
+        }
+    }
+}
+
+fn recipe_groups(inputs: &gguf_requantize::RequantizeInputs) -> Result<Recipe> {
+    let found = quant_recipe::discover(gguf_requantize::Requantizer::open(inputs)?.header());
+    if !found.left.is_empty() {
+        info!(
+            "{} matrices of no group stay as the source stores them: {}",
+            found.left.len(),
+            found.left.join(", ")
+        );
+    }
+    report_recipe(&found.recipe);
+    Ok(found.recipe)
+}
+
+fn recipe_or_groups(
+    recipe: Option<&Path>,
+    inputs: &gguf_requantize::RequantizeInputs,
+) -> Result<Recipe> {
+    recipe.map_or_else(|| recipe_groups(inputs), Recipe::read)
+}
+
+fn report_recipe(recipe: &Recipe) {
+    for group in &recipe.groups {
+        let types = group.ladder.types().collect::<Vec<_>>().join(", ");
+        info!(
+            "  {:20} {:8} of {types}: {}",
+            group.name, group.ty, group.pattern
+        );
+    }
+    for rule in &recipe.rules {
+        info!("  {rule}");
+    }
+}
+
+impl From<RecipeSourceOptions> for gguf_requantize::RequantizeInputs {
+    fn from(options: RecipeSourceOptions) -> Self {
+        let hessians = options.hessians.is_some();
+        Self {
+            gpu: (!options.cpu || hessians)
+                .then(|| gguf_requantize::quantizer_gpu(hessians))
+                .flatten(),
+            model: options.model,
+            checkpoint: options.checkpoint,
+            convert: gguf_requantize::ConvertOptions {
+                outtype: None,
+                tokenizer_pre: options.tokenizer_pre,
+            },
+            imatrix: options.imatrix,
+            quantizer: options.quantizer.into(),
+            hessians: options.hessians,
+            hessian_weights_only: false,
+            gptq_damp: options.gptq_damp,
+            report_hessians: None,
+        }
+    }
+}
+
+impl RecipeScoringOptions {
+    fn on(self, global: &GlobalOptions) -> Scoring {
+        Scoring {
+            bases: self.kld_base,
+            tok_model_id: self.tok_model_id,
+            device: self.device,
+            token_source: global.token_source.clone(),
+            work: self.work,
         }
     }
 }
@@ -400,7 +447,7 @@ pub async fn run_exl3_quantize(options: Exl3QuantizeOptions, global: GlobalOptio
     let model = resolve_model_source(model, &global.token_source, false, QuantPolicy::GgufInput)
         .await?
         .model;
-    let mut spec = measuring_spec(model, options.device, &global);
+    let mut spec = measuring_spec(model, options.device, &global.token_source);
     if !run_load(spec.clone()).await? {
         warn!(
             "This model does not build its layers one at a time to stream them; loading it whole."
@@ -415,27 +462,6 @@ pub async fn run_exl3_quantize(options: Exl3QuantizeOptions, global: GlobalOptio
         run_load(spec).await?;
     }
     Ok(())
-}
-
-// an engine over `model` that holds one sequence and no cache beside it
-fn measuring_spec(
-    model: ModelSelected,
-    device: Option<String>,
-    global: &GlobalOptions,
-) -> EngineSpec {
-    EngineSpec {
-        model: Some(model),
-        model_id: None,
-        runtime: RuntimeSpec {
-            max_seqs: Some(1),
-            prefix_cache_n: Some(0),
-            paged_attn: Some(false),
-            token_source: Some(global.token_source.to_string()),
-            device,
-            ..Default::default()
-        },
-        ..Default::default()
-    }
 }
 
 fn placement(resident: bool) -> Placement {
@@ -454,7 +480,13 @@ pub async fn run_kld(options: KldOptions, global: GlobalOptions) -> Result<()> {
     } else {
         ModelDType::BF16
     });
-    let model = measured_model(options.model_id, options.tok_model_id, dtype, &global).await?;
+    let model = measured_model(
+        options.model_id,
+        options.tok_model_id,
+        dtype,
+        &global.token_source,
+    )
+    .await?;
     let paged = options.cache_type.is_some() || options.decode;
     let (config, n_ctx) = match options.text {
         Some(text) => {
@@ -470,10 +502,7 @@ pub async fn run_kld(options: KldOptions, global: GlobalOptions) -> Result<()> {
             (MeasureConfig::WriteBase(job), options.ctx)
         }
         None => {
-            let mut longest = 0;
-            for base in &options.kld_base {
-                longest = longest.max(KldBase::open(base)?.n_ctx);
-            }
+            let longest = longest_chunk(&options.kld_base)?;
             let score = KldScoreConfig {
                 bases: options.kld_base,
                 candidates: options.candidate,
@@ -482,14 +511,15 @@ pub async fn run_kld(options: KldOptions, global: GlobalOptions) -> Result<()> {
             (MeasureConfig::Score(score), longest)
         }
     };
-    let mut spec = measuring_spec(model, options.device, &global);
+    let mut spec = measuring_spec(model, options.device, &global.token_source);
     spec.runtime.residual_activations = options.residual_activations;
     // a paged cache would take the memory the full logits need, unless its storage is what is measured or decode
     // steps score (generation's path); then it is sized for a chunk
     spec.runtime.paged_attn = Some(paged);
     spec.runtime.paged_cache = PagedCacheSpec {
-        context_len: paged.then(|| (n_ctx + KLD_PAGED_SLACK).max(KLD_PAGED_CONTEXT)),
+        context_len: paged.then(|| paged_context(n_ctx)),
         cache_type: options.cache_type.unwrap_or_default(),
+        cache_layers: options.cache_layers.unwrap_or_default(),
         ..Default::default()
     };
     let path = if options.decode {
@@ -500,87 +530,49 @@ pub async fn run_kld(options: KldOptions, global: GlobalOptions) -> Result<()> {
     measure(spec, config, placement(options.resident), path).await
 }
 
-// `model_id` (a GGUF file or a model) resolved to load in `dtype`
-async fn measured_model(
-    model_id: String,
-    tok_model_id: Option<String>,
-    dtype: ModelDType,
-    global: &GlobalOptions,
-) -> Result<ModelSelected> {
-    // a split GGUF's shards `;`-separated, in one directory
-    let shards = model_id
-        .split(GGUF_SHARD_SEPARATOR)
-        .map(Path::new)
-        .collect::<Vec<_>>();
-    let gguf = shards[0];
-    let model = if shards
-        .iter()
-        .all(|shard| shard.is_file() && shard.extension().is_some_and(|e| e == GGUF_EXTENSION))
-    {
-        ModelSelected::GGUF {
-            tok_model_id,
-            quantized_model_id: gguf
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .map_or_else(|| ".".into(), |p| p.display().to_string()),
-            quantized_filename: shards
-                .iter()
-                .filter_map(|shard| shard.file_name())
-                .map(|f| f.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join(GGUF_SHARD_SEPARATOR),
-            quant: None,
-            tokenizer_json: None,
-            mmproj_filename: None,
-            // a multimodal-only architecture loads with the projector published beside its file
-            mmproj_selection: inference_api::engine::MmprojSelection::Any,
-            lora_adapters: Vec::new(),
-            lora_runtime_config: None,
-            dtype,
-            topology: None,
-            organization: None,
-            write_uqff: None,
-            imatrix: None,
-            calibration_file: None,
-            measure: None,
-            max_edge: None,
-            max_seq_len: inference_api::engine::AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN,
-            max_batch_size: inference_api::engine::AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE,
-            max_num_images: None,
-            max_image_length: None,
-            hf_cache_path: None,
-            matformer_config_path: None,
-            matformer_slice_name: None,
-        }
-    } else {
-        ModelSelected::Run {
-            model_id,
-            quant: None,
-            tokenizer_json: None,
-            dtype,
-            topology: None,
-            organization: None,
-            write_uqff: None,
-            from_uqff: None,
-            imatrix: None,
-            calibration_file: None,
-            measure: None,
-            exl3_out: None,
-            max_edge: None,
-            max_seq_len: inference_api::engine::AutoDeviceMapParams::DEFAULT_MAX_SEQ_LEN,
-            max_batch_size: inference_api::engine::AutoDeviceMapParams::DEFAULT_MAX_BATCH_SIZE,
-            max_num_images: None,
-            max_image_length: None,
-            hf_cache_path: None,
-            matformer_config_path: None,
-            matformer_slice_name: None,
-        }
-    };
-    Ok(
-        resolve_model_source(model, &global.token_source, false, QuantPolicy::GgufInput)
-            .await?
-            .model,
+fn longest_chunk(bases: &[PathBuf]) -> Result<usize> {
+    let mut longest = 0;
+    for base in bases {
+        longest = longest.max(KldBase::open(base)?.n_ctx);
+    }
+    Ok(longest)
+}
+
+fn paged_context(chunk: usize) -> usize {
+    (chunk + KLD_PAGED_SLACK).max(KLD_PAGED_CONTEXT)
+}
+
+/// Sweep which layers' K/V cache a low bit width hurts.
+pub async fn run_kv_layers(options: KvLayersOptions, global: GlobalOptions) -> Result<()> {
+    initialize_logging();
+    let name = options.name.unwrap_or_else(|| options.model_id.clone());
+    let model = measured_model(
+        options.model_id,
+        options.tok_model_id,
+        options.dtype,
+        &global.token_source,
     )
+    .await?;
+    let mut spec = measuring_spec(model, options.device, &global.token_source);
+    spec.runtime.paged_attn = Some(true);
+    spec.runtime.paged_cache = PagedCacheSpec {
+        context_len: Some(paged_context(longest_chunk(&options.kld_base)?)),
+        cache_type: options.cache_type,
+        ..Default::default()
+    };
+    let config = KvSweepConfig {
+        bases: options.kld_base,
+        probe: options.probe,
+        layers: options.layers.map(|layers| layers.0),
+        threshold: options.threshold,
+        name,
+    };
+    let sweep = sweep_kv_layers(spec, &config).await?;
+    if let Some(output) = options.output_path {
+        std::fs::write(output, serde_json::to_string_pretty(&sweep)?)?;
+    }
+    println!("{}", serde_json::to_string_pretty(&sweep.profile)?);
+    Ok(())
 }
 
 /// Collect a model's Hessians over a calibration text.
@@ -590,7 +582,7 @@ pub async fn run_hessians(options: HessiansOptions, global: GlobalOptions) -> Re
         options.model_id,
         options.tok_model_id,
         ModelDType::BF16,
-        &global,
+        &global.token_source,
     )
     .await?;
     let config = HessiansConfig {
@@ -603,7 +595,7 @@ pub async fn run_hessians(options: HessiansOptions, global: GlobalOptions) -> Re
         resident: options.resident,
     };
     measure(
-        measuring_spec(model, options.device, &global),
+        measuring_spec(model, options.device, &global.token_source),
         MeasureConfig::Hessians(config),
         placement(options.resident),
         ScoringPath::Prompt,
@@ -1175,6 +1167,8 @@ mod tests {
             | QuantizeCommand::Mmproj(_)
             | QuantizeCommand::Exl3(_)
             | QuantizeCommand::Hessians(_)
+            | QuantizeCommand::KvLayers(_)
+            | QuantizeCommand::Recipe(_)
             | QuantizeCommand::Kld(_) => {
                 unreachable!("these tests quantize UQFF")
             }
