@@ -32,6 +32,7 @@ mod ernie4_5_tiny;
 mod exaone_tiny;
 mod falcon_h1_tiny;
 mod gemma3_tiny;
+mod ggml_tiny;
 mod gguf_embedding_tiny;
 mod gguf_iq;
 mod gguf_logits_tiny;

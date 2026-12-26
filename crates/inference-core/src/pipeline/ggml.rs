@@ -11,6 +11,7 @@ use crate::attention::ATTENTION_CHUNK_SIZE;
 use crate::device_map::DeviceMapper;
 #[cfg(feature = "models-llama")]
 use crate::models::quantized_llama::ModelWeights as QLlama;
+use crate::paged_attention::{KvCacheLayout, ModelConfigMetadata};
 use crate::pipeline::ChatTemplate;
 use crate::pipeline::LoadOptions;
 use crate::pipeline::chat_template::{GenerationConfig, calculate_eos_tokens};
@@ -203,6 +204,8 @@ impl Loader for GGMLLoader {
         };
 
         let internal_dtype = dtype.try_into_dtype(&[device]).unwrap();
+        let hidden_size = model.hparams.n_embd as usize;
+        let num_attn_heads = model.hparams.n_head as usize;
         let model = ggml_model(model, self.config.gqa, internal_dtype)?;
 
         let tokenizer = get_tokenizer(paths.get_tokenizer_filename(), None)?;
@@ -223,6 +226,17 @@ impl Loader for GGMLLoader {
 
         let max_seq_len = model.max_seq_len();
         let num_hidden_layers = model.num_hidden_layers();
+        let model_metadata = ModelConfigMetadata {
+            max_seq_len,
+            num_layers: num_hidden_layers,
+            hidden_size,
+            num_kv_heads: num_attn_heads / self.config.gqa,
+            num_attn_heads,
+            sliding_window: None,
+            k_head_dim: hidden_size / num_attn_heads,
+            v_head_dim: hidden_size / num_attn_heads,
+            kv_cache_layout: KvCacheLayout::Standard,
+        };
         let generation_defaults = gen_conf
             .as_ref()
             .and_then(GenerationConfig::generation_defaults);
@@ -247,7 +261,7 @@ impl Loader for GGMLLoader {
                 sliding_window: None,
                 cache_config: None,
                 cache_engine: None,
-                model_metadata: None,
+                model_metadata: Some(Arc::new(model_metadata)),
                 modalities: Modalities {
                     input: vec![SupportedModality::Text],
                     output: vec![SupportedModality::Text],

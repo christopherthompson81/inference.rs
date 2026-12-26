@@ -16,8 +16,6 @@ use crate::kv_cache::NormalCache;
 use crate::layers::masker::PastKvLenCache;
 use crate::layers::{CausalMaskConfig, CausalMasker, QRmsNorm, RotaryEmbedding, Sdpa};
 use crate::model::extract_logits;
-use crate::paged_attention::PagedAttention;
-use crate::paged_attention::PagedAttentionInputMetadata;
 use crate::utils::progress::{NiceProgressBar, new_multi_progress};
 // Default fallback for models that don't specify context_length
 const DEFAULT_MAX_SEQ_LEN: u32 = 4096;
@@ -49,7 +47,6 @@ struct LayerWeights {
     n_kv_head: usize,
     head_dim: usize,
     rotary: Arc<RotaryEmbedding>,
-    paged_attn: Option<PagedAttention>,
     sdpa_params: SdpaParams,
     dtype: DType,
 }
@@ -61,7 +58,6 @@ impl LayerWeights {
         mask: &AttentionMask,
         start_offsets: &[usize],
         kv_cache: &mut KvCache,
-        metadata: Option<((Tensor, Tensor), &PagedAttentionInputMetadata)>,
     ) -> Result<Tensor> {
         let (b_sz, seq_len, _) = x.dims3()?;
 
@@ -90,33 +86,9 @@ impl LayerWeights {
         let positions = crate::model::text_positions_tensor(start_offsets, q.dim(2)?, q.device())?;
         let (q, k) = self.rotary.forward(&q, &k, &positions)?;
 
-        let y = match &self.paged_attn {
-            Some(paged_attn) => {
-                let ((key_cache, value_cache), input_metadata) = metadata.unwrap();
-                paged_attn.forward(
-                    &q,
-                    &k,
-                    &v,
-                    mask,
-                    Some(key_cache),
-                    Some(value_cache),
-                    input_metadata,
-                    &self.sdpa_params,
-                    None,
-                )?
-            }
-            None => {
-                let (k, v) = kv_cache.append(&k, &v)?;
-
-                Sdpa.run_attention(&q, &k, &v, mask, None, &self.sdpa_params)?
-            }
-        };
-
-        let y = if mask.is_custom() {
-            y.transpose(1, 2)?.reshape((b_sz, seq_len, ()))?
-        } else {
-            y.reshape((b_sz, seq_len, ()))?
-        };
+        let (k, v) = kv_cache.append(&k, &v)?;
+        let y = Sdpa.run_attention(&q, &k, &v, mask, None, &self.sdpa_params)?;
+        let y = y.transpose(1, 2)?.reshape((b_sz, seq_len, ()))?;
 
         let y = self.attention_wo.forward(&y.to_dtype(x.dtype())?)?;
         Ok(y)
@@ -207,7 +179,6 @@ impl FromGGML for ModelWeights {
                 n_kv_head: ct.hparams.n_head as usize / gqa,
                 head_dim: (ct.hparams.n_embd / ct.hparams.n_head) as usize,
                 rotary: rotary.clone().into(),
-                paged_attn: None,
                 sdpa_params: SdpaParams {
                     n_kv_groups: ct.hparams.n_head as usize / n_kv_head,
                     softcap: None,
@@ -245,29 +216,15 @@ impl ModelWeights {
         x: &Tensor,
         start_offsets: &[usize],
         context_lens: Vec<(usize, usize)>,
-        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
     ) -> Result<Tensor> {
         let mut layer_in = self.tok_embeddings.forward(x)?;
         let cache = &mut self.cache.normal().0;
         let mask = CausalMasker.make_causal_mask(
             x,
-            metadata
-                .as_ref()
-                .map(|(_, _)| &start_offsets as &dyn PastKvLenCache)
-                .unwrap_or(cache as &dyn PastKvLenCache),
+            cache as &dyn PastKvLenCache,
             self.dtype,
             &CausalMaskConfig::default(),
         )?;
-        // PagedAttention prompt chunking
-        let mask = if metadata
-            .as_ref()
-            .map(|(_, meta)| meta.is_first_prompt_chunk)
-            .unwrap_or(true)
-        {
-            mask
-        } else {
-            AttentionMask::None
-        };
         let mask = if let Some(ref mapper) = self.mapper {
             DeviceMappedMask::new(mask, &**mapper)?
         } else {
@@ -280,15 +237,8 @@ impl ModelWeights {
             let x = layer_in;
             let residual = &x;
             let x = layer.attention_norm.forward(&x)?;
-            let attn = layer.forward_attn(
-                &x,
-                &mask.get(x.device()),
-                start_offsets,
-                &mut cache[i],
-                metadata
-                    .as_ref()
-                    .map(|(kv_cache, metadata)| (kv_cache[i].clone(), *metadata)),
-            )?;
+            let attn =
+                layer.forward_attn(&x, &mask.get(x.device()), start_offsets, &mut cache[i])?;
             let x = (attn + residual)?;
 
             // MLP
@@ -315,7 +265,7 @@ impl crate::gguf::QuantizedModel for ModelWeights {
         seqlen_offsets: &[usize],
         context_lens: Vec<(usize, usize)>,
     ) -> Result<Tensor> {
-        self.forward(input_ids, seqlen_offsets, context_lens, None)
+        self.forward(input_ids, seqlen_offsets, context_lens)
     }
     fn cache(&self) -> &EitherCache {
         &self.cache
