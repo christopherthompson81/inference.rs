@@ -675,6 +675,24 @@ struct ptq1_0 {
   }
 };
 
+// OCP's FP4 E2M1 codes, doubled
+constant int8_t kvalues_fp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+// The halved E8M0 scale 2^(e - 128); Metal flushes the two smallest, which are subnormal, to zero
+static inline float e8m0_half(uchar e) { return as_type<float>(e < 2 ? 0u : uint(e - 1) << 23); }
+
+struct mxfp4_block {
+  static bool dq(bytes_t row, uint i, uint ncols, ushort tid, thread float *v, thread ushort *pos) {
+    if (past_row(i, ncols, tid)) return false;
+    bytes_t x = row + 17 * (8 * i + tid / 4);
+    const float d = e8m0_half(x[0]);
+    const ushort at = 8 * (tid % 4);
+    for (ushort j = 0; j < 8; ++j) v[j] = d * float(kvalues_fp4[(x[1 + (at + j) % 16] >> (at < 16 ? 0 : 4)) & 15]);
+    lane_of_8(tid, pos);
+    return true;
+  }
+};
+
 // One 32-thread threadgroup per 256-value step of a row: (step, row) over the grid
 template <typename Q, typename T>
 kernel void gguf_raw_dequant(bytes_t src [[buffer(0)]], device T *dst [[buffer(1)]], constant uint &ncols [[buffer(2)]],
@@ -776,3 +794,4 @@ instantiate_gguf_raw(q2_0);
 instantiate_gguf_raw(tq1_0);
 instantiate_gguf_raw(tq2_0);
 instantiate_gguf_raw(ptq1_0);
+instantiate_gguf_raw(mxfp4_block);

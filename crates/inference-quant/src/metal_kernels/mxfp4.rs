@@ -22,11 +22,12 @@ pub fn call_mxfp4_matmul(
     has_bias: bool,
 ) -> Result<(), MetalKernelError> {
     let name = match ty {
+        DType::F32 => "mxfp4_matmul_f32",
         DType::F16 => "mxfp4_matmul_f16",
         DType::BF16 => "mxfp4_matmul_bf16",
         other => {
             return Err(MetalKernelError::DTypeMismatch {
-                expected: vec![DType::F16, DType::BF16],
+                expected: vec![DType::F32, DType::F16, DType::BF16],
                 got: other,
             });
         }
@@ -85,11 +86,12 @@ pub fn call_mxfp4_vecmat(
     has_bias: bool,
 ) -> Result<(), MetalKernelError> {
     let name = match ty {
+        DType::F32 => "mxfp4_vecmat_f32",
         DType::F16 => "mxfp4_vecmat_f16",
         DType::BF16 => "mxfp4_vecmat_bf16",
         other => {
             return Err(MetalKernelError::DTypeMismatch {
-                expected: vec![DType::F16, DType::BF16],
+                expected: vec![DType::F32, DType::F16, DType::BF16],
                 got: other,
             });
         }
@@ -151,13 +153,15 @@ pub fn call_mxfp4_moe_gemm(
     reuse_topk: bool,
 ) -> Result<(), MetalKernelError> {
     let name = match (reuse_topk, ty) {
+        (true, DType::F32) => "mxfp4_moe_gemm_reuse_f32",
         (true, DType::F16) => "mxfp4_moe_gemm_reuse_f16",
         (true, DType::BF16) => "mxfp4_moe_gemm_reuse_bf16",
+        (false, DType::F32) => "mxfp4_moe_gemm_split_f32",
         (false, DType::F16) => "mxfp4_moe_gemm_split_f16",
         (false, DType::BF16) => "mxfp4_moe_gemm_split_bf16",
         (_, other) => {
             return Err(MetalKernelError::DTypeMismatch {
-                expected: vec![DType::F16, DType::BF16],
+                expected: vec![DType::F32, DType::F16, DType::BF16],
                 got: other,
             });
         }

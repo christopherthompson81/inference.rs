@@ -249,7 +249,7 @@ The IQ, `IQ*_KT` and IQK types run on CUDA, Vulkan and Metal; on the CPU they ar
 expert stacks of these types run through the expert-indexed matvec kernels. Experts kept in host memory by
 [expert offload](/guides/perf/moe-expert-offload/) run on the CPU kernels for IQ3_S, IQ4_XS, IQ4_KSS and IQ4_NL (and
 Q2_K-Q6_K, Q8_0). `NVFP4` and `MXFP4` run on CUDA (any GPU with dp4a, through the same matvec and tiled kernels as
-the legacy block quants) and Vulkan, and are dequantized on the CPU; Metal has no kernel for them. `F8_E4M3` matrices run through the
+the legacy block quants) and Vulkan, and are dequantized on the CPU; Metal runs `MXFP4` only. `F8_E4M3` matrices run through the
 FP8 kernels that safetensors FP8 checkpoints use on CUDA and Vulkan, and so do expert stacks on CUDA with BF16 or F16
 activations; everywhere else they are dequantized while loading. Activations stay unquantized, so an `.input_scale` is
 not read. `Q1_0` and `Q2_0`

@@ -1,6 +1,6 @@
 use std::sync::{Arc, atomic::AtomicUsize};
 
-use inference_tensor::{DType, Device, Result, Tensor, quantized::Quantizer};
+use inference_tensor::{D, DType, Device, Result, Tensor, quantized::Quantizer};
 use safetensors::tensor::Dtype;
 
 use crate::gguf::iq_quantize::quantize_rows;
@@ -156,38 +156,19 @@ impl QuantMethod for MXFP4Layer {
         self.forward_dequantize(x)
     }
 
+    // `x` holds a row per token, which each of its experts reads, or a row per route
     fn gather_forward_raw(&self, x: &Tensor, indices: &Tensor) -> Result<Tensor> {
-        // a (tokens, 1, cols) input is each token's one row for every selected expert, as the other layers take it
-        let x = &if x.rank() == 3 && x.dim(1)? == 1 && indices.dim(1)? > 1 {
-            x.squeeze(1)?
+        let (topk, cols) = (indices.dim(D::Minus1)?, x.dim(D::Minus1)?);
+        let tokens = indices.elem_count() / topk;
+        let mut out_dims = indices.dims().to_vec();
+        out_dims.push(self.blocks.dim(1)?);
+        let x = if x.elem_count() == tokens * cols {
+            x.reshape((tokens, cols))?
         } else {
-            x.clone()
+            x.reshape((tokens, topk, cols))?
         };
-        #[cfg(feature = "cuda")]
-        if matches!(x.device(), Device::Cuda(_)) && ffi::HAVE_MXFP4_GEMM_KERNELS {
-            return ops::mxfp4_indexed_moe_gemm(
-                x,
-                &self.blocks,
-                &self.scales,
-                self.bias.as_ref(),
-                indices,
-            );
-        }
-
-        #[cfg(feature = "metal")]
-        {
-            if x.device().is_metal() {
-                return metal_ops::mxfp4_indexed_moe_gemm(
-                    x,
-                    &self.blocks,
-                    &self.scales,
-                    self.bias.as_ref(),
-                    indices,
-                );
-            }
-        }
-
-        self.gather_forward_dequantize(x, indices)
+        self.gather_flat(&x, &indices.reshape((tokens, topk))?)?
+            .reshape(out_dims)
     }
 
     fn quantized_act_type(&self) -> Option<DType> {
@@ -961,6 +942,35 @@ impl MXFP4Layer {
         Ok(result)
     }
 
+    // `x` `[tokens, cols]` or `[tokens, topk, cols]`, `indices` `[tokens, topk]`
+    fn gather_flat(&self, x: &Tensor, indices: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if matches!(x.device(), Device::Cuda(_)) && ffi::HAVE_MXFP4_GEMM_KERNELS {
+            return ops::mxfp4_indexed_moe_gemm(
+                x,
+                &self.blocks,
+                &self.scales,
+                self.bias.as_ref(),
+                indices,
+            );
+        }
+
+        #[cfg(feature = "metal")]
+        {
+            if x.device().is_metal() {
+                return metal_ops::mxfp4_indexed_moe_gemm(
+                    x,
+                    &self.blocks,
+                    &self.scales,
+                    self.bias.as_ref(),
+                    indices,
+                );
+            }
+        }
+
+        self.gather_forward_dequantize(x, indices)
+    }
+
     /// CPU MoE forward: blocked dequant per (token, expert) pair.
     /// Avoids dequantizing all experts, only touches the needed weight blocks.
     fn gather_forward_dequantize(&self, x: &Tensor, indices: &Tensor) -> Result<Tensor> {
@@ -1359,6 +1369,110 @@ mod tests {
                     "n={n} k={k} is_3d={is_3d} dtype={dtype:?}: max abs diff {diff} against outputs up to {scale}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    // MoE layers hand the experts over by the token, with the batch's dimensions or without
+    #[test]
+    fn expert_gather_takes_indices_of_any_leading_shape() -> Result<()> {
+        const EXPERTS: usize = 5;
+        // not a whole number of the kernels' 8-column tiles
+        const N: usize = 50;
+        // past the 1024 columns a kernel takes at a time
+        const K: usize = 1056;
+        const TOPK: usize = 3;
+        const BATCH: usize = 2;
+        const SEQ: usize = 7;
+        const SCALE_BASE: u8 = 124;
+        const SCALE_SPAN: usize = 5;
+        const TOKENS: usize = BATCH * SEQ;
+        let cpu = Device::Cpu;
+        let mut devices = vec![cpu.clone()];
+        if cfg!(feature = "metal") {
+            devices.push(Device::new_metal(0)?);
+        }
+        let blocks = (0..EXPERTS * N * K / 2)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect::<Vec<_>>();
+        let scales = (0..EXPERTS * N * K / MXFP4_BLOCK_SIZE)
+            .map(|i| SCALE_BASE + (i * 7 % SCALE_SPAN) as u8)
+            .collect::<Vec<_>>();
+        let blocks = Tensor::from_vec(blocks, (EXPERTS, N, K / 2), &cpu)?;
+        let scales = Tensor::from_vec(scales, (EXPERTS, N, K / MXFP4_BLOCK_SIZE), &cpu)?;
+        let bias = Tensor::randn(0f32, 1., (EXPERTS, N), &cpu)?;
+        let reference = MXFP4Layer::from_parts(blocks.clone(), scales.clone(), Some(bias.clone()));
+        let indices = (0..TOKENS)
+            .flat_map(|token| (0..TOPK).map(move |slot| ((token * 3 + slot * 2) % EXPERTS) as u32))
+            .collect::<Vec<_>>();
+        let indices = Tensor::from_vec(indices, (TOKENS, TOPK), &cpu)?;
+        for device in &devices {
+            for (dtype, tolerance) in [(DType::F32, 1e-5), (DType::F16, 2e-3), (DType::BF16, 1e-2)]
+            {
+                let layer = MXFP4Layer::from_parts(
+                    blocks.to_device(device)?,
+                    scales.to_device(device)?,
+                    Some(bias.to_dtype(dtype)?.to_device(device)?),
+                );
+                let a_row_each = Tensor::randn(0f32, 0.1, (TOKENS, K), &cpu)?;
+                let a_row_a_route = Tensor::randn(0f32, 0.1, (TOKENS, TOPK, K), &cpu)?;
+                for (x, x_dims, leading) in [
+                    (&a_row_each, vec![TOKENS, K], vec![TOKENS]),
+                    (&a_row_each, vec![TOKENS, 1, K], vec![TOKENS]),
+                    (&a_row_each, vec![BATCH, SEQ, 1, 1, K], vec![BATCH, SEQ]),
+                    (&a_row_a_route, vec![TOKENS, TOPK, K], vec![TOKENS]),
+                    (&a_row_a_route, vec![BATCH, SEQ, TOPK, K], vec![BATCH, SEQ]),
+                ] {
+                    let label = format!("{x_dims:?} in {dtype:?} on {device:?}");
+                    let x = x.to_dtype(dtype)?;
+                    let expected =
+                        reference.gather_forward_dequantize(&x.to_dtype(DType::F32)?, &indices)?;
+                    let of = |last| [&leading[..], &[last]].concat();
+                    let actual = layer.gather_forward(
+                        &x.reshape(x_dims)?.to_device(device)?,
+                        &indices.reshape(of(TOPK))?.to_device(device)?,
+                    )?;
+                    assert_eq!(actual.dims(), [of(TOPK), vec![N]].concat(), "{label}");
+                    let actual = actual.to_dtype(DType::F32)?.to_device(&cpu)?;
+                    let diff = (actual.reshape(expected.shape())? - &expected)?.abs()?;
+                    let diff = diff.max_all()?.to_scalar::<f32>()?;
+                    let scale = expected.abs()?.max_all()?.to_scalar::<f32>()?;
+                    assert!(
+                        diff <= tolerance * scale,
+                        "{label}: off by {diff} against outputs up to {scale}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // up to 4 rows take the kernel for decode steps, more the tiled one
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_matmul_in_f32_matches_the_dequantized_weight() -> Result<()> {
+        const N: usize = 50;
+        // a block more than the decode kernel has threads
+        const K: usize = 8224;
+        const RELATIVE_TOLERANCE: f32 = 1e-5;
+        let (cpu, metal) = (Device::Cpu, Device::new_metal(0)?);
+        let weight = Tensor::randn(0f32, 1., (N, K), &cpu)?;
+        let bias = Tensor::randn(0f32, 1., N, &cpu)?;
+        let layer = MXFP4Layer::quantize(&weight, Some(bias.clone()), &metal)?;
+        let weight = layer
+            .dequantize_w()?
+            .to_device(&cpu)?
+            .to_dtype(DType::F32)?;
+        for rows in [1, 4, 5, 9] {
+            let x = Tensor::randn(0f32, 1., (rows, K), &cpu)?;
+            let expected = x.matmul(&weight.t()?)?.broadcast_add(&bias)?;
+            let actual = layer.forward(&x.to_device(&metal)?)?.to_device(&cpu)?;
+            let diff = (actual - &expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            let scale = expected.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(
+                diff <= RELATIVE_TOLERANCE * scale,
+                "{rows} rows: off by {diff} against outputs up to {scale}"
+            );
         }
         Ok(())
     }
