@@ -99,6 +99,17 @@ fn metal_buffer_and_offset(tensor: &Tensor) -> Result<(Buffer, usize)> {
     }
 }
 
+// The kernels' name for an activation dtype
+#[cfg(feature = "metal")]
+fn metal_type(dtype: DType) -> Result<&'static str> {
+    Ok(match dtype {
+        DType::F32 => "float",
+        DType::F16 => "half",
+        DType::BF16 => "bfloat16_t",
+        _ => inference_tensor::bail!("Metal's GDN kernels take F32, F16 or BF16, not {dtype:?}"),
+    })
+}
+
 // Public API: gated_delta_rule_recurrence
 
 /// Gated delta rule recurrence on Metal.
@@ -325,13 +336,7 @@ pub fn causal_conv1d_metal(
     let conv_state = conv_state.contiguous()?;
 
     let dtype = x.dtype();
-    let type_suffix = match dtype {
-        DType::F16 => "half",
-        DType::BF16 => "bfloat16_t",
-        _ => inference_tensor::bail!(
-            "causal_conv1d_metal: unsupported dtype {dtype:?}, expected F16 or BF16"
-        ),
-    };
+    let type_suffix = metal_type(dtype)?;
 
     let Device::Metal(dev) = x.device() else {
         inference_tensor::bail!("causal_conv1d_metal: expected Metal device");
@@ -486,7 +491,7 @@ pub fn causal_conv1d_metal(
 
 /// Fused GDN gating on Metal.
 ///
-/// b, a: [total_elements] (f16/bf16)
+/// b, a: [total_elements] (f32/f16/bf16)
 /// a_log, dt_bias: [num_heads] (f32)
 /// Returns: (beta, g) in same dtype as input
 #[cfg(feature = "metal")]
@@ -502,13 +507,7 @@ pub fn fused_gdn_gating_metal(
     let dt_bias = dt_bias.contiguous()?;
 
     let dtype = b.dtype();
-    let type_suffix = match dtype {
-        DType::F16 => "half",
-        DType::BF16 => "bfloat16_t",
-        _ => inference_tensor::bail!(
-            "fused_gdn_gating_metal: unsupported dtype {dtype:?}, expected F16 or BF16"
-        ),
-    };
+    let type_suffix = metal_type(dtype)?;
 
     let total_elements = b.elem_count();
     let num_heads = a_log.elem_count();

@@ -1723,4 +1723,42 @@ mod tests {
         }
         Ok(())
     }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn sparse_attention_on_metal_matches_the_cpu() -> Result<()> {
+        const TOLERANCE: f32 = 1e-5;
+        const HEADS: usize = 4;
+        const HEAD_DIM: usize = 16;
+        const TOPK: usize = 6;
+        const SCALE: f32 = 0.25;
+        let (cpu, metal) = (Device::Cpu, Device::new_metal(0)?);
+        for kv_heads in [1, 2, HEADS] {
+            for (queries, offset) in [(1, 39), (40, 0), (5, 35)] {
+                let total = offset + queries;
+                let q = Tensor::randn(0f32, 1., (HEADS, queries, HEAD_DIM), &cpu)?;
+                let k = Tensor::randn(0f32, 1., (total, kv_heads, HEAD_DIM), &cpu)?;
+                let v = Tensor::randn(0f32, 1., (total, kv_heads, HEAD_DIM), &cpu)?;
+                let picked = (0..queries)
+                    .flat_map(|row| {
+                        (0..TOPK).map(move |slot| (row + slot * 7) % (offset + row + 1))
+                    })
+                    .map(|key| key as u32)
+                    .collect::<Vec<_>>();
+                let picked = Tensor::from_vec(picked, (queries, TOPK), &cpu)?;
+                let attend = |on: &Device| -> Result<Tensor> {
+                    let [q, k, v, picked] = [&q, &k, &v, &picked].map(|t| t.to_device(on));
+                    sparse_standard_attend_seq(&q?, &k?, &v?, &picked?, offset, SCALE, None)?
+                        .to_device(&cpu)
+                };
+                let diff = (attend(&metal)? - attend(&cpu)?)?.abs()?.max_all()?;
+                let diff = diff.to_scalar::<f32>()?;
+                assert!(
+                    diff < TOLERANCE,
+                    "{kv_heads} kv heads, {queries} queries after {offset}: off by {diff}"
+                );
+            }
+        }
+        Ok(())
+    }
 }

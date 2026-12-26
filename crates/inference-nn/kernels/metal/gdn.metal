@@ -416,6 +416,7 @@ template <typename T>
       const device type *, const device type *, device type *, device type *,  \
       constant int &, constant int &, constant int &, uint2);
 
+instantiate_conv1d_update(float);
 instantiate_conv1d_update(half);
 instantiate_conv1d_update(bfloat16_t);
 
@@ -498,6 +499,7 @@ template <typename T>
       const device type *, const device type *, device type *, constant int &, \
       constant int &, constant int &, constant int &, uint2);
 
+instantiate_conv1d_full(float);
 instantiate_conv1d_full(half);
 instantiate_conv1d_full(bfloat16_t);
 
@@ -545,5 +547,6 @@ template <typename T>
       const device float *, device type *, device type *, constant int &,      \
       constant int &, uint);
 
+instantiate_gdn_gating(float);
 instantiate_gdn_gating(half);
 instantiate_gdn_gating(bfloat16_t);

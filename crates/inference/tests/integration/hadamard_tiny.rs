@@ -30,9 +30,8 @@ const DECODE_FROM: usize = 12;
 const DENSE_TOLERANCE: f32 = 1e-3;
 #[cfg(feature = "metal")]
 const METAL: &str = "metal:0";
-// linear attention's convolution on Metal takes half-precision activations only
 #[cfg(feature = "metal")]
-const METAL_DENSE_TOLERANCE: f32 = 2e-2;
+const METAL_F16_TOLERANCE: f32 = 2e-2;
 // the kernels of a quantized weight round its activations to 8 bits, rotated or not
 const PACKED_TOLERANCE: f32 = 0.08;
 
@@ -270,7 +269,8 @@ async fn folded_weights_answer_as_plain_ones_on_cuda() -> anyhow::Result<()> {
 #[cfg(feature = "metal")]
 #[tokio::test]
 async fn folded_weights_answer_as_plain_ones_on_metal() -> anyhow::Result<()> {
-    assert_folded_answers_as_plain(Some(METAL), ModelDType::F16, METAL_DENSE_TOLERANCE).await
+    assert_folded_answers_as_plain(Some(METAL), ModelDType::F32, DENSE_TOLERANCE).await?;
+    assert_folded_answers_as_plain(Some(METAL), ModelDType::F16, METAL_F16_TOLERANCE).await
 }
 
 #[cfg(feature = "vulkan")]

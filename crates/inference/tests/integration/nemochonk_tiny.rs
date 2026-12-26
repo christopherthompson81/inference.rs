@@ -47,6 +47,13 @@ const IMAGE_TOL: f32 = 2e-3;
 const CUDA_TOL: f32 = 5e-2;
 // while no key is left out, CUDA attends through flash attention, over f16 queries and keys
 const FLASH_TOL: f32 = 2e-3;
+#[cfg(feature = "metal")]
+const METAL: &str = "metal:0";
+#[cfg(feature = "metal")]
+const F16_TOL: f32 = 5e-2;
+// bf16 rounds 8 times as coarsely
+#[cfg(feature = "metal")]
+const BF16_TOL: f32 = 0.3;
 const RELOAD_TOL: f32 = 1e-4;
 // a mistake in the config must move the logits by this much for the fixture to count as able to see it
 const VISIBLE: f32 = 5.0 * CUDA_TOL;
@@ -158,12 +165,14 @@ fn devices() -> Vec<Option<&'static str>> {
     if cfg!(feature = "cuda") && Device::new_cuda(0).is_ok() {
         devices.push(Some("cuda:0"));
     }
+    #[cfg(feature = "metal")]
+    devices.push(Some(METAL));
     devices
 }
 
-// where a build has paged attention, which drafting needs: a CUDA build on the GPU only
+// where a build has paged attention, which drafting needs: a CUDA or Metal build on the GPU only
 fn paged_device() -> Option<Option<&'static str>> {
-    match cfg!(feature = "cuda") {
+    match cfg!(any(feature = "cuda", feature = "metal")) {
         true => devices().into_iter().find(Option::is_some),
         false => Some(None),
     }
@@ -171,8 +180,11 @@ fn paged_device() -> Option<Option<&'static str>> {
 
 // one body for the builders, which share no trait
 macro_rules! load {
-    ($builder:expr, $device:expr, $paged:expr) => {{
-        let mut builder = $builder.with_dtype(ModelDType::F32);
+    ($builder:expr, $device:expr, $paged:expr) => {
+        load!($builder, $device, $paged, ModelDType::F32)
+    };
+    ($builder:expr, $device:expr, $paged:expr, $dtype:expr) => {{
+        let mut builder = $builder.with_dtype($dtype);
         builder = match $device {
             Some(device) => builder.with_device(device),
             None => builder.with_force_cpu(),
@@ -195,6 +207,7 @@ fn gguf(name: &str, files: &[&str]) -> GgufModelBuilder {
 
 fn tolerance(device: Option<&str>, name: &str, exact: f32) -> f32 {
     match device {
+        Some(device) if device.starts_with("metal") => exact,
         Some(_) if name == SCORE => CUDA_TOL,
         Some(_) => FLASH_TOL,
         None => exact,
@@ -217,7 +230,39 @@ async fn prompt_logits(model: &Model, prompt: &[u32]) -> anyhow::Result<Vec<f32>
 
 #[tokio::test]
 async fn logits_match_llama_cpp() -> anyhow::Result<()> {
-    logits_match_on(devices()).await
+    logits_match_on(devices(), ModelDType::F32, None).await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn logits_match_llama_cpp_on_metal_in_f16() -> anyhow::Result<()> {
+    logits_match_on(vec![Some(METAL)], ModelDType::F16, Some(F16_TOL)).await
+}
+
+/// Over the prompt the indexer keeps whole: bf16's rounding changes which keys it picks from a longer one, on the CPU too.
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn prompt_logits_match_llama_cpp_on_metal_in_bf16() -> anyhow::Result<()> {
+    let native = text_checkpoint()?;
+    for paged in [false, true] {
+        for (name, format) in [(SCORE, "safetensors"), (SCORE, "gguf"), (LOGIT, "gguf")] {
+            let model = match format {
+                "gguf" => load!(gguf(name, &[GGUF]), Some(METAL), paged, ModelDType::BF16),
+                _ => load!(text(native.path()), Some(METAL), paged, ModelDType::BF16),
+            }?;
+            let brief = golden(name)?.brief;
+            let rows = brief.reference.logits.len() + 1 - brief.reference.tokens.len();
+            let expected = brief.reference.logits[..rows].concat();
+            let scored = prompt_logits(&model, &brief.prompt).await?;
+            let worst = max_abs_diff(&scored[scored.len() - expected.len()..], &expected);
+            eprintln!("{name} {format} paged={paged}: off by {worst:.3e}");
+            anyhow::ensure!(
+                worst < BF16_TOL,
+                "{name} {format} paged={paged}: off by {worst}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "vulkan")]
@@ -226,10 +271,14 @@ async fn logits_match_llama_cpp_on_vulkan() -> anyhow::Result<()> {
     if crate::tiny_models::vulkan_at_once().is_none() {
         return Ok(());
     }
-    logits_match_on(vec![Some("vulkan:0")]).await
+    logits_match_on(vec![Some("vulkan:0")], ModelDType::F32, None).await
 }
 
-async fn logits_match_on(devices: Vec<Option<&'static str>>) -> anyhow::Result<()> {
+async fn logits_match_on(
+    devices: Vec<Option<&'static str>>,
+    dtype: ModelDType,
+    tol: Option<f32>,
+) -> anyhow::Result<()> {
     // the default f16 cache rounds by more than EXACT_TOL
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     let native = text_checkpoint()?;
@@ -238,8 +287,8 @@ async fn logits_match_on(devices: Vec<Option<&'static str>>) -> anyhow::Result<(
         for paged in [false, true] {
             for (name, format) in [(SCORE, "safetensors"), (SCORE, "gguf"), (LOGIT, "gguf")] {
                 let model = match format {
-                    "gguf" => load!(gguf(name, &[GGUF]), device, paged),
-                    _ => load!(text(native.path()), device, paged),
+                    "gguf" => load!(gguf(name, &[GGUF]), device, paged, dtype),
+                    _ => load!(text(native.path()), device, paged, dtype),
                 };
                 let label = format!("{name} {format} on {device:?} paged={paged}");
                 let golden = golden(name)?;
@@ -253,7 +302,7 @@ async fn logits_match_on(devices: Vec<Option<&'static str>>) -> anyhow::Result<(
                 let brief = (&golden.brief.prompt, &golden.brief.reference);
                 for (prompt, reference) in [(&golden.prompt, &golden.reference), brief] {
                     let label = format!("{label}, {} tokens", prompt.len());
-                    let tol = tolerance(device, name, EXACT_TOL);
+                    let tol = tol.unwrap_or_else(|| tolerance(device, name, EXACT_TOL));
                     let checked =
                         assert_matches_reference_logits(&label, &model, prompt, reference, tol);
                     if let Err(e) = checked.await {
@@ -312,12 +361,45 @@ fn taken(golden: &Drafts, tokens: usize) -> usize {
 /// The MTP layer drafts what llama.cpp's does, and refused drafts leave no trace in the recurrent states.
 #[tokio::test]
 async fn drafts_match_llama_cpp() -> anyhow::Result<()> {
-    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let Some(device) = paged_device() else {
-        return Ok(());
-    };
+    drafts_match_in(ModelDType::F32).await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn drafts_match_llama_cpp_on_metal_in_f16() -> anyhow::Result<()> {
+    drafts_match_in(ModelDType::F16).await
+}
+
+/// In bf16 neither the answer nor its drafts are llama.cpp's, but drafting still leaves the answer as it was.
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn drafts_keep_the_answer_on_metal_in_bf16() -> anyhow::Result<()> {
     let golden = golden(SCORE)?;
     let mtp = golden.mtp.expect("the fixture has an MTP layer");
+    let dir = drafting_checkpoint(&mtp)?;
+    let alone = load!(text(dir.path()), Some(METAL), true, ModelDType::BF16)?;
+    let answer = greedy_decode(&alone, &golden.prompt, DRAFTED_TOKENS).await?;
+    let answer = answer.iter().map(|(token, _)| *token).collect::<Vec<_>>();
+    for drafts in [None, Some(1), Some(2)] {
+        let builder = text(dir.path()).with_builtin_mtp(drafts);
+        let model = load!(builder, Some(METAL), true, ModelDType::BF16)?;
+        let drafted = greedy_decode(&model, &golden.prompt, DRAFTED_TOKENS).await?;
+        let drafted = drafted.iter().map(|(token, _)| *token).collect::<Vec<_>>();
+        let stats = model.speculative_stats()?.data;
+        let made: usize = stats.iter().map(|s| s.draft_tokens_proposed).sum();
+        let accepted: usize = stats.iter().map(|s| s.draft_tokens_accepted).sum();
+        eprintln!("{drafts:?}: {accepted} of {made} drafts taken");
+        anyhow::ensure!(drafted == answer, "{drafts:?}: {drafted:?}, not {answer:?}");
+        anyhow::ensure!(
+            accepted > 0 && accepted < made,
+            "{drafts:?}: {accepted} of {made} taken"
+        );
+    }
+    Ok(())
+}
+
+// a model that only ever says one of `mtp.answers`, so that its MTP layer's drafts are often right
+fn drafting_checkpoint(mtp: &Drafts) -> anyhow::Result<tempfile::TempDir> {
     let mut weights = weights()?;
     let output = weights["output.weight"].to_dtype(DType::F32)?;
     let mut rows = output.zeros_like()?.to_vec2::<f32>()?;
@@ -332,11 +414,21 @@ async fn drafts_match_llama_cpp() -> anyhow::Result<()> {
         let gained = (weights[&name].to_dtype(DType::F32)? * mtp.gain)?.to_dtype(DType::BF16)?;
         weights.insert(name, gained);
     }
-    let dir = checkpoint(&text_params()?, Some(&weights))?;
+    checkpoint(&text_params()?, Some(&weights))
+}
+
+async fn drafts_match_in(dtype: ModelDType) -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Some(device) = paged_device() else {
+        return Ok(());
+    };
+    let golden = golden(SCORE)?;
+    let mtp = golden.mtp.expect("the fixture has an MTP layer");
+    let dir = drafting_checkpoint(&mtp)?;
     // the layer's own count of drafts is the default
     for drafts in [None, Some(1), Some(2)] {
         let builder = text(dir.path()).with_builtin_mtp(drafts);
-        let model = load!(builder, device, true)?;
+        let model = load!(builder, device, true, dtype)?;
         let answer = greedy_decode(&model, &golden.prompt, DRAFTED_TOKENS).await?;
         let answer = answer.iter().map(|(token, _)| *token).collect::<Vec<_>>();
         anyhow::ensure!(
