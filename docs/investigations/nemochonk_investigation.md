@@ -191,3 +191,78 @@ requests token by token, CPU against Vulkan, from the fixture with MXFP4 experts
 **Implies:** Vulkan's MXFP4 matmul rounds activations to int8, as CUDA's does, which moves every token a little and now and then
 tips a close choice of expert or key. The sweeps allow the model that much. They also found that MXFP4 layers gave no weight
 shape, which stopped the streamed measurement; they do now. CUDA's MXFP4 layers still collect no Hessians.
+
+## Run 13 - 2026-12-26 08:26
+
+**Question:** what does llama.cpp's converter write from Mistral's own files, so ours can be held to it byte for byte?
+
+**Command:** `scripts/nemochonk_gguf_reference.py <llama.cpp>`: a tiny checkpoint with `tekken.json`, two shards, a biased
+router in logit space, a decay floor, MXFP4 experts, FP8 weights in blocks of 32 columns and one FP8 scale left beside a BF16
+weight, as the released Nano has 112 of.
+
+**Finding:**
+
+- `--outtype bf16` is needed: llama.cpp's `auto` refuses FP8 scaled in blocks.
+- A first try gave the vision tower FP8 as well, and the converter stopped at its scales ("Can not map tensor
+  `vision_encoder...wk.qscale_weight`"). No released file has that, so the fixture keeps the tower in BF16.
+- Two runs of the script write the same files.
+- `tokenizer.ggml.scores` is an array of i32 zeros, not of floats, and a token's merges are all its splits into two tokens, in
+  order of their ranks.
+
+**Implies:** the fixture `native` holds both GGUFs. Scores and merges are written the same way.
+
+## Run 14 - 2026-12-26 08:31
+
+**Question:** which tensors would llama.cpp write from the released Nano and Flash?
+
+**Command:** the same script, which lays the released headers over files that hold nothing and stops llama.cpp's writer before
+the data; then a scratch comparison with the released headers and the published GGUFs' headers.
+
+**Finding:**
+
+- The condensed lists in `published/` expand to the released headers exactly: 60749 tensors (Nano, its 112 stray scales aside)
+  and 77432 (Flash).
+- llama.cpp's Nano has the names and shapes of the published IQ2_XXS file, all 1048, and its MTP block those of the published
+  MTP file.
+
+**Implies:** `published/{nano,flash}_gguf.txt` are what our converter has to give for the released checkpoints.
+
+## Run 15 - 2026-12-26 09:12
+
+**Question:** does our converter write the same files?
+
+**Command:** `inference quantize gguf --checkpoint` and `quantize mmproj -m` on the `native` fixture, and the first again with
+the released Nano's `tekken.json` (262144 tokens) in place of the fixture's; `scripts/hf_gguf_compare.py` against llama.cpp's.
+
+**Finding:** no difference in any of the three: 49 metadata keys and 97 tensors for the text model, 21 and 25 for the
+projector, order, types and bytes included. `general.name` and `general.size_label`, which llama.cpp takes from the directory
+and its card, are the only keys left out.
+
+**Implies:** the sigmoids and the retention's diagonal agree with torch's to the last bit here, so no tolerance is needed.
+
+## Run 16 - 2026-12-26 09:33
+
+**Question:** do the tests hold it, and does the converted file answer as its checkpoint?
+
+**Command:** `scripts/local_ci.sh --tests` over inference-gguf, `nemochonk_tiny::` and `gguf_sweep_tiny::`.
+
+**Finding:** 285 of 286 pass.
+
+- The converted `native` file gives the logits of its checkpoint (FP8 worked out, as our loader reads none in blocks) within
+  1e-4, and reads the same tokens, with nothing beside it. In the sweep the `score` checkpoint and its image tower answer
+  the same from their GGUFs.
+- The converter gives the released Nano and Flash the tensors in `published/*_gguf.txt`: names, types, shapes and blocks.
+- The failure is the older `score` reference, which has no `tokenizer.ggml.pre`: the script that wrote it patched llama.cpp's
+  vocabulary for a tokenizer it does not know. By hand, that key is the only difference in 44 keys and 142 tensors.
+
+**Implies:** the byte comparison of text models uses `native` alone; `score` stays for its projector.
+
+## Run 17 - 2026-12-26 09:33
+
+**Question:** the same tests with that settled, and lint.
+
+**Finding:** 263 of 263 pass, lint is clean.
+
+**Implies:** left for later are Mistral's dense, mixture-of-experts and Large 4 checkpoints without a `config.json`. Each needs
+its `params.json` mapped onto the converter's Hugging Face names, unpermuted queries and keys, YaRN's keys, the chat template
+of its tokenizer's version and, for the older ones, a SentencePiece vocabulary; the last two run through DeepSeek's converters.

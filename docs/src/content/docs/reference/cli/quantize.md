@@ -231,11 +231,11 @@ inference quantize gguf [OPTIONS] --output <OUTPUT_PATH>
 
 | Option | Default | Description |
 |---|---|---|
-| `-m, --model <MODEL>` |  | The source `.gguf` (F32, F16 or BF16 tensors). Without one, `--checkpoint` names a Hugging Face checkpoint, converted as llama.cpp's `convert_hf_to_gguf.py` converts it (a float GGUF without `--tensor-type`, FP8 weights as floats), or Inkling 2's own, written as recipe C (the head and embedding Q6_K, the projections Q8_0, the NVFP4 experts as stored, the others' gate/up Q6_K and down Q8_0) |
+| `-m, --model <MODEL>` |  | The source `.gguf` (F32, F16 or BF16 tensors). Without one, `--checkpoint` names a Hugging Face checkpoint or Mistral's own NemoChonk, converted as llama.cpp's `convert_hf_to_gguf.py` converts it (a float GGUF without `--tensor-type`, FP8 weights as floats), or Inkling 2's own, written as recipe C (the head and embedding Q6_K, the projections Q8_0, the NVFP4 experts as stored, the others' gate/up Q6_K and down Q8_0) |
 | `-o, --output <OUTPUT_PATH>` | required | Output `.gguf` path |
 | `--tensor-type <TENSOR_TYPES>` |  | `<regex>=<type>`, repeatable: the first pattern a tensor's name matches sets its type (`q8_0`, `q6_k`, `iq4_ks`, ...); tensors none matches are copied as they are |
 | `--recipe <RECIPE>` |  | A recipe `quantize recipe` wrote, its rules after the `--tensor-type` ones |
-| `--checkpoint <CHECKPOINT>` |  | Without `-m`, the Hugging Face checkpoint to convert. With it, the checkpoint the GGUF was made from (Inkling 2's own), read in place of its expert stacks: NVFP4 ones written as stored, in llama.cpp's NVFP4 blocks with their per-expert `<weight>.scale`, unless a rule names another type; those and MXFP8 ones quantized by the rules from their values (the source's own scales for them dropped) |
+| `--checkpoint <CHECKPOINT>` |  | Without `-m`, the checkpoint to convert. With it, the checkpoint the GGUF was made from (Inkling 2's own), read in place of its expert stacks: NVFP4 ones written as stored, in llama.cpp's NVFP4 blocks with their per-expert `<weight>.scale`, unless a rule names another type; those and MXFP8 ones quantized by the rules from their values (the source's own scales for them dropped) |
 | `--outtype <OUTTYPE>` |  | A converted checkpoint's float type for the tensors no rule quantizes (`f32`, `f16`, `bf16`); the checkpoint's own by default, as llama.cpp's `--outtype auto` picks it. Possible values: `f32`, `f16`, `bf16`. |
 | `--tokenizer-pre <TOKENIZER_PRE>` |  | A converted checkpoint's `tokenizer.ggml.pre`, for a tokenizer llama.cpp's pre-tokenizer table does not know |
 | `--imatrix <IMATRIX>` |  | llama.cpp's imatrix (`.dat` or `.gguf`), keyed by the source's tensor names |
@@ -285,7 +285,7 @@ inference quantize mmproj [OPTIONS] --model <MODEL> --output <OUTPUT_PATH>
 
 | Option | Default | Description |
 |---|---|---|
-| `-m, --model <MODEL>` | required | The checkpoint directory (`config.json` and the safetensors shards holding the towers; others may be absent) |
+| `-m, --model <MODEL>` | required | The checkpoint directory (its config and the safetensors shards holding the towers; others may be absent) |
 | `-o, --output <OUTPUT_PATH>` | required | Output `.gguf` path |
 | `--matrix-type <MATRIX_TYPE>` |  | The matrices' type (`bf16`, `f16`, `f32`, `q8_0`, ...); the checkpoint's own float type by default. Norms, biases, convolutions and embeddings stay f32 |
 
@@ -396,7 +396,7 @@ inference quantize recipe groups [OPTIONS] --output <OUTPUT>
 | Option | Default | Description |
 |---|---|---|
 | `-m, --model <MODEL>` |  | The source `.gguf` (F32, F16 or BF16 tensors) |
-| `--checkpoint <CHECKPOINT>` |  | Without `-m`, the Hugging Face checkpoint to convert; with it, the checkpoint whose expert stacks are read in place of the GGUF's, as in `quantize gguf` |
+| `--checkpoint <CHECKPOINT>` |  | Without `-m`, the checkpoint to convert; with it, the checkpoint whose expert stacks are read in place of the GGUF's, as in `quantize gguf` |
 | `--tokenizer-pre <TOKENIZER_PRE>` |  | A converted checkpoint's `tokenizer.ggml.pre`, for a tokenizer llama.cpp's pre-tokenizer table does not know |
 | `--imatrix <IMATRIX>` |  | llama.cpp's imatrix (`.dat` or `.gguf`), for the tensors no Hessian covers |
 | `--hessians <HESSIANS>` |  | Input Hessians (`quantize hessians`): the tensors they cover are quantized with GPTQ's error feedback |
@@ -418,7 +418,7 @@ inference quantize recipe sweep [OPTIONS] --kld-base <KLD_BASE> --output <OUTPUT
 | Option | Default | Description |
 |---|---|---|
 | `-m, --model <MODEL>` |  | The source `.gguf` (F32, F16 or BF16 tensors) |
-| `--checkpoint <CHECKPOINT>` |  | Without `-m`, the Hugging Face checkpoint to convert; with it, the checkpoint whose expert stacks are read in place of the GGUF's, as in `quantize gguf` |
+| `--checkpoint <CHECKPOINT>` |  | Without `-m`, the checkpoint to convert; with it, the checkpoint whose expert stacks are read in place of the GGUF's, as in `quantize gguf` |
 | `--tokenizer-pre <TOKENIZER_PRE>` |  | A converted checkpoint's `tokenizer.ggml.pre`, for a tokenizer llama.cpp's pre-tokenizer table does not know |
 | `--imatrix <IMATRIX>` |  | llama.cpp's imatrix (`.dat` or `.gguf`), for the tensors no Hessian covers |
 | `--hessians <HESSIANS>` |  | Input Hessians (`quantize hessians`): the tensors they cover are quantized with GPTQ's error feedback |
@@ -458,7 +458,7 @@ inference quantize recipe measure [OPTIONS] --kld-base <KLD_BASE> --recipe <RECI
 | Option | Default | Description |
 |---|---|---|
 | `-m, --model <MODEL>` |  | The source `.gguf` (F32, F16 or BF16 tensors) |
-| `--checkpoint <CHECKPOINT>` |  | Without `-m`, the Hugging Face checkpoint to convert; with it, the checkpoint whose expert stacks are read in place of the GGUF's, as in `quantize gguf` |
+| `--checkpoint <CHECKPOINT>` |  | Without `-m`, the checkpoint to convert; with it, the checkpoint whose expert stacks are read in place of the GGUF's, as in `quantize gguf` |
 | `--tokenizer-pre <TOKENIZER_PRE>` |  | A converted checkpoint's `tokenizer.ggml.pre`, for a tokenizer llama.cpp's pre-tokenizer table does not know |
 | `--imatrix <IMATRIX>` |  | llama.cpp's imatrix (`.dat` or `.gguf`), for the tensors no Hessian covers |
 | `--hessians <HESSIANS>` |  | Input Hessians (`quantize hessians`): the tensors they cover are quantized with GPTQ's error feedback |
@@ -483,7 +483,7 @@ inference quantize recipe refine [OPTIONS] --kld-base <KLD_BASE> --max-bytes <MA
 | Option | Default | Description |
 |---|---|---|
 | `-m, --model <MODEL>` |  | The source `.gguf` (F32, F16 or BF16 tensors) |
-| `--checkpoint <CHECKPOINT>` |  | Without `-m`, the Hugging Face checkpoint to convert; with it, the checkpoint whose expert stacks are read in place of the GGUF's, as in `quantize gguf` |
+| `--checkpoint <CHECKPOINT>` |  | Without `-m`, the checkpoint to convert; with it, the checkpoint whose expert stacks are read in place of the GGUF's, as in `quantize gguf` |
 | `--tokenizer-pre <TOKENIZER_PRE>` |  | A converted checkpoint's `tokenizer.ggml.pre`, for a tokenizer llama.cpp's pre-tokenizer table does not know |
 | `--imatrix <IMATRIX>` |  | llama.cpp's imatrix (`.dat` or `.gguf`), for the tensors no Hessian covers |
 | `--hessians <HESSIANS>` |  | Input Hessians (`quantize hessians`): the tensors they cover are quantized with GPTQ's error feedback |

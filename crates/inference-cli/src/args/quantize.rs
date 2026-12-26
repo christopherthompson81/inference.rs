@@ -307,8 +307,8 @@ pub struct RecipeSourceOptions {
     #[arg(short = 'm', long, required_unless_present = "checkpoint")]
     pub model: Option<PathBuf>,
 
-    /// Without `-m`, the Hugging Face checkpoint to convert; with it, the checkpoint whose expert stacks are read in
-    /// place of the GGUF's, as in `quantize gguf`
+    /// Without `-m`, the checkpoint to convert; with it, the checkpoint whose expert stacks are read in place of the
+    /// GGUF's, as in `quantize gguf`
     #[arg(long)]
     pub checkpoint: Option<PathBuf>,
 
@@ -463,7 +463,7 @@ pub struct Exl3QuantizeOptions {
 
 #[derive(Args, Clone)]
 pub struct MmprojOptions {
-    /// The checkpoint directory (`config.json` and the safetensors shards holding the towers; others may be absent)
+    /// The checkpoint directory (its config and the safetensors shards holding the towers; others may be absent)
     #[arg(short = 'm', long)]
     pub model: PathBuf,
 
@@ -509,10 +509,10 @@ pub struct ImatrixConvertOptions {
 
 #[derive(Args, Clone)]
 pub struct GgufQuantizeOptions {
-    /// The source `.gguf` (F32, F16 or BF16 tensors). Without one, `--checkpoint` names a Hugging Face checkpoint,
-    /// converted as llama.cpp's `convert_hf_to_gguf.py` converts it (a float GGUF without `--tensor-type`, FP8 weights
-    /// as floats), or Inkling 2's own, written as recipe C (the head and embedding Q6_K, the projections Q8_0, the NVFP4
-    /// experts as stored, the others' gate/up Q6_K and down Q8_0)
+    /// The source `.gguf` (F32, F16 or BF16 tensors). Without one, `--checkpoint` names a Hugging Face checkpoint or
+    /// Mistral's own NemoChonk, converted as llama.cpp's `convert_hf_to_gguf.py` converts it (a float GGUF without
+    /// `--tensor-type`, FP8 weights as floats), or Inkling 2's own, written as recipe C (the head and embedding Q6_K,
+    /// the projections Q8_0, the NVFP4 experts as stored, the others' gate/up Q6_K and down Q8_0)
     #[arg(short = 'm', long, required_unless_present = "checkpoint")]
     pub model: Option<PathBuf>,
 
@@ -529,10 +529,10 @@ pub struct GgufQuantizeOptions {
     #[arg(long)]
     pub recipe: Option<PathBuf>,
 
-    /// Without `-m`, the Hugging Face checkpoint to convert. With it, the checkpoint the GGUF was made from (Inkling
-    /// 2's own), read in place of its expert stacks: NVFP4 ones written as stored, in llama.cpp's NVFP4 blocks with
-    /// their per-expert `<weight>.scale`, unless a rule names another type; those and MXFP8 ones quantized by the rules
-    /// from their values (the source's own scales for them dropped)
+    /// Without `-m`, the checkpoint to convert. With it, the checkpoint the GGUF was made from (Inkling 2's own), read
+    /// in place of its expert stacks: NVFP4 ones written as stored, in llama.cpp's NVFP4 blocks with their per-expert
+    /// `<weight>.scale`, unless a rule names another type; those and MXFP8 ones quantized by the rules from their
+    /// values (the source's own scales for them dropped)
     #[arg(long)]
     pub checkpoint: Option<PathBuf>,
 

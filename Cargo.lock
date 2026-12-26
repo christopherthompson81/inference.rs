@@ -2862,6 +2862,7 @@ dependencies = [
  "float8",
  "half",
  "hf-hub",
+ "inference-json",
  "inference-models-deepseek",
  "inference-models-gemma",
  "inference-models-llama",

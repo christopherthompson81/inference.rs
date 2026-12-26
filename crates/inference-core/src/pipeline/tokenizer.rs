@@ -3,6 +3,7 @@ use std::{collections::HashMap, path::Path};
 use ahash::AHashMap;
 use anyhow::{Result, anyhow};
 use base64::Engine;
+use inference_gguf::tekken::{TEKKEN_FILE, Tekken};
 use inference_nn::utils::tokenizer::tokenizer_from_bytes;
 use serde_json::Value;
 use tokenizers::{
@@ -97,36 +98,9 @@ fn repair_tokenizer_json(raw: Vec<u8>) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&tokenizer)?)
 }
 
-#[derive(inference_json::FromJson)]
-struct TekkenVocabEntry {
-    rank: usize,
-    token_bytes: String,
-}
-
-#[derive(inference_json::FromJson)]
-struct TekkenSpecialToken {
-    rank: usize,
-    token_str: String,
-}
-
-#[derive(inference_json::FromJson)]
-struct TekkenConfig {
-    pattern: String,
-    default_vocab_size: usize,
-    default_num_special_tokens: usize,
-}
-
-#[derive(inference_json::FromJson)]
-struct TekkenTokenizer {
-    config: TekkenConfig,
-    vocab: Vec<TekkenVocabEntry>,
-    #[serde(default)]
-    special_tokens: Vec<TekkenSpecialToken>,
-}
-
 /// The tokenizer files a checkpoint may ship in place of `tokenizer.json`: Mistral's, Qwen 1's and Kimi's tiktoken
 /// ranks, RWKV's world vocabulary and PLaMo's scored one.
-pub(crate) const TEKKEN_TOKENIZER: &str = "tekken.json";
+pub(crate) const TEKKEN_TOKENIZER: &str = TEKKEN_FILE;
 pub(crate) const QWEN_TIKTOKEN_TOKENIZER: &str = "qwen.tiktoken";
 pub(crate) const KIMI_TIKTOKEN_TOKENIZER: &str = "tiktoken.model";
 // a slow tokenizer's files: the vocabulary, with its merges and config beside it
@@ -159,47 +133,14 @@ const QWEN_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L
 const QWEN_SPECIALS: [&str; 3] = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"];
 const QWEN_EXTRA_SPECIALS: usize = 205;
 
-fn load_tekken_tokenizer<P: AsRef<Path>>(path: P) -> Result<Tokenizer> {
-    let raw = std::fs::read(path)?;
-    let tekken: TekkenTokenizer = serde_json::from_slice(&raw)?;
-
-    let num_special = tekken.config.default_num_special_tokens;
-    let inner_vocab_size = tekken.config.default_vocab_size - num_special;
-
-    // Build bpe_ranks: bytes -> rank (only ranks < inner_vocab_size)
-    let mut bpe_ranks: HashMap<Vec<u8>, u32> = HashMap::new();
-    for entry in &tekken.vocab {
-        if entry.rank >= inner_vocab_size {
-            continue;
-        }
-        let token_bytes = base64::engine::general_purpose::STANDARD.decode(&entry.token_bytes)?;
-        #[allow(clippy::cast_possible_truncation)]
-        bpe_ranks.insert(token_bytes, entry.rank as u32);
-    }
-
-    // Build special token name lookup from the parsed special_tokens field
-    let mut special_token_map: HashMap<usize, String> = HashMap::new();
-    for st in &tekken.special_tokens {
-        special_token_map.insert(st.rank, st.token_str.clone());
-    }
-    // special tokens occupy 0..num_special, so the ranks' ids are offset past them
-    #[allow(clippy::cast_possible_truncation)]
-    let specials = (0..num_special)
-        .map(|id| {
-            let name = special_token_map
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| format!("<SPECIAL_{id}>"));
-            (name, id as u32)
-        })
-        .collect();
-    #[allow(clippy::cast_possible_truncation)]
-    bpe_from_ranks(
-        &bpe_ranks,
-        num_special as u32,
-        specials,
-        tekken.config.pattern,
-    )
+#[allow(clippy::cast_possible_truncation)]
+fn load_tekken_tokenizer(path: &Path) -> Result<Tokenizer> {
+    let tekken = Tekken::read(path)?;
+    let num_special = tekken.specials.len() as u32;
+    let ranks = tekken.tokens.into_iter();
+    let ranks = ranks.map(|(token, rank)| (token, rank as u32)).collect();
+    let specials = tekken.specials.into_iter().zip(0..).collect();
+    bpe_from_ranks(&ranks, num_special, specials, tekken.pattern)
 }
 
 // Lines of `<base64 token> <rank>`
@@ -487,7 +428,7 @@ pub(crate) fn get_tokenizer<P: AsRef<Path> + Clone>(
     processor_added_tokens: Option<&[&str]>,
 ) -> Result<Tokenizer> {
     let native = match p.as_ref().file_name().and_then(|name| name.to_str()) {
-        Some(TEKKEN_TOKENIZER) => Some(load_tekken_tokenizer(p.clone())?),
+        Some(TEKKEN_TOKENIZER) => Some(load_tekken_tokenizer(p.as_ref())?),
         Some(QWEN_TIKTOKEN_TOKENIZER) => Some(load_qwen_tiktoken(p.clone())?),
         Some(KIMI_TIKTOKEN_TOKENIZER) => Some(load_kimi_tiktoken(p.as_ref())?),
         Some(inference_gguf::rwkv_tokenizer::RWKV_VOCAB_FILE) => Some(load_rwkv_vocab(p.as_ref())?),

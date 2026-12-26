@@ -343,6 +343,9 @@ layers, each before a dense or a latent mixture-of-experts layer. It loads from 
 tower or a `pixtral` projector GGUF is there. Mistral's files hold no chat template, so the built-in one, llama.cpp's
 transcription of Mistral's encoder, applies; its `reasoning_effort` is `low`, `high` (the default) or `max`.
 
+`inference quantize gguf --checkpoint <dir>` and `inference quantize mmproj -m <dir>` write those GGUFs from Mistral's
+files, as llama.cpp's converter does with `--mistral-format`.
+
 The Nano's experts take 25 to 50 GB, so a 24 GB card keeps them in host memory: see
 [MoE expert offload](/guides/perf/moe-expert-offload/). Its MTP layer drafts with `--mtp`
 ([speculative decoding](/guides/perf/speculative-decoding/)).

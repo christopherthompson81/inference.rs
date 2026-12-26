@@ -22,6 +22,8 @@ extend-exclude = [
     "examples/server/phi3_duckduckgo_inference.rs.ipynb",
     "crates/inference-webui/static/",
     "CLAUDE.md",
+    # tokens in base64
+    "tekken.json",
 ]
 ignore-hidden = false
 

@@ -87,13 +87,19 @@ pub(crate) fn convert_hf_to_gguf(
     out_path: &Path,
     tokenizer_pre: &str,
 ) -> anyhow::Result<()> {
-    let source = HfGgufSource::open(
-        hf_dir,
-        &ConvertOptions {
-            outtype: Some(FloatType::F32),
-            tokenizer_pre: Some(tokenizer_pre.to_string()),
-        },
-    )?;
+    let options = ConvertOptions {
+        outtype: Some(FloatType::F32),
+        tokenizer_pre: Some(tokenizer_pre.to_string()),
+    };
+    convert_checkpoint(hf_dir, out_path, &options)
+}
+
+pub(crate) fn convert_checkpoint(
+    dir: &Path,
+    out_path: &Path,
+    options: &ConvertOptions,
+) -> anyhow::Result<()> {
+    let source = HfGgufSource::open(dir, options)?;
     requantize_source(&source, out_path, &float_plan(), |_, _, _| {})?;
     Ok(())
 }
