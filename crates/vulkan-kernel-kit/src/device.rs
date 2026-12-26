@@ -221,8 +221,8 @@ pub struct Features {
     pub shader_int8: bool,
     /// f16 arithmetic in shaders (shaderFloat16), wherever the device has it.
     pub shader_float16: bool,
-    /// Every shader's f32 `fma` rounds once (VK_KHR_shader_fma), wherever the device has it; elsewhere a driver may split
-    /// one into a multiply and an add.
+    /// f32 `fma`s that round once (VK_KHR_shader_fma) for the pipelines that ask ([`crate::PipelineSpec::fused_fma`]),
+    /// wherever the device has them.
     pub fused_fma: bool,
     /// With `cooperative_matrix`, wherever the device has them: bf16 (VK_KHR_shader_bfloat16) and fp8
     /// (VK_EXT_shader_float8) types and matrices.

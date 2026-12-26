@@ -281,7 +281,8 @@ macro_rules! weight_encoders {
 
         impl WeightEncoders {
             $(pub(crate) fn $name(&self, device: &crate::kit::Device) -> Result<&Pipeline> {
-                let spec = PipelineSpec::new(shaders::$spirv, $bindings, $push, stringify!($name));
+                // their divisions correct a quotient by its exact remainder
+                let spec = PipelineSpec::new(shaders::$spirv, $bindings, $push, stringify!($name)).fused_fma();
                 self.built(&self.$name, device, spec)
             })*
 
