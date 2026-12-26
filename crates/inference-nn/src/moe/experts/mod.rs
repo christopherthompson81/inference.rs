@@ -10,6 +10,8 @@ pub use checkpoint::{expert_stack_available, rebuild_expert_projection};
 mod config;
 mod expert_cache;
 mod forward;
+#[cfg(test)]
+mod gguf_tests;
 #[cfg(feature = "cuda")]
 mod offload;
 mod ungated;
@@ -97,6 +99,7 @@ impl MappedCpuExperts {
                 bytes: blocks.bytes(),
                 rows: blocks.dims[1],
                 cols: blocks.dims[2],
+                scales: None,
             }
         });
         let experts = inference_quant::cpu_experts::CpuExperts {
@@ -120,8 +123,25 @@ struct VulkanExperts {
     act: inference_tensor::vulkan::GluAct,
     // whether routes may be SKIP_ROUTE (an offloaded layer's), zero for this stack
     skips: bool,
-    // each expert's output scale (F32 `[experts]`) per projection, gate, up, down: checkpoint NVFP4's second level
+    // gate's, up's and down's output scales (F32), one an expert (`[experts]`, checkpoint NVFP4's second level) or one a
+    // row of each (`[experts, rows]`, NVFP4_KS)
     scales: [Option<Tensor>; 3],
+}
+
+// ids' experts' scales, a scale a row undoing `row_scaled_input`
+fn route_scales(scales: &Tensor, ids: &Tensor) -> Result<Tensor> {
+    let routed = scales.index_select(&ids.flatten_all()?, 0)?;
+    if scales.rank() == 1 {
+        return Ok(routed);
+    }
+    routed / inference_tensor::vulkan::ROW_SCALED_INPUT
+}
+
+fn row_scaled_input(x: &Tensor, scales: &Option<Tensor>) -> Result<Tensor> {
+    if scales.as_ref().is_none_or(|scales| scales.rank() == 1) {
+        return Ok(x.clone());
+    }
+    x.to_dtype(inference_tensor::DType::F32)? * inference_tensor::vulkan::ROW_SCALED_INPUT
 }
 
 enum VulkanGateUp {
@@ -179,7 +199,9 @@ impl VulkanExperts {
         let mat_vec = |w: &inference_tensor::vulkan::BlockWeight,
                        w_host: Option<&inference_tensor::vulkan::BlockWeight>,
                        x: &Tensor,
-                       x_div: usize| {
+                       x_div: usize,
+                       scales: &Option<Tensor>| {
+            let x = &row_scaled_input(x, scales)?;
             match (w_host, host) {
                 (Some(w_host), Some((_, base, dst))) => {
                     w.expert_mat_vec_split(w_host, base, x, &ids, x_div, dst)
@@ -189,33 +211,33 @@ impl VulkanExperts {
             }
         };
         // scales follow each route's expert, not the slot an offloaded layer's tables route it to
-        let route_scales = |scales: &Tensor| -> Result<Tensor> {
-            scales.index_select(&scale_ids.unwrap_or(&ids).flatten_all()?, 0)
-        };
+        let scales_of =
+            |scales: &Tensor| -> Result<Tensor> { route_scales(scales, scale_ids.unwrap_or(&ids)) };
         let scaled = |y: Tensor, scales: &Option<Tensor>| match scales {
-            Some(scales) => y.broadcast_mul(&route_scales(scales)?.unsqueeze(1)?),
+            Some(scales) => y.broadcast_mul(&scales_of(scales)?.reshape((tokens * k, ()))?),
             None => Ok(y),
         };
         let host_gate_up = host.map(|(host, _, _)| &host.gate_up);
+        let [gate_scales, up_scales, down_scales] = &self.scales;
         let (g, u) = match (&self.gate_up, host_gate_up) {
             (VulkanGateUp::Separate([gate, up]), Some(VulkanGateUp::Separate([hg, hu]))) => (
-                mat_vec(gate, Some(hg), &xs, k)?,
-                mat_vec(up, Some(hu), &xs, k)?,
+                mat_vec(gate, Some(hg), &xs, k, gate_scales)?,
+                mat_vec(up, Some(hu), &xs, k, up_scales)?,
             ),
-            (VulkanGateUp::Separate([gate, up]), _) => {
-                (mat_vec(gate, None, &xs, k)?, mat_vec(up, None, &xs, k)?)
-            }
+            (VulkanGateUp::Separate([gate, up]), _) => (
+                mat_vec(gate, None, &xs, k, gate_scales)?,
+                mat_vec(up, None, &xs, k, up_scales)?,
+            ),
             (VulkanGateUp::Fused(gate_up), host_gate_up) => {
                 let w_host = match host_gate_up {
                     Some(VulkanGateUp::Fused(h)) => Some(h),
                     _ => None,
                 };
-                let both = mat_vec(gate_up, w_host, &xs, k)?;
+                let both = mat_vec(gate_up, w_host, &xs, k, gate_scales)?;
                 let rows = both.dim(1)? / 2;
                 (both.narrow(1, 0, rows)?, both.narrow(1, rows, rows)?)
             }
         };
-        let [gate_scales, up_scales, _] = &self.scales;
         let (g, u) = (scaled(g, gate_scales)?, scaled(u, up_scales)?);
         let hidden = match inference_tensor::vulkan::glu(&g, &u, self.act)? {
             Some(hidden) => hidden,
@@ -234,8 +256,19 @@ impl VulkanExperts {
             }
         };
         match into {
-            Some(into) => down.expert_mat_vec_skipping_into(&hidden, &ids, 1, into),
-            None => mat_vec(down, host.map(|(host, _, _)| &host.down), &hidden, 1),
+            Some(into) => down.expert_mat_vec_skipping_into(
+                &row_scaled_input(&hidden, down_scales)?,
+                &ids,
+                1,
+                into,
+            ),
+            None => mat_vec(
+                down,
+                host.map(|(host, _, _)| &host.down),
+                &hidden,
+                1,
+                down_scales,
+            ),
         }
     }
 
@@ -248,21 +281,26 @@ impl VulkanExperts {
         scale_ids: Option<&Tensor>,
     ) -> Result<Tensor> {
         let (tokens, k) = (forward.shape.num_tokens, config.num_experts_per_tok);
-        let route_scales = |scales: &Tensor| -> Result<Tensor> {
+        let scales_of = |scales: &Tensor| -> Result<Tensor> {
             let ids = forward
                 .topk_ids
                 .to_dtype(inference_tensor::DType::U32)?
                 .flatten_all()?;
-            scales.index_select(&scale_ids.unwrap_or(&ids).flatten_all()?, 0)
+            route_scales(scales, scale_ids.unwrap_or(&ids))
         };
         let down_scales = &self.scales[2];
         let weights = forward
             .topk_weights
             .to_dtype(inference_tensor::DType::F32)?
             .reshape((tokens, 1, k))?;
-        let weights = match down_scales {
-            Some(scales) => (weights * route_scales(scales)?.reshape((tokens, 1, k))?)?,
-            None => weights,
+        // one an expert folds into the routing weights, one a row scales the outputs
+        let (weights, ys) = match down_scales {
+            Some(scales) if scales.rank() == 1 => (
+                (weights * scales_of(scales)?.reshape((tokens, 1, k))?)?,
+                ys.clone(),
+            ),
+            Some(scales) => (weights, ys.broadcast_mul(&scales_of(scales)?)?),
+            None => (weights, ys.clone()),
         };
         if matches!(
             forward.original_dtype,
@@ -484,6 +522,19 @@ impl MoEExperts {
             ));
         }
         if let Some(fast) = FastExpertsWeights::from_weight_source(cfg, &experts_vb, comm)? {
+            // ranks and LoRA deltas run in `FastExpertsWeights`
+            if comm.world_size() == 1
+                && experts_vb.lora_registry().is_none()
+                && let Some(vulkan) = Self::vulkan_from_fast(&fast, act, experts_vb.device())?
+            {
+                return Ok(Self::from_backend(
+                    MoEExpertsBackendImpl::Vulkan(Box::new(vulkan)),
+                    None,
+                    cfg,
+                    comm,
+                    act,
+                ));
+            }
             let lora_site = Self::register_lora_site(cfg, &experts_vb, comm, fast.sharded)?;
             return Ok(Self::from_backend(
                 MoEExpertsBackendImpl::Fast(fast),
@@ -594,6 +645,19 @@ impl MoEExperts {
             ));
         }
         if let Some(fast) = FastExpertsWeights::from_weight_source(cfg, &experts_vb, comm)? {
+            // ranks and LoRA deltas run in `FastExpertsWeights`
+            if comm.world_size() == 1
+                && experts_vb.lora_registry().is_none()
+                && let Some(vulkan) = Self::vulkan_from_fast(&fast, act, experts_vb.device())?
+            {
+                return Ok(Self::from_backend(
+                    MoEExpertsBackendImpl::Vulkan(Box::new(vulkan)),
+                    None,
+                    cfg,
+                    comm,
+                    act,
+                ));
+            }
             let lora_site = Self::register_lora_site(cfg, &experts_vb, comm, fast.sharded)?;
             return Ok(Self::from_backend(
                 MoEExpertsBackendImpl::Fast(fast),
@@ -837,7 +901,7 @@ impl MoEExperts {
         };
         let [Some(gate), Some(up), Some(down)] = [&keys.gate, &keys.up, &keys.down].map(stack)
         else {
-            return Ok(None);
+            return Self::load_vulkan_offloaded_scaled(cfg, &host_vb, comm, slots, act, device);
         };
         fn host(
             (blocks, kind): &(
@@ -859,6 +923,60 @@ impl MoEExperts {
             device,
             act,
             [None, None, None],
+        )
+        .map(Some)
+    }
+
+    // GGUF experts whose rows hold scales between their blocks (NVFP4_KS), split into both on the host
+    fn load_vulkan_offloaded_scaled(
+        cfg: &MoEExpertsConfig,
+        host_vb: &ShardedVarBuilder,
+        comm: &Arc<inference_quant::Comm>,
+        slots: usize,
+        act: inference_tensor::vulkan::GluAct,
+        device: &Device,
+    ) -> Result<Option<vulkan_offload::VulkanOffloadedExperts>> {
+        let Some(fast) = FastExpertsWeights::from_weight_source(cfg, host_vb, comm)? else {
+            return Ok(None);
+        };
+        let projections = [
+            &fast.fused_gate_proj,
+            &fast.fused_up_proj,
+            &fast.fused_down_proj,
+        ];
+        let blocks = projections.map(|p| p.cpu_gguf_blocks());
+        fn host<'a>(
+            blocks: &'a Option<inference_quant::cpu_experts::CpuGgufBlocks>,
+        ) -> Option<vulkan_offload::HostStack<'a>> {
+            let blocks = blocks.as_ref()?;
+            let kind = blocks.ty.vulkan_block_kind()?;
+            let [experts, rows, cols] = *blocks.dims else {
+                return None;
+            };
+            (kind != inference_tensor::vulkan::BlockKind::Mxfp4).then_some(
+                vulkan_offload::HostStack {
+                    kind,
+                    dims: (experts, rows, cols),
+                    bytes: &blocks.bytes,
+                },
+            )
+        }
+        let [Some(gate), Some(up), Some(down)] = blocks.each_ref().map(host) else {
+            return Ok(None);
+        };
+        let [gate_scales, up_scales, down_scales] = projections.map(|p| {
+            p.expert_scales()
+                .map(|scales| scales.to_device(device))
+                .transpose()
+        });
+        vulkan_offload::VulkanOffloadedExperts::new(
+            host_vb.load_id(),
+            [gate, up, down],
+            slots,
+            cfg.num_experts_per_tok,
+            device,
+            act,
+            [gate_scales?, up_scales?, down_scales?],
         )
         .map(Some)
     }
@@ -1039,11 +1157,12 @@ impl MoEExperts {
             );
         };
         let mut stacks = Vec::with_capacity(3);
-        for projection in [
+        let mut scales = [None, None, None];
+        for (scale, projection) in scales.iter_mut().zip([
             &fast.fused_gate_proj,
             &fast.fused_up_proj,
             &fast.fused_down_proj,
-        ] {
+        ]) {
             let Some(blocks) = projection.cpu_gguf_blocks() else {
                 return Ok(None);
             };
@@ -1059,16 +1178,18 @@ impl MoEExperts {
                 &blocks.bytes,
                 device,
             )?);
+            *scale = blocks.scales;
         }
         let [gate, up, down]: [inference_quant::HostExpertStack; 3] = stacks
             .try_into()
             .map_err(|_| inference_tensor::Error::msg("three expert projections"))?;
-        offload::OffloadedExperts::new(
+        offload::OffloadedExperts::new_scaled(
             vec![gate, up, down],
             slots,
             cfg.num_experts_per_tok,
             device,
             offload::OffloadGate::Glu(glu),
+            scales,
         )
         .map(|experts| Some(Box::new(experts)))
     }
@@ -1111,10 +1232,7 @@ impl MoEExperts {
             .iter()
             .map(|s| inference_quant::HostExpertStack::new(s.ty, s.dims, &s.bytes, device))
             .collect::<Result<Vec<_>>>()?;
-        let scales = match stacks.map(|s| s.scales) {
-            [Some(gate), Some(up), Some(down)] => Some(offload::ExpertScaleSet { gate, up, down }),
-            _ => None,
-        };
+        let scales = stacks.map(|s| s.scales);
         offload::OffloadedExperts::new_scaled(
             host,
             slots,

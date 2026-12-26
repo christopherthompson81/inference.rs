@@ -240,7 +240,8 @@ static __global__ void quantize_mmq_q8_1_glu(
     const float gate_cap, const float up_cap,
     const uint32_t *__restrict__ row_experts,
     const float *__restrict__ gate_scales,
-    const float *__restrict__ up_scales, void *__restrict__ vy_lo) {
+    const float *__restrict__ up_scales, const int row_scales,
+    void *__restrict__ vy_lo) {
 
   const int64_t i0 = ((int64_t)blockDim.x * blockIdx.y + threadIdx.x) * 4;
 
@@ -258,14 +259,20 @@ static __global__ void quantize_mmq_q8_1_glu(
   const int64_t base = i01 * s01 + i00;
   float4 gate4 = load_mmq4(gate, base, i0, ne00);
   float4 up4 = load_mmq4(up, base, i0, ne00);
-  // a row's expert's own scales (an NVFP4 stack's second level), before the
-  // activation
+  // a row's expert's own scales, or its columns' (an NVFP4 stack's second
+  // level), before the activation
   if (gate_scales) {
     const uint32_t expert = row_experts[i01];
-    const float sg = gate_scales[expert];
-    const float su = up_scales[expert];
-    gate4 = make_float4(gate4.x * sg, gate4.y * sg, gate4.z * sg, gate4.w * sg);
-    up4 = make_float4(up4.x * su, up4.y * su, up4.z * su, up4.w * su);
+    const auto scaled = [&](const float4 v, const float *scales) {
+      const auto at = [&](const int c) {
+        return i0 + c < ne00
+                   ? expert_scale(scales, expert, i0 + c, ne00, row_scales)
+                   : 0.0f;
+      };
+      return make_float4(v.x * at(0), v.y * at(1), v.z * at(2), v.w * at(3));
+    };
+    gate4 = scaled(gate4, gate_scales);
+    up4 = scaled(up4, up_scales);
   }
   const float4 xi = make_float4(
       mmq_glu_product<input_t>(gate4.x, up4.x, activation, gate_cap, up_cap),
@@ -321,7 +328,8 @@ static void launch_mmq_quantize_glu_q8_1_typed(
     int64_t ne00, int64_t s01, int64_t ne0, int64_t ne1, int activation,
     void *stream, float gate_cap = 0.0f, float up_cap = 0.0f,
     const uint32_t *row_experts = nullptr, const float *gate_scales = nullptr,
-    const float *up_scales = nullptr, void *vy_lo = nullptr) {
+    const float *up_scales = nullptr, int row_scales = 0,
+    void *vy_lo = nullptr) {
   const int64_t block_num_y = (ne0 + 4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) /
                               (4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
   const dim3 num_blocks(ne1, block_num_y, 1);
@@ -332,19 +340,21 @@ static void launch_mmq_quantize_glu_q8_1_typed(
   case GGML_TYPE_F32:
     quantize_mmq_q8_1_glu<float, ds_layout><<<num_blocks, block_size, 0, s>>>(
         (const float *)gate, (const float *)up, ids, vy, ne00, s01, ne0, ne1,
-        activation, gate_cap, up_cap, row_experts, gate_scales, up_scales, vy_lo);
+        activation, gate_cap, up_cap, row_experts, gate_scales, up_scales,
+        row_scales, vy_lo);
     break;
   case GGML_TYPE_F16:
     quantize_mmq_q8_1_glu<half, ds_layout><<<num_blocks, block_size, 0, s>>>(
         (const half *)gate, (const half *)up, ids, vy, ne00, s01, ne0, ne1,
-        activation, gate_cap, up_cap, row_experts, gate_scales, up_scales, vy_lo);
+        activation, gate_cap, up_cap, row_experts, gate_scales, up_scales,
+        row_scales, vy_lo);
     break;
   case GGML_TYPE_BF16:
     quantize_mmq_q8_1_glu<__nv_bfloat16, ds_layout>
         <<<num_blocks, block_size, 0, s>>>(
             (const __nv_bfloat16 *)gate, (const __nv_bfloat16 *)up, ids, vy,
             ne00, s01, ne0, ne1, activation, gate_cap, up_cap, row_experts,
-            gate_scales, up_scales, vy_lo);
+            gate_scales, up_scales, row_scales, vy_lo);
     break;
   default:
     break;
@@ -385,30 +395,30 @@ extern "C" void launch_mmq_quantize_glu_q8_1_D4_f32(
     const float *gate, const float *up, const int32_t *ids, void *vy,
     int64_t ne00, int64_t s01, int64_t ne0, int64_t ne1, int activation,
     void *stream, float gate_cap, float up_cap, const uint32_t *row_experts,
-    const float *gate_scales, const float *up_scales) {
+    const float *gate_scales, const float *up_scales, int row_scales) {
   launch_mmq_quantize_glu_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_D4>(
       gate, up, ids, vy, GGML_TYPE_F32, ne00, s01, ne0, ne1, activation, stream,
-      gate_cap, up_cap, row_experts, gate_scales, up_scales);
+      gate_cap, up_cap, row_experts, gate_scales, up_scales, row_scales);
 }
 
 extern "C" void launch_mmq_quantize_glu_q8_1_DS4_f32(
     const float *gate, const float *up, const int32_t *ids, void *vy,
     int64_t ne00, int64_t s01, int64_t ne0, int64_t ne1, int activation,
     void *stream, float gate_cap, float up_cap, const uint32_t *row_experts,
-    const float *gate_scales, const float *up_scales) {
+    const float *gate_scales, const float *up_scales, int row_scales) {
   launch_mmq_quantize_glu_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_DS4>(
       gate, up, ids, vy, GGML_TYPE_F32, ne00, s01, ne0, ne1, activation, stream,
-      gate_cap, up_cap, row_experts, gate_scales, up_scales);
+      gate_cap, up_cap, row_experts, gate_scales, up_scales, row_scales);
 }
 
 extern "C" void launch_mmq_quantize_glu_q8_1_D2S6_f32(
     const float *gate, const float *up, const int32_t *ids, void *vy,
     int64_t ne00, int64_t s01, int64_t ne0, int64_t ne1, int activation,
     void *stream, float gate_cap, float up_cap, const uint32_t *row_experts,
-    const float *gate_scales, const float *up_scales) {
+    const float *gate_scales, const float *up_scales, int row_scales) {
   launch_mmq_quantize_glu_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_D2S6>(
       gate, up, ids, vy, GGML_TYPE_F32, ne00, s01, ne0, ne1, activation, stream,
-      gate_cap, up_cap, row_experts, gate_scales, up_scales);
+      gate_cap, up_cap, row_experts, gate_scales, up_scales, row_scales);
 }
 
 extern "C" void
@@ -471,7 +481,7 @@ extern "C" void launch_mmq_quantize_glu_q8_1_res_D4(
     int activation, void *stream) {
   launch_mmq_quantize_glu_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_D4>(
       gate, up, ids, vy, type_x, ne00, s01, ne0, ne1, activation, stream, 0.0f,
-      0.0f, nullptr, nullptr, nullptr, vy_lo);
+      0.0f, nullptr, nullptr, nullptr, 0, vy_lo);
 }
 
 extern "C" void launch_mmq_quantize_glu_q8_1_res_DS4(
@@ -480,7 +490,7 @@ extern "C" void launch_mmq_quantize_glu_q8_1_res_DS4(
     int activation, void *stream) {
   launch_mmq_quantize_glu_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_DS4>(
       gate, up, ids, vy, type_x, ne00, s01, ne0, ne1, activation, stream, 0.0f,
-      0.0f, nullptr, nullptr, nullptr, vy_lo);
+      0.0f, nullptr, nullptr, nullptr, 0, vy_lo);
 }
 
 extern "C" void launch_mmq_quantize_glu_q8_1_res_D2S6(
@@ -489,5 +499,5 @@ extern "C" void launch_mmq_quantize_glu_q8_1_res_D2S6(
     int activation, void *stream) {
   launch_mmq_quantize_glu_q8_1_typed<MMQ_Q8_1_DS_LAYOUT_D2S6>(
       gate, up, ids, vy, type_x, ne00, s01, ne0, ne1, activation, stream, 0.0f,
-      0.0f, nullptr, nullptr, nullptr, vy_lo);
+      0.0f, nullptr, nullptr, nullptr, 0, vy_lo);
 }

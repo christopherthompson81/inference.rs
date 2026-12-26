@@ -156,21 +156,40 @@ struct Exchange {
     ys: CudaSlice<f32>,
 }
 
-/// Each expert's second-level scales (an NVFP4 checkpoint's stacks): gate and up apply before the activation, down
-/// folds into the routing weights.
-pub(super) struct ExpertScaleSet {
-    pub(super) gate: Vec<f32>,
-    pub(super) up: Vec<f32>,
-    pub(super) down: Vec<f32>,
+/// The second-level scales of `[gate, up, down]`'s stacks (NVFP4's), one an expert or one an output row of each expert.
+pub(super) type ExpertScaleSet = [Option<Vec<f32>>; PROJECTIONS];
+
+/// One projection's scales where the kernels read them.
+struct ProjectionScales {
+    host: Vec<f32>,
+    // scales an expert: 1, or its rows
+    each: usize,
+    // mapped: each cache slot's scales (0 while empty), which the decode hit kernels read by slot
+    slots: Tensor,
 }
 
-/// A layer's expert scales where the kernels read them.
-struct OffloadScales {
-    host: ExpertScaleSet,
-    // `down` on the device, gathered by route
-    down: Tensor,
-    // mapped: each cache slot's gate and up scale (0 while empty), which the decode hit kernels read by slot
-    slots: [Tensor; 2],
+impl ProjectionScales {
+    fn of(&self, expert: usize) -> &[f32] {
+        &self.host[expert * self.each..][..self.each]
+    }
+
+    // the shape the kernels tell the two forms by
+    fn shape(&self, positions: usize) -> Vec<usize> {
+        match self.each {
+            1 => vec![positions],
+            rows => vec![positions, rows],
+        }
+    }
+}
+
+fn expert_scales<T: std::borrow::Borrow<Tensor>>(
+    scales: &Option<[T; PROJECTIONS]>,
+) -> inference_quant::ExpertScales<'_> {
+    let [gate, up, down] = match scales {
+        Some(scales) => scales.each_ref().map(|t| Some(t.borrow())),
+        None => [None; PROJECTIONS],
+    };
+    inference_quant::ExpertScales { gate, up, down }
 }
 
 /// What a layer's host functions and fill worker share.
@@ -195,7 +214,7 @@ struct Shared {
     step: CudaSlice<u32>,
     // mapped: the step each slot was last read in, stamped by the GPU since a step without misses never rings
     stamps: CudaSlice<u32>,
-    scales: Option<OffloadScales>,
+    scales: Option<[ProjectionScales; PROJECTIONS]>,
     gate: OffloadGate,
     topk: usize,
     // creation order on the device: the layer after it is the next id there
@@ -220,30 +239,38 @@ fn next_layer(layer: &Shared) -> Option<Arc<Shared>> {
 
 impl Shared {
     fn cpu_experts(&self) -> CpuExperts<'_> {
-        fn projection(h: &HostExpertStack) -> CpuExpertProjection<'_> {
+        fn projection<'a>(
+            h: &'a HostExpertStack,
+            scales: Option<&'a [f32]>,
+        ) -> CpuExpertProjection<'a> {
             let [_, rows, cols] = h.dims();
             CpuExpertProjection {
                 ty: h.ty(),
                 bytes: h.bytes(),
                 rows,
                 cols,
+                scales,
             }
         }
+        let [gate_scales, up_scales, down_scales] = match &self.scales {
+            Some(scales) => scales.each_ref().map(|s| Some(&s.host[..])),
+            None => [None; PROJECTIONS],
+        };
         let [.., up, down] = &self.host[..] else {
             unreachable!("a layer has up and down projections")
         };
         CpuExperts {
             gate: match self.gate {
                 OffloadGate::Glu(act) => inference_quant::cpu_experts::CpuExpertGate::Glu {
-                    gate: projection(&self.host[0]),
+                    gate: projection(&self.host[0], gate_scales),
                     act,
                 },
                 OffloadGate::SquaredRelu => {
                     inference_quant::cpu_experts::CpuExpertGate::SquaredRelu
                 }
             },
-            up: projection(up),
-            down: projection(down),
+            up: projection(up, up_scales),
+            down: projection(down, down_scales),
         }
     }
 
@@ -260,15 +287,12 @@ impl Shared {
         mapped_slots::<u32>(&self.table)
     }
 
-    // A slot's gate and up scales for `expert`, written before the table opens the slot to it (`state`'s holder only)
+    // A slot's scales for `expert`, written before the table opens the slot to it (`state`'s holder only)
     fn set_slot_scales(&self, slot: usize, expert: usize) {
         if let Some(scales) = &self.scales {
-            for (slots, host) in scales
-                .slots
-                .iter()
-                .zip([&scales.host.gate, &scales.host.up])
-            {
-                mapped_slots::<f32>(slots)[slot] = host[expert];
+            for s in scales {
+                mapped_slots::<f32>(&s.slots)[slot * s.each..][..s.each]
+                    .copy_from_slice(s.of(expert));
             }
             std::sync::atomic::fence(Ordering::Release);
         }
@@ -306,16 +330,7 @@ impl Shared {
         ys.fill(0.0);
         if !misses.is_empty() {
             let xs = mapped_host(&ex.xs, tokens * hidden);
-            // the routes' weights carry the down scales already (`OffloadedExperts::forward`)
-            match &self.scales {
-                Some(s) => self.cpu_experts().forward_scaled(
-                    xs,
-                    &misses,
-                    ys,
-                    [&s.host.gate, &s.host.up],
-                )?,
-                None => self.cpu_experts().forward(xs, &misses, ys)?,
-            }
+            self.cpu_experts().forward(xs, &misses, ys)?;
         }
 
         let mut pending = state.pending.iter().filter(|&&p| p).count();
@@ -642,17 +657,17 @@ impl OffloadedExperts {
         device: &CudaDevice,
         gate: OffloadGate,
     ) -> Result<Self> {
-        Self::new_scaled(host, slots, topk, device, gate, None)
+        Self::new_scaled(host, slots, topk, device, gate, [None, None, None])
     }
 
-    /// [`Self::new`] for gated experts with a scale each per projection.
+    /// [`Self::new`] for gated experts, scaled in the projections that have `scales`.
     pub(super) fn new_scaled(
         host: Vec<HostExpertStack>,
         slots: usize,
         topk: usize,
         device: &CudaDevice,
         gate: OffloadGate,
-        scales: Option<ExpertScaleSet>,
+        scales: ExpertScaleSet,
     ) -> Result<Self> {
         if host.len() != gate.projections() {
             inference_tensor::bail!(
@@ -692,35 +707,12 @@ impl OffloadedExperts {
         let table = Tensor::zeros(experts, DType::U32, &Device::Cuda(device.clone()))?
             .to_mapped_host()?
             .ok_or_else(|| inference_tensor::Error::msg("the slot table needs a CUDA device"))?;
-        let experts_on = |values: &[f32]| -> Result<()> {
-            if values.len() != experts {
-                inference_tensor::bail!("{} expert scales for {experts} experts", values.len());
-            }
-            Ok(())
-        };
-        let scales = match scales {
-            Some(_) if !matches!(gate, OffloadGate::Glu(_)) => {
-                inference_tensor::bail!("expert scales take gated experts")
-            }
-            Some(host) => {
-                [&host.gate, &host.up, &host.down]
-                    .into_iter()
-                    .try_for_each(|v| experts_on(v))?;
-                let cuda = Device::Cuda(device.clone());
-                let mapped = || -> Result<Tensor> {
-                    Tensor::zeros(slots, DType::F32, &cuda)?
-                        .to_mapped_host()?
-                        .ok_or_else(|| {
-                            inference_tensor::Error::msg("slot scales need a CUDA device")
-                        })
-                };
-                Some(OffloadScales {
-                    down: Tensor::new(host.down.as_slice(), &cuda)?,
-                    slots: [mapped()?, mapped()?],
-                    host,
-                })
-            }
-            None => None,
+        let scales = if scales.iter().all(Option::is_none) {
+            None
+        } else if matches!(gate, OffloadGate::Glu(_)) {
+            Some(Self::projection_scales(&host, scales, slots, device)?)
+        } else {
+            inference_tensor::bail!("expert scales take gated experts")
         };
         let shared = Arc::new(Shared {
             cache,
@@ -765,6 +757,43 @@ impl OffloadedExperts {
         })
     }
 
+    // a projection without scales beside ones with them gets 1s, and gate and up take one form, as the kernels read them
+    fn projection_scales(
+        host: &[HostExpertStack],
+        scales: ExpertScaleSet,
+        slots: usize,
+        device: &CudaDevice,
+    ) -> Result<[ProjectionScales; PROJECTIONS]> {
+        let experts = host[0].dims()[0];
+        let mut sets = scales.map(|s| s.unwrap_or_else(|| vec![1.0; experts]));
+        for (set, h) in sets.iter().zip(host) {
+            if set.len() != experts && set.len() != experts * h.dims()[1] {
+                inference_tensor::bail!("{} expert scales for {experts} experts", set.len());
+            }
+        }
+        let [gate, up, _] = &mut sets;
+        let longest = gate.len().max(up.len());
+        for set in [gate, up].into_iter().filter(|s| s.len() < longest) {
+            *set = set
+                .iter()
+                .flat_map(|&s| std::iter::repeat_n(s, longest / experts))
+                .collect();
+        }
+        let cuda = Device::Cuda(device.clone());
+        let [gate, up, down] = sets.map(|host| -> Result<ProjectionScales> {
+            let each = host.len() / experts;
+            let slots = Tensor::zeros(slots * each, DType::F32, &cuda)?
+                .to_mapped_host()?
+                .ok_or_else(|| inference_tensor::Error::msg("slot scales need a CUDA device"))?;
+            let mut scales = ProjectionScales { host, each, slots };
+            scales.slots = scales
+                .slots
+                .reshape(scales.shape(scales.slots.elem_count() / each))?;
+            Ok(scales)
+        });
+        Ok([gate?, up?, down?])
+    }
+
     fn experts(&self) -> usize {
         self.shared.host[0].dims()[0]
     }
@@ -785,29 +814,6 @@ impl OffloadedExperts {
                 self.shared.topk
             );
         }
-        // the down scales fold into the routing weights, which the GPU passes and the CPU's misses both read
-        let down_scaled = self
-            .shared
-            .scales
-            .as_ref()
-            .map(|s| -> Result<Tensor> {
-                let per_route = s.down.index_select(&forward.topk_ids.flatten_all()?, 0)?;
-                forward
-                    .topk_weights
-                    .to_dtype(DType::F32)?
-                    .mul(&per_route.reshape(forward.topk_weights.shape())?)
-            })
-            .transpose()?;
-        let rescaled = down_scaled.as_ref().map(|topk_weights| MoEForward {
-            xs: forward.xs,
-            xs_flat: forward.xs_flat,
-            topk_weights,
-            topk_ids: forward.topk_ids,
-            original_dtype: forward.original_dtype,
-            shape: forward.shape,
-            lora: None,
-        });
-        let forward = rescaled.as_ref().unwrap_or(forward);
         if forward.shape.num_tokens <= SPLIT_MAX_TOKENS {
             return self.forward_split(forward, config, overlap);
         }
@@ -930,11 +936,12 @@ impl OffloadedExperts {
             num_experts: cache[0].kernel_shape().dims()[0],
             ..config
         };
-        let slot_scales = inference_quant::ExpertScales {
-            gate: self.shared.scales.as_ref().map(|s| &s.slots[0]),
-            up: self.shared.scales.as_ref().map(|s| &s.slots[1]),
-            down: None,
-        };
+        let slot_scales = self
+            .shared
+            .scales
+            .as_ref()
+            .map(|scales| scales.each_ref().map(|s| &s.slots));
+        let slot_scales = expert_scales(&slot_scales);
         let gpu = match (self.shared.gate, &cache[..]) {
             (OffloadGate::Glu(_), &[gate, up, down]) => {
                 indexed_mmvq_scaled([gate, up, down], &hits, hit_config, slot_scales)?
@@ -1065,7 +1072,7 @@ impl OffloadedExperts {
                 forward.xs.device(),
             )?;
             let weights = self.shared.weights(&self.shared.cache);
-            add(self.run_pass(&weights, forward, &pass, config, slots, scales.as_ref())?)?;
+            add(self.run_pass(&weights, forward, &pass, config, slots, &scales)?)?;
         }
         let stacks = || {
             staging.stacks[buffer][PROJECTIONS - self.shared.host.len()..]
@@ -1096,14 +1103,7 @@ impl OffloadedExperts {
                 .iter()
                 .map(|v| v as &dyn KernelWeight)
                 .collect::<Vec<_>>();
-            add(self.run_pass(
-                &weights,
-                forward,
-                &pass,
-                config,
-                group.len(),
-                scales.as_ref(),
-            )?)?;
+            add(self.run_pass(&weights, forward, &pass, config, group.len(), &scales)?)?;
         } else {
             for group in uncached.chunks(self.staging_experts) {
                 let mut views = Vec::with_capacity(PROJECTIONS);
@@ -1132,14 +1132,7 @@ impl OffloadedExperts {
                     .iter()
                     .map(|v| v as &dyn KernelWeight)
                     .collect::<Vec<_>>();
-                add(self.run_pass(
-                    &weights,
-                    forward,
-                    &pass,
-                    config,
-                    group.len(),
-                    scales.as_ref(),
-                )?)?;
+                add(self.run_pass(&weights, forward, &pass, config, group.len(), &scales)?)?;
             }
         }
         // these passes are the buffer's last readers until a prefetch into it
@@ -1228,23 +1221,26 @@ impl OffloadedExperts {
         ))
     }
 
-    // a pass's gate and up scales by position, a 0 for the parked position past them; `None` for unscaled experts
+    // a pass's scales by position, 0s for the parked position past them; `None` for unscaled experts
     fn pass_scales(
         &self,
         positions: usize,
         expert_at: impl Fn(usize) -> Option<usize>,
         device: &Device,
-    ) -> Result<Option<[Tensor; 2]>> {
-        let Some(s) = &self.shared.scales else {
+    ) -> Result<Option<[Tensor; PROJECTIONS]>> {
+        let Some(scales) = &self.shared.scales else {
             return Ok(None);
         };
-        let table = |host: &[f32]| {
-            let values = (0..=positions)
-                .map(|p| expert_at(p).map_or(0.0, |e| host[e]))
-                .collect::<Vec<_>>();
-            Tensor::from_vec(values, positions + 1, device)
-        };
-        Ok(Some([table(&s.host.gate)?, table(&s.host.up)?]))
+        let [gate, up, down] = scales.each_ref().map(|s| {
+            let mut values = vec![0f32; (positions + 1) * s.each];
+            for (p, values) in values.chunks_exact_mut(s.each).enumerate() {
+                if let Some(expert) = expert_at(p) {
+                    values.copy_from_slice(s.of(expert));
+                }
+            }
+            Tensor::from_vec(values, s.shape(positions + 1), device)
+        });
+        Ok(Some([gate?, up?, down?]))
     }
 
     fn run_pass(
@@ -1254,7 +1250,7 @@ impl OffloadedExperts {
         (ids, routing): &(Tensor, Tensor),
         config: MoEForwardConfig,
         experts: usize,
-        scales: Option<&[Tensor; 2]>,
+        scales: &Option<[Tensor; PROJECTIONS]>,
     ) -> Result<Tensor> {
         let pass = MoEForward {
             xs: forward.xs,
@@ -1275,7 +1271,7 @@ impl OffloadedExperts {
                 &pass,
                 pass_config,
                 true,
-                scales.map(|[gate, up]| [gate, up]),
+                expert_scales(scales),
             )?,
             (OffloadGate::SquaredRelu, &[up, down]) => {
                 grouped_ungated_with([up, down], &pass, pass_config, true)?
@@ -1596,6 +1592,7 @@ mod tests {
             bytes: &bytes[p],
             rows: dims[p][1],
             cols: dims[p][2],
+            scales: None,
         };
         let cpu = inference_quant::cpu_experts::CpuExperts {
             gate: inference_quant::cpu_experts::CpuExpertGate::Glu {
@@ -1769,11 +1766,18 @@ mod tests {
         Ok(())
     }
 
-    // NVFP4 checkpoint experts, each with its own second-level scale per projection: decode (hits on the GPU, misses on
-    // the CPU, evictions) and a staged prompt score as resident experts under the same scales do
+    // NVFP4 experts under second-level scales, one an expert (a checkpoint's) or one a row (NVFP4_KS): decode (hits on
+    // the GPU, misses on the CPU, evictions) and a staged prompt score as resident experts under the same scales do
     #[test]
-    fn offloaded_nvfp4_experts_keep_each_experts_scale() -> Result<()> {
+    fn offloaded_nvfp4_experts_keep_their_scales() -> Result<()> {
         crate::skip_without_cuda!();
+        for by_row in [false, true] {
+            check_offloaded_scales(by_row)?;
+        }
+        Ok(())
+    }
+
+    fn check_offloaded_scales(by_row: bool) -> Result<()> {
         let device = Device::new_cuda(0)?;
         let cuda = device.as_cuda_device()?;
         let ty = inference_quant::GgufType::Nvfp4;
@@ -1791,9 +1795,12 @@ mod tests {
             }
             bytes
         });
-        let step = |e: usize, p: usize| f32::from(u8::try_from((e * 3 + p) % 7).expect("under 7"));
-        let scales: [Vec<f32>; 3] =
-            std::array::from_fn(|p| (0..EXPERTS).map(|e| 0.5 + 0.25 * step(e, p)).collect());
+        let step = |i: usize, p: usize| f32::from(u8::try_from((i * 3 + p) % 7).expect("under 7"));
+        let each = |p: usize| if by_row { dims[p][1] } else { 1 };
+        let scales: [Vec<f32>; 3] = std::array::from_fn(|p| {
+            let scales = 0..EXPERTS * each(p);
+            scales.map(|i| 0.5 + 0.25 * step(i, p)).collect()
+        });
         let host = |p: usize| HostExpertStack::new(ty, dims[p], &bytes[p], cuda);
         let mut offloaded = OffloadedExperts::new_scaled(
             vec![host(0)?, host(1)?, host(2)?],
@@ -1801,11 +1808,7 @@ mod tests {
             TOPK,
             cuda,
             OffloadGate::Glu(MoeGlu::Act(GluActivationType::Silu)),
-            Some(ExpertScaleSet {
-                gate: scales[0].clone(),
-                up: scales[1].clone(),
-                down: scales[2].clone(),
-            }),
+            scales.clone().map(Some),
         )?;
         offloaded.staging_experts = 3;
         let resident = (0..PROJECTIONS)
@@ -1827,7 +1830,11 @@ mod tests {
         ];
         let scale_tensors = scales
             .iter()
-            .map(|s| Tensor::new(s.as_slice(), &device))
+            .enumerate()
+            .map(|(p, s)| match by_row {
+                true => Tensor::from_slice(s, (EXPERTS, dims[p][1]), &device),
+                false => Tensor::new(s.as_slice(), &device),
+            })
             .collect::<Result<Vec<_>>>()?;
         let config = MoEForwardConfig {
             num_experts: EXPERTS,
@@ -1854,22 +1861,20 @@ mod tests {
 
         let run = run(&device, PROMPT, 0)?;
         let (actual, _) = offloaded.forward(&run.forward(), config, None)?;
-        let down = scale_tensors[2].index_select(&run.ids.flatten_all()?, 0)?;
-        let weights = run.weights.mul(&down.reshape(run.weights.shape())?)?;
-        let rescaled = MoEForward {
-            topk_weights: &weights,
-            ..run.forward()
-        };
-        let expected = grouped_routes_with(
-            resident,
-            &rescaled,
-            config,
-            false,
-            Some([&scale_tensors[0], &scale_tensors[1]]),
-        )?
-        .expect("NVFP4 runs the grouped mmq");
+        let expected =
+            grouped_routes_with(resident, &run.forward(), config, false, resident_scales)?
+                .expect("NVFP4 runs the grouped mmq");
         let err = relative_error(&actual, &expected)?;
         assert!(err < 1e-5, "the staged prompt: relative error {err}");
+        // the prompt path's own kernels under the scales, against the matvec's
+        let decoded = indexed_mmvq_scaled(resident, &run.forward(), config, resident_scales)?;
+        if let Some(decoded) = decoded {
+            let err = relative_error(&expected, &decoded)?;
+            assert!(
+                err < 0.05,
+                "the prompt beside the matvec: relative error {err}"
+            );
+        }
         Ok(())
     }
 

@@ -326,6 +326,7 @@ type QuantizeGluF32Launcher = unsafe extern "C" fn(
     row_experts: *const u32,
     gate_scales: *const f32,
     up_scales: *const f32,
+    row_scales: i32,
 );
 
 type QuantizeGluLauncher = unsafe extern "C" fn(
@@ -1298,7 +1299,8 @@ struct GroupedGluRun<'a> {
     dev: &'a CudaDevice,
 }
 
-/// The gate's and up's scale per expert (F32 `[experts]`), applied before the activation, with each assignment's expert
+/// The gate's and up's scale per expert (F32 `[experts]`) or per row (`[experts, rows]`), alike in shape, applied before
+/// the activation, with each assignment's expert
 /// (the flat `topk_ids`, U32) to look them up.
 #[derive(Clone, Copy)]
 pub struct GluExpertScales<'a> {
@@ -1411,6 +1413,20 @@ fn grouped_from_glu(run: GroupedGluRun<'_>) -> Result<Tensor> {
     let (ids_dst_ptr, _ids_dst_guard) = slice_ptr(ids_dst, 0);
     let (bounds_ptr, _bounds_guard) = slice_ptr(expert_bounds, 0);
     let (out_ptr, _out_guard) = slice_ptr(&out, 0);
+    let row_scales = match scales {
+        Some(s) => {
+            let rows = super::fast_mmvq::scales_rows(s.gate, s.gate.dim(0)?, k)?;
+            if s.up.dims() != s.gate.dims() {
+                inference_tensor::bail!(
+                    "fast_mmq grouped_from_glu: gate scales {:?} beside up's {:?}",
+                    s.gate.shape(),
+                    s.up.shape()
+                );
+            }
+            rows
+        }
+        None => 0,
+    };
     let scale_tensors = scales
         .map(|s| -> Result<_> {
             if s.row_experts.dtype() != DType::U32
@@ -1466,6 +1482,7 @@ fn grouped_from_glu(run: GroupedGluRun<'_>) -> Result<Tensor> {
             row_experts_ptr as *const u32,
             gate_scales_ptr as *const f32,
             up_scales_ptr as *const f32,
+            row_scales,
         );
 
         launcher(

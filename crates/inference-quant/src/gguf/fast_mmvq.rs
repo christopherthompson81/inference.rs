@@ -1220,6 +1220,7 @@ type MoeLauncher = unsafe extern "C" fn(
     ids: *const std::ffi::c_void,
     scales: *const f32,
     scales_up: *const f32,
+    row_scales: i32,
     dst: *mut f32,
     ncols_x: i32,
     nrows_x: i32,
@@ -1327,6 +1328,7 @@ type TcMoeLauncher = unsafe extern "C" fn(
     n_pairs: i32,
     scales: *const f32,
     scales_up: *const f32,
+    row_scales: i32,
     dst: *mut f32,
     ncols_x: i32,
     nrows_x: i32,
@@ -1413,13 +1415,25 @@ fn quantize_rows_q8_1(
     Ok(())
 }
 
-/// Stacked experts' scale each (F32 `[experts]` on the experts' device), applied by the matvec to the expert's outputs:
-/// the gate's and up's before the activation.
+/// Stacked experts' scale each (F32 `[experts]` on the experts' device) or each of their rows' (`[experts, rows]`),
+/// applied by the matvec to the expert's outputs: the gate's and up's, alike in shape, before the activation.
 #[derive(Clone, Copy, Default)]
 pub struct ExpertScales<'a> {
     pub gate: Option<&'a Tensor>,
     pub up: Option<&'a Tensor>,
     pub down: Option<&'a Tensor>,
+}
+
+/// Whether `scales` hold one a row of each expert (`[experts, rows]`) rather than one an expert, as the kernels' flag.
+pub(super) fn scales_rows(scales: &Tensor, experts: usize, rows: usize) -> Result<i32> {
+    match *scales.dims() {
+        [e] if e == experts => Ok(0),
+        [e, r] if e == experts && r == rows => Ok(1),
+        _ => inference_tensor::bail!(
+            "scales of shape {:?} for {experts} experts of {rows} rows",
+            scales.shape()
+        ),
+    }
 }
 
 /// Matvec MoE over stacked `[E, out, in]` experts, `topk` ids per row of `xs`: `[tokens * topk, hidden]` F32 outputs.
@@ -1554,6 +1568,8 @@ struct MoeLaunch {
     vy: *const std::ffi::c_void,
     scales: *const f32,
     scales_up: *const f32,
+    // whether the scales are one a row rather than one an expert
+    row_scales: i32,
     dst: *mut f32,
     ncols_x: i32,
     nrows_x: i32,
@@ -1579,6 +1595,7 @@ impl MoeLaunch {
                     plan.pairs,
                     self.scales,
                     self.scales_up,
+                    self.row_scales,
                     self.dst,
                     self.ncols_x,
                     self.nrows_x,
@@ -1602,6 +1619,7 @@ impl MoeLaunch {
                 plan.ids,
                 self.scales,
                 self.scales_up,
+                self.row_scales,
                 self.dst,
                 self.ncols_x,
                 self.nrows_x,
@@ -1701,19 +1719,26 @@ fn moe_decode_with(
     );
     let ids_ptr = ids_ptr as *const std::ffi::c_void;
     let experts = lead.kernel_shape().dims3()?.0;
+    let by_row = |scale: Option<&Tensor>, rows| {
+        scale
+            .map(|t| scales_rows(t, experts, rows))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    };
+    let (gate_up_rows, down_rows) = (
+        by_row(scales.gate.or(scales.up), intermediate)?,
+        by_row(scales.down, hidden)?,
+    );
+    if scales.up.is_some() && by_row(scales.up, intermediate)? != gate_up_rows {
+        inference_tensor::bail!(
+            "fast_mmvq: a gate with scales a row beside an up with one an expert"
+        );
+    }
     let scale_tensors = [scales.gate, scales.up, scales.down]
         .into_iter()
         .map(|scale| {
             scale
-                .map(|t| {
-                    if t.elem_count() != experts || !t.device().same_device(&lead.kernel_device()) {
-                        inference_tensor::bail!(
-                            "fast_mmvq: {experts} expert scales expected, got {:?}",
-                            t.shape()
-                        );
-                    }
-                    t.to_dtype(DType::F32)?.contiguous()
-                })
+                .map(|t| t.to_dtype(DType::F32)?.contiguous())
                 .transpose()
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1803,6 +1828,7 @@ fn moe_decode_with(
             vy: x_q8,
             scales: gate_scales,
             scales_up: up_scales,
+            row_scales: gate_up_rows,
             dst: mid_ptr as *mut f32,
             ncols_x: hidden as i32,
             nrows_x: intermediate as i32,
@@ -1835,6 +1861,7 @@ fn moe_decode_with(
                     vy: x_q8,
                     scales: up_scales,
                     scales_up: std::ptr::null(),
+                    row_scales: gate_up_rows,
                     dst: rows_ptr as *mut f32,
                     ncols_x: hidden as i32,
                     nrows_x: intermediate as i32,
@@ -1881,6 +1908,7 @@ fn moe_decode_with(
             vy: mid_q8,
             scales: down_scales,
             scales_up: std::ptr::null(),
+            row_scales: down_rows,
             dst: out_ptr as *mut f32,
             ncols_x: intermediate as i32,
             nrows_x: hidden as i32,

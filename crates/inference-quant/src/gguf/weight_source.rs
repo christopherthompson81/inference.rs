@@ -367,6 +367,26 @@ impl Fp8Tensor {
     }
 }
 
+// NVFP4_KS rows as NVFP4 blocks, with their scales on the host (F32, the dims without the columns)
+struct ScaledRows {
+    dims: Vec<usize>,
+    blocks: Vec<u8>,
+    scales: Tensor,
+}
+
+impl ScaledRows {
+    fn narrow(&mut self, dim: usize, start: usize, len: usize) -> Result<()> {
+        let (unit, unit_bytes) = GgufType::Nvfp4.row_unit(self.dims[self.dims.len() - 1])?;
+        self.blocks =
+            slice_blocked_data(&self.blocks, &self.dims, unit, unit_bytes, dim, start, len)?;
+        self.dims[dim] = len;
+        if dim + 1 < self.dims.len() {
+            self.scales = self.scales.narrow(dim, start, len)?.contiguous()?;
+        }
+        Ok(())
+    }
+}
+
 // a type whose rows keep f32 scales between their codes, and the codes a scale covers (`None` for a whole row)
 fn stored_scales(raw: u32) -> Option<Option<usize>> {
     match raw {
@@ -820,30 +840,68 @@ impl GgufWeightSource {
         }
     }
 
+    // an NVFP4_KS tensor, or output rows sliced from one (a fused gate and up stack's halves); `None` for others
+    fn nvfp4_ks_rows(&self, binding: &GgufTensorBinding) -> Result<Option<ScaledRows>> {
+        match binding {
+            GgufTensorBinding::Tensor(name)
+                if self.archive.tensor_info(name)?.dtype().raw() == GGML_NVFP4_KS =>
+            {
+                let (dims, blocks, scales) = self.scaled_rows(name)?;
+                let scales = Tensor::from_vec(scales, &dims[..dims.len() - 1], &Device::Cpu)?;
+                Ok(Some(ScaledRows {
+                    dims,
+                    blocks,
+                    scales,
+                }))
+            }
+            GgufTensorBinding::Slice {
+                input,
+                dim,
+                start,
+                len,
+            } if !input
+                .direct_tensor()
+                .is_some_and(|name| self.is_folded(name)) =>
+            {
+                let Some(mut rows) = self.nvfp4_ks_rows(input)? else {
+                    return Ok(None);
+                };
+                if dim + 1 >= rows.dims.len() {
+                    return Ok(None);
+                }
+                rows.narrow(*dim, *start, *len)?;
+                Ok(Some(rows))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn load_nvfp4_ks_linear(
         &self,
         key: &str,
-        source_name: &str,
+        mut rows: ScaledRows,
         device: &Device,
         shard: Shard,
     ) -> Result<Arc<dyn QuantMethod>> {
-        let (mut dims, mut blocks, scales) = self.scaled_rows(source_name)?;
-        let [rows, cols] = dims[..] else {
-            inference_tensor::bail!(
-                "GGUF tensor `{source_name}` stacks experts of NVFP4_KS, which is supported for matrices only"
-            );
-        };
-        let mut scales = Tensor::from_vec(scales, rows, &Device::Cpu)?;
-        let range = shard_range(shard, &dims)?;
+        let range = shard_range(shard, &rows.dims)?;
         if let Some((dim, start, len)) = range {
-            let (unit, unit_bytes) = GgufType::Nvfp4.row_unit(cols)?;
-            blocks = slice_blocked_data(&blocks, &dims, unit, unit_bytes, dim, start, len)?;
-            dims[dim] = len;
-            if dim == 0 {
-                scales = scales.narrow(0, start, len)?;
-            }
+            rows.narrow(dim, start, len)?;
         }
-        let bias = self.load_bias(key, device, range, dims.len())?;
+        let bias = self.load_bias(key, device, range, rows.dims.len())?;
+        let ScaledRows {
+            dims,
+            blocks,
+            scales,
+        } = rows;
+        if dims.len() == 3 {
+            let weight = PackedBinding {
+                dtype: GgufType::Nvfp4,
+                dims,
+                data: blocks.into(),
+            };
+            let scale = Some(GgufScale::Experts(scales));
+            return quant_linear(weight, bias, scale, device, self.multi_row_decode);
+        }
         let raw = RawGgufTensor::from_bytes(GgufType::Nvfp4, &dims, blocks.into(), device)?;
         let layer = GgufRawMatMul::new(raw, bias).with_row_scales(Some(scales.to_device(device)?));
         Ok(Arc::new(layer))
@@ -1207,6 +1265,11 @@ impl QuantizedWeightSource for GgufWeightSource {
             .get(&weight_name)
             .expect("every GGUF binding has an output dtype");
         let Some(source_name) = binding.direct_tensor() else {
+            if let Some(rows) = self.nvfp4_ks_rows(binding)? {
+                return self
+                    .load_nvfp4_ks_linear(key, rows, device, shard)
+                    .map(Some);
+            }
             return match self.load_structural_linear(key, binding, device, shard)? {
                 Some(layer) => Ok(Some(layer)),
                 None => self
@@ -1222,8 +1285,8 @@ impl QuantizedWeightSource for GgufWeightSource {
         }
         let layer = if self.is_fp8(source_name)? {
             self.load_fp8_linear(key, source_name, dtype, device, shard)?
-        } else if self.archive.tensor_info(source_name)?.dtype().raw() == GGML_NVFP4_KS {
-            self.load_nvfp4_ks_linear(key, source_name, device, shard)?
+        } else if let Some(rows) = self.nvfp4_ks_rows(binding)? {
+            self.load_nvfp4_ks_linear(key, rows, device, shard)?
         } else {
             self.load_direct_linear(key, source_name, device, shard)?
         };
@@ -1450,9 +1513,11 @@ impl QuantizedWeightSource for GgufWeightSource {
                 .get(native_name)
                 .and_then(|dims| dims.get(2))
                 .copied();
-            let runs_on_cpu = info
-                .dtype()
-                .gguf_type()
+            let ty = match info.dtype().raw() {
+                GGML_NVFP4_KS => Some(GgufType::Nvfp4),
+                _ => info.dtype().gguf_type(),
+            };
+            let runs_on_cpu = ty
                 .zip(cols)
                 .is_some_and(|(ty, cols)| super::cpu_experts::supports(ty, cols));
             if !runs_on_cpu || self.is_folded(source) {
@@ -1594,10 +1659,11 @@ fn quant_type(dtype: GgufDType, name: &str) -> Result<GgufType> {
 }
 
 // Candle's types run as GgufMatMul, which takes no output scale; no GGUF writer pairs one with them yet
-/// llama.cpp's `<weight>.scale`: the whole tensor's, or each stacked expert's (NVFP4 experts with a second level apiece).
+/// NVFP4's second level: the whole tensor's or each stacked expert's (llama.cpp's `<weight>.scale`), or each output row's
+/// of a stack (ik_llama.cpp's NVFP4_KS).
 enum GgufScale {
     Tensor(f32),
-    // `[experts]` F32, on the host
+    // `[experts]` or `[experts, rows]` F32, on the host
     Experts(Tensor),
 }
 
@@ -1680,13 +1746,20 @@ fn quant_linear(
             let layer = GgufRawMatMul::new(raw, bias);
             match scale {
                 None => layer,
+                // the expert kernels read a stack's scale by expert
+                Some(GgufScale::Tensor(scale)) if weight.dims.len() == 3 => {
+                    let scales = Tensor::full(scale, weight.dims[0], device)?;
+                    layer.with_expert_scales(Some(scales))
+                }
                 Some(GgufScale::Tensor(scale)) => layer.with_output_scale(Some(scale)),
                 Some(GgufScale::Experts(scales)) => {
-                    let experts = weight.dims.first().copied().unwrap_or(0);
-                    if weight.dims.len() != 3 || scales.elem_count() != experts {
+                    let whole = weight.dims.len() == 3
+                        && (scales.dims() == &weight.dims[..1]
+                            || scales.dims() == &weight.dims[..2]);
+                    if !whole {
                         inference_tensor::bail!(
-                            "a GGUF scale of {} values for a weight of shape {:?}",
-                            scales.elem_count(),
+                            "a GGUF scale of shape {:?} for a weight of shape {:?}",
+                            scales.shape(),
                             weight.dims
                         );
                     }
@@ -2218,18 +2291,13 @@ mod tests {
                 }
 
                 let (_file, stack) = open(Some(EXPERTS))?;
-                let layer = stack.load_linear("w", device, Shard::default());
-                if golden.ty == "NVFP4_KS" {
-                    let err = layer.unwrap_err().to_string();
-                    assert!(err.contains("experts of NVFP4_KS"), "{err}");
-                    continue;
-                }
+                let layer = stack.load_linear("w", device, Shard::default())?;
                 // each token goes to both experts, whose outputs side by side are the matrix's
                 let ids = (0..tokens * EXPERTS)
                     .map(|i| (i % EXPERTS) as u32)
                     .collect::<Vec<_>>();
                 let ids = Tensor::from_vec(ids, (tokens, EXPERTS), device)?;
-                let got = layer?
+                let got = layer
                     .expect("a bound weight")
                     .gather_forward(&on_device(&xs)?.unsqueeze(1)?, &ids)?
                     .reshape((tokens, rows))?;

@@ -1030,7 +1030,7 @@ template <int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_
 static __device__ void mmvq_moe_impl(const void *__restrict__ vx_gate, const void *__restrict__ vx_up,
                                      const int64_t expert_stride, const block_q8_1 *__restrict__ y,
                                      const uint32_t *__restrict__ ids, const float *__restrict__ scales,
-                                     const float *__restrict__ scales_up, float *__restrict__ dst, const int ncols_x,
+                                     const float *__restrict__ scales_up, const int row_scales, float *__restrict__ dst, const int ncols_x,
                                      const int nrows_x, const int stride_col_y, const int y_div,
                                      const int activation, const float gate_cap, const float up_cap) {
   constexpr int nwarps = MMVQ_NWARPS_MOE;
@@ -1095,10 +1095,10 @@ static __device__ void mmvq_moe_impl(const void *__restrict__ vx_gate, const voi
     }
   }
   if (threadIdx.x < rows_per_cuda_block && row0 + threadIdx.x < nrows_x) {
-    // each expert's own scale (an NVFP4 stack's second level), before the activation
-    float out = tmp[0][threadIdx.x] * (scales ? scales[ids[pair]] : 1.0f);
+    // each expert's own scale or its rows' (an NVFP4 stack's second level), before the activation
+    float out = tmp[0][threadIdx.x] * expert_scale(scales, ids[pair], row0 + threadIdx.x, nrows_x, row_scales);
     if constexpr (glu) {
-      const float up = tmp[nsums - 1][threadIdx.x] * (scales_up ? scales_up[ids[pair]] : 1.0f);
+      const float up = tmp[nsums - 1][threadIdx.x] * expert_scale(scales_up, ids[pair], row0 + threadIdx.x, nrows_x, row_scales);
       out = apply_glu(out, up, activation, gate_cap, up_cap);
     }
     dst[row0 + threadIdx.x] = out;
@@ -1987,15 +1987,15 @@ static __global__ void dequantize_block_iq1_m(const void *__restrict__ vx, dst_t
   static __global__ void __launch_bounds__(MMVQ_NWARPS_MOE *WARP_SIZE, 1) mmvq_gguf_##tag##_moe_cuda(         \
       const void *__restrict__ vx_gate, const void *__restrict__ vx_up, const int64_t expert_stride,            \
       const void *__restrict__ vy, const uint32_t *__restrict__ ids, const float *__restrict__ scales, \
-                                     const float *__restrict__ scales_up, float *__restrict__ dst, const int ncols_x, \
+                                     const float *__restrict__ scales_up, const int row_scales, float *__restrict__ dst, const int ncols_x, \
       const int nrows_x, const int stride_col_y, const int y_div, const int activation, const float gate_cap, const float up_cap) {                      \
     mmvq_moe_impl<qk_val, qi_val, block_q_t, vdr_val, vec_dot, glu, pairs_fast>(                              \
-        vx_gate, vx_up, expert_stride, (const block_q8_1 *)vy, ids, scales, scales_up, dst, ncols_x, nrows_x, stride_col_y, y_div, \
+        vx_gate, vx_up, expert_stride, (const block_q8_1 *)vy, ids, scales, scales_up, row_scales, dst, ncols_x, nrows_x, stride_col_y, y_div, \
         activation, gate_cap, up_cap);                                                                                           \
   }                                                                                                            \
   extern "C" void launch_mmvq_gguf_##tag##_moe(const void *vx_gate, const void *vx_up, int64_t expert_stride,  \
                                                const void *vy, const void *ids, const float *scales,       \
-                                               const float *scales_up, float *dst, int ncols_x,       \
+                                               const float *scales_up, int row_scales, float *dst, int ncols_x,       \
                                                int nrows_x, int stride_col_y, int y_div, int n_pairs,          \
                                                int activation, float gate_cap, float up_cap, int grouped, \
                                                void *stream) {                    \
@@ -2006,22 +2006,22 @@ static __global__ void dequantize_block_iq1_m(const void *__restrict__ vx, dst_t
     if (grouped) {                                                                                             \
       const dim3 grid(n_pairs, row_blocks, 1);                                                                 \
       if (vx_up) {                                                                                             \
-        mmvq_gguf_##tag##_moe_cuda<true, true><<<grid, block, 0, s>>>(vx_gate, vx_up, expert_stride, vy, id, scales, scales_up,    \
+        mmvq_gguf_##tag##_moe_cuda<true, true><<<grid, block, 0, s>>>(vx_gate, vx_up, expert_stride, vy, id, scales, scales_up, row_scales,    \
                                                                      dst, ncols_x, nrows_x, stride_col_y,     \
                                                                      y_div, activation, gate_cap, up_cap);                      \
       } else {                                                                                                 \
-        mmvq_gguf_##tag##_moe_cuda<false, true><<<grid, block, 0, s>>>(vx_gate, vx_up, expert_stride, vy, id, scales, scales_up,   \
+        mmvq_gguf_##tag##_moe_cuda<false, true><<<grid, block, 0, s>>>(vx_gate, vx_up, expert_stride, vy, id, scales, scales_up, row_scales,   \
                                                                       dst, ncols_x, nrows_x, stride_col_y,    \
                                                                       y_div, activation, gate_cap, up_cap);                     \
       }                                                                                                        \
     } else {                                                                                                   \
       const dim3 grid(row_blocks, n_pairs, 1);                                                                 \
       if (vx_up) {                                                                                             \
-        mmvq_gguf_##tag##_moe_cuda<true, false><<<grid, block, 0, s>>>(vx_gate, vx_up, expert_stride, vy, id, scales, scales_up,   \
+        mmvq_gguf_##tag##_moe_cuda<true, false><<<grid, block, 0, s>>>(vx_gate, vx_up, expert_stride, vy, id, scales, scales_up, row_scales,   \
                                                                       dst, ncols_x, nrows_x, stride_col_y,    \
                                                                       y_div, activation, gate_cap, up_cap);                     \
       } else {                                                                                                 \
-        mmvq_gguf_##tag##_moe_cuda<false, false><<<grid, block, 0, s>>>(vx_gate, vx_up, expert_stride, vy, id, scales, scales_up,  \
+        mmvq_gguf_##tag##_moe_cuda<false, false><<<grid, block, 0, s>>>(vx_gate, vx_up, expert_stride, vy, id, scales, scales_up, row_scales,  \
                                                                        dst, ncols_x, nrows_x, stride_col_y,   \
                                                                        y_div, activation, gate_cap, up_cap);                    \
       }                                                                                                        \

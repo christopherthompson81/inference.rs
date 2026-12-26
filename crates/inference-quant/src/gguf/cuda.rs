@@ -602,6 +602,63 @@ pub fn moe_dispatch_build(
     Ok((expert_bounds, sorted_token_ids, sorted_source_ids))
 }
 
+/// Scales the reduce multiplies its rows by: `scales` as [`super::fast_mmvq::ExpertScales`] holds them, by the expert
+/// each assignment ran (`experts`, U32).
+#[derive(Clone, Copy)]
+pub struct RouteScales<'a> {
+    pub experts: &'a Tensor,
+    pub scales: &'a Tensor,
+}
+
+// `RouteScales` as the kernel takes them, alive for the launch
+struct RouteScaleArgs {
+    experts: Tensor,
+    scales: Tensor,
+    by_row: i32,
+}
+
+impl RouteScaleArgs {
+    fn new(
+        scales: Option<RouteScales<'_>>,
+        assignments: usize,
+        hidden: usize,
+    ) -> Result<Option<Self>> {
+        let Some(RouteScales { experts, scales }) = scales else {
+            return Ok(None);
+        };
+        if experts.elem_count() != assignments {
+            inference_tensor::bail!(
+                "moe_weighted_reduce: {} route experts for {assignments} routes",
+                experts.elem_count()
+            );
+        }
+        Ok(Some(Self {
+            experts: experts.flatten_all()?.to_dtype(DType::U32)?.contiguous()?,
+            by_row: super::fast_mmvq::scales_rows(scales, scales.dim(0)?, hidden)?,
+            scales: scales.to_dtype(DType::F32)?.contiguous()?,
+        }))
+    }
+
+    // the experts, the scales and whether they are one a row
+    fn pointers(args: &Option<Self>) -> Result<(*const u32, *const f32, i32)> {
+        fn pointer<T: CudaDType + DeviceRepr>(t: &Tensor) -> Result<u64> {
+            let (storage, layout) = t.storage_and_layout();
+            let Storage::Cuda(cuda) = &*storage else {
+                inference_tensor::bail!("moe_weighted_reduce: route scales must live on CUDA");
+            };
+            Ok(slice_ptr(cuda.as_cuda_slice::<T>()?, layout.start_offset()).0)
+        }
+        Ok(match args {
+            Some(a) => (
+                pointer::<u32>(&a.experts)? as *const u32,
+                pointer::<f32>(&a.scales)? as *const f32,
+                a.by_row,
+            ),
+            None => (std::ptr::null(), std::ptr::null(), 0),
+        })
+    }
+}
+
 /// Reduce flat per-assignment MoE outputs into per-token outputs.
 ///
 /// # Safety
@@ -615,6 +672,7 @@ pub unsafe fn moe_weighted_reduce_flat(
     topk_weights: *const f32,
     num_tokens: usize,
     topk: usize,
+    scales: Option<RouteScales<'_>>,
     dev: &CudaDevice,
 ) -> Result<Tensor> {
     let expected_assignments = num_tokens.checked_mul(topk).ok_or_else(|| {
@@ -642,6 +700,8 @@ pub unsafe fn moe_weighted_reduce_flat(
     let out = unsafe { dev.alloc::<f32>(num_tokens * hidden)? };
     let stream = dev.cuda_stream().cu_stream() as *mut std::ffi::c_void;
 
+    let scales = RouteScaleArgs::new(scales, total_assignments, hidden)?;
+    let (experts_ptr, scales_ptr, row_scales) = RouteScaleArgs::pointers(&scales)?;
     {
         let (input_ptr, _ig) = slice_ptr(input_slice, layout.start_offset());
         let (out_ptr, _og) = slice_ptr(&out, 0);
@@ -653,6 +713,9 @@ pub unsafe fn moe_weighted_reduce_flat(
                 num_tokens as i32,
                 hidden as i32,
                 topk as i32,
+                experts_ptr,
+                scales_ptr,
+                row_scales,
                 stream,
             );
             check_cuda_launch(status, "moe_weighted_reduce_flat")?;
@@ -678,6 +741,7 @@ pub unsafe fn moe_weighted_reduce_flat_bf16(
     topk_weights: *const f32,
     num_tokens: usize,
     topk: usize,
+    scales: Option<RouteScales<'_>>,
     dev: &CudaDevice,
 ) -> Result<Tensor> {
     let (total_assignments, hidden) = inputs.dims2()?;
@@ -702,6 +766,8 @@ pub unsafe fn moe_weighted_reduce_flat_bf16(
     let out = unsafe { dev.alloc::<half::bf16>(num_tokens * hidden)? };
     let stream = dev.cuda_stream().cu_stream() as *mut std::ffi::c_void;
 
+    let scales = RouteScaleArgs::new(scales, total_assignments, hidden)?;
+    let (experts_ptr, scales_ptr, row_scales) = RouteScaleArgs::pointers(&scales)?;
     {
         let (input_ptr, _ig) = slice_ptr(input_slice, layout.start_offset());
         let (out_ptr, _og) = slice_ptr(&out, 0);
@@ -713,6 +779,9 @@ pub unsafe fn moe_weighted_reduce_flat_bf16(
                 num_tokens as i32,
                 hidden as i32,
                 topk as i32,
+                experts_ptr,
+                scales_ptr,
+                row_scales,
                 stream,
             );
             check_cuda_launch(status, "moe_weighted_reduce_flat_bf16")?;
@@ -846,20 +915,13 @@ pub fn moe_weighted_reduce_flat_same_dtype(
     }
     let weights_slice = weights_cuda.as_cuda_slice::<f32>()?;
     match inputs.dtype() {
-        DType::F32 => unsafe {
-            moe_weighted_reduce_same_dtype::<f32>(
-                TypedReduce {
-                    inputs,
-                    topk_weights: weights_slice,
-                    topk_weights_offset: weights_layout.start_offset(),
-                    num_tokens,
-                    topk,
-                    dev,
-                },
-                ffi::launch_moe_weighted_reduce_flat,
-                "moe_weighted_reduce_flat",
-            )
-        },
+        DType::F32 => {
+            let (weights, _guard) = slice_ptr(weights_slice, weights_layout.start_offset());
+            // SAFETY: `routes` router weights on this device, which the guard keeps alive for the launch
+            unsafe {
+                moe_weighted_reduce_flat(inputs, weights as *const f32, num_tokens, topk, None, dev)
+            }
+        }
         DType::F16 => unsafe {
             moe_weighted_reduce_same_dtype::<f16>(
                 TypedReduce {

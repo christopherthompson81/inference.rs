@@ -2091,12 +2091,16 @@ impl FastExpertsWeights {
         ) else {
             return Ok(None);
         };
-        let scales = inference_quant::ExpertScales {
+        indexed_mmvq_scaled([gate, up, down], forward, config, self.expert_scales())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn expert_scales(&self) -> inference_quant::ExpertScales<'_> {
+        inference_quant::ExpertScales {
             gate: self.fused_gate_proj.expert_scales(),
             up: self.fused_up_proj.expert_scales(),
             down: self.fused_down_proj.expert_scales(),
-        };
-        indexed_mmvq_scaled([gate, up, down], forward, config, scales)
+        }
     }
 
     /// Grouped MoE forward for CUDA prefill. Returns Ok(Some) on success, Ok(None) to fall back.
@@ -2113,81 +2117,17 @@ impl FastExpertsWeights {
         ) else {
             return Ok(None);
         };
-        let Some(scaled) = ExpertScaled::new(self, forward)? else {
-            return Ok(None);
-        };
-        let rescaled = scaled.rescaled(forward);
-        let forward = rescaled.as_ref().unwrap_or(forward);
-        grouped_routes_with([gate, up, down], forward, config, false, scaled.gate_up())
+        grouped_routes_with(
+            [gate, up, down],
+            forward,
+            config,
+            false,
+            self.expert_scales(),
+        )
     }
 }
 
-/// Experts with a scale each, which grouped mmq leaves out: the down's folded into the routing weights, the gate's and
-/// up's (`[experts]`, F32) applied to their rows before the activation.
-#[cfg(feature = "cuda")]
-struct ExpertScaled<'a> {
-    topk_weights: Option<Tensor>,
-    gate_up: Option<[&'a Tensor; 2]>,
-}
-
-#[cfg(feature = "cuda")]
-impl<'a> ExpertScaled<'a> {
-    // `None` where the scales cannot apply (LoRA deltas read the unscaled rows)
-    fn new(weights: &'a FastExpertsWeights, forward: &MoEForward) -> Result<Option<Self>> {
-        let scales = [
-            weights.fused_gate_proj.expert_scales(),
-            weights.fused_up_proj.expert_scales(),
-            weights.fused_down_proj.expert_scales(),
-        ];
-        if scales.iter().all(Option::is_none) {
-            return Ok(Some(Self {
-                topk_weights: None,
-                gate_up: None,
-            }));
-        }
-        if forward.lora.is_some() || scales[0].is_some() != scales[1].is_some() {
-            return Ok(None);
-        }
-        let ids = forward.topk_ids.flatten_all()?;
-        let per_route = |scales: &Tensor| scales.index_select(&ids, 0);
-        let topk_weights = scales[2]
-            .map(|down| {
-                forward
-                    .topk_weights
-                    .to_dtype(DType::F32)?
-                    .mul(&per_route(down)?.reshape(forward.topk_weights.shape())?)
-            })
-            .transpose()?;
-        let gate_up = match (scales[0], scales[1]) {
-            (Some(gate), Some(up)) => Some([gate, up]),
-            _ => None,
-        };
-        Ok(Some(Self {
-            topk_weights,
-            gate_up,
-        }))
-    }
-
-    // `forward` with the scaled routing weights, where the down projection has scales (never beside LoRA: `new`)
-    fn rescaled<'f>(&'f self, forward: &MoEForward<'f>) -> Option<MoEForward<'f>> {
-        let topk_weights = self.topk_weights.as_ref()?;
-        Some(MoEForward {
-            xs: forward.xs,
-            xs_flat: forward.xs_flat,
-            topk_weights,
-            topk_ids: forward.topk_ids,
-            original_dtype: forward.original_dtype,
-            shape: forward.shape,
-            lora: None,
-        })
-    }
-
-    fn gate_up(&self) -> Option<[&'a Tensor; 2]> {
-        self.gate_up
-    }
-}
-
-// the gate's and up's rows each times their route's expert's scale, then the activation over both
+// the gate's and up's rows each times their route's expert's scales, then the activation over both
 #[cfg(feature = "cuda")]
 fn scaled_act(
     gate: &Tensor,
@@ -2200,7 +2140,11 @@ fn scaled_act(
     let scale = |rows: &Tensor, scales: &Tensor| -> Result<Tensor> {
         let per_route = scales.index_select(&ids, 0)?;
         let rows = rows.reshape((ids.dim(0)?, ()))?;
-        rows.broadcast_mul(&per_route.to_dtype(rows.dtype())?.unsqueeze(1)?)
+        rows.broadcast_mul(
+            &per_route
+                .to_dtype(rows.dtype())?
+                .reshape((ids.dim(0)?, ()))?,
+        )
     };
     let shape = gate.shape().clone();
     crate::ops::mul_and_act(
@@ -2291,7 +2235,7 @@ pub(super) fn indexed_mmvq_scaled(
                 scales,
             )?,
         };
-        let out = weighted_reduce_f32(forward, &routed, config.num_experts_per_tok)?;
+        let out = weighted_reduce_f32(forward, &routed, config.num_experts_per_tok, None)?;
         Ok(Some(out.to_dtype(forward.original_dtype)?))
     }
 }
@@ -2303,7 +2247,13 @@ pub(super) fn grouped_with(
     forward: &MoEForward,
     config: MoEForwardConfig,
 ) -> Result<Option<Tensor>> {
-    grouped_routes_with(weights, forward, config, false, None)
+    grouped_routes_with(
+        weights,
+        forward,
+        config,
+        false,
+        inference_quant::ExpertScales::default(),
+    )
 }
 
 /// The routes sorted by expert for grouped mmq, built on the GPU: each expert's bounds in the sorted order, and each
@@ -2347,16 +2297,22 @@ pub(super) fn grouped_dispatch<'a>(
 }
 
 /// The grouped mmq over `[gate, up, down]`; with `parked`, a route to expert `config.num_experts` sorts past the experts
-/// the kernels run and is never computed (its routing weight must be 0, which the weighted reduce skips).
+/// the kernels run and is never computed (its routing weight must be 0, which the weighted reduce skips). `None` too
+/// where `scales` cannot apply: beside LoRA deltas, which read the unscaled rows, or on only one of gate and up.
 #[cfg(feature = "cuda")]
 pub(super) fn grouped_routes_with(
     [gate_qt, up_qt, down_qt]: [&dyn inference_quant::KernelWeight; 3],
     forward: &MoEForward,
     config: MoEForwardConfig,
     parked: bool,
-    gate_up_scales: Option<[&Tensor; 2]>,
+    scales: inference_quant::ExpertScales<'_>,
 ) -> Result<Option<Tensor>> {
     {
+        let scaled = scales.gate.is_some() || scales.up.is_some() || scales.down.is_some();
+        if scales.gate.is_some() != scales.up.is_some() || (scaled && forward.lora.is_some()) {
+            return Ok(None);
+        }
+        let gate_up_scales = scales.gate.zip(scales.up).map(|(gate, up)| [gate, up]);
         let topk = config.num_experts_per_tok;
         let num_experts = config.num_experts;
         let total_assignments = forward.shape.num_tokens * topk;
@@ -2480,7 +2436,7 @@ pub(super) fn grouped_routes_with(
                     dev,
                 )?,
             };
-            weighted_reduce_f32(forward, &down_assignments, topk)?
+            weighted_reduce_f32(forward, &down_assignments, topk, scales.down)?
         } else {
             // LoRA's down delta and activations with no fused GLU kernel take the activated rows explicitly
             let activated = match lora_activated {
@@ -2535,6 +2491,14 @@ pub(super) fn grouped_routes_with(
                 )?,
                 None => down_assignments,
             };
+            if scales.down.is_some() {
+                let rows = down
+                    .reshape((total_assignments, forward.shape.hidden_dim))?
+                    .to_dtype(DType::F32)?;
+                return weighted_reduce_f32(forward, &rows, topk, scales.down)?
+                    .to_dtype(forward.original_dtype)
+                    .map(Some);
+            }
             inference_quant::moe_weighted_reduce_flat_same_dtype(
                 &down.reshape((total_assignments, forward.shape.hidden_dim))?,
                 forward.topk_weights,
@@ -2581,12 +2545,14 @@ pub(super) fn glu_activation(act: Activation) -> Option<inference_quant::GluActi
     }
 }
 
-// Sums each token's routed rows (F32, `[tokens * topk, hidden]`) by its router weights, in BF16 for a BF16 model
+// Sums each token's routed rows (F32, `[tokens * topk, hidden]`) by its router weights, in BF16 for a BF16 model; with
+// `scales` (as `ExpertScales`' down), each row times its expert's first
 #[cfg(feature = "cuda")]
 pub(super) fn weighted_reduce_f32(
     forward: &MoEForward,
     routed: &Tensor,
     topk: usize,
+    scales: Option<&Tensor>,
 ) -> Result<Tensor> {
     use inference_tensor::cuda::cudarc::driver::DevicePtr;
     let dev = forward.xs_flat.device().as_cuda_device()?;
@@ -2604,12 +2570,18 @@ pub(super) fn weighted_reduce_f32(
     let (tw_ptr, _tw_guard) = tw_view.device_ptr(tw_slice.stream());
     let tw_ptr = tw_ptr as *const f32;
     let tokens = forward.shape.num_tokens;
+    let scales = scales.map(|scales| inference_quant::RouteScales {
+        experts: forward.topk_ids,
+        scales,
+    });
     // SAFETY: tw_ptr covers tokens * topk router weights, kept alive by tw_f32 for the launch
     unsafe {
         if forward.original_dtype == DType::BF16 {
-            inference_quant::moe_weighted_reduce_flat_bf16(routed, tw_ptr, tokens, topk, dev)
+            inference_quant::moe_weighted_reduce_flat_bf16(
+                routed, tw_ptr, tokens, topk, scales, dev,
+            )
         } else {
-            inference_quant::moe_weighted_reduce_flat(routed, tw_ptr, tokens, topk, dev)
+            inference_quant::moe_weighted_reduce_flat(routed, tw_ptr, tokens, topk, scales, dev)
         }
     }
 }

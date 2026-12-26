@@ -244,6 +244,9 @@ inference_tensor::kernel_library! {
             num_tokens: i32,
             hidden: i32,
             topk: i32,
+            experts: *const u32,
+            scales: *const f32,
+            row_scales: i32,
             stream: *mut c_void,
         ) -> i32;
 
@@ -254,6 +257,9 @@ inference_tensor::kernel_library! {
             num_tokens: i32,
             hidden: i32,
             topk: i32,
+            experts: *const u32,
+            scales: *const f32,
+            row_scales: i32,
             stream: *mut c_void,
         ) -> i32;
 
@@ -832,6 +838,7 @@ inference_tensor::kernel_library! {
             row_experts: *const u32,
             gate_scales: *const f32,
             up_scales: *const f32,
+            row_scales: i32,
         );
         pub fn launch_mmq_quantize_glu_q8_1_DS4_f32(
             gate: *const f32,
@@ -849,6 +856,7 @@ inference_tensor::kernel_library! {
             row_experts: *const u32,
             gate_scales: *const f32,
             up_scales: *const f32,
+            row_scales: i32,
         );
         pub fn launch_mmq_quantize_glu_q8_1_D2S6_f32(
             gate: *const f32,
@@ -866,6 +874,7 @@ inference_tensor::kernel_library! {
             row_experts: *const u32,
             gate_scales: *const f32,
             up_scales: *const f32,
+            row_scales: i32,
         );
         pub fn launch_mmq_quantize_glu_q8_1_D4(
             gate: *const c_void,
@@ -1019,6 +1028,7 @@ macro_rules! gguf_type_library {
                             ids: *const c_void,
                             scales: *const f32,
                             scales_up: *const f32,
+                            row_scales: i32,
                             dst: *mut f32,
                             ncols_x: i32,
                             nrows_x: i32,
@@ -1207,6 +1217,7 @@ macro_rules! gguf_standard_type {
                 n_pairs: i32,
                 scales: *const f32,
                 scales_up: *const f32,
+                row_scales: i32,
                 dst: *mut f32,
                 ncols_x: i32,
                 nrows_x: i32,
@@ -1296,6 +1307,7 @@ macro_rules! gguf_standard_type {
                 n_pairs: i32,
                 scales: *const f32,
                 scales_up: *const f32,
+                row_scales: i32,
                 dst: *mut f32,
                 ncols_x: i32,
                 nrows_x: i32,
@@ -1685,6 +1697,7 @@ gguf_mmq_type_library! {
         n_pairs: i32,
         scales: *const f32,
         scales_up: *const f32,
+        row_scales: i32,
         dst: *mut f32,
         ncols_x: i32,
         nrows_x: i32,

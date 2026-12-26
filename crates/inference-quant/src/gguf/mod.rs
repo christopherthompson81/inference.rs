@@ -788,6 +788,7 @@ impl QuantMethod for GgufMatMul {
             ty: qt.dtype().into(),
             dims: qt.shape().dims(),
             bytes: qt.data().ok()?,
+            scales: None,
         })
     }
 

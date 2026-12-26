@@ -335,3 +335,39 @@ measure faster than in Run 13 (4.71 against 7.53 ms), so the numbers of the two 
 runs inside the captured decode graph.
 
 **Implies:** both backends use the kernel for blocks up to 4096; the CPU, Metal and wider blocks keep the ops.
+
+## Run 16 - 2026-12-25 22:45
+
+**Question:** can expert stacks of `NVFP4_KS` run through the expert kernels with a scale a row, without new kernel variants?
+
+**Command:** `cargo nextest run -p inference-quant -p inference-nn --features cuda --profile cuda -E '...'` over the expert,
+scale and offload tests, and the sizes of the kernel libraries before and after.
+
+**Finding:** yes. The kernels already took a scale an expert; they now take a flag that says the scales are one a row of each
+expert (`[experts, rows]`). The expert matvecs, the grouped GLU quantize and the weighted reduce read it. The down projection's scales
+reach the grouped path through the reduce, so a stack with scales no longer falls back to gathering its experts. All 47
+kernel libraries together grew by 12,840 bytes (51,006,816 to 51,019,656); most of them by 8. Stacks written to a GGUF, 6 experts
+with a different scale in each row, match dense experts of the same values within 2 % (int8 activations) for 1, 5 and 80 tokens: on the CPU, on
+CUDA resident and with 3 of 6 experts cached, and as one `ffn_gate_up_exps` stack.
+
+A fault found on the way: a stack with one scale for the whole tensor (llama.cpp's NVFP4 `.scale`) ran without that scale on the CUDA
+and CPU expert kernels, which only looked for a scale an expert. It is now spread over the experts.
+
+**Implies:** the load no longer refuses these stacks, and the offload planner counts them as NVFP4.
+
+With the flag forced to zero, the CUDA tests of row-scaled stacks fail (off by 1.4 of 1).
+
+## Run 17 - 2026-12-25 23:17
+
+**Question:** the same on Vulkan?
+
+**Command:** the same tests built with the `vulkan` feature.
+
+**Finding:** a decode step, yes; a prompt of 40 tokens was off by 625 of 672. The matrix-core prompt kernels for experts sum in f16
+and clamp at 65504, and the blocks of an `NVFP4_KS` row run to 2688 before the row's scale, so the sums saturate. The tests' own
+stacks had small block scales and hid it; they now use scales near the largest, as the reference's encoder writes them.
+Dense matrices sum in f32 already. Inputs of a row-scaled stack are now taken 1/256 as large and the row scales 256 times: off by less
+than 2 %. With that factor set to 1 the test fails (0.98 of 1).
+
+**Implies:** one more op a projection, on row-scaled stacks only. NVFP4 stacks with a scale an expert go the old way: their files
+measured level with CUDA before.

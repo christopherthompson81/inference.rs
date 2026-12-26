@@ -310,6 +310,9 @@ impl UngatedExpertsWeights {
             || forward.lora.is_some()
             || up.stats_snapshot().is_some()
             || down.stats_snapshot().is_some()
+            // scaled experts take the gather path, which applies the scales
+            || up.expert_scales().is_some()
+            || down.expert_scales().is_some()
         {
             return Ok(None);
         }
@@ -326,7 +329,10 @@ impl UngatedExpertsWeights {
             let resolved =
                 |w: &Arc<dyn QuantMethod>| w.resolved_layer().unwrap_or_else(|| w.clone());
             let (up, down) = (resolved(&self.up), resolved(&self.down));
-            if let (Some(up), Some(down)) = (up.kernel_weight(), down.kernel_weight()) {
+            let scaled = up.expert_scales().is_some() || down.expert_scales().is_some();
+            if let (Some(up), Some(down), false) =
+                (up.kernel_weight(), down.kernel_weight(), scaled)
+            {
                 return inference_quant::supports_indexed_moe_mmvq_ungated(up, down);
             }
         }
@@ -343,6 +349,9 @@ impl UngatedExpertsWeights {
         if !forward.xs.device().is_cuda()
             || up.stats_snapshot().is_some()
             || down.stats_snapshot().is_some()
+            // scaled experts take the gather path, which applies the scales
+            || up.expert_scales().is_some()
+            || down.expert_scales().is_some()
         {
             return Ok(None);
         }
@@ -510,6 +519,7 @@ pub(super) fn indexed_mmvq_ungated_with(
         config.num_experts_per_tok,
         &|rows| rows.apply(&config.act),
     )?;
-    let out = super::backends::weighted_reduce_f32(forward, &routed, config.num_experts_per_tok)?;
+    let out =
+        super::backends::weighted_reduce_f32(forward, &routed, config.num_experts_per_tok, None)?;
     out.to_dtype(forward.original_dtype).map(Some)
 }

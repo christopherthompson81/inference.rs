@@ -269,8 +269,8 @@ pub use gguf::cpu_experts;
 #[cfg(feature = "cuda")]
 pub use gguf::cuda::{
     ACT_GELU_PYTORCH_TANH, ACT_SILU, IndexedMoeLoraDecode, IndexedMoeLoraWeights,
-    IndexedMoeRouting, indexed_moe_fused_decode, moe_dispatch_build, moe_weighted_reduce_flat,
-    moe_weighted_reduce_flat_bf16, moe_weighted_reduce_flat_same_dtype,
+    IndexedMoeRouting, RouteScales, indexed_moe_fused_decode, moe_dispatch_build,
+    moe_weighted_reduce_flat, moe_weighted_reduce_flat_bf16, moe_weighted_reduce_flat_same_dtype,
 };
 #[cfg(feature = "cuda")]
 pub use gguf::expert_stack::{BounceRing, DeviceExpertStack, HostExpertStack};
