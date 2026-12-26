@@ -30,3 +30,28 @@ A first exact path scored 0.0678: it missed the fused kernel that q/k/v and gate
 
 Implication: check GPU backends against `INFERENCE_CPU_EXACT=1` or a dequantized file, not the default CPU path. A scale
 per 32 values for the K-quant kernels, as #655 gave Q8_0, should recover most of the 0.0077.
+
+## Run 2 - 2026-12-26
+
+Question: with the x86 Q4_K and Q6_K tiles taking q8_0 activations (a scale per 32), how much of the gap closes, and
+what does it cost?
+
+Command: as Run 1, and with `--decode` (each token fed alone over a paged cache). Speed: `decode_matvec_bandwidth`,
+three runs a side, alternating, on the `balanced` power profile; medians below.
+
+```
+                           KLD before   after     same top before   after
+prompt                     0.07082      0.06501   85.80 %           86.69 %
+decode                     0.07124      0.06608   86.08 %           86.69 %
+
+Q4_K 2048x8192   x512      13.4 ms      10.7 ms
+Q4_K 2048x8192   x1        235 us       237 us
+Q6_K 2048x32768  x512      84.4 ms      83.1 ms
+Q6_K 2048x32768  x1        1076 us      1199 us   (not a tiled kernel, unchanged: 1026-1199 against 1042-1232)
+```
+
+Finding: three quarters of the prompt's rounding cost is gone (0.0077 to 0.0019 over the exact path), at no measured
+cost in speed. The CPU now scores near Vulkan's int8 path (0.0647).
+
+Not covered: one-row Q6_K, and Q2_K, Q3_K and Q5_K, still take Q8_K activations, as do the ARM kernels. The AMX and
+AVX-VNNI kernels changed with the others but have not run: this CPU has neither.
