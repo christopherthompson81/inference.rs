@@ -90,3 +90,42 @@ its instruction counts show the AMX and AVX-VNNI kernels ran. That covers Run 2'
 and has not changed since. Speed there is unmeasured.
 
 Still on Q8_K: Q2_K, Q3_K, and ARM.
+
+## Run 4 - 2026-12-26
+
+Question: do Q2_K and Q3_K gain from a scale per 32 too, and can one tile serve prompts and decode?
+
+Change: both get packed tiles with their 2-bit planes and integer scales kept, 5 % larger than the blocks, so one-row
+matmuls read them too. An AVX2 kernel reads the blocks where the output count is not a multiple of 16.
+
+Command: as Run 3. Every matrix is Q3_K, or Q2_K for speed. A Qwen3-0.6B wholly in Q2_K is unusable (KLD 10.2 even with
+exact activations), so its KLD is of a file with `ffn_gate` and `ffn_up` in Q2_K and the rest in Q8_0.
+
+```
+                        before           after            INFERENCE_CPU_EXACT=1
+Q3_K prompt KLD         0.64576          0.63718          0.63611
+Q3_K decode KLD         0.64518          0.63577
+Q2_K mix prompt KLD     1.13966          1.13758          1.13552
+Q2_K mix decode KLD     1.14084          1.13683
+Q3_K prompt             56-58 T/s        491-496 T/s
+Q3_K decode             34-35 T/s        87-89 T/s
+Q2_K prompt             145-157 T/s      513-552 T/s
+Q2_K decode             72-75 T/s        108-109 T/s
+
+2048x8192 matmul, median of 3
+Q3_K x512, AVX-512      278.8 ms         15.7 ms
+Q3_K x512, AVX2         279.6 ms         31.6 ms
+Q3_K x1, AVX-512        572 us           162 us
+Q3_K x1, AVX2           562 us           179 us
+Q2_K x512, AVX-512      73.6 ms          14.0 ms
+Q2_K x512, AVX2         78.6 ms          23.6 ms
+Q2_K x1, AVX-512        190 us           107 us
+Q2_K x1, AVX2           180 us           117 us
+```
+
+Finding: faster at every shape, and nine tenths of Q3_K's rounding cost is gone; in the Q2_K mix, half. The tiles sit
+beside the blocks, so a weight takes twice its memory once used, as Q4_K's does.
+
+The AVX-VNNI tiles passed `cpu_matmul_tests` under SDE as in Run 3. Speed there is unmeasured.
+
+Still on Q8_K: the ARM kernels, and the CPU expert kernels of `inference-quant` (`gguf/cpu_experts.rs`).

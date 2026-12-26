@@ -2,7 +2,7 @@ use super::k_quants::{
     BlockQ2K, BlockQ3K, BlockQ4_0, BlockQ4K, BlockQ5_0, BlockQ5K, BlockQ6K, BlockQ8_0, BlockQ8K,
     QK_K, QK8_0,
 };
-use super::repack_x86::{ActQ8_0, get_scales_mins_k4};
+use super::repack_x86::{ActQ8_0, get_scales_mins_k4, q3k_scales};
 use byteorder::{ByteOrder, LittleEndian};
 use half::f16;
 
@@ -420,6 +420,75 @@ pub(crate) fn vec_dot_q5k_act32(xs: &[BlockQ5K], ys: &[ActQ8_0]) -> f32 {
             _mm256_add_ps(acc[2], acc[3]),
         )) - hsum_float_8(mins)
     }
+}
+
+// A superblock's 2-bit quants, a third bit above them if `high` has one, times its 16-value subblocks' scales
+#[target_feature(enable = "avx2,fma")]
+fn sum_2bit_act32(
+    qs: &[u8; QK_K / 4],
+    high: Option<&[u8; QK_K / 8]>,
+    scales: &[i8; QK_K / 16],
+    y: &ActQ8_0,
+) -> __m256 {
+    unsafe {
+        let mut acc = _mm256_setzero_ps();
+        for sub in 0..QK_K / 32 {
+            let bytes = _mm256_loadu_si256(qs.as_ptr().add(sub / 4 * 32) as *const __m256i);
+            let shift = _mm_cvtsi32_si128(2 * (sub % 4) as i32);
+            let mut q = _mm256_and_si256(_mm256_srl_epi16(bytes, shift), _mm256_set1_epi8(3));
+            if let Some(high) = high {
+                let bit = _mm256_set1_epi8((1u8 << sub) as i8);
+                let high = _mm256_loadu_si256(high.as_ptr() as *const __m256i);
+                let set = _mm256_cmpeq_epi8(_mm256_and_si256(high, bit), bit);
+                q = _mm256_or_si256(q, _mm256_and_si256(set, _mm256_set1_epi8(4)));
+            }
+            let q8 = _mm256_loadu_si256(y.qs.as_ptr().add(sub * 32) as *const __m256i);
+            let scale = mm256_set_m128i(
+                _mm_set1_epi16(scales[2 * sub + 1] as i16),
+                _mm_set1_epi16(scales[2 * sub] as i16),
+            );
+            let p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(q, q8), scale);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(y.d[sub]), _mm256_cvtepi32_ps(p32), acc);
+        }
+        acc
+    }
+}
+
+// The activations' sums over 16 values, each times its subblock's factor
+fn weighted_sum_act32(factors: &[i8; QK_K / 16], y: &ActQ8_0) -> f32 {
+    let pair = |sub: usize| {
+        let term = |i: usize| factors[i] as i32 * y.half_sums[i];
+        y.d[sub] * (term(2 * sub) + term(2 * sub + 1)) as f32
+    };
+    (0..QK_K / 32).map(pair).sum()
+}
+
+/// [`vec_dot_q2k_q8k`] over activations with a scale per 32 values.
+#[target_feature(enable = "avx2,fma")]
+pub(crate) fn vec_dot_q2k_act32(xs: &[BlockQ2K], ys: &[ActQ8_0]) -> f32 {
+    let mut acc = _mm256_setzero_ps();
+    let mut mins = 0.0;
+    for (x, y) in xs.iter().zip(ys) {
+        let sum = sum_2bit_act32(&x.qs, None, &x.scales.map(|s| (s & 0x0F) as i8), y);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(x.d.to_f32()), sum, acc);
+        mins += x.dmin.to_f32() * weighted_sum_act32(&x.scales.map(|s| (s >> 4) as i8), y);
+    }
+    hsum_float_8(acc) - mins
+}
+
+/// [`vec_dot_q3k_q8k`] over activations with a scale per 32 values.
+#[target_feature(enable = "avx2,fma")]
+pub(crate) fn vec_dot_q3k_act32(xs: &[BlockQ3K], ys: &[ActQ8_0]) -> f32 {
+    let mut acc = _mm256_setzero_ps();
+    let mut offsets = 0.0;
+    for (x, y) in xs.iter().zip(ys) {
+        let scales = q3k_scales(&x.scales);
+        let sum = sum_2bit_act32(&x.qs, Some(&x.hmask), &scales, y);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(x.d.to_f32()), sum, acc);
+        // the quants are 4 above their values
+        offsets += 4.0 * x.d.to_f32() * weighted_sum_act32(&scales, y);
+    }
+    hsum_float_8(acc) - offsets
 }
 
 #[target_feature(enable = "avx2,fma")]
