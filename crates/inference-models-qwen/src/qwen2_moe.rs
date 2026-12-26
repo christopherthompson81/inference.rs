@@ -4,7 +4,7 @@ use inference_quant::QuantizedConfig;
 use inference_tensor::Result;
 
 use crate::{
-    decoder::{DecoderSpec, MLP, MoeRouting, MoeSpec, RopeKind, SharedExpertSpec},
+    decoder::{DecoderSpec, MLP, MoeRouting, MoeSpec, RopeParameters, RopeShape, SharedExpertSpec},
     layers::Activation,
     moe::ExpertProjNames,
     qwen2::Qwen2AttentionType,
@@ -30,6 +30,7 @@ pub struct Config {
     pub max_position_embeddings: usize,
     pub rms_norm_eps: f64,
     pub rope_theta: f64,
+    pub rope_scaling: Option<RopeParameters>,
     #[serde(default = "qkv_bias_default")]
     pub qkv_bias: bool,
     pub sliding_window: Option<usize>,
@@ -108,9 +109,14 @@ impl Config {
             head_dim: self.head_dim(),
             hidden_act: self.hidden_act,
             rms_norm_eps: self.rms_norm_eps,
-            rope: RopeKind::Default {
-                theta: self.rope_theta as f32,
-            },
+            rope: RopeParameters::kind(
+                self.rope_scaling.as_ref(),
+                RopeShape {
+                    theta: self.rope_theta as f32,
+                    head_dim: self.head_dim(),
+                    max_position_embeddings: self.max_position_embeddings,
+                },
+            )?,
             max_position_embeddings: self.max_position_embeddings,
             qkv_bias: self.qkv_bias,
             layer_windows: self.layer_windows()?,

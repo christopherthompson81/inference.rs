@@ -9,7 +9,8 @@ use serde::Serialize;
 
 use crate::{
     decoder::{
-        DecoderSpec, MoeRouting, MoeSpec, QkNorm, RopeKind, SelectionBias, SharedExpertSpec,
+        DecoderSpec, MoeRouting, MoeSpec, QkNorm, RopeParameters, RopeShape, SelectionBias,
+        SharedExpertSpec,
     },
     layers::Activation,
     moe::ExpertProjNames,
@@ -36,6 +37,7 @@ pub struct Dots1Config {
     #[serde(default = "default_rms_norm_eps")]
     pub rms_norm_eps: f64,
     pub rope_theta: f32,
+    pub rope_scaling: Option<RopeParameters>,
     #[serde(default)]
     pub attention_bias: bool,
     #[serde(default)]
@@ -81,9 +83,14 @@ impl Dots1Config {
             head_dim: self.head_dim(),
             hidden_act: self.hidden_act,
             rms_norm_eps: self.rms_norm_eps,
-            rope: RopeKind::Default {
-                theta: self.rope_theta,
-            },
+            rope: RopeParameters::kind(
+                self.rope_scaling.as_ref(),
+                RopeShape {
+                    theta: self.rope_theta,
+                    head_dim: self.head_dim(),
+                    max_position_embeddings: self.max_position_embeddings,
+                },
+            )?,
             max_position_embeddings: self.max_position_embeddings,
             qkv_bias: self.attention_bias,
             o_bias: self.attention_bias,

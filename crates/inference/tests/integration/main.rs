@@ -46,6 +46,7 @@ mod glm_moe_dsa_tiny;
 mod granite4_vision_tiny;
 mod granite_speech_tiny;
 mod granite_tiny;
+mod hadamard_tiny;
 mod hf_convert_tiny;
 mod hidream_o1_tiny;
 mod image_sizes_tiny;

@@ -7,8 +7,8 @@ use inference_tensor::Result;
 
 use crate::{
     decoder::{
-        DecoderSpec, MLP, MoeRouting, MoeSpec, MtpPlace, MtpSpec, NormKind, RopeKind,
-        SharedExpertSpec,
+        DecoderSpec, MLP, MoeRouting, MoeSpec, MtpPlace, MtpSpec, NormKind, RopeParameters,
+        RopeShape, SharedExpertSpec,
     },
     layers::Activation,
     moe::ExpertProjNames,
@@ -50,6 +50,7 @@ pub struct Config {
     pub rms_norm_eps: f64,
     #[serde(default = "rope_theta_default")]
     pub rope_theta: f64,
+    pub rope_scaling: Option<RopeParameters>,
     #[serde(default)]
     pub use_bias: bool,
     #[serde(default = "tie_word_embeddings_default")]
@@ -100,9 +101,14 @@ impl Config {
             hidden_act: Activation::Silu,
             rms_norm_eps: self.rms_norm_eps,
             // the loader pairs adjacent features (`is_gptx` false), as transformers' interleaved rotate_half does
-            rope: RopeKind::Default {
-                theta: self.rope_theta as f32,
-            },
+            rope: RopeParameters::kind(
+                self.rope_scaling.as_ref(),
+                RopeShape {
+                    theta: self.rope_theta as f32,
+                    head_dim: self.head_dim(),
+                    max_position_embeddings: self.max_position_embeddings,
+                },
+            )?,
             max_position_embeddings: self.max_position_embeddings,
             layer_windows: vec![None; self.num_hidden_layers],
             tie_word_embeddings: self.tie_word_embeddings,

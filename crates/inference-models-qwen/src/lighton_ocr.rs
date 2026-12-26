@@ -41,7 +41,7 @@ pub struct LightOnOcrConfig {
 }
 
 impl LightOnOcrConfig {
-    pub fn decoder_spec(&self) -> DecoderSpec {
+    pub fn decoder_spec(&self) -> Result<DecoderSpec> {
         self.text_config.decoder_spec()
     }
 
@@ -85,7 +85,7 @@ pub fn load(
         &normal_loading_metadata,
     )?;
     let text = CausalLm::new_inner(
-        &cfg.decoder_spec(),
+        &cfg.decoder_spec()?,
         vb.pp(TEXT),
         vb.pp(LM_HEAD),
         is_gptx,

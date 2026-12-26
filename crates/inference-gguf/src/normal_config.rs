@@ -432,7 +432,7 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::BitNet,
-        build: build_dense_rms,
+        build: build_bitnet,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Exaone,
@@ -1498,9 +1498,12 @@ fn build_mistral(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 }
 
 fn build_gemma(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    reject_unsupported_rope_scaling(metadata, "Gemma")?;
     let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
     let mut config = fields.rms_json();
+    config.insert(
+        "rope_scaling".into(),
+        decoder_rope_scaling(metadata, "Gemma")?,
+    );
     config.insert(
         "attention_bias".into(),
         json!(metadata.has_tensor_marker(".attn_q.bias")),
@@ -1512,9 +1515,12 @@ fn build_gemma(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 }
 
 fn build_mixtral(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    reject_unsupported_rope_scaling(metadata, "Mixtral")?;
     let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
     let mut config = fields.rms_json();
+    config.insert(
+        "rope_scaling".into(),
+        decoder_rope_scaling(metadata, "Mixtral")?,
+    );
     config.insert("hidden_act".into(), json!("silu"));
     config.insert(
         "num_local_experts".into(),
@@ -1605,9 +1611,12 @@ fn build_phi3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 }
 
 fn build_qwen2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    reject_unsupported_rope_scaling(metadata, "Qwen2")?;
     let fields = StandardFields::read(metadata, None)?;
     let mut config = fields.rms_json();
+    config.insert(
+        "rope_scaling".into(),
+        decoder_rope_scaling(metadata, "Qwen2")?,
+    );
     let pattern = qwen2_layer_types(metadata, &fields)?;
     config.insert("hidden_act".into(), json!("silu"));
     config.insert("use_sliding_window".into(), json!(pattern.is_some()));
@@ -1725,6 +1734,15 @@ fn build_chameleon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 fn build_dense_rms(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     Ok(JsonValue::Object(fields.rms_json()))
+}
+
+// 1bitLLM's models gate with SiLU and Microsoft's with squared ReLU; only some files say which
+fn build_bitnet(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let mut config = build_dense_rms(metadata)?;
+    if let Some(activation) = metadata.optional_string("hidden_activation")? {
+        config["hidden_act"] = json!(activation);
+    }
+    Ok(config)
 }
 
 // llama.cpp's scales for a file that states none, which MiniCPM3's never does
@@ -2152,10 +2170,13 @@ fn build_t5(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 }
 
 fn build_seed_oss(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    reject_unsupported_rope_scaling(metadata, "SeedOss")?;
     let fields = StandardFields::read(metadata, None)?;
     require_full_rotary(metadata, fields.head_dim)?;
     let mut config = fields.rms_json();
+    config.insert(
+        "rope_scaling".into(),
+        decoder_rope_scaling(metadata, "SeedOss")?,
+    );
     config.remove("sliding_window");
     config.insert("hidden_act".into(), json!("silu"));
     config.insert("head_dim".into(), json!(fields.head_dim));
@@ -2749,7 +2770,6 @@ fn build_minimax_m3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 }
 
 fn build_gemma2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    reject_unsupported_rope_scaling(metadata, "Gemma2")?;
     let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
     let sliding_window = fields.sliding_window.ok_or_else(|| {
         NormalConfigSynthesisError::new(format!(
@@ -2768,6 +2788,10 @@ fn build_gemma2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         fields.head_dim
     };
     let mut config = fields.rms_json();
+    config.insert(
+        "rope_scaling".into(),
+        decoder_rope_scaling(metadata, "Gemma2")?,
+    );
     config.remove("sliding_window");
     config.insert(
         "attention_bias".into(),
@@ -2790,9 +2814,12 @@ fn build_gemma2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 }
 
 fn build_starcoder2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    reject_unsupported_rope_scaling(metadata, "StarCoder2")?;
     let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
     let mut config = fields.rms_json();
+    config.insert(
+        "rope_scaling".into(),
+        decoder_rope_scaling(metadata, "StarCoder2")?,
+    );
     config.remove("rms_norm_eps");
     config.insert("norm_epsilon".into(), json!(fields.norm_epsilon));
     config.insert("hidden_act".into(), json!("gelu_pytorch_tanh"));
@@ -3591,10 +3618,13 @@ fn build_glm5_next(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 }
 
 fn build_qwen3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    reject_unsupported_rope_scaling(metadata, "Qwen3")?;
     let fields = StandardFields::read(metadata, None)?;
     let (use_sliding_window, max_window_layers) = qwen3_sliding_policy(metadata, &fields)?;
     let mut config = fields.rms_json();
+    config.insert(
+        "rope_scaling".into(),
+        decoder_rope_scaling(metadata, "Qwen3")?,
+    );
     config.insert("hidden_act".into(), json!("silu"));
     config.insert("head_dim".into(), json!(fields.head_dim));
     config.insert("use_sliding_window".into(), json!(use_sliding_window));
@@ -3675,10 +3705,13 @@ fn build_olmo2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 const ERNIE45_ROPE_THETA: f64 = 500_000.0;
 
 fn ernie4_5_core(metadata: &MetadataView<'_>) -> SynthesisResult<JsonMap<String, JsonValue>> {
-    reject_unsupported_rope_scaling(metadata, "ERNIE 4.5")?;
     let fields = StandardFields::read(metadata, Some(ERNIE45_ROPE_THETA))?;
     require_full_rotary(metadata, fields.head_dim)?;
     let mut config = fields.rms_json();
+    config.insert(
+        "rope_scaling".into(),
+        decoder_rope_scaling(metadata, "ERNIE 4.5")?,
+    );
     config.remove("sliding_window");
     config.insert("head_dim".into(), json!(fields.head_dim));
     config.insert("use_bias".into(), json!(false));
@@ -4623,10 +4656,13 @@ fn build_glm4_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 }
 
 fn build_dots1(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    reject_unsupported_rope_scaling(metadata, "dots.llm1")?;
     let fields = StandardFields::read(metadata, None)?;
     require_full_rotary(metadata, fields.head_dim)?;
     let mut config = fields.rms_json();
+    config.insert(
+        "rope_scaling".into(),
+        decoder_rope_scaling(metadata, "dots.llm1")?,
+    );
     config.insert("hidden_act".into(), json!("silu"));
     config.insert("head_dim".into(), json!(fields.head_dim));
     insert_common_moe(metadata, &mut config)?;
@@ -4655,10 +4691,13 @@ fn build_qwen1(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 
 // llama.cpp's defaults where the expert sizes are missing; its graph never renormalizes the top-k weights
 fn build_qwen2_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    reject_unsupported_rope_scaling(metadata, "Qwen2-MoE")?;
     let fields = StandardFields::read(metadata, None)?;
     let num_experts_per_tok = metadata.required_usize("expert_used_count")?;
     let mut config = fields.rms_json();
+    config.insert(
+        "rope_scaling".into(),
+        decoder_rope_scaling(metadata, "Qwen2-MoE")?,
+    );
     config.insert("hidden_act".into(), json!("silu"));
     config.insert("head_dim".into(), json!(fields.head_dim));
     config.insert("use_sliding_window".into(), json!(false));
@@ -4696,10 +4735,13 @@ fn build_qwen2_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 }
 
 fn build_qwen3_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    reject_unsupported_rope_scaling(metadata, "Qwen3 MoE")?;
     let fields = StandardFields::read(metadata, None)?;
     let (use_sliding_window, max_window_layers) = qwen3_sliding_policy(metadata, &fields)?;
     let mut config = fields.rms_json();
+    config.insert(
+        "rope_scaling".into(),
+        decoder_rope_scaling(metadata, "Qwen3 MoE")?,
+    );
     config.insert("hidden_act".into(), json!("silu"));
     config.insert("head_dim".into(), json!(fields.head_dim));
     config.insert("use_sliding_window".into(), json!(use_sliding_window));
@@ -5778,20 +5820,33 @@ fn insert_common_moe(
     Ok(())
 }
 
+fn has_baked_rope_factors(metadata: &MetadataView<'_>) -> bool {
+    ["rope_freqs", "rope_factors_long", "rope_factors_short"]
+        .iter()
+        .any(|marker| metadata.has_tensor_marker(marker))
+}
+
 fn reject_unsupported_rope_scaling(
     metadata: &MetadataView<'_>,
     family: &str,
 ) -> SynthesisResult<()> {
     let scaling_type = metadata.optional_string("rope.scaling.type")?;
-    let has_baked_factors = metadata.has_tensor_marker("rope_freqs")
-        || metadata.has_tensor_marker("rope_factors_long")
-        || metadata.has_tensor_marker("rope_factors_short");
-    if has_baked_factors || scaling_type.is_some_and(|scaling_type| scaling_type != "none") {
+    if has_baked_rope_factors(metadata)
+        || scaling_type.is_some_and(|scaling_type| scaling_type != "none")
+    {
         return Err(NormalConfigSynthesisError::new(format!(
             "Standalone {family} config cannot reconstruct this GGUF's RoPE scaling from metadata alone; provide the original Hugging Face config"
         )));
     }
     Ok(())
+}
+
+/// The scaling of a family whose model reads `RopeParameters`, which has no place for factors stored as tensors.
+fn decoder_rope_scaling(metadata: &MetadataView<'_>, family: &str) -> SynthesisResult<JsonValue> {
+    if has_baked_rope_factors(metadata) {
+        reject_unsupported_rope_scaling(metadata, family)?;
+    }
+    linear_or_yarn_scaling(metadata, family)
 }
 
 fn llama_rope_scaling(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
@@ -6083,6 +6138,7 @@ fn ratio_f64(
 mod tests {
     use super::super::normal_registry::LOADERS_WITHOUT_GGUF;
     use super::*;
+    use inference_nn::decoder::RopeKind;
     mod models {
         pub use inference_models_deepseek::{
             bailing_moe_v3, deepseek, deepseek_v4, dots3_note, glm_moe_dsa, glm4, glm4_moe,
@@ -8124,6 +8180,71 @@ mod tests {
             assert_eq!(
                 config["rope_parameters"]["full_attention"]["attention_factor"],
                 expected
+            );
+        }
+    }
+
+    #[test]
+    fn bitnet_gates_with_the_activation_its_file_names() {
+        let loader = NormalLoaderType::BitNet;
+        for (stated, expected) in [
+            (None, "Relu2"),
+            (Some("silu"), "Silu"),
+            (Some("relu2"), "Relu2"),
+        ] {
+            let (architecture, mut metadata, tensors) = default_fixture(&loader);
+            if let Some(stated) = stated {
+                insert_string(&mut metadata, architecture, "hidden_activation", stated);
+            }
+            let config = synthesize_normal_config(&loader, &metadata, &tensors).unwrap();
+            let config = models::bitnet::BitNetConfig::from_json(&config).unwrap();
+            assert_eq!(format!("{:?}", config.hidden_act), expected, "{stated:?}");
+        }
+    }
+
+    #[test]
+    fn plain_decoders_run_the_rope_scaling_their_file_names() {
+        macro_rules! ropes {
+            ($($loader:ident => $config:path,)*) => {
+                [$((
+                    NormalLoaderType::$loader,
+                    (|config| <$config>::from_json(config).unwrap().decoder_spec().unwrap().rope)
+                        as fn(&str) -> RopeKind,
+                )),*]
+            };
+        }
+        for (loader, rope) in ropes! {
+            Gemma => models::gemma::Config,
+            Gemma2 => models::gemma2::Config,
+            Mixtral => models::mixtral::Config,
+            Starcoder2 => models::starcoder2::Config,
+            SeedOss => models::seed_oss::Config,
+            Ernie4_5 => models::ernie4_5::Config,
+            Dots1 => models::dots::Dots1Config,
+            Qwen2 => models::qwen2::Config,
+            Qwen2Moe => models::qwen2_moe::Config,
+            Qwen3 => models::qwen3::Config,
+            Qwen3Moe => models::qwen3_moe::Config,
+        } {
+            let (architecture, mut metadata, tensors) = default_fixture(&loader);
+            let config = synthesize_normal_config(&loader, &metadata, &tensors).unwrap();
+            assert!(
+                matches!(rope(&config), RopeKind::Default { .. }),
+                "{loader}"
+            );
+
+            insert_string(&mut metadata, architecture, "rope.scaling.type", "yarn");
+            insert_f32(&mut metadata, architecture, "rope.scaling.factor", 4.0);
+            let original = "rope.scaling.original_context_length";
+            insert_u32(&mut metadata, architecture, original, 8_192);
+            let config = synthesize_normal_config(&loader, &metadata, &tensors).unwrap();
+            let RopeKind::Yarn(yarn) = rope(&config) else {
+                panic!("{loader} drops its RoPE scaling");
+            };
+            assert_eq!(
+                (yarn.factor, yarn.original_max_position_embeddings),
+                (4.0, 8_192),
+                "{loader}"
             );
         }
     }

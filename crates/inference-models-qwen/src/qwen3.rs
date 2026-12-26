@@ -1,10 +1,11 @@
 //! Qwen3: the shared decoder with per-head q/k norm and layer windows past `max_window_layers`.
 
 use inference_quant::QuantizedConfig;
+use inference_tensor::Result;
 use serde::Serialize;
 
 use crate::{
-    decoder::{DecoderSpec, QkNorm, RopeKind},
+    decoder::{DecoderSpec, QkNorm, RopeParameters, RopeShape},
     layers::Activation,
     serde_default_fn,
 };
@@ -23,6 +24,7 @@ pub struct Config {
     pub max_position_embeddings: usize,
     pub rms_norm_eps: f64,
     pub rope_theta: f64,
+    pub rope_scaling: Option<RopeParameters>,
     pub sliding_window: Option<usize>,
     pub head_dim: Option<usize>,
     pub quantization_config: Option<QuantizedConfig>,
@@ -48,8 +50,8 @@ impl Config {
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    pub fn decoder_spec(&self) -> DecoderSpec {
-        DecoderSpec {
+    pub fn decoder_spec(&self) -> Result<DecoderSpec> {
+        Ok(DecoderSpec {
             vocab_size: self.vocab_size,
             hidden_size: self.hidden_size,
             intermediate_size: self.intermediate_size,
@@ -58,9 +60,14 @@ impl Config {
             head_dim: self.head_dim(),
             hidden_act: self.hidden_act,
             rms_norm_eps: self.rms_norm_eps,
-            rope: RopeKind::Default {
-                theta: self.rope_theta as f32,
-            },
+            rope: RopeParameters::kind(
+                self.rope_scaling.as_ref(),
+                RopeShape {
+                    theta: self.rope_theta as f32,
+                    head_dim: self.head_dim(),
+                    max_position_embeddings: self.max_position_embeddings,
+                },
+            )?,
             max_position_embeddings: self.max_position_embeddings,
             qkv_bias: false,
             qk_norm: Some(QkNorm::BEFORE_ROPE),
@@ -73,7 +80,7 @@ impl Config {
             quantization_config: self.quantization_config.clone(),
             option_head: self.option_head.clone(),
             ..Default::default()
-        }
+        })
     }
 }
 

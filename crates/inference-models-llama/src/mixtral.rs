@@ -1,10 +1,11 @@
 //! Mixtral: the shared decoder with a sparse-MoE feed-forward under `block_sparse_moe`.
 
 use inference_quant::QuantizedConfig;
+use inference_tensor::Result;
 use serde::Serialize;
 
 use crate::{
-    decoder::{BLOCK_SPARSE_MOE, DecoderSpec, MoeRouting, MoeSpec, RopeKind},
+    decoder::{BLOCK_SPARSE_MOE, DecoderSpec, MoeRouting, MoeSpec, RopeParameters, RopeShape},
     layers::Activation,
     moe::ExpertProjNames,
     serde_default_fn,
@@ -25,6 +26,7 @@ pub struct Config {
     pub max_position_embeddings: usize,
     pub rms_norm_eps: f64,
     pub rope_theta: f64,
+    pub rope_scaling: Option<RopeParameters>,
     pub sliding_window: Option<usize>,
     pub num_experts_per_tok: usize,
     pub num_local_experts: usize,
@@ -35,8 +37,8 @@ pub struct Config {
 
 impl Config {
     #[allow(clippy::cast_possible_truncation)]
-    pub fn decoder_spec(&self) -> DecoderSpec {
-        DecoderSpec {
+    pub fn decoder_spec(&self) -> Result<DecoderSpec> {
+        Ok(DecoderSpec {
             vocab_size: self.vocab_size,
             hidden_size: self.hidden_size,
             intermediate_size: self.intermediate_size,
@@ -45,9 +47,14 @@ impl Config {
             head_dim: self.hidden_size / self.num_attention_heads,
             hidden_act: self.hidden_act,
             rms_norm_eps: self.rms_norm_eps,
-            rope: RopeKind::Default {
-                theta: self.rope_theta as f32,
-            },
+            rope: RopeParameters::kind(
+                self.rope_scaling.as_ref(),
+                RopeShape {
+                    theta: self.rope_theta as f32,
+                    head_dim: self.hidden_size / self.num_attention_heads,
+                    max_position_embeddings: self.max_position_embeddings,
+                },
+            )?,
             max_position_embeddings: self.max_position_embeddings,
             layer_windows: vec![self.sliding_window; self.num_hidden_layers],
             tie_word_embeddings: self.tie_word_embeddings,
@@ -67,7 +74,7 @@ impl Config {
                 shared_expert: None,
             }),
             ..Default::default()
-        }
+        })
     }
 }
 

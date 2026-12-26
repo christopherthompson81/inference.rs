@@ -192,3 +192,111 @@ until more files use them.
 Whole-crate runs after it: 619 passed (inference-quant and inference-tensor, CUDA) and 1260 passed (inference-gguf, inference-quant and inference-nn,
 Vulkan). Each of these made its test fail: dropping I2_S's residual scale, the row scales of a layer's output, the table bit of
 IQ4_KS_R16, and one of the trellis ids.
+
+## Run 9 - 2026-12-25 16:46
+
+**Question:** can the first Ternary-Bonsai `*-Q2_0.gguf` files, PQ2_0 blocks under the id of Q2_0, be told from real Q2_0 files?
+
+**Commands:** the tensor offsets of 20 published files (range requests); four tensors of the 1.7B file against its PQ2_0 sibling; the
+`pq2_0_blocks_under_the_id_of_q2_0_load_as_themselves` test; `quantize kld` on that file.
+
+**Finding:** yes. A tensor of either type fills the space up to the next one, and the sizes differ by 36 to 34. In the 1.7B, 4B, 8B and
+27B files (and a copy of the 8B) every type-42 tensor has PQ2_0's size; in the `_g64` files and in 2B and 9B of Ternary-Bonsai 2 every one has Q2_0's.
+The bytes of the four tensors are those of the PQ2_0 file. Loaded (at 18:22), the file scores 0.00058 on CUDA, digit for digit as its sibling.
+
+The rule asks every type-42 tensor to fit PQ2_0 and at least one not to fit Q2_0 (padding hides the difference in tensors of a few hundred
+values). A file with both sizes fails the offset check that was there before, as these files did until now.
+
+## Run 10 - 2026-12-25 16:47
+
+**Question:** does anything tell 1bitLLM's BitNet models (SiLU) from Microsoft's (squared ReLU) under architecture `bitnet`?
+
+**Command:** the metadata of the GGUFs that a search for `bitnet` finds, the three original configs, and the converters.
+
+**Finding:** configs do (`hidden_act`), and were read already. Of eight `bitnet` files one says so: a 2B-4T conversion with
+`bitnet.hidden_activation = relu2`. That key is now read. The others name no activation; llama.cpp runs them all
+with SiLU, wrong for Microsoft's, and this engine with squared ReLU, wrong for 1bitLLM's. Layer counts and vocabularies would tell the known
+models apart, but that is guessing by model, so it is left.
+
+**Implies:** 1bitLLM's models need their original config beside the GGUF (`--tok-model-id`).
+
+## Run 11 - 2026-12-25 18:02
+
+**Question:** do the files with Hadamard-rotated weights give the reference's logits once their layers rotate the activations?
+
+**Commands:** the metadata of the published Ternary-Bonsai 2 and 2.5 files (range requests); the `hadamard_tiny` and
+`gguf::hadamard` tests; `inference quantize kld --resident` on Ternary-Bonsai-2-2B against ik_llama.cpp's CPU logits (4
+chunks of 512, 1020 positions; its log says `PrismML Hadamard enabled: 150 rotated weights`).
+
+**Finding:** the files come in three shapes: 2B with blocks of 512 and a tied head, 9B with 4096 and 27B with 1024, both of these
+with `gdn_v_grouped` (the input of `ssm_out` is regrouped by key head before the signs). A tied table is folded once and read
+two ways: a matmul rotates its activations, a lookup unfolds the rows it takes. One wrapper around the loaded layer does both.
+
+| Ternary-Bonsai-2-2B | CUDA | Vulkan | CPU |
+|---|---|---|---|
+| PTQ1_0, mean KLD | 0.00048 | 0.00021 | 0.00011 |
+| PQ2_0, Q2_0 | 0.00048 | | |
+
+Perplexity 20.82 against 20.79. These are the figures of the unrotated 1.7B in Run 5, so the rotation adds nothing.
+
+A tiny Qwen3.5 GGUF with rotated weights against the same weights stored plainly, largest difference of any logit: 2.3e-4 in F32
+(3.7e-6 on Vulkan) and 0.038 in Q8_0, where the two weights' activations round to 8 bits differently; tied and untied alike.
+
+**Break probes, all caught:** no rotation of the activations, a rotation in place of the unfolding for lookups, no regrouping of the value
+heads, a dense load that keeps the folded weight (these four by the tiny model, on every backend), and the regrouping
+in the wrong direction (by the unit test; the tiny model has 2 by 2 heads and cannot see it).
+
+Ternary-Bonsai-2-9B PTQ1_0, for the shapes the 2B lacks (blocks of 4096, 32 value heads to 16 key heads; 2 chunks, 510 positions): 0.00051
+on CUDA, 0.00022 on Vulkan, 0.00011 on the CPU, perplexity 14.75 against 14.73. The 27B files, over the size limit for these runs, were
+not run; the unit test covers three value heads to a key head.
+
+**Implies:** the layer is right. What it costs is the next question.
+
+## Run 12 - 2026-12-25 18:08
+
+**Question:** does Qwen3 with YaRN follow the references, and do they agree with each other?
+
+**Commands:** `inference quantize kld --resident` on Ternary-Bonsai-1.7B PQ2_0 (YaRN, factor 4, 8192 original positions), its RoPE read from
+the file, against ik_llama.cpp and llama.cpp; a script comparing the two references.
+
+| reference | CUDA | Vulkan | CPU |
+|---|---|---|---|
+| ik_llama.cpp (8 chunks) | 0.00058 | | |
+| llama.cpp (4 chunks) | 0.00055 | 0.00028 | 0.00021 |
+
+**Finding:** both, where Run 5 had 0.024 without YaRN. The two references had looked 0.050 apart to a script of mine, which cannot be if
+this engine is within 0.0006 of each. The script was wrong: llama-perplexity stores every token more than 16 nats
+below the top as if it were at 16 (ik_llama.cpp's build keeps 24), and the script took that floor for probability. Leaving those
+tokens out, as both programs' own scoring and `quantize kld` do, they are 0.00026 apart.
+
+The same silence was in other models. Now read through the shared `RopeParameters`: Qwen2, Qwen2-MoE, Qwen3, Qwen3-MoE, dots.llm1,
+StarCoder2, Seed-OSS, ERNIE 4.5, Mixtral, Gemma and Gemma 2, from a config and from a GGUF. Kinds it does not know are an error,
+which the first draft extended to `dynamic`: `gguf_sweep_tiny` then refused InternVL, whose published Qwen2 text configs name it. It acts only past
+the trained length, so it now reads as no scaling, as InternLM and Qwen here already had it.
+RND1 writes `"rope_scaling": false`, which the same draft could not read.
+Still dropped without a word: Qwen, Qwen3-Next, LLaDA, LLaDA-MoE, Chameleon, PLaMo, Maple, DeepSeek-OCR, Phi-2, BitNet, OLMo 1 and
+OLMoE, Muse Spark; Mistral reads the nested `rope_parameters` only, and GLM-4 and MiniMax only the theta and
+the partial factor in theirs.
+
+## Run 13 - 2026-12-25 18:11
+
+**Question:** how much of a token is the rotation?
+
+**Command:** `inference bench` on Ternary-Bonsai-2-2B PTQ1_0, 1024 prompt tokens, 128 decoded, CUDA (3090), alternating
+between builds; the first build skips the rotation of matmuls and so answers noise at the same shapes.
+
+| | time to first token | a decoded token |
+|---|---|---|
+| no rotation | 84 ms | 4.85 ms |
+| two small matmuls a block (the Kronecker factors) | 161 ms | 8.13 ms |
+| one matmul with the whole matrix | 147 ms | 7.53 ms |
+
+**Finding:** the rotation is 35 to 40 % of a decoded token, though its arithmetic is next to nothing: about 150 rotations of five
+to nine small ops each. One matmul in place of two and their transposes gains 8 %, so GPUs take the whole matrix up to
+blocks of 1024 (4 MiB); at 4096 it would be 64 MiB read for every rotation. The CPU keeps the factors. No time for the CPU: the
+unoptimized build did not finish within 200 s.
+
+**Implies:** a fused kernel (signs and butterflies in one pass, or inside the matvec) could win back up to a third of the token. Not
+started; it is a decision for later.
+
+The 2B scored again with the whole matrix: 0.00047, 0.00022 and 0.00011.

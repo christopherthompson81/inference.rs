@@ -49,8 +49,8 @@ impl InternVlText {
         let vb = vb.pp(LANGUAGE_MODEL);
         let spec = match self {
             Self::Qwen2(text) => text.decoder_spec()?,
-            Self::Qwen3(text) => text.decoder_spec(),
-            Self::Qwen3Moe(text) => text.decoder_spec(),
+            Self::Qwen3(text) => text.decoder_spec()?,
+            Self::Qwen3Moe(text) => text.decoder_spec()?,
             Self::InternLm(text, layout) => {
                 return text.load(
                     *layout,

@@ -90,6 +90,7 @@ impl TextConfig {
                 .rope_parameters
                 .as_ref()
                 .map_or(self.rope_theta, |rope| rope.rope_theta),
+            rope_scaling: None,
             rms_norm_eps: self.rms_norm_eps,
             hidden_act: self.hidden_act,
             quantization_config,

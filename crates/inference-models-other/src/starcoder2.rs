@@ -1,10 +1,11 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use inference_quant::QuantizedConfig;
+use inference_tensor::Result;
 
 use crate::{
     amoe::AnyMoeLoraTarget,
-    decoder::{DecoderSpec, MlpKind, NormKind, NormNames, RopeKind},
+    decoder::{DecoderSpec, MlpKind, NormKind, NormNames, RopeParameters, RopeShape},
     layers::Activation,
     serde_default_fn,
 };
@@ -28,6 +29,7 @@ pub struct Config {
     pub max_position_embeddings: usize,
     pub norm_epsilon: f64,
     pub rope_theta: f64,
+    pub rope_scaling: Option<RopeParameters>,
     pub use_bias: bool,
     pub sliding_window: Option<usize>,
     pub quantization_config: Option<QuantizedConfig>,
@@ -36,8 +38,8 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn decoder_spec(&self) -> DecoderSpec {
-        DecoderSpec {
+    pub fn decoder_spec(&self) -> Result<DecoderSpec> {
+        Ok(DecoderSpec {
             vocab_size: self.vocab_size,
             hidden_size: self.hidden_size,
             intermediate_size: self.intermediate_size,
@@ -46,9 +48,14 @@ impl Config {
             head_dim: self.hidden_size / self.num_attention_heads,
             hidden_act: self.hidden_act,
             rms_norm_eps: self.norm_epsilon,
-            rope: RopeKind::Default {
-                theta: self.rope_theta as f32,
-            },
+            rope: RopeParameters::kind(
+                self.rope_scaling.as_ref(),
+                RopeShape {
+                    theta: self.rope_theta as f32,
+                    head_dim: self.hidden_size / self.num_attention_heads,
+                    max_position_embeddings: self.max_position_embeddings,
+                },
+            )?,
             max_position_embeddings: self.max_position_embeddings,
             qkv_bias: self.use_bias,
             o_bias: self.use_bias,
@@ -62,7 +69,7 @@ impl Config {
                 bias: self.use_bias,
             },
             ..Default::default()
-        }
+        })
     }
 }
 

@@ -36,13 +36,13 @@ pub struct Rnd1Config {
 }
 
 impl Rnd1Config {
-    pub fn decoder_spec(&self) -> DecoderSpec {
-        let mut spec = self.qwen3_moe.decoder_spec();
+    pub fn decoder_spec(&self) -> Result<DecoderSpec> {
+        let mut spec = self.qwen3_moe.decoder_spec()?;
         spec.layer_windows = vec![None; self.qwen3_moe.num_hidden_layers];
         if let Some(moe) = spec.moe.as_mut() {
             moe.cuda_decode_graphs = false;
         }
-        spec
+        Ok(spec)
     }
 }
 
@@ -55,7 +55,7 @@ pub fn load(
     attention_mechanism: AttentionImplementation,
 ) -> Result<MaskedDiffusionLm> {
     let lm = CausalLm::new(
-        &cfg.decoder_spec(),
+        &cfg.decoder_spec()?,
         vb,
         is_gptx,
         normal_loading_metadata,

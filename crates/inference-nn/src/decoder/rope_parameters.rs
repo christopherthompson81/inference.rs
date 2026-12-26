@@ -63,10 +63,11 @@ impl RopeParameters {
             None => shape.head_dim,
         };
         match params.rope_type.as_deref() {
-            None | Some("default") if rotary_dim == shape.head_dim => {
+            // dynamic NTK acts only past `max_position_embeddings`, the longest context served
+            None | Some("default" | "dynamic") if rotary_dim == shape.head_dim => {
                 Ok(RopeKind::Default { theta })
             }
-            None | Some("default") => Ok(RopeKind::Partial {
+            None | Some("default" | "dynamic") => Ok(RopeKind::Partial {
                 theta,
                 rotary_dim,
                 is_gpt_neox: None,

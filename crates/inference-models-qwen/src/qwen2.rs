@@ -4,7 +4,7 @@ use inference_quant::QuantizedConfig;
 use inference_tensor::Result;
 
 use crate::{
-    decoder::{DecoderSpec, RopeKind},
+    decoder::{DecoderSpec, RopeParameters, RopeShape},
     layers::Activation,
     serde_default_fn,
 };
@@ -36,6 +36,7 @@ pub struct Config {
     #[serde(default)]
     pub layer_types: Option<Vec<Qwen2AttentionType>>,
     pub rope_theta: f64,
+    pub rope_scaling: Option<RopeParameters>,
     pub rms_norm_eps: f64,
     pub hidden_act: Activation,
     pub quantization_config: Option<QuantizedConfig>,
@@ -58,6 +59,7 @@ impl Default for Config {
             max_window_layers: max_window_layers_default(),
             layer_types: None,
             rope_theta: 0.0,
+            rope_scaling: None,
             rms_norm_eps: 0.0,
             hidden_act: Activation::default(),
             quantization_config: None,
@@ -78,9 +80,14 @@ impl Config {
             head_dim: self.hidden_size / self.num_attention_heads,
             hidden_act: self.hidden_act,
             rms_norm_eps: self.rms_norm_eps,
-            rope: RopeKind::Default {
-                theta: self.rope_theta as f32,
-            },
+            rope: RopeParameters::kind(
+                self.rope_scaling.as_ref(),
+                RopeShape {
+                    theta: self.rope_theta as f32,
+                    head_dim: self.hidden_size / self.num_attention_heads,
+                    max_position_embeddings: self.max_position_embeddings,
+                },
+            )?,
             max_position_embeddings: self.max_position_embeddings,
             qkv_bias: true,
             qk_norm: None,
