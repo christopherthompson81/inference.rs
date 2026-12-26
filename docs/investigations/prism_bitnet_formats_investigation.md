@@ -207,6 +207,19 @@ The bytes of the four tensors are those of the PQ2_0 file. Loaded (at 18:22), th
 The rule asks every type-42 tensor to fit PQ2_0 and at least one not to fit Q2_0 (padding hides the difference in tensors of a few hundred
 values). A file with both sizes fails the offset check that was there before, as these files did until now.
 
+## Run 10 - 2026-12-25 16:47
+
+**Question:** does anything tell 1bitLLM's BitNet models (SiLU) from Microsoft's (squared ReLU) under architecture `bitnet`?
+
+**Command:** the metadata of the GGUFs that a search for `bitnet` finds, the three original configs, and the converters.
+
+**Finding:** configs do (`hidden_act`), and were read already. Of eight `bitnet` files one says so: a 2B-4T conversion with
+`bitnet.hidden_activation = relu2`. That key is now read. The others name no activation; llama.cpp runs them all
+with SiLU, wrong for Microsoft's, and this engine with squared ReLU, wrong for 1bitLLM's. Layer counts and vocabularies would tell the known
+models apart, but that is guessing by model, so it is left.
+
+**Implies:** 1bitLLM's models need their original config beside the GGUF (`--tok-model-id`).
+
 ## Run 11 - 2026-12-25 18:02
 
 **Question:** do the files with Hadamard-rotated weights give the reference's logits once their layers rotate the activations?

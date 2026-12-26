@@ -432,7 +432,7 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::BitNet,
-        build: build_dense_rms,
+        build: build_bitnet,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::Exaone,
@@ -1734,6 +1734,15 @@ fn build_chameleon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 fn build_dense_rms(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     Ok(JsonValue::Object(fields.rms_json()))
+}
+
+// 1bitLLM's models gate with SiLU and Microsoft's with squared ReLU; only some files say which
+fn build_bitnet(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let mut config = build_dense_rms(metadata)?;
+    if let Some(activation) = metadata.optional_string("hidden_activation")? {
+        config["hidden_act"] = json!(activation);
+    }
+    Ok(config)
 }
 
 // llama.cpp's scales for a file that states none, which MiniCPM3's never does
@@ -8172,6 +8181,24 @@ mod tests {
                 config["rope_parameters"]["full_attention"]["attention_factor"],
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn bitnet_gates_with_the_activation_its_file_names() {
+        let loader = NormalLoaderType::BitNet;
+        for (stated, expected) in [
+            (None, "Relu2"),
+            (Some("silu"), "Silu"),
+            (Some("relu2"), "Relu2"),
+        ] {
+            let (architecture, mut metadata, tensors) = default_fixture(&loader);
+            if let Some(stated) = stated {
+                insert_string(&mut metadata, architecture, "hidden_activation", stated);
+            }
+            let config = synthesize_normal_config(&loader, &metadata, &tensors).unwrap();
+            let config = models::bitnet::BitNetConfig::from_json(&config).unwrap();
+            assert_eq!(format!("{:?}", config.hidden_act), expected, "{stated:?}");
         }
     }
 
