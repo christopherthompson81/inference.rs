@@ -24,6 +24,8 @@ mod glm_asr;
 mod granite4_vision;
 #[path = "../../support/granite_speech_tiny.rs"]
 mod granite_speech;
+#[path = "../../support/higgs_audio_tiny.rs"]
+mod higgs_audio;
 #[path = "../../support/llava_tiny.rs"]
 mod llava;
 #[path = "../../support/meralion2_tiny.rs"]
@@ -205,6 +207,7 @@ fn specs() -> Vec<(&'static str, Build, Media)> {
             AUDIO_16K,
         ),
         ("glm_asr", glm_asr::tiny_checkpoint, AUDIO_16K),
+        ("higgs_audio", higgs_audio::tiny_checkpoint, AUDIO_16K),
         ("ultravox", ultravox::tiny_checkpoint, AUDIO_16K),
         ("meralion2", meralion2::tiny_checkpoint, AUDIO_16K),
         ("granite_speech", granite_speech::tiny_checkpoint, AUDIO_16K),

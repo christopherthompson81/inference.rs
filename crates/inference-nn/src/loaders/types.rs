@@ -735,6 +735,7 @@ macro_rules! multimodal_loader_table {
             },
             Qwen2Audio { cli: "qwen2_audio", hf: "Qwen2AudioForConditionalGeneration", loader: Qwen2AudioLoader, feature: "models-qwen" },
             AudioFlamingo3 { cli: "audioflamingo3", hf: "AudioFlamingo3ForConditionalGeneration", loader: AudioFlamingo3Loader, feature: "models-qwen" },
+            HiggsAudio { cli: "higgs_audio", hf: "HiggsAudio3Model", loader: HiggsAudioLoader, feature: "models-qwen" },
             VibeVoiceAsr {
                 cli: "vibevoice_asr",
                 hf: "VibeVoiceAsrForConditionalGeneration" | "VibeVoiceForASRTraining",

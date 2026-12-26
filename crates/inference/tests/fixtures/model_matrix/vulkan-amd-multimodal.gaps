@@ -28,6 +28,8 @@ audio_flamingo3 bf16 widened:convert_bf16
 audio_flamingo3 f16 widened:convert_f16,widen_f16
 glm_asr bf16 widened:convert_bf16
 glm_asr f16 widened:convert_f16,widen_f16
+higgs_audio bf16 widened:convert_bf16
+higgs_audio f16 widened:convert_f16,widen_f16
 ultravox bf16 widened:convert_bf16
 ultravox f16 widened:convert_f16,widen_f16
 meralion2 bf16 widened:convert_bf16

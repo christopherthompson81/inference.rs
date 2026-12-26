@@ -12,6 +12,7 @@ pub mod dots;
 pub mod dream;
 pub mod exaone4_5;
 pub mod grove_moe;
+pub mod higgs_audio;
 pub mod internvl;
 pub mod lighton_ocr;
 pub mod llada_moe;
@@ -62,6 +63,7 @@ inference_nn::json_config!(
     dots::ocr::DotsOcrConfig,
     dream::DreamConfig,
     grove_moe::GroveMoeConfig,
+    higgs_audio::Config,
     internvl::InternVlConfig,
     lighton_ocr::LightOnOcrConfig,
     llada_moe::LladaMoeConfig,

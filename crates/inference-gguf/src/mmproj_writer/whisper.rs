@@ -1,4 +1,4 @@
-//! Whisper-family audio mmproj specs: Qwen2-Audio, Audio Flamingo 3, Ultravox, MERaLiON-2, Voxtral, and GLM-ASR.
+//! Whisper-family audio mmproj specs: Qwen2-Audio, Audio Flamingo 3, Higgs Audio, Ultravox, MERaLiON-2, Voxtral, and GLM-ASR.
 
 use anyhow::{Context, Result};
 use inference_tensor::quantized::gguf_file::Value;
@@ -207,6 +207,42 @@ pub fn audio_flamingo3_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec
         "multi_modal_projector.linear_2",
         Role::Matrix,
     );
+    Ok(spec)
+}
+
+pub fn higgs_audio_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
+    let audio = checkpoint
+        .config
+        .get("audio_encoder_config")
+        .context("Higgs Audio config has no `audio_encoder_config`")?;
+    let mut spec = MmprojSpec::default();
+    let (layers, _, _) = push_whisper_header(
+        &mut spec,
+        &checkpoint.config,
+        audio,
+        "higgs_audio",
+        "Higgs Audio",
+    )?;
+    push_whisper_encoder(
+        checkpoint,
+        &mut spec.tensors,
+        "audio_tower",
+        layers,
+        Role::Float16,
+    )?;
+    for (gguf, native, role) in [
+        ("a.downsample.conv", "temporal", Role::Float16),
+        ("mm.a.mlp.1", "linear1", Role::Matrix),
+        ("mm.a.mlp.2", "linear2", Role::Matrix),
+    ] {
+        push_linear(
+            checkpoint,
+            &mut spec.tensors,
+            gguf,
+            &format!("audio_encoder_proj.{native}"),
+            role,
+        );
+    }
     Ok(spec)
 }
 

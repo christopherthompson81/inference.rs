@@ -23,6 +23,8 @@ mod audio_flamingo3;
 mod glm_asr;
 #[path = "../support/granite_speech_tiny.rs"]
 mod granite_speech;
+#[path = "../support/higgs_audio_tiny.rs"]
+mod higgs_audio;
 #[path = "../support/llama_tiny.rs"]
 mod llama;
 #[path = "../support/meralion2_tiny.rs"]
@@ -243,6 +245,7 @@ fn rows() -> Vec<Row> {
         ("flash_next_vl", Picture, qwen_vl::tiny_flash_next_vl),
         ("audio_flamingo3", Clip, audio_flamingo3::tiny_checkpoint),
         ("glm_asr", Clip, glm_asr::tiny_checkpoint),
+        ("higgs_audio", Clip, higgs_audio::tiny_checkpoint),
         ("granite_speech", Clip, granite_speech::tiny_checkpoint),
         ("meralion2", Clip, meralion2::tiny_checkpoint),
         (

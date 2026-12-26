@@ -24,7 +24,7 @@ pub use config::{AudioFlamingo3Config, PooledAudioSpec, Projector, Qwen2AudioCon
 
 const MODEL: &str = "Qwen2-Audio";
 // the encoder averages each pair of positions after its layers
-const POOL: usize = 2;
+pub const POOL: usize = 2;
 
 /// One clip's `(windows, n_mels, frames)` log-mel, each window 30 s, with the encoder positions each window's real
 /// frames give.
@@ -106,7 +106,7 @@ impl Qwen2AudioModel {
             .clone()
             .without_lora_registry()
             .set_device(normal_loading_metadata.real_device.clone());
-        let audio = WhisperEncoder::new(&spec.encoder(), audio_vb.pp("audio_tower"))?;
+        let audio = WhisperEncoder::new(&spec.audio.encoder(), audio_vb.pp("audio_tower"))?;
         let projector = ProjectorLayers::new(spec, audio_vb.pp("multi_modal_projector"))?;
         let text = Qwen2::new(
             &spec.text.decoder_spec()?,

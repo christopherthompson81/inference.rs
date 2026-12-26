@@ -22,6 +22,7 @@ use super::{
     granite_multimodal_bindings::{
         self, build_granite_speech_bindings, build_granite4_vision_bindings,
     },
+    higgs_audio_bindings::{self, build_higgs_audio_bindings, synthesize_higgs_audio_config},
     hunyuan_vl_bindings::{self, build_hunyuan_vl_bindings, synthesize_hunyuan_vl_config},
     idefics3_bindings::build_idefics3_bindings,
     internvl_bindings::{self, build_internvl_bindings, synthesize_internvl_config},
@@ -92,6 +93,7 @@ pub enum NativeMultimodalGgufFamily {
     GlmAsr,
     Granite4Vision,
     GraniteSpeech,
+    HiggsAudio,
     Idefics3,
     Inkling2,
     InternVl,
@@ -175,6 +177,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::Glm5NextVl
                 | NativeMultimodalGgufFamily::Glm5v
                 | NativeMultimodalGgufFamily::GlmAsr
+                | NativeMultimodalGgufFamily::HiggsAudio
                 | NativeMultimodalGgufFamily::Inkling2
                 | NativeMultimodalGgufFamily::KimiK25
                 | NativeMultimodalGgufFamily::KimiK3
@@ -229,6 +232,7 @@ impl NativeMultimodalGgufFamily {
             Self::GlmAsr => MultimodalLoaderType::GlmAsr,
             Self::Granite4Vision => MultimodalLoaderType::Granite4Vision,
             Self::GraniteSpeech => MultimodalLoaderType::GraniteSpeech,
+            Self::HiggsAudio => MultimodalLoaderType::HiggsAudio,
             Self::Idefics3 => MultimodalLoaderType::Idefics3,
             Self::Inkling2 => MultimodalLoaderType::Inkling2Vl,
             Self::InternVl | Self::InternVlInternLm => MultimodalLoaderType::InternVl,
@@ -281,6 +285,7 @@ impl NativeMultimodalGgufFamily {
             Self::Glm5NextVl => synthesize_glm5_next_vl_config(archive).map(Some),
             Self::Glm5v => synthesize_glm5v_config(archive).map(Some),
             Self::GlmAsr => synthesize_glm_asr_config(archive).map(Some),
+            Self::HiggsAudio => synthesize_higgs_audio_config(archive).map(Some),
             Self::Inkling2 => {
                 super::inkling2_vision_bindings::synthesize_inkling2_vision_config(archive)
                     .map(Some)
@@ -335,6 +340,7 @@ impl NativeMultimodalGgufFamily {
             // llama.cpp permutes glm4 Q/K to half-split (NeoX) for M-RoPE; glm4moe is already half-split.
             | Self::Glm4v
             | Self::Glm4vMoe
+            | Self::HiggsAudio
             | Self::Lfm2Audio
             | Self::Lfm2Vl
             | Self::MERaLiON2
@@ -409,6 +415,7 @@ impl NativeMultimodalGgufFamily {
             Self::GlmAsr => build_glm_asr_bindings(archive),
             Self::Granite4Vision => build_granite4_vision_bindings(archive),
             Self::GraniteSpeech => build_granite_speech_bindings(archive),
+            Self::HiggsAudio => build_higgs_audio_bindings(archive),
             Self::Idefics3 => build_idefics3_bindings(archive),
             Self::Inkling2 => {
                 super::inkling2_vision_bindings::build_inkling2_vision_bindings(archive)
@@ -516,6 +523,11 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 64] = [
         granite_multimodal_bindings::SPEECH_PROJECTOR,
         granite_multimodal_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::GraniteSpeech,
+    ),
+    (
+        higgs_audio_bindings::PROJECTOR,
+        higgs_audio_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::HiggsAudio,
     ),
     ("idefics3", "llama", NativeMultimodalGgufFamily::Idefics3),
     (
@@ -883,6 +895,12 @@ mod tests {
                 "glma",
                 NativeMultimodalGgufFamily::GlmAsr,
                 RopePairing::Adjacent,
+            ),
+            (
+                "qwen3",
+                "higgs_audio",
+                NativeMultimodalGgufFamily::HiggsAudio,
+                RopePairing::HalfSplit,
             ),
             (
                 "gemma2",

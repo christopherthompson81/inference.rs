@@ -42,6 +42,7 @@ mod dots;
 mod dream;
 mod exaone4_5;
 mod grove_moe;
+mod higgs_audio;
 mod internvl;
 mod lighton_ocr;
 mod llada_moe;
@@ -75,6 +76,7 @@ pub use dots::*;
 pub use dream::*;
 pub use exaone4_5::*;
 pub use grove_moe::*;
+pub use higgs_audio::*;
 pub use internvl::*;
 pub use lighton_ocr::*;
 pub use llada_moe::*;
@@ -139,6 +141,7 @@ inference_nn::boxed_loaders!(
     Qwen3AsrLoader,
     Qwen2AudioLoader,
     AudioFlamingo3Loader,
+    HiggsAudioLoader,
     SenseNovaU1Loader,
     VibeVoiceAsrLoader,
 );

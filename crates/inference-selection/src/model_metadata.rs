@@ -979,6 +979,14 @@ impl SupportedArch for MultimodalLoaderType {
                     ex!("mradermacher/music-flamingo-hf-GGUF", "GGUF"),
                 ],
             },
+            Self::HiggsAudio => ArchMetadata {
+                families: &["Higgs Audio v3 STT"],
+                modalities: &[Text, Audio],
+                examples: &[
+                    ex!("bosonai/higgs-audio-v3-stt"),
+                    ex!("ggml-org/higgs-audio-v3-stt-GGUF", "GGUF"),
+                ],
+            },
             Self::VibeVoiceAsr => ArchMetadata {
                 families: &["VibeVoice-ASR (speaker-attributed, timed transcripts)"],
                 modalities: &[Text, Audio],

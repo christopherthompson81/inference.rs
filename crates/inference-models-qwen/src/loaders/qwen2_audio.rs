@@ -247,7 +247,7 @@ mod tests {
     fn loaded(spec: &PooledAudioSpec) -> anyhow::Result<usize> {
         let (d, h) = (spec.audio.d_model, spec.text.hidden_size);
         let (_, names) = load_synthesized(&[], HashMap::new(), DType::F32, |vb| {
-            WhisperEncoder::new(&spec.encoder(), vb.pp("audio_tower"))?;
+            WhisperEncoder::new(&spec.audio.encoder(), vb.pp("audio_tower"))?;
             let projector = vb.pp("multi_modal_projector");
             match spec.projector {
                 Projector::Linear => {

@@ -737,6 +737,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `MultimodalLoaderType.QWEN3_ASR` | `'qwen3_asr'` |
 | `MultimodalLoaderType.QWEN2_AUDIO` | `'qwen2_audio'` |
 | `MultimodalLoaderType.AUDIOFLAMINGO3` | `'audioflamingo3'` |
+| `MultimodalLoaderType.HIGGS_AUDIO` | `'higgs_audio'` |
 | `MultimodalLoaderType.VIBEVOICE_ASR` | `'vibevoice_asr'` |
 | `MultimodalLoaderType.QWEN3_5` | `'qwen3_5'` |
 | `MultimodalLoaderType.QWEN3_5MOE` | `'qwen3_5moe'` |
