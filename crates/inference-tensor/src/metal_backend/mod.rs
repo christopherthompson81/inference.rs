@@ -6,18 +6,21 @@ use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
 use crate::{CpuStorage, CpuStorageRef, DType, Error, Layout, Result, Shape};
 use candle_metal_kernels::{
     BufferOffset, CallConvTranspose2dCfg, Kernels, RESOURCE_OPTIONS,
-    metal::{Buffer, Commands, Device, ResidencySet},
+    metal::{Buffer, Commands, ComputeCommandEncoder, Device, ResidencySet},
+    utils::get_block_dims,
 };
 use objc2_foundation::NSRange;
 #[cfg(feature = "metal-debug-labels")]
 use objc2_foundation::NSString;
 #[cfg(feature = "metal-debug-labels")]
 use objc2_metal::MTLCommandQueue;
+use objc2_metal::MTLSize;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 
 mod device;
+mod kernels;
 pub use device::{DeviceId, MetalDevice};
 
 pub fn buffer_o<'a>(buffer: &'a Buffer, l: &Layout, dtype: DType) -> BufferOffset<'a> {
@@ -918,6 +921,9 @@ impl BackendStorage for MetalStorage {
         kernel_l: &Layout,
         params: &ParamsConv1D,
     ) -> Result<Self> {
+        if params.groups > 1 {
+            return self.grouped_conv1d(layout, kernel, kernel_l, params);
+        }
         let device = self.device().clone();
         let shape = layout.shape();
         let dims = shape.dims();
@@ -1905,7 +1911,88 @@ impl BackendStorage for MetalStorage {
     }
 }
 
+// `GroupedConv1dParams` in grouped_conv1d.metal
+#[repr(C)]
+struct GroupedConv1dParams {
+    l_in: u32,
+    k_size: u32,
+    c_in: u32,
+    c_out: u32,
+    stride: u32,
+    padding: u32,
+    dilation: u32,
+    l_out: u32,
+    channels_out: u32,
+    src_strides: [u32; 3],
+    kernel_strides: [u32; 3],
+}
+
 impl MetalStorage {
+    fn grouped_conv1d(
+        &self,
+        layout: &Layout,
+        kernel: &Self,
+        kernel_l: &Layout,
+        params: &ParamsConv1D,
+    ) -> Result<Self> {
+        let name = match self.dtype {
+            DType::F32 => "grouped_conv1d_f32",
+            DType::F16 => "grouped_conv1d_f16",
+            DType::BF16 => "grouped_conv1d_bf16",
+            dtype => crate::bail!("Metal grouped conv1d {dtype:?} not implemented"),
+        };
+        if kernel.dtype != self.dtype {
+            return Err(MetalError::UnexpectedDType {
+                msg: "grouped conv1d kernel",
+                expected: self.dtype,
+                got: kernel.dtype,
+            }
+            .into());
+        }
+        let strides = |l: &Layout| std::array::from_fn(|dim| l.stride()[dim] as u32);
+        let (l_out, channels_out) = (params.l_out(), params.c_out * params.groups);
+        let args = GroupedConv1dParams {
+            l_in: params.l_in as u32,
+            k_size: params.k_size as u32,
+            c_in: params.c_in as u32,
+            c_out: params.c_out as u32,
+            stride: params.stride as u32,
+            padding: params.padding as u32,
+            dilation: params.dilation as u32,
+            l_out: l_out as u32,
+            channels_out: channels_out as u32,
+            src_strides: strides(layout),
+            kernel_strides: strides(kernel_l),
+        };
+        let count = params.b_size * channels_out * l_out;
+        let dst = self
+            .device
+            .new_buffer_builder()
+            .with_size_for(count, self.dtype)
+            .with_label("grouped_conv1d")
+            .build()?;
+        let pipeline = kernels::pipeline(&self.device.device, name)?;
+        let guard = self.device.command_encoder()?;
+        let encoder: &ComputeCommandEncoder = guard.as_ref();
+        let (src, weight) = (
+            buffer_o(&self.buffer, layout, self.dtype),
+            buffer_o(&kernel.buffer, kernel_l, self.dtype),
+        );
+        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.set_input_buffer(0, Some(src.buffer), src.offset_in_bytes);
+        encoder.set_input_buffer(1, Some(weight.buffer), weight.offset_in_bytes);
+        encoder.set_output_buffer(2, Some(&dst), 0);
+        encoder.set_bytes(3, &args);
+        let grid = MTLSize {
+            width: l_out,
+            height: channels_out,
+            depth: params.b_size,
+        };
+        encoder.dispatch_threads(grid, get_block_dims(l_out, channels_out, params.b_size));
+        drop(guard);
+        Ok(Self::new(dst, self.device.clone(), count, self.dtype))
+    }
+
     pub fn new(buffer: Arc<Buffer>, device: MetalDevice, count: usize, dtype: DType) -> Self {
         Self {
             buffer,
