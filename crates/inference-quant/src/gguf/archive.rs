@@ -42,6 +42,7 @@ const GENERAL_ALIGNMENT: &str = "general.alignment";
 const GENERAL_TYPE: &str = "general.type";
 const GENERAL_PREFIX: &str = "general.";
 const SPLIT_PREFIX: &str = "split.";
+const NGRAM_TABLE: &str = "per_layer_token_embd.weight";
 const MMPROJ_TYPE: &str = "mmproj";
 /// `general.type` of a GGUF holding replacements for some of a model's tensors, listed with the model it overlays.
 pub const OVERLAY_GGUF_TYPE: &str = "tensor-overlay";
@@ -598,6 +599,13 @@ fn is_mtp_head(shard: &ParsedShard) -> bool {
             .any(|key| key.ends_with(NEXTN_PREDICT_LAYERS_SUFFIX))
 }
 
+// A file holding only a model's n-gram table, which ik_llama.cpp takes as `--ngram-file`
+fn is_ngram_table(shard: &ParsedShard) -> bool {
+    !shard.metadata.contains_key(SPLIT_NO)
+        && shard.tensors.len() == 1
+        && shard.tensors[0].name == NGRAM_TABLE
+}
+
 fn is_overlay(shard: &ParsedShard) -> bool {
     shard
         .metadata
@@ -662,14 +670,22 @@ impl GgufArchive {
             (Vec::new(), parsed)
         };
         // a built-in MTP head shipped as its own file (llama.cpp's draft head) extends the model it is listed with
-        let (heads, model): (Vec<_>, Vec<_>) = if parsed.len() > 1 {
+        let (heads, parsed): (Vec<_>, Vec<_>) = if parsed.len() > 1 {
             parsed.into_iter().partition(is_mtp_head)
+        } else {
+            (Vec::new(), parsed)
+        };
+        let (tables, model): (Vec<_>, Vec<_>) = if parsed.len() > 1 {
+            parsed.into_iter().partition(is_ngram_table)
         } else {
             (Vec::new(), parsed)
         };
         let mut archive = Self::from_parsed(model)?;
         for head in heads {
             archive.merge_mtp_head(Self::from_parsed(vec![head])?)?;
+        }
+        for table in tables {
+            archive.add_ngram_table(Self::from_parsed(vec![table])?)?;
         }
         for overlay in overlays {
             archive.apply_overlay(Self::from_parsed(vec![overlay])?)?;
@@ -713,6 +729,21 @@ impl GgufArchive {
         }
         self.mappings.extend(overlay.mappings);
         self.shards.extend(overlay.shards);
+        Ok(())
+    }
+
+    fn add_ngram_table(&mut self, table: Self) -> Result<()> {
+        let shard_offset = self.shards.len();
+        for (name, mut tensor) in table.tensors {
+            tensor.shard_index += shard_offset;
+            if self.tensors.insert(name, tensor).is_some() {
+                inference_tensor::bail!(
+                    "the model already holds an n-gram table (`{NGRAM_TABLE}`)"
+                );
+            }
+        }
+        self.mappings.extend(table.mappings);
+        self.shards.extend(table.shards);
         Ok(())
     }
 
@@ -2087,6 +2118,37 @@ pub(crate) mod tests {
         file.write_all(&bytes).unwrap();
         file.flush().unwrap();
         file
+    }
+
+    #[test]
+    fn an_ngram_table_file_extends_the_model_it_is_listed_with() -> Result<()> {
+        let tensor = |name, value: f32| TestTensor {
+            name,
+            shape: vec![2],
+            dtype: 0,
+            data: [value; 2].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            offset: None,
+        };
+        let model = write_test_gguf(
+            &base_metadata(),
+            &[tensor("blk.0.a.weight", 1.0)],
+            DEFAULT_ALIGNMENT,
+        );
+        let table = write_test_gguf(
+            &base_metadata(),
+            &[tensor(NGRAM_TABLE, 2.0)],
+            DEFAULT_ALIGNMENT,
+        );
+        for paths in [[&model, &table], [&table, &model]] {
+            let archive = GgufArchive::open(paths.map(|file| file.path()))?;
+            for (name, value) in [("blk.0.a.weight", 1.0f32), (NGRAM_TABLE, 2.0)] {
+                let data = archive.tensor_data(name)?;
+                assert_eq!(data.bytes()[..4], value.to_le_bytes(), "{name}");
+            }
+        }
+        assert!(GgufArchive::open([&model, &table, &table].map(|file| file.path())).is_err());
+        assert!(GgufArchive::open([&model, &model].map(|file| file.path())).is_err());
+        Ok(())
     }
 
     // An MTP head file listed after the model: its block count and `nextn` keys describe the merged model, any other

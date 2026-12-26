@@ -240,6 +240,9 @@ blocks; those `IQ4_KS`, with blocks of 256, cannot hold are read as `Q8_0`. `Q6_
 Files with other storage types are refused with the type's name: `IQ3_KS_R16`, `IQ4_NT` and
 `IQ3_NT`. Big-endian GGUF files are not supported.
 
+A Qwen4 file published without its n-gram table (`per_layer_token_embd.weight`, the `*-noPLE.gguf` files) loads with the
+table's own file listed after it: `-f "model.gguf;table.gguf"`.
+
 ## Feature compatibility
 
 | Capability | GGUF support |
