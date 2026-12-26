@@ -137,6 +137,7 @@ pub(in crate::attention) trait ElemOps: Copy + DowncastF32 {
 
 impl ElemOps for f32 {
     const USE_BARRIER_POOL: bool = true;
+    const EXPAND_SCORE: bool = cfg!(target_arch = "x86_64");
 
     #[inline(always)]
     fn to_f32(self) -> f32 {
@@ -168,6 +169,64 @@ impl ElemOps for f32 {
     #[inline(always)]
     fn mad(acc: &mut [f32], values: &[Self], scale: f32) {
         mad_f32(acc, values, scale)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    fn score_block(
+        q_rows: &[f32],
+        nq: usize,
+        d: usize,
+        k_data: &[Self],
+        row_of: &dyn Fn(usize) -> usize,
+        bs: usize,
+        bn: usize,
+        kt: &mut [f32],
+        scale: f32,
+        s_tile: &mut [f32],
+        tile_stride: usize,
+    ) -> bool {
+        super::avx::score_block_256(
+            q_rows,
+            nq,
+            d,
+            k_data,
+            row_of,
+            bs,
+            bn,
+            kt,
+            scale,
+            s_tile,
+            tile_stride,
+        )
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    fn pv_tile(
+        rows: &mut [f32],
+        vkq_stride: usize,
+        group: usize,
+        dv: usize,
+        v_data: &[Self],
+        v_row_of: &dyn Fn(usize) -> usize,
+        bs: usize,
+        be: usize,
+        p_tile: &[f32],
+        tile_stride: usize,
+    ) -> bool {
+        super::avx::pv_tile_256(
+            rows.as_mut_ptr(),
+            vkq_stride,
+            group,
+            dv,
+            v_data,
+            v_row_of,
+            bs,
+            be,
+            p_tile,
+            tile_stride,
+        )
     }
 }
 

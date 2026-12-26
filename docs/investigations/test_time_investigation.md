@@ -626,3 +626,40 @@ Finding:
 Implication: the CUDA suite is back under 90 s (down 3.25x from 284 s) with every single test under 35 s and zero
 coverage dropped. Remaining CPU time is led by `op_matrix::cpu_quantized_op_matrix` (53 s), `kokoro_tiny` (62 s across
 6 tests), and `model_matrix::speech` (37 s).
+
+## Run 24 - 2026-12-26 17:15
+
+Question: a quiet machine ran the CPU tests in 128 s and the CUDA tests in 251 s, against 79 s and 87 s at Run 23. What
+takes the time, and is it the tests or the code under them?
+
+Command: warm `cargo nextest run` of each suite alone, with 16 and with 8 test threads; six slow modules again under
+`RAYON_NUM_THREADS=1` and `2`; a SIGPROF sampler preloaded into four slow tests (the kernel refuses `perf` here); a
+throwaway attention benchmark over 1024 to 4096 positions, built without debug assertions.
+
+Finding:
+- More tests (4,404 CPU, 4,715 CUDA) and slower ones. Oversubscription is not the cause: `RAYON_NUM_THREADS=1` cut the
+  peak of runnable threads from 85 to 24 and left the six modules at 64 to 69 s. Capping nextest at 8 threads cost
+  10 to 15%.
+- Two pieces of production code led the profiles:
+  - CPU attention over f32 scored each query and key pair with its own dot product on AVX2:
+    `compute_tiled_qblock::<f32>` and `dot_f32_avx2` were 88% of `embedding_gemma2_tiny::items_embed_as_the_reference`
+    and 82% of `small_vlm_tiny::step3p7_answers_as_published`.
+  - The inverse STFT behind LFM2-Audio, Kokoro, Chatterbox and WavTokenizer summed a naive DFT per frame: 67% of
+    `lfm2_audio_reply_tiny::a_reply_read_again_keeps_its_frames`.
+- The STFT and its inverse now run through `rustfft`. In a run of the affected modules beside each other the two LFM2
+  reply tests went `27.3 -> 11.2 s` and `19.1 -> 6.6 s`.
+- Attention on AVX2 now scores and mixes blocks of 4 queries by 16 lanes, f32 and f16. The first version was twice as
+  slow as the old code at 64-wide heads (`1081 -> 2254 ms`), though faster on tiny ones: a dev build left the `Zip` calls
+  of its iterator loops in the innermost loop (37% of samples). With index loops, best of 5, ms:
+
+  | positions, heads, head size | f32 old | f32 new | f16 old | f16 new |
+  | --- | --- | --- | --- | --- |
+  | 1024, 16, 64 | 61.1 | 27.2 | 64.1 | 24.0 |
+  | 4096, 16, 64 | 1081.4 | 488.3 | 1106.1 | 379.4 |
+  | 4096, 2, 8 | 64.7 | 14.3 | 70.0 | 12.7 |
+  | 4096, 2, 4 | 70.7 | 29.0 | 100.4 | 31.7 |
+  | 512, 32, 128 | 44.9 | 23.9 | 56.0 | 24.2 |
+
+Implication: time a kernel at the sizes real models use before trusting a gain on tiny checkpoints. Still open: the
+sweeps over every tiny model (`image_sizes_tiny`, `chunks_tiny`, `kept_prefix_tiny`) load each model up to 12 times, and
+keep 2 to 3 cores busy on CUDA.
