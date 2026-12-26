@@ -228,29 +228,8 @@ impl PerTensorFP8Linear {
         let Some(weight) = self.weight.as_ref() else {
             return Ok(None);
         };
-        let [n, k] = self.weight_shape;
-        let (batch, _) = x.dims().split_at(x.rank().saturating_sub(1));
-        let rows = batch.iter().product::<usize>();
-        if !x.device().is_cuda() || rows > crate::blockwise_fp8::FP8_W8A16_GEMV_MAX_ROWS {
-            return Ok(None);
-        }
         let (scales, block) = self.scale_grid()?;
-        let Some(out) = crate::blockwise_fp8::fp8_w8a16_gemv(
-            &x.contiguous()?.reshape((rows, k))?,
-            weight,
-            &scales,
-            block,
-        )?
-        else {
-            return Ok(None);
-        };
-        let mut shape = batch.to_vec();
-        shape.push(n);
-        let out = out.reshape(shape)?;
-        Ok(Some(match &self.bias {
-            Some(bias) => out.broadcast_add(bias)?,
-            None => out,
-        }))
+        cuda_fp8_gemv(x, weight, &scales, block, self.bias.as_ref())
     }
 
     fn dequantize_uncached(&self) -> Result<Tensor> {
@@ -639,6 +618,37 @@ pub(crate) fn vulkan_fp8_linear(
         return Ok(None);
     };
     let out = out.to_dtype(x.dtype())?;
+    Ok(Some(match bias {
+        Some(bias) => out.broadcast_add(bias)?,
+        None => out,
+    }))
+}
+
+/// `x @ weight.T` from the E4M3 bytes, any batch shape; `None` where the GEMV can't run it.
+#[cfg(feature = "cuda")]
+pub(crate) fn cuda_fp8_gemv(
+    x: &Tensor,
+    weight: &Tensor,
+    scales: &Tensor,
+    block: [usize; 2],
+    bias: Option<&Tensor>,
+) -> Result<Option<Tensor>> {
+    let (n, k) = weight.dims2()?;
+    let (batch, _) = x.dims().split_at(x.rank().saturating_sub(1));
+    let rows = batch.iter().product::<usize>();
+    if !x.device().is_cuda()
+        || x.dims().last() != Some(&k)
+        || rows > crate::blockwise_fp8::FP8_W8A16_GEMV_MAX_ROWS
+    {
+        return Ok(None);
+    }
+    let x = x.contiguous()?.reshape((rows, k))?;
+    let Some(out) = crate::blockwise_fp8::fp8_w8a16_gemv(&x, weight, scales, block)? else {
+        return Ok(None);
+    };
+    let mut shape = batch.to_vec();
+    shape.push(n);
+    let out = out.reshape(shape)?;
     Ok(Some(match bias {
         Some(bias) => out.broadcast_add(bias)?,
         None => out,

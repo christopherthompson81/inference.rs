@@ -81,28 +81,29 @@ static __device__ __forceinline__ uint8_t best_index_mxfp4_dev(float x, float d)
     return best_index;
 }
 
+// a block's E8M0 scale and its 32 codes in value order
+static __device__ __forceinline__ uint8_t mxfp4_codes(const float* x, uint8_t* codes) {
+    float amax = 0.0f;
+    for (int j = 0; j < QK_MXFP4; ++j) {
+        float av = fabsf(x[j]);
+        if (amax < av) amax = av;
+    }
+    const uint8_t e = amax > 0.0f ? (uint8_t)(floorf(log2f(amax)) - 2.0f + 127.0f) : 0;
+    const float d = e8m0_to_f32_half_dev(e);
+    for (int j = 0; j < QK_MXFP4; ++j) codes[j] = best_index_mxfp4_dev(x[j], d);
+    return e;
+}
+
 static __global__ void mxfp4_block_kernel(const float* x, int64_t blocks, uint8_t* out, float* decoded) {
     const int64_t b = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= blocks) return;
-    const float* xb = x + b * QK_MXFP4;
     uint8_t* o = out + b * BLOCK_MXFP4;
-    float amax = 0.0f;
-    for (int j = 0; j < QK_MXFP4; ++j) {
-        float av = fabsf(xb[j]);
-        if (amax < av) amax = av;
-    }
-    uint8_t e = amax > 0.0f ? (uint8_t)(floorf(log2f(amax)) - 2.0f + 127.0f) : 0;
-    float d = e8m0_to_f32_half_dev(e);
-    o[0] = e;
-    for (int j = 0; j < QK_MXFP4 / 2; ++j) {
-        uint8_t x0 = best_index_mxfp4_dev(xb[j], d);
-        uint8_t x1 = best_index_mxfp4_dev(xb[QK_MXFP4 / 2 + j], d);
-        o[1 + j] = (uint8_t)(x0 | (x1 << 4));
-        if (decoded) {
-            decoded[b * QK_MXFP4 + j] = __fmul_rn(d, (float)kvalue_fp4(x0));
-            decoded[b * QK_MXFP4 + QK_MXFP4 / 2 + j] = __fmul_rn(d, (float)kvalue_fp4(x1));
-        }
-    }
+    uint8_t codes[QK_MXFP4];
+    o[0] = mxfp4_codes(x + b * QK_MXFP4, codes);
+    for (int j = 0; j < QK_MXFP4 / 2; ++j) o[1 + j] = (uint8_t)(codes[j] | (codes[QK_MXFP4 / 2 + j] << 4));
+    if (!decoded) return;
+    const float d = e8m0_to_f32_half_dev(o[0]);
+    for (int j = 0; j < QK_MXFP4; ++j) decoded[b * QK_MXFP4 + j] = __fmul_rn(d, (float)kvalue_fp4(codes[j]));
 }
 
 static __global__ void nvfp4_block_kernel(const float* x, int64_t blocks, uint8_t* out, float* decoded) {
@@ -169,46 +170,14 @@ extern "C" int launch_nvfp4_encode(const float* x, int64_t rows, int cols, uint8
     return (int)cudaGetLastError();
 }
 
-static __device__ __forceinline__ uint8_t quantize_to_fp4_dev(float val) {
-    const bool sign = val < 0.0f;
-    const float abs_val = fabsf(val);
-    uint8_t nibble;
-    if (abs_val < 0.25f) nibble = 0;
-    else if (abs_val < 0.75f) nibble = 1;
-    else if (abs_val < 1.25f) nibble = 2;
-    else if (abs_val < 1.75f) nibble = 3;
-    else if (abs_val < 2.5f) nibble = 4;
-    else if (abs_val < 3.5f) nibble = 5;
-    else if (abs_val < 5.0f) nibble = 6;
-    else nibble = 7;
-    return sign ? (uint8_t)(nibble | 0x08u) : nibble;
-}
-
-// Matches `MXFP4Layer::quantize` in mxfp4/mod.rs: pairwise packing (low = k, high = k + 1), E8M0 scale = 127 for zero
+// the same codes as `MXFP4Layer` packs them: values 2j and 2j + 1 in a byte, the scales apart
 static __global__ void mxfp4_layer_kernel(const float* x, int64_t blocks, uint8_t* packed, uint8_t* scales) {
     const int64_t b = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= blocks) return;
-    const float* xb = x + b * QK_MXFP4;
-    float max_abs = 0.0f;
-    for (int j = 0; j < QK_MXFP4; ++j) max_abs = fmaxf(max_abs, fabsf(xb[j]));
-    uint8_t scale;
-    if (max_abs == 0.0f) {
-        scale = 127;
-    } else {
-        int raw = (int)floorf(log2f(__fdiv_rn(max_abs, 6.0f))) + 127;
-        if (raw < 0) raw = 0;
-        if (raw > 254) raw = 254;
-        scale = (uint8_t)raw;
-    }
-    scales[b] = scale;
-    const float scale_factor = ldexpf(1.0f, (int)scale - 127);
-    const float inv_scale = scale_factor == 0.0f ? 0.0f : __fdiv_rn(1.0f, scale_factor);
+    uint8_t codes[QK_MXFP4];
+    scales[b] = mxfp4_codes(x + b * QK_MXFP4, codes);
     uint8_t* o = packed + b * (QK_MXFP4 / 2);
-    for (int j = 0; j < QK_MXFP4 / 2; ++j) {
-        const uint8_t lo = quantize_to_fp4_dev(__fmul_rn(xb[2 * j], inv_scale));
-        const uint8_t hi = quantize_to_fp4_dev(__fmul_rn(xb[2 * j + 1], inv_scale));
-        o[j] = (uint8_t)(lo | (hi << 4));
-    }
+    for (int j = 0; j < QK_MXFP4 / 2; ++j) o[j] = (uint8_t)(codes[2 * j] | (codes[2 * j + 1] << 4));
 }
 
 extern "C" int launch_mxfp4_layer_quantize(const float* x, int64_t rows, int cols, uint8_t* packed, uint8_t* scales,

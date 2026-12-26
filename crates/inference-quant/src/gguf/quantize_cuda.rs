@@ -2030,23 +2030,35 @@ mod tests {
     fn mxfp4_layer_matches_the_cpu() -> Result<()> {
         let device = Device::new_cuda(0)?;
         for (rows, cols, seed) in [(64, 4096, 1), (3, 256, 2), (17, 128, 3)] {
-            let (values, _) = layer(rows, cols, seed);
+            let (mut values, _) = layer(rows, cols, seed);
+            // a zero block, and blocks whose largest value is a whole power of two
+            for (block, x) in values
+                .as_chunks_mut::<QK_MXFP4>()
+                .0
+                .iter_mut()
+                .enumerate()
+                .take(cols / QK_MXFP4)
+            {
+                let peak = (block as f32 - 8.0).exp2();
+                match block {
+                    0 => x.fill(0.0),
+                    _ => x.iter_mut().for_each(|v| *v = v.clamp(-peak, peak)),
+                }
+                x[block % QK_MXFP4] = if block == 0 { 0.0 } else { -peak };
+            }
             let cpu_w = Tensor::from_slice(&values, (rows, cols), &Device::Cpu)?;
             let gpu_w = Tensor::from_slice(&values, (rows, cols), &device)?;
             let cpu = crate::MXFP4Layer::quantize(&cpu_w, None, &Device::Cpu)?;
             let gpu = crate::MXFP4Layer::quantize(&gpu_w, None, &device)?;
-            let cpu_d = cpu
-                .dequantize_w()?
-                .to_dtype(DType::F32)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
-            let gpu_d = gpu
-                .dequantize_w()?
-                .to_device(&Device::Cpu)?
-                .to_dtype(DType::F32)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
-            assert_eq!(cpu_d, gpu_d, "MXFP4Layer {rows}x{cols}");
+            let cpu = cpu.serialize_uqff("", crate::IsqType::MXFP4)?;
+            let gpu = gpu.serialize_uqff("", crate::IsqType::MXFP4)?;
+            for (a, b) in cpu.iter().zip(&gpu) {
+                assert!(
+                    safetensors::View::data(&a) == safetensors::View::data(&b),
+                    "{} of {rows}x{cols}",
+                    a.name()
+                );
+            }
         }
         Ok(())
     }

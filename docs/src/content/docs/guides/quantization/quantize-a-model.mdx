@@ -108,7 +108,7 @@ order):
 | Near-lossless | `hqq8` 9.0 0.0013, `q8_0` 8.5 0.0017, `afq8` 8.5 0.0017 |
 | Good | `q6k` 6.6 0.006, `afq6` 6.5 0.007, `q5k` 5.5 0.018, `q5_1` 6.0 0.020, `q5_0` 5.5 0.026 |
 | Acceptable | `q4k` 4.5 0.070, `q4_1` 5.0 0.080, `q4_0` 4.5 0.107, `afq4` 4.5 0.113, `hqq4` 5.0 0.136 |
-| Degraded | `q3k` 3.4 0.34, `mxfp4` 4.3 0.79, `afq3` 3.5 0.88, `q2k` 2.6 2.5, `afq2` 2.5 6.2 |
+| Degraded | `mxfp4` 4.3 0.20, `q3k` 3.4 0.34, `afq3` 3.5 0.88, `q2k` 2.6 2.5, `afq2` 2.5 6.2 |
 
 Variations:
 
@@ -227,7 +227,7 @@ loads, [save the result as UQFF](/guides/quantization/uqff/).
   scales and activation scheme; Hopper uses a CUTLASS W8A8 provider for 128x128 weights with
   dynamic 1x128 activation scaling.
 - **F8Q8** (`f8q8`): CPU-only 8-bit format.
-- **MXFP4** (4-bit microscaling): CUDA and Metal; CPU is not supported.
+- **MXFP4** (4-bit microscaling): kernels on CUDA, Vulkan and Metal; the CPU dequantizes it.
 - **HQQ** (`hqq4`, `hqq8`): alternative 4- and 8-bit schemes.
 
 The numeric shorthand picks a format the active device supports; explicit names override that,

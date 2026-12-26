@@ -9,7 +9,6 @@ pub(crate) const QUANTIZE_WEIGHT_BINDINGS: usize = 2;
 pub(crate) const IQ_IMAT_QUANTIZE_BINDINGS: usize = 3;
 pub(crate) const IQ_GRID_QUANTIZE_BINDINGS: usize = 6;
 pub(crate) const KT_QUANTIZE_BINDINGS: usize = 5;
-pub(crate) const MXFP4_QUANTIZE_BINDINGS: usize = 3;
 pub(crate) const AFQ_QUANTIZE_BINDINGS: usize = 4;
 pub(crate) const QUANTIZE_WEIGHT_PUSH_BYTES: u32 = 4 * 4;
 pub(crate) const IQ_IMAT_QUANTIZE_PUSH_BYTES: u32 = 8 * 4;
@@ -38,15 +37,6 @@ pub struct HqqBitpack<'a> {
     pub input_width: usize,
     pub src: &'a Arc<Buffer>,
     pub out: &'a Arc<Buffer>,
-}
-
-/// Quantizes `total_blocks` 32-value blocks into MXFP4Layer layout (`blocks` + `scales`).
-pub struct Mxfp4Quantize<'a> {
-    pub src_dtype: QuantizeSrcDType,
-    pub total_blocks: usize,
-    pub src: &'a Arc<Buffer>,
-    pub blocks: &'a Arc<Buffer>,
-    pub scales: &'a Arc<Buffer>,
 }
 
 /// Quantizes `rows` rows of `cols` values (`cols % 256 == 0`) into GGUF `IQ4_KS` rows (optional imatrix).
@@ -933,39 +923,6 @@ impl Recorder<'_> {
         Ok(())
     }
 
-    /// Records [`Mxfp4Quantize`].
-    pub fn mxfp4_quantize(&self, op: &Mxfp4Quantize<'_>) -> Result<()> {
-        let src_bytes = op.total_blocks * 32 * op.src_dtype.elem_bytes();
-        let blocks_bytes = op.total_blocks * 16;
-        let scales_bytes = op.total_blocks;
-        if op.src.len() < src_bytes
-            || op.blocks.len() < blocks_bytes
-            || op.scales.len() < scales_bytes
-        {
-            return Err(Error::Invalid(format!(
-                "MXFP4 quantize of {} blocks needs {src_bytes}/{blocks_bytes}/{scales_bytes} bytes",
-                op.total_blocks
-            )));
-        }
-        if op.total_blocks == 0 {
-            return Ok(());
-        }
-        let threads = op.total_blocks.div_ceil(4);
-        let push = crate::fp8::push(&[op.total_blocks, op.src_dtype.code() as usize, 0, 0])?;
-        let groups = threads.div_ceil(WORKGROUP_SIZE);
-        let groups_x = crate::ops::grid_x(groups);
-        self.context.kernels.mxfp4_quantize.dispatch(
-            self,
-            &[op.src.buffer, op.blocks.buffer, op.scales.buffer],
-            &push,
-            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
-        );
-        for buffer in [op.src, op.blocks, op.scales] {
-            self.retain(buffer.clone());
-        }
-        Ok(())
-    }
-
     /// Records [`Iq4KsQuantize`].
     pub fn quantize_iq4_ks(&self, op: &Iq4KsQuantize<'_>) -> Result<()> {
         let src_bytes = op.rows * op.cols * op.src_dtype.elem_bytes();
@@ -1578,107 +1535,6 @@ mod tests {
             context.submit(|r| r.hqq_bitpack(&op))?;
             let got = out.read()?;
             assert_eq!(&got[..want.len()], want.as_slice(), "hqq {bits}-bit");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn vulkan_mxfp4_quantize_matches_reference() -> Result<()> {
-        let Ok(context) = Context::new() else {
-            return Ok(());
-        };
-        // 7 blocks exercises the partial last 4-block word.
-        let total_blocks = 7usize;
-        let mut raw: Vec<f32> = (0..total_blocks * 32)
-            .map(|i| ((i as f32 * 0.41).sin()) * 3.0)
-            .collect();
-        raw[32..64].fill(0.0);
-
-        let quant_fp4 = |val: f32| -> u8 {
-            let sign = if val < 0.0 { 8u8 } else { 0u8 };
-            let av = val.abs();
-            let n = if av < 0.25 {
-                0
-            } else if av < 0.75 {
-                1
-            } else if av < 1.25 {
-                2
-            } else if av < 1.75 {
-                3
-            } else if av < 2.5 {
-                4
-            } else if av < 3.5 {
-                5
-            } else if av < 5.0 {
-                6
-            } else {
-                7
-            };
-            n | sign
-        };
-
-        for src_dtype in [
-            QuantizeSrcDType::F32,
-            QuantizeSrcDType::F16,
-            QuantizeSrcDType::Bf16,
-        ] {
-            let (src_bytes, decoded): (Vec<u8>, Vec<f32>) = match src_dtype {
-                QuantizeSrcDType::F32 => (
-                    raw.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                    raw.clone(),
-                ),
-                QuantizeSrcDType::F16 => {
-                    let h: Vec<half::f16> = raw.iter().map(|&v| half::f16::from_f32(v)).collect();
-                    (
-                        h.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                        h.iter().map(|v| v.to_f32()).collect(),
-                    )
-                }
-                QuantizeSrcDType::Bf16 => {
-                    let h: Vec<half::bf16> = raw.iter().map(|&v| half::bf16::from_f32(v)).collect();
-                    (
-                        h.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                        h.iter().map(|v| v.to_f32()).collect(),
-                    )
-                }
-            };
-            let mut want_blocks = vec![0u8; total_blocks * 16];
-            let mut want_scales = vec![0u8; total_blocks];
-            for (b, blk) in decoded.as_chunks::<32>().0.iter().enumerate() {
-                let max_abs = blk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-                let scale = if max_abs == 0.0 {
-                    127u8
-                } else {
-                    ((max_abs / 6.0).log2().floor() as i32 + 127).clamp(0, 254) as u8
-                };
-                want_scales[b] = scale;
-                let inv = 1.0 / 2.0f32.powi(i32::from(scale) - 127);
-                for j in 0..16 {
-                    let lo = quant_fp4(blk[2 * j] * inv);
-                    let hi = quant_fp4(blk[2 * j + 1] * inv);
-                    want_blocks[b * 16 + j] = lo | (hi << 4);
-                }
-            }
-            let src = Arc::new(Buffer::with_bytes(context.device(), &src_bytes)?);
-            let blocks = Arc::new(Buffer::new(context.device(), total_blocks * 16)?);
-            let scales = Arc::new(Buffer::new(
-                context.device(),
-                total_blocks.next_multiple_of(4),
-            )?);
-            let op = Mxfp4Quantize {
-                src_dtype,
-                total_blocks,
-                src: &src,
-                blocks: &blocks,
-                scales: &scales,
-            };
-            context.submit(|r| r.mxfp4_quantize(&op))?;
-            assert_eq!(blocks.read()?, want_blocks, "mxfp4 blocks/{src_dtype:?}");
-            assert_eq!(
-                &scales.read()?[..total_blocks],
-                want_scales.as_slice(),
-                "mxfp4 scales/{src_dtype:?}"
-            );
         }
         Ok(())
     }

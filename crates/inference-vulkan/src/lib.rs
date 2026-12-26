@@ -42,21 +42,21 @@ pub use map::{CMP_WORD, CmpOperands, Half, MAX_DIMS, Map, MapOp, Operand, Where}
 pub use ops::{
     AddRmsNorm, At, BiasedDecode, CacheShape, Conv2d, ConvStep, CopyRows, DepthMix, ExactSecond,
     FlashAttn, FlashPromptCm2, GatedRmsNorm, GdnRecurrence, HYPER_INJECT_NORM_MAX_HIDDEN,
-    HadamardHalves, Hyper, HyperInjectNorm, HyperOp, Kda, KvDequantF16, MOE_SKIP_ROUTE,
-    MOE_TILED_MIN_SLOTS, MaskToBox, MatMul, MatOperand, MatVecExact, MoeCombine, MoeHostStack,
-    MoeMatVec, MsDeformAttn, NONZERO_MAX_GROUPS, NVFP4_BITS, NonZeroMode, OFFLOAD_MAX_VICTIMS,
-    OffloadRoute, PagedDecode, PagedPrefill, PagedRowsWrite, PagedWrite, Penalize, QkvNormRope,
-    QsaCacheInvalidate, QsaCachePhase, QsaCachePlan, QsaDecodePlan, QsaGather, QsaGatherCached,
-    QsaKeepBits, QsaRowsAttention, QsaScores, QsaSelectCells, QsaSelectSegments, RankedDraw,
-    RankedTopK, RelPosAttn, Rope, RopeRows, Router, RouterFn, RowNorm, RowNormMode, RowOp, Rows,
-    RwkvMix, RwkvTimeMix, SCAN_CHUNKED_STATE, SCAN_MAX_STATE, ScanStep, Select, ShortConvStep,
-    Sinks, nonzero_dispatch_shape,
+    HadamardBlocks, HadamardHalves, Hyper, HyperInjectNorm, HyperOp, Kda, KvDequantF16,
+    MOE_SKIP_ROUTE, MOE_TILED_MIN_SLOTS, MaskToBox, MatMul, MatOperand, MatVecExact, MoeCombine,
+    MoeHostStack, MoeMatVec, MsDeformAttn, NONZERO_MAX_GROUPS, NVFP4_BITS, NonZeroMode,
+    OFFLOAD_MAX_VICTIMS, OffloadRoute, PagedDecode, PagedPrefill, PagedRowsWrite, PagedWrite,
+    Penalize, QkvNormRope, QsaCacheInvalidate, QsaCachePhase, QsaCachePlan, QsaDecodePlan,
+    QsaGather, QsaGatherCached, QsaKeepBits, QsaRowsAttention, QsaScores, QsaSelectCells,
+    QsaSelectSegments, RankedDraw, RankedTopK, RelPosAttn, Rope, RopeRows, Router, RouterFn,
+    RowNorm, RowNormMode, RowOp, Rows, RwkvMix, RwkvTimeMix, SCAN_CHUNKED_STATE, SCAN_MAX_STATE,
+    ScanStep, Select, ShortConvStep, Sinks, nonzero_dispatch_shape,
 };
 pub use quantize::{
     AfqQuantize, ExtWeightQuantKind, HqqBitpack, Iq4KsQuantize, IqGridQuantKind, IqKQuantKind,
-    IqKsKlQuantKind, KtQuantKind, KtTableOffsets, Mxfp4Quantize, QuantizeExtWeight, QuantizeIqGrid,
-    QuantizeIqK, QuantizeIqKsKl, QuantizeKWeight, QuantizeKt, QuantizeSrcDType, QuantizeTq,
-    QuantizeWeight, SuperBlockQuantKind, TqQuantKind, WeightQuantKind,
+    IqKsKlQuantKind, KtQuantKind, KtTableOffsets, QuantizeExtWeight, QuantizeIqGrid, QuantizeIqK,
+    QuantizeIqKsKl, QuantizeKWeight, QuantizeKt, QuantizeSrcDType, QuantizeTq, QuantizeWeight,
+    SuperBlockQuantKind, TqQuantKind, WeightQuantKind,
 };
 pub use scatter::{Scatter, ScatterMode};
 pub use sort::{ArgSort, SORT_SHARED_MAX_COLS, SortValues};

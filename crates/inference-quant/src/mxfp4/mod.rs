@@ -1,8 +1,9 @@
 use std::sync::{Arc, atomic::AtomicUsize};
 
-use inference_tensor::{DType, Device, Result, Tensor};
+use inference_tensor::{DType, Device, Result, Tensor, quantized::Quantizer};
 use safetensors::tensor::Dtype;
 
+use crate::gguf::iq_quantize::quantize_rows;
 use crate::uqff::{UqffHeaderMatch, UqffLayerHeaderView};
 use crate::{
     IsqType, Mxfp4TensorNames, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedConfig,
@@ -337,7 +338,7 @@ impl MXFP4Layer {
         metal
     }
 
-    /// Quantize an unquantized weight tensor to MXFP4 format.
+    /// Quantize an unquantized weight tensor to MXFP4, with the codes and scales of the GGUF type's encoder.
     /// weight shape: `[N, K]`, bias shape: `[N]` (optional)
     pub fn quantize(
         weight: &Tensor,
@@ -362,80 +363,37 @@ impl MXFP4Layer {
             return Ok(Arc::new(Self::from_parts(blocks, scales, bias)));
         }
 
-        if device.is_vulkan() {
-            let weight_gpu = weight.to_device(device)?;
-            if let Some((blocks, scales)) =
-                inference_tensor::vulkan::mxfp4_quantize_layer(&weight_gpu)?
-            {
-                let bias = bias.map(|b| b.to_device(device)).transpose()?;
-                return Self::on_vulkan(blocks, scales, bias, &[n, k], device);
-            }
+        let bias = bias.map(|b| b.to_device(device)).transpose()?;
+        if device.is_vulkan()
+            && let Some(bytes) =
+                inference_tensor::vulkan::mxfp4_quantize(&weight.to_device(device)?)?
+        {
+            let bytes = bytes.flatten_all()?.to_vec1::<u8>()?;
+            return crate::gguf_linear_b(crate::GgufType::Mxfp4, &[n, k], bytes, bias, device);
         }
 
         // widened on the host: the device would dispatch a conversion only to read it back
-        let weight_f32 = weight.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
-
-        let weight_data: Vec<f32> = weight_f32.flatten_all()?.to_vec1()?;
-        let num_blocks_per_row = k / MXFP4_BLOCK_SIZE;
-        let k_half = k / 2;
-
-        // Parallelize quantization across rows with rayon
-        use rayon::prelude::*;
-        let row_results: Vec<(Vec<u8>, Vec<u8>)> = (0..n)
-            .into_par_iter()
-            .map(|row| {
-                let row_offset = row * k;
-                let mut row_packed = vec![0u8; k_half];
-                let mut row_scales = vec![0u8; num_blocks_per_row];
-
-                for (blk, row_scale) in row_scales.iter_mut().enumerate() {
-                    let blk_start = row_offset + blk * MXFP4_BLOCK_SIZE;
-                    let block = &weight_data[blk_start..blk_start + MXFP4_BLOCK_SIZE];
-
-                    let max_abs = block.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-
-                    let scale = if max_abs == 0.0 {
-                        127u8
-                    } else {
-                        let raw = (max_abs / 6.0).log2().floor() as i32 + 127;
-                        raw.clamp(0, 254) as u8
-                    };
-                    *row_scale = scale;
-
-                    let scale_factor = 2.0f32.powi(scale as i32 - 127);
-                    let inv_scale = if scale_factor == 0.0 {
-                        0.0
-                    } else {
-                        1.0 / scale_factor
-                    };
-
-                    for (elem, &val) in block.iter().enumerate() {
-                        let nibble = Self::quantize_to_fp4(val * inv_scale);
-                        let k_idx = blk * MXFP4_BLOCK_SIZE + elem;
-                        let byte_idx = k_idx / 2;
-                        if k_idx.is_multiple_of(2) {
-                            row_packed[byte_idx] |= nibble;
-                        } else {
-                            row_packed[byte_idx] |= nibble << 4;
-                        }
-                    }
-                }
-                (row_packed, row_scales)
-            })
-            .collect();
-
-        let mut packed = Vec::with_capacity(n * k_half);
-        let mut scales = Vec::with_capacity(n * num_blocks_per_row);
-        for (row_packed, row_scales) in row_results {
-            packed.extend_from_slice(&row_packed);
-            scales.extend_from_slice(&row_scales);
+        let values = weight
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let bytes = quantize_rows(
+            crate::GgufType::Mxfp4,
+            k,
+            &values,
+            None,
+            Quantizer::LlamaCpp,
+        )?;
+        if device.is_vulkan() {
+            return crate::gguf_linear_b(crate::GgufType::Mxfp4, &[n, k], bytes, bias, device);
         }
-
-        let blocks = Tensor::from_vec(packed, (n, k / 2), &Device::Cpu)?.to_device(device)?;
-        let scales =
-            Tensor::from_vec(scales, (n, num_blocks_per_row), &Device::Cpu)?.to_device(device)?;
-        let bias = bias.map(|b| b.to_device(device)).transpose()?;
-        Self::on_vulkan(blocks, scales, bias, &[n, k], device)
+        let layer = Self::from_gguf_blocks(&bytes, &[n, k], bias)?;
+        Ok(Arc::new(Self::from_parts(
+            layer.blocks.to_device(device)?,
+            layer.scales.to_device(device)?,
+            layer.bias,
+        )))
     }
 
     // Vulkan has none of this layer's kernels, where its forward would dequantize on the host each call: there the same
@@ -451,35 +409,6 @@ impl MXFP4Layer {
             return Self::on_device(blocks, scales, bias, dims, device);
         }
         Ok(Arc::new(Self::from_parts(blocks, scales, bias)))
-    }
-
-    /// Quantize a single scaled value to the nearest FP4 E2M1 nibble (0..15).
-    fn quantize_to_fp4(val: f32) -> u8 {
-        // FP4 E2M1 positive values: 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0
-        // Negative values are the same with sign bit set (indices 8..15)
-        let sign = val < 0.0;
-        let abs_val = val.abs();
-
-        // Decision boundaries (midpoints between consecutive FP4 values)
-        let nibble = if abs_val < 0.25 {
-            0 // 0.0
-        } else if abs_val < 0.75 {
-            1 // 0.5
-        } else if abs_val < 1.25 {
-            2 // 1.0
-        } else if abs_val < 1.75 {
-            3 // 1.5
-        } else if abs_val < 2.5 {
-            4 // 2.0
-        } else if abs_val < 3.5 {
-            5 // 3.0
-        } else if abs_val < 5.0 {
-            6 // 4.0
-        } else {
-            7 // 6.0
-        };
-
-        if sign { nibble | 0x08 } else { nibble }
     }
 
     pub fn linear_b(
@@ -1174,6 +1103,35 @@ impl QuantizedSerde for MXFP4Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GgufType;
+
+    #[test]
+    fn quantizing_writes_the_gguf_encoders_blocks() -> Result<()> {
+        const ROWS: usize = 6;
+        const COLS: usize = 96;
+        // each block's largest value lands elsewhere in its octave; one block is zero
+        let values = (0..ROWS * COLS)
+            .map(|i| {
+                let block = i / MXFP4_BLOCK_SIZE;
+                ((i * 37 % 101) as f32 / 50.0 - 1.0) * block as f32 * 0.11
+            })
+            .collect::<Vec<_>>();
+        let weight = Tensor::from_slice(&values, (ROWS, COLS), &Device::Cpu)?;
+        let layer = MXFP4Layer::quantize(&weight, None, &Device::Cpu)?;
+        let parts = layer.serialize_uqff("", IsqType::MXFP4)?;
+        let part = |name: &str| {
+            let part = parts.iter().find(|part| part.name() == name);
+            safetensors::View::data(&part.expect("the layer writes it")).into_owned()
+        };
+        let (pairs, scales) = (part(".weight"), part(".weight.scales"));
+        let ours = MXFP4Layer::gguf_blocks(
+            &Tensor::from_vec(pairs, (ROWS, COLS / 2), &Device::Cpu)?,
+            &Tensor::from_vec(scales, (ROWS, COLS / MXFP4_BLOCK_SIZE), &Device::Cpu)?,
+        )?;
+        let gguf = quantize_rows(GgufType::Mxfp4, COLS, &values, None, Quantizer::LlamaCpp)?;
+        assert_eq!(ours, gguf);
+        Ok(())
+    }
 
     // the GGUF blocks a Vulkan layer keeps give back this layer's own blocks and scales, which its UQFF writes
     #[test]

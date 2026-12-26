@@ -662,7 +662,6 @@ kernels! {
     quantize_k_weight: QUANTIZE_K_WEIGHT, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
     afq_quantize: AFQ_QUANTIZE, crate::quantize::AFQ_QUANTIZE_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
     hqq_bitpack: HQQ_BITPACK, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
-    mxfp4_quantize: MXFP4_QUANTIZE, crate::quantize::MXFP4_QUANTIZE_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
     quantize_iq4_ks: QUANTIZE_IQ4_KS, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
     quantize_iq4_xs: QUANTIZE_IQ4_XS, crate::quantize::IQ_IMAT_QUANTIZE_BINDINGS, crate::quantize::IQ_IMAT_QUANTIZE_PUSH_BYTES;
     quantize_q2k_q3k_nvfp4: QUANTIZE_Q2K_Q3K_NVFP4, crate::quantize::QUANTIZE_WEIGHT_BINDINGS, crate::quantize::QUANTIZE_WEIGHT_PUSH_BYTES;
@@ -955,6 +954,9 @@ kernels! {
     hadamard_32_to_bf16: HADAMARD_32, ops::HADAMARD_BINDINGS, ops::HADAMARD_PUSH_BYTES, HADAMARD_TO_BF16;
     hadamard_32_from_f16: HADAMARD_32, ops::HADAMARD_BINDINGS, ops::HADAMARD_PUSH_BYTES, HADAMARD_FROM_F16;
     hadamard_32_to_f16: HADAMARD_32, ops::HADAMARD_BINDINGS, ops::HADAMARD_PUSH_BYTES, HADAMARD_TO_F16;
+    hadamard_blocks: HADAMARD_BLOCKS, ops::HADAMARD_BLOCKS_BINDINGS, ops::HADAMARD_BLOCKS_PUSH_BYTES;
+    hadamard_blocks_bf16: HADAMARD_BLOCKS, ops::HADAMARD_BLOCKS_BINDINGS, ops::HADAMARD_BLOCKS_PUSH_BYTES, ACT_BF16;
+    hadamard_blocks_f16: HADAMARD_BLOCKS, ops::HADAMARD_BLOCKS_BINDINGS, ops::HADAMARD_BLOCKS_PUSH_BYTES, TYPE_F16;
 }
 
 impl Kernels {

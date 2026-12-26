@@ -1,0 +1,110 @@
+#version 450
+// The signed block Hadamard rotation of folded GGUF weights in one pass: value heads regrouped, signs, and the
+// normalized fast Walsh-Hadamard transform of each block in shared memory, in f32 whatever the values' TYPE (0 f32,
+// 1 bf16, 2 f16). `unfold` is the way back.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "half4.glsl"
+#include "y_half.glsl"
+
+const uint THREADS = 128;
+layout(local_size_x = THREADS) in;
+
+layout(constant_id = 0) const uint TYPE = 0;
+
+const uint MAX_BLOCK = 4096;
+const uint FLAG_SIGNS = 1u;
+const uint FLAG_UNFOLD = 2u;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 0) readonly buffer X16 { uint16_t x16[]; };
+layout(std430, binding = 1) readonly buffer Signs { float signs[]; };
+layout(std430, binding = 2) writeonly buffer O { float o[]; };
+layout(std430, binding = 2) writeonly buffer O16 { uint16_t o16[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint blocks;
+    uint width;
+    uint block;
+    // value heads: `keys` groups of `per_key`, one of each where the row keeps its order
+    uint keys;
+    uint per_key;
+    uint flags;
+    uint x_off;
+    uint signs_off;
+} pc;
+
+shared float v[MAX_BLOCK];
+
+// where the plain row holds what the folded row has at `at`
+uint plain_column(uint at) {
+    uint size = pc.width / (pc.keys * pc.per_key);
+    uint head = at / size;
+    return (head % pc.per_key * pc.keys + head / pc.per_key) * size + at % size;
+}
+
+#define BUTTERFLIES(NAME, LOG2)                                                                                        \
+    void NAME(uint done) {                                                                                             \
+        for (uint g = gl_LocalInvocationID.x; g < pc.block >> LOG2; g += THREADS) {                                    \
+            uint base = ((g >> done) << (done + LOG2)) + (g & ((1u << done) - 1u));                                    \
+            float a[1 << LOG2];                                                                                        \
+            [[unroll]] for (uint p = 0; p < 1 << LOG2; p++) a[p] = v[base + (p << done)];                              \
+            [[unroll]] for (uint b = 0; b < LOG2; b++) {                                                               \
+                [[unroll]] for (uint p = 0; p < 1 << LOG2; p++) {                                                      \
+                    if ((p >> b & 1u) == 0u) {                                                                         \
+                        float lo = a[p], hi = a[p | 1u << b];                                                          \
+                        a[p] = lo + hi;                                                                                \
+                        a[p | 1u << b] = lo - hi;                                                                      \
+                    }                                                                                                  \
+                }                                                                                                      \
+            }                                                                                                          \
+            [[unroll]] for (uint p = 0; p < 1 << LOG2; p++) v[base + (p << done)] = a[p];                              \
+        }                                                                                                              \
+    }
+BUTTERFLIES(butterflies_2, 1)
+BUTTERFLIES(butterflies_4, 2)
+BUTTERFLIES(butterflies_8, 3)
+
+void main() {
+    uint b = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (b >= pc.blocks) {
+        return;
+    }
+    bool unfold = (pc.flags & FLAG_UNFOLD) != 0u;
+    bool has_signs = (pc.flags & FLAG_SIGNS) != 0u;
+    uint column = b * pc.block % pc.width;
+    uint row = b * pc.block - column;
+    for (uint i = gl_LocalInvocationID.x; i < pc.block; i += THREADS) {
+        uint at = column + i;
+        uint from = pc.x_off + row + (unfold ? at : plain_column(at));
+        float value = TYPE != 0u ? half_bits_to_f32(uint(x16[from]), TYPE) : x[from];
+        v[i] = has_signs && !unfold ? value * signs[pc.signs_off + at] : value;
+    }
+    int bits = findMSB(pc.block);
+    for (int done = 0; done < bits; done += 3) {
+        barrier();
+        if (bits - done == 1) {
+            butterflies_2(done);
+        } else if (bits - done == 2) {
+            butterflies_4(done);
+        } else {
+            butterflies_8(done);
+        }
+    }
+    barrier();
+    float scale = inversesqrt(float(pc.block));
+    for (uint i = gl_LocalInvocationID.x; i < pc.block; i += THREADS) {
+        uint at = column + i;
+        uint to = row + (unfold ? plain_column(at) : at);
+        float value = v[i] * scale;
+        if (has_signs && unfold) {
+            value *= signs[pc.signs_off + at];
+        }
+        if (TYPE != 0u) {
+            o16[to] = y_half(value, TYPE == 2u);
+        } else {
+            o[to] = value;
+        }
+    }
+}

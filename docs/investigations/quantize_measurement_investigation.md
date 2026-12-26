@@ -293,3 +293,63 @@ started from, so the embeddings may stay at Q4_K in the middle column.
 
 Implication: the wide ladder is worth its time when a recipe is meant for a GPU and will be kept; the default is for a first
 look. No more types to try.
+
+## Run 18 - 2026-12-25 20:25
+
+Why is ISQ to MXFP4 so much worse than Q4_0 (0.79 against 0.107)? A script quantized single layers of the same 0.8B
+checkpoint with the ISQ encoder's rule, the GGUF encoder's, and the best of three exponents around it. Squared error over
+the weights' own:
+
+| layer | ISQ encoder | GGUF encoder | best of 3 exponents | Q4_0 |
+|---|---|---|---|---|
+| embed_tokens | 0.0393 | 0.0133 | 0.0126 | 0.0075 |
+| layers.3.mlp.down_proj | 0.0437 | 0.0131 | 0.0125 | 0.0076 |
+| range over the layers tried | 0.037-0.044 | 0.0131-0.0141 | 0.0125-0.0132 | 0.0075-0.0085 |
+
+- The ISQ encoder took floor(log2(max / 6)) as the exponent, so a block's largest value lands at 6 to 12 steps where the
+  format ends at 6. In 55 to 68% of blocks it is above 8 and clipped. The GGUF encoder's floor(log2(max)) - 2 puts it at 4 to 8.
+- Run 15 and its follow-ups took the GGUF encoder to search the scale. It does not: it only picks the right octave. A search is
+  worth 5% of the error, and would no longer write llama.cpp's bytes.
+
+Implication: one encoder for both. The layouts differ only in which values share a byte and where the scales sit, so the CPU
+and CUDA encoders are the GGUF ones with the layer's packing, and Vulkan writes GGUF blocks, which its layer reads anyway.
+The CPU, CUDA and Vulkan tests compare bytes; the CPU and CUDA ones fail on the old encoder. Metal has no encoder and
+takes the CPU's.
+
+## Run 19 - 2026-12-25 20:45
+
+Why does `--isq fp8` stop at the first prompt on an sm_86 GPU with "named symbol not found"? One FP8 layer against its
+dequantized weight, as a CUDA test: a forward of 1 and of 20 rows and an embedding lookup.
+
+```
+cargo nextest run -p inference-quant --features cuda --profile cuda -E 'test(/fp8::.*cuda_cases/)'
+case cuda_fp8_layer_matches_its_dequantized_weight: FAILED in 737.38ms: DriverError(CUDA_ERROR_NOT_FOUND, "named symbol not found")
+```
+
+- The missing kernel is the index select over E4M3 rows that an embedding lookup uses. It was compiled for sm_89 and
+  later only, with the FP8 arithmetic, though it copies bytes. Compiled from sm_80 the case passes.
+- The first tolerance, 0.005 of the largest value, failed for BF16 (0.0246 of 4.4 at 20 rows): that is BF16's own rounding,
+  which the test now allows for by dtype.
+- Up to 8 rows now go through the per-tensor FP8 GEMV with one scale for the whole weight, as published per-tensor FP8
+  checkpoints do. More rows (a prompt) still dequantize the weight at each forward.
+
+Implication: Run 20 checks a whole model.
+
+## Run 20 - 2026-12-25 20:57
+
+Do both fixes hold for a whole model? The base of the earlier runs was gone, so it was written again from the same text;
+Q4_0 is the control.
+
+```
+inference quantize kld -m <0.8B> --device cuda:0 --text text.txt --ctx 512 --chunks 16 --kld-base a.kld
+inference quantize kld -m <0.8B> --resident --device cuda:0 --dtype bf16 --kld-base a.kld    # with ISQ set by a local switch
+```
+
+| ISQ | before | now | median | same top |
+|---|---|---|---|---|
+| Q4_0 | 0.107 | 0.1073 | 0.0736 | 78.8% |
+| MXFP4 | 0.79 | 0.1966 | 0.1509 | 71.9% |
+| FP8 | failed (0.0085 on the CPU) | 0.0090 | 0.0070 | 91.4% |
+
+Implication: MXFP4 costs a quarter of what it did and is still twice Q4_0 at the same size, as Run 18's layers say (1.7
+times the squared error). It stays above 0.15, so the Degraded tier stays.

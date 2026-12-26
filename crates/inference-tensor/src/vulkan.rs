@@ -1408,11 +1408,34 @@ pub fn quantize_to_qtensor(
     }
 }
 
-/// Quantizes `weight` (`[N, K]`, `K % 32 == 0`, `F32`/`F16`/`BF16`) into MXFP4Layer `(blocks, scales)`
-/// on Vulkan; `None` where unsupported.
-pub fn mxfp4_quantize_layer(weight: &Tensor) -> Result<Option<(Tensor, Tensor)>> {
+/// The widest block [`hadamard_blocks`] rotates.
+pub const HADAMARD_MAX_BLOCK: usize = 4096;
+
+/// How [`hadamard_blocks`] rotates a row: `heads` are the key heads and the value heads of each that a folded row groups
+/// by key head, (1, 1) for none.
+#[derive(Clone, Copy, Debug)]
+pub struct HadamardBlocks {
+    pub block: usize,
+    pub heads: (usize, usize),
+    pub unfold: bool,
+}
+
+/// `xs` (`F32`, `F16` or `BF16` on Vulkan) with each row through a signed block Hadamard rotation, in its own dtype.
+pub fn hadamard_blocks(xs: &Tensor, signs: Option<&Tensor>, op: HadamardBlocks) -> Result<Tensor> {
     #[cfg(feature = "vulkan")]
-    return crate::vulkan_backend::mxfp4_quantize_layer(weight);
+    return crate::vulkan_backend::hadamard_blocks(xs, signs, op);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (xs, signs, op);
+        crate::bail!("a Vulkan rotation needs the `vulkan` feature")
+    }
+}
+
+/// Quantizes `weight` (`[N, K]`, `K % 32 == 0`, `F32`/`F16`/`BF16`) into rows of GGUF MXFP4 blocks (U8)
+/// on Vulkan; `None` where unsupported.
+pub fn mxfp4_quantize(weight: &Tensor) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::mxfp4_quantize(weight);
     #[cfg(not(feature = "vulkan"))]
     {
         let _ = weight;

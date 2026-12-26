@@ -136,6 +136,19 @@ impl FP8Linear {
     }
 }
 
+#[cfg(feature = "cuda")]
+impl FP8Linear {
+    fn try_gemv(&self, x: &Tensor) -> Result<Option<Tensor>> {
+        let weight = self.lin.weight();
+        if !x.device().is_cuda() || weight.dtype() != DType::F8E4M3 {
+            return Ok(None);
+        }
+        let (n, k) = weight.dims2()?;
+        let scales = self.dequant_w_scale.reshape((1, 1))?;
+        crate::pertensor_fp8::cuda_fp8_gemv(x, weight, &scales, [n, k], self.lin.bias())
+    }
+}
+
 impl QuantMethod for FP8Linear {
     fn new(method: QuantMethodConfig) -> inference_tensor::Result<Self>
     where
@@ -258,6 +271,10 @@ impl QuantMethod for FP8Linear {
                     .to_dtype(out_dtype)
             }
             None => {
+                #[cfg(feature = "cuda")]
+                if let Some(out) = self.try_gemv(x)? {
+                    return Ok(out);
+                }
                 // Dequantize matmul
                 let dequant_x = x.clone();
                 let lin = self.dequantize(x.dtype())?;
@@ -386,6 +403,71 @@ impl QuantizedSerde for FP8Linear {
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
     use super::*;
+
+    inference_tensor::gpu_cases!(cuda_cases, [cuda_fp8_layer_matches_its_dequantized_weight]);
+
+    fn cuda_fp8_layer_matches_its_dequantized_weight() -> Result<()> {
+        const N: usize = 70;
+        const K: usize = 640;
+        const DECODE_ROWS: usize = 1;
+        const PROMPT_ROWS: usize = 20;
+        const F32_TOLERANCE: f32 = 1e-5;
+        // with FP8 tensor cores the activations are rounded to E4M3 as well
+        const W8A8_TOLERANCE: f32 = 5e-2;
+        let cpu = Device::Cpu;
+        let gpu = Device::new_cuda(0)?;
+        let weight = Tensor::randn(0f32, 0.05, (N, K), &cpu)?;
+        let bias = Tensor::randn(0f32, 0.05, N, &cpu)?;
+        let ids = Tensor::new(&[[4u32, 69], [0, 4]], &cpu)?;
+        for (dtype, tolerance) in [
+            (DType::F16, 2.0 * half::f16::EPSILON.to_f32()),
+            (DType::BF16, 2.0 * half::bf16::EPSILON.to_f32()),
+            (DType::F32, F32_TOLERANCE),
+        ] {
+            let tolerance = match crate::fp8_tensor_cores(&gpu) {
+                true => W8A8_TOLERANCE,
+                false => tolerance,
+            };
+            let lin = |device: &Device| -> Result<FP8Linear> {
+                FP8Linear::new(QuantMethodConfig::FP8 {
+                    lin: Linear::new(
+                        weight.to_device(device)?.to_dtype(dtype)?,
+                        Some(bias.to_device(device)?.to_dtype(dtype)?),
+                    ),
+                    dtype: DType::F8E4M3,
+                })
+            };
+            let (on_cpu, on_gpu) = (lin(&cpu)?, lin(&gpu)?);
+            let whole = on_cpu.dequantize_w()?;
+            let near = |label: &str, got: Tensor, want: Tensor| -> Result<()> {
+                assert_eq!(got.dtype(), dtype, "{label}");
+                let got = got.to_dtype(DType::F32)?.to_device(&cpu)?;
+                let largest = want.abs()?.max_all()?.to_scalar::<f32>()?;
+                let apart = (got - want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(
+                    apart <= tolerance * largest,
+                    "{label} {dtype:?}: {apart} of {largest}"
+                );
+                Ok(())
+            };
+            for rows in [DECODE_ROWS, PROMPT_ROWS] {
+                let x = Tensor::randn(0f32, 1.0, (1, rows, K), &cpu)?.to_dtype(dtype)?;
+                let bias = bias.to_dtype(dtype)?.to_dtype(DType::F32)?;
+                let want = x
+                    .to_dtype(DType::F32)?
+                    .broadcast_matmul(&whole.t()?)?
+                    .broadcast_add(&bias)?;
+                near(
+                    &format!("{rows} rows"),
+                    on_gpu.forward(&x.to_device(&gpu)?)?,
+                    want,
+                )?;
+            }
+            let rows = on_gpu.embedding_forward(&ids.to_device(&gpu)?, dtype)?;
+            near("embedding", rows, on_cpu.embedding_forward_raw(&ids)?)?;
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "needs sm_89+ FP8 tensor cores for the cuBLASLt path"]
