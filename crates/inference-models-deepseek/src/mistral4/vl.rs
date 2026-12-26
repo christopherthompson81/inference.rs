@@ -12,7 +12,7 @@ use crate::{
     vision::{
         image_text::{ImageTextModel, ImageTextNames},
         mistral3::{Mistral3ProjectorConfig, Mistral3VisionConfig},
-        pixtral::{PixtralImagePrompt, PixtralNames, PixtralTower, RowTokens},
+        pixtral::{PixtralImagePrompt, PixtralNames, PixtralResize, PixtralTower, RowTokens},
     },
 };
 
@@ -24,7 +24,7 @@ pub(crate) const TEXT: &str = "language_model.model";
 pub(crate) const LM_HEAD: &str = "language_model.lm_head";
 const NAMES: PixtralNames = PixtralNames {
     tower: "vision_tower",
-    projector: "multi_modal_projector",
+    projector: Some("multi_modal_projector"),
 };
 const LAST_LAYER: isize = -1;
 const ROWS: RowTokens = RowTokens {
@@ -77,6 +77,7 @@ impl MistralSmall4Config {
             image_size: self.vision_config.image_size,
             whole_merges: true,
             rows: Some(ROWS),
+            resize: PixtralResize::Pillow,
         }
     }
 }

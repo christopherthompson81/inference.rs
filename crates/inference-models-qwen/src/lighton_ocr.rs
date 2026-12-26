@@ -12,7 +12,7 @@ use crate::{
     vision::{
         image_text::{ImageTextModel, ImageTextNames},
         mistral3::{Mistral3ProjectorConfig, Mistral3VisionConfig},
-        pixtral::{PixtralImagePrompt, PixtralNames, PixtralTower},
+        pixtral::{PixtralImagePrompt, PixtralNames, PixtralResize, PixtralTower},
     },
 };
 
@@ -21,7 +21,7 @@ pub(crate) const TEXT: &str = "model.language_model";
 pub(crate) const LM_HEAD: &str = "lm_head";
 const NAMES: PixtralNames = PixtralNames {
     tower: "model.vision_encoder",
-    projector: "model.vision_projection",
+    projector: Some("model.vision_projection"),
 };
 
 serde_default_fn!(usize, default_spatial_merge_size, 2);
@@ -66,6 +66,7 @@ impl LightOnOcrConfig {
             image_size: self.vision_config.image_size,
             whole_merges: false,
             rows: None,
+            resize: PixtralResize::Pillow,
         }
     }
 }
