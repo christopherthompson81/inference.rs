@@ -1,10 +1,11 @@
 //! Qwen3-MoE: Qwen3's attention with routed experts, except on the layers that keep a dense MLP.
 
 use inference_quant::QuantizedConfig;
+use inference_tensor::Result;
 use serde::Serialize;
 
 use crate::{
-    decoder::{DecoderSpec, MLP, MoeRouting, MoeSpec, QkNorm, RopeKind},
+    decoder::{DecoderSpec, MLP, MoeRouting, MoeSpec, QkNorm, RopeParameters, RopeShape},
     layers::Activation,
     moe::ExpertProjNames,
     serde_default_fn,
@@ -12,13 +13,13 @@ use crate::{
 
 serde_default_fn!(bool, tie_word_embeddings, false);
 
-/// RND1 writes `false` for no window.
-fn window_or_false<'de, D: serde::Deserializer<'de>>(
+/// RND1 writes `false` for no window and no RoPE scaling.
+fn unless_false<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
     deserializer: D,
-) -> Result<Option<usize>, D::Error> {
+) -> std::result::Result<Option<T>, D::Error> {
     match <serde_json::Value as serde::Deserialize>::deserialize(deserializer)? {
         serde_json::Value::Bool(false) => Ok(None),
-        window => serde_json::from_value(window).map_err(serde::de::Error::custom),
+        value => serde_json::from_value(value).map_err(serde::de::Error::custom),
     }
 }
 
@@ -34,7 +35,9 @@ pub struct Config {
     pub max_position_embeddings: usize,
     pub rms_norm_eps: f64,
     pub rope_theta: f64,
-    #[serde(default, deserialize_with = "window_or_false")]
+    #[serde(default, deserialize_with = "unless_false")]
+    pub rope_scaling: Option<RopeParameters>,
+    #[serde(default, deserialize_with = "unless_false")]
     pub sliding_window: Option<usize>,
     pub head_dim: Option<usize>,
     pub quantization_config: Option<QuantizedConfig>,
@@ -69,8 +72,8 @@ impl Config {
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    pub fn decoder_spec(&self) -> DecoderSpec {
-        DecoderSpec {
+    pub fn decoder_spec(&self) -> Result<DecoderSpec> {
+        Ok(DecoderSpec {
             vocab_size: self.vocab_size,
             hidden_size: self.hidden_size,
             intermediate_size: self.intermediate_size,
@@ -79,9 +82,14 @@ impl Config {
             head_dim: self.head_dim(),
             hidden_act: self.hidden_act,
             rms_norm_eps: self.rms_norm_eps,
-            rope: RopeKind::Default {
-                theta: self.rope_theta as f32,
-            },
+            rope: RopeParameters::kind(
+                self.rope_scaling.as_ref(),
+                RopeShape {
+                    theta: self.rope_theta as f32,
+                    head_dim: self.head_dim(),
+                    max_position_embeddings: self.max_position_embeddings,
+                },
+            )?,
             max_position_embeddings: self.max_position_embeddings,
             qk_norm: Some(QkNorm::BEFORE_ROPE),
             layer_windows: (0..self.num_hidden_layers)
@@ -106,7 +114,7 @@ impl Config {
                 shared_expert: None,
             }),
             ..Default::default()
-        }
+        })
     }
 }
 

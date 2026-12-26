@@ -43,7 +43,7 @@ impl Model {
         Ok(Self {
             prefix,
             stack: DecoderStack::new(
-                &cfg.decoder_spec(),
+                &cfg.decoder_spec()?,
                 vb,
                 None,
                 is_gptx,

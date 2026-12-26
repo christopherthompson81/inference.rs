@@ -225,6 +225,32 @@ not run; the unit test covers three value heads to a key head.
 
 **Implies:** the layer is right. What it costs is the next question.
 
+## Run 12 - 2026-12-25 18:08
+
+**Question:** does Qwen3 with YaRN follow the references, and do they agree with each other?
+
+**Commands:** `inference quantize kld --resident` on Ternary-Bonsai-1.7B PQ2_0 (YaRN, factor 4, 8192 original positions), its RoPE read from
+the file, against ik_llama.cpp and llama.cpp; a script comparing the two references.
+
+| reference | CUDA | Vulkan | CPU |
+|---|---|---|---|
+| ik_llama.cpp (8 chunks) | 0.00058 | | |
+| llama.cpp (4 chunks) | 0.00055 | 0.00028 | 0.00021 |
+
+**Finding:** both, where Run 5 had 0.024 without YaRN. The two references had looked 0.050 apart to a script of mine, which cannot be if
+this engine is within 0.0006 of each. The script was wrong: llama-perplexity stores every token more than 16 nats
+below the top as if it were at 16 (ik_llama.cpp's build keeps 24), and the script took that floor for probability. Leaving those
+tokens out, as both programs' own scoring and `quantize kld` do, they are 0.00026 apart.
+
+The same silence was in other models. Now read through the shared `RopeParameters`: Qwen2, Qwen2-MoE, Qwen3, Qwen3-MoE, dots.llm1,
+StarCoder2, Seed-OSS, ERNIE 4.5, Mixtral, Gemma and Gemma 2, from a config and from a GGUF. Kinds it does not know are an error,
+which the first draft extended to `dynamic`: `gguf_sweep_tiny` then refused InternVL, whose published Qwen2 text configs name it. It acts only past
+the trained length, so it now reads as no scaling, as InternLM and Qwen here already had it.
+RND1 writes `"rope_scaling": false`, which the same draft could not read.
+Still dropped without a word: Qwen, Qwen3-Next, LLaDA, LLaDA-MoE, Chameleon, PLaMo, Maple, DeepSeek-OCR, Phi-2, BitNet, OLMo 1 and
+OLMoE, Muse Spark; Mistral reads the nested `rope_parameters` only, and GLM-4 and MiniMax only the theta and
+the partial factor in theirs.
+
 ## Run 13 - 2026-12-25 18:11
 
 **Question:** how much of a token is the rotation?

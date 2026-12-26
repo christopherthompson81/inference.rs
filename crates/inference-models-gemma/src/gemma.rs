@@ -5,7 +5,7 @@ use inference_quant::QuantizedConfig;
 use inference_tensor::Result;
 
 use crate::{
-    decoder::{DecoderSpec, NormKind, RopeKind},
+    decoder::{DecoderSpec, NormKind, RopeParameters, RopeShape},
     layers::Activation,
     serde_default_fn,
 };
@@ -30,6 +30,7 @@ pub struct Config {
     pub num_key_value_heads: usize,
     pub rms_norm_eps: f64,
     pub rope_theta: f64,
+    pub rope_scaling: Option<RopeParameters>,
     pub vocab_size: usize,
 
     #[serde(default = "default_max_position_embeddings")]
@@ -50,9 +51,14 @@ impl Config {
             head_dim: self.head_dim,
             hidden_act: self.hidden_act()?,
             rms_norm_eps: self.rms_norm_eps,
-            rope: RopeKind::Default {
-                theta: self.rope_theta as f32,
-            },
+            rope: RopeParameters::kind(
+                self.rope_scaling.as_ref(),
+                RopeShape {
+                    theta: self.rope_theta as f32,
+                    head_dim: self.head_dim,
+                    max_position_embeddings: self.max_position_embeddings,
+                },
+            )?,
             max_position_embeddings: self.max_position_embeddings,
             qkv_bias: self.attention_bias,
             o_bias: self.attention_bias,

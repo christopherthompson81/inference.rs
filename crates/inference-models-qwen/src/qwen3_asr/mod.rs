@@ -77,7 +77,7 @@ impl Qwen3AsrModel {
             (None, _) => None,
         };
         let text = crate::qwen3::Model::new_inner(
-            &text_config.decoder_spec(),
+            &text_config.decoder_spec()?,
             vb.pp(layout.text_model()),
             vb.pp(layout.lm_head()),
             is_gptx,

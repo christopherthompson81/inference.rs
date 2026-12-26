@@ -162,7 +162,7 @@ pub(crate) fn tiny_qwen3() -> anyhow::Result<tempfile::TempDir> {
         HashMap::new(),
         &|vb, metadata| {
             qwen3::Model::new(
-                &cfg.decoder_spec(),
+                &cfg.decoder_spec()?,
                 vb,
                 true,
                 metadata,
@@ -192,7 +192,7 @@ pub(crate) fn tiny_qwen3_moe() -> anyhow::Result<tempfile::TempDir> {
     let shapes = expert_shapes(cfg.num_hidden_layers, cfg.hidden_size);
     checkpoint(&config, cfg.num_hidden_layers, shapes, &|vb, metadata| {
         qwen3_moe::Model::new(
-            &cfg.decoder_spec(),
+            &cfg.decoder_spec()?,
             vb,
             true,
             metadata,
@@ -231,7 +231,7 @@ async fn a_qwen3_option_head_returns_the_hidden_states() -> anyhow::Result<()> {
         HashMap::new(),
         |vb, metadata| {
             qwen3::Model::new(
-                &cfg.decoder_spec(),
+                &cfg.decoder_spec()?,
                 vb,
                 true,
                 metadata,

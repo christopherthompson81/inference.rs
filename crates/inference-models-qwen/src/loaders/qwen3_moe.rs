@@ -14,7 +14,7 @@ impl NormalModelLoader for Qwen3MoELoader {
         let cfg = crate::qwen3_moe::Config::from_json(config)?;
 
         Ok(Box::new(crate::qwen3_moe::Model::new(
-            &cfg.decoder_spec(),
+            &cfg.decoder_spec()?,
             vb,
             self.is_gptx_for(config, &normal_loading_metadata)?,
             normal_loading_metadata,
@@ -158,7 +158,7 @@ impl DeviceMappedModelLoader for Qwen3MoELoader {
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         let cfg = crate::qwen3_moe::Config::from_json(config)?;
         // the spec's windows honour `use_sliding_window`, as the model does
-        let layer_windows = cfg.decoder_spec().layer_windows;
+        let layer_windows = cfg.decoder_spec()?.layer_windows;
         let base = ModelConfigMetadata {
             max_seq_len: cfg.max_position_embeddings,
             num_layers: cfg.num_hidden_layers,
