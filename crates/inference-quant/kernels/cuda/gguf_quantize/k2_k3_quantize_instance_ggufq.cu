@@ -326,9 +326,9 @@ static __global__ void q2k_ternary_pack(const float* x, int64_t supers, const fl
     o[K23_GROUPS + QK_K / 4 + 3] = (uint8_t)(dh >> 8);
 }
 
-// Q3_K per-group search (16 values per group)
+// Q3_K per-group search (16 values per group), with an imatrix also each value's level (from 0)
 static __global__ void q3k_group(const float* x, const float* imatrix, int64_t rows_per_imatrix, int64_t groups,
-                                 int cols, float* scales, float* sw) {
+                                 int cols, int8_t* levels, float* scales, float* sw) {
     const int64_t g = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= groups) return;
     const int64_t sb = g / K23_GROUPS;
@@ -349,16 +349,17 @@ static __global__ void q3k_group(const float* x, const float* imatrix, int64_t r
             sum_w = __fadd_rn(sum_w, w[i]);
         }
         sw[g] = sum_w;
-        int8_t l_dummy[K23_GROUP];
-        scales[g] = qx_scale<K23_GROUP, 4>(xg, w, l_dummy);
+        int8_t l[K23_GROUP];
+        scales[g] = qx_scale<K23_GROUP, 4>(xg, w, l);
+        for (int i = 0; i < K23_GROUP; ++i) levels[g * K23_GROUP + i] = l[i];
     } else {
         scales[g] = q3_scale16(xg);
     }
 }
 
 // Q3_K per-super-block packing (256 values -> 110 bytes)
-static __global__ void q3k_super(const float* x, const float* imatrix, int64_t supers, const float* scales,
-                                 const float* sw, uint8_t* out) {
+static __global__ void q3k_super(const float* x, const float* imatrix, int64_t supers, const int8_t* levels,
+                                 const float* scales, const float* sw, uint8_t* out) {
     const int64_t sb = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (sb >= supers) return;
     const float* xs = x + sb * QK_K;
@@ -399,8 +400,9 @@ static __global__ void q3k_super(const float* x, const float* imatrix, int64_t s
     o[QK_K / 8 + QK_K / 4 + 12 + 0] = (uint8_t)dh;
     o[QK_K / 8 + QK_K / 4 + 12 + 1] = (uint8_t)(dh >> 8);
     const float df = f16_value(dh);
+    // a group whose scale rounds to 0 keeps its search's levels, as the CPU leaves them
     int8_t l[QK_K];
-    for (int i = 0; i < QK_K; ++i) l[i] = 0;
+    for (int i = 0; i < QK_K; ++i) l[i] = imatrix ? levels[sb * QK_K + i] : 0;
     for (int j = 0; j < K23_GROUPS; ++j) {
         const uint8_t low = j < 8 ? (q_scales[j] & 0xF) : (q_scales[j - 8] >> 4);
         const int sc_i = (int)(low | (((q_scales[8 + j % 4] >> (2 * (j / 4))) & 3) << 4)) - 32;
@@ -477,7 +479,6 @@ extern "C" int launch_q2_k_quantize(const void* source, int dtype, float* x, con
 extern "C" int launch_q3_k_quantize(const void* source, int dtype, float* x, const float* imatrix,
                                     int64_t rows_per_imatrix, int64_t rows, int cols, float* weights, float* terms,
                                     float* scales, uint8_t* shifted, float* row_d, uint8_t* out, cudaStream_t stream) {
-    (void)terms;
     (void)scales;
     (void)shifted;
     (void)row_d;
@@ -487,7 +488,9 @@ extern "C" int launch_q3_k_quantize(const void* source, int dtype, float* x, con
     to_f32<<<grid(values), THREADS, 0, stream>>>(source, dtype, values, x);
     float* g_scales = weights;
     float* g_sw = weights + groups;
-    q3k_group<<<grid(groups), THREADS, 0, stream>>>(x, imatrix, rows_per_imatrix, groups, cols, g_scales, g_sw);
-    q3k_super<<<grid(supers), THREADS, 0, stream>>>(x, imatrix, supers, g_scales, g_sw, out);
+    int8_t* levels = (int8_t*)terms;
+    q3k_group<<<grid(groups), THREADS, 0, stream>>>(x, imatrix, rows_per_imatrix, groups, cols, levels, g_scales,
+                                                    g_sw);
+    q3k_super<<<grid(supers), THREADS, 0, stream>>>(x, imatrix, supers, levels, g_scales, g_sw, out);
     return (int)cudaGetLastError();
 }

@@ -1392,16 +1392,19 @@ impl GGUFLoader {
             }
         }
         // the source's dtype as the loader will resolve it
-        let residual_dtype = inference_nn::utils::normal::ResidualDType {
+        let auto_dtype = inference_nn::utils::normal::ModelAutoDType {
             dtype: options.dtype,
             residual: self.config.residual_activations.unwrap_or_else(|| {
                 loader_type
                     .loader()
                     .is_ok_and(|loader| loader.residual_activations(&config))
             }),
+            f32_by_default: loader_type
+                .loader()
+                .is_ok_and(|loader| loader.f32_by_default(&config)),
         };
         let options = LoadOptions {
-            dtype: &residual_dtype,
+            dtype: &auto_dtype,
             ..options
         };
         let mut source =
@@ -1807,16 +1810,19 @@ impl GGUFLoader {
         }
         let template_overrides_gguf = loader_type.loader()?.template_overrides_gguf(&config);
         // the source's dtype as the loader will resolve it
-        let residual_dtype = inference_nn::utils::normal::ResidualDType {
+        let auto_dtype = inference_nn::utils::normal::ModelAutoDType {
             dtype: options.dtype,
             residual: self.config.residual_activations.unwrap_or_else(|| {
                 loader_type
                     .loader()
                     .is_ok_and(|l| l.residual_activations(&config))
             }),
+            f32_by_default: loader_type
+                .loader()
+                .is_ok_and(|loader| loader.f32_by_default(&config)),
         };
         let options = LoadOptions {
-            dtype: &residual_dtype,
+            dtype: &auto_dtype,
             ..options
         };
         let mut source =

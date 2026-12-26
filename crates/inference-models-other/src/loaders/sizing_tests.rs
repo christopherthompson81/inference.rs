@@ -274,3 +274,15 @@ fn command_a_names_its_longest_image() {
         assert_eq!(made.into_iter().max(), Some(tiles * 257 - 1));
     }
 }
+
+#[test]
+fn small_gpt_neox_models_default_to_f32() {
+    let config = std::fs::read_to_string(format!("{FIXTURES}/gpt_neox/config.json")).unwrap();
+    let mut config: Value = serde_json::from_str(&config).unwrap();
+    // Pythia 160M, 410M and 1B
+    for (hidden_size, f32_by_default) in [(768, true), (1024, true), (2048, false)] {
+        config["hidden_size"] = json!(hidden_size);
+        let by_default = GptNeoXLoader.f32_by_default(&config.to_string());
+        assert_eq!(by_default, f32_by_default, "{hidden_size}");
+    }
+}

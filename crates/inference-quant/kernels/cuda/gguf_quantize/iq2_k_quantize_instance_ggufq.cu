@@ -10,7 +10,9 @@
 #define IQ2_KL_FUDGE 1.025f
 #define IQ2_KL_SIGMA_FACTOR 2.25f
 #define IQ2_KS_TRIES 13
+#define IQ2_KS_LEVELS 16
 #define IQ2_KL_TRIES 5
+#define IQ2_KL_LEVELS 32
 
 static __constant__ int8_t kIQ2KLIndex[64] = {
     -1, -2, 0, -3, -4, 1, -5, -6, 2, -7, -8, 3, -9, 4, -10, 5, -11, 6, 7, -12, 8, 9, 10, -13, 11,
@@ -204,114 +206,116 @@ static __device__ float iq2ks_rmse(float d, const float* xb, const float* w, con
     return hsum8_f32(lanes);
 }
 
-// IQ2_KS: one thread per row (`weights` holds `all_scales`, `terms` holds `all_sw`)
-static __global__ void iq2_ks_row_kernel(const float* x, const float* imatrix, int64_t rows_per_imatrix,
-                                         int64_t rows, int cols, float* scales_buf, float* sw_buf, int8_t* ls_buf,
-                                         uint8_t* out) {
+static __device__ __forceinline__ float iq2_ks_sigma2(const float* xbl) {
+    return __fdiv_rn(__fmul_rn(1.5f, iqk_sum_sq<true>(xbl, QK_K)), (float)QK_K);
+}
+
+// IQ2_KS: a thread per 32-value block, its scale (0 for all but zeros), its weights' sum and its codebook
+static __global__ void iq2_ks_search(const float* x, const float* imatrix, int64_t rows_per_imatrix, int64_t blocks,
+                                     int cols, float* scales, float* sw, uint8_t* shifted) {
+    const int64_t b = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= blocks) return;
+    const RowBlock at = row_block(x, imatrix, rows_per_imatrix, cols, b);
+    float weight[BLOCK];
+    iqk_fill_weights_q(at.xb, at.qw, BLOCK, iq2_ks_sigma2(at.xbl), true, weight);
+    float sumw = 0.0f, max;
+    for (int j = 0; j < BLOCK; ++j) sumw = __fadd_rn(sumw, weight[j]);
+    sw[b] = sumw;
+    scales[b] = 0.0f;
+    shifted[b] = 0;
+    if (iqk_first_max(at.xb, BLOCK, &max) < IQ2_KS_EPS) return;
+    float d = __fdiv_rn(max, (float)kIQ2NL[7]);
+    float best = 0.0f, td = 0.0f, ts = 0.0f;
+    if (iq2ks_block_fit(d, at.xb, weight, kIQ2NL, &td, &ts)) { best = ts; d = td; }
+    for (int s = 0; s < 2; ++s) {
+        const int8_t* cb = s ? (kIQ2NL + 4) : kIQ2NL;
+        for (int itry = -IQ2_KS_TRIES; itry <= IQ2_KS_TRIES; ++itry) {
+            const float start = __fdiv_rn(max, __fmaf_rn(0.5f, (float)itry, (float)cb[0]));
+            if (iq2ks_block_fit(start, at.xb, weight, cb, &td, &ts) && ts > best) {
+                best = ts; d = td; shifted[b] = (uint8_t)s;
+            }
+        }
+    }
+    scales[b] = d;
+}
+
+// a thread per row: its scale from its blocks', and into `ls` (where given) each block's multiple of it plus 16
+static __global__ void iq2_ks_row_scale(const float* scales, const float* sw, int64_t rows, int cols, int8_t* ls,
+                                        float* row_d) {
     const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= rows) return;
-    const int nblock = cols / QK_K;
     const int nsub = cols / BLOCK;
-    const int64_t row_bytes = F16_ROW_SCALE + (int64_t)nblock * BLOCK_IQ2_KS;
-    const float* xrow = x + row * cols;
-    const float* qw_row = imatrix ? imatrix + (row / rows_per_imatrix) * cols : nullptr;
+    row_d[row] = iqk_make_qx_scale(IQ2_KS_LEVELS, scales + row * nsub, sw + row * nsub, nsub,
+                                   ls ? ls + row * nsub : nullptr);
+}
+
+// a thread per row, its super-blocks against `row_d`: an ordinary pass starts from the row search's `all_ls` and refits
+// the header; GPTQ's (`sums` given, `cols` 256) rounds each scale itself, adds its fit to `sums` and writes `levels`
+static __global__ void iq2_ks_encode(const float* x, const float* imatrix, int64_t rows_per_imatrix, int64_t rows,
+                                     int cols, const float* scales, const uint8_t* shifted, const int8_t* all_ls,
+                                     const float* row_d, uint8_t* out, float* levels, float* sums) {
+    const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    const int nsub = cols / BLOCK;
+    const int64_t row_bytes = F16_ROW_SCALE + (int64_t)(cols / QK_K) * BLOCK_IQ2_KS;
     uint8_t* orow = out + row * row_bytes;
     for (int64_t i = 0; i < row_bytes; ++i) orow[i] = 0;
-    uint8_t* blocks = orow + F16_ROW_SCALE;
-    float* all_scales = scales_buf + row * nsub;
-    float* all_sw = sw_buf + row * nsub;
-    for (int i = 0; i < nsub; ++i) { all_scales[i] = 0.0f; all_sw[i] = 0.0f; }
-
+    const float d = row_d[row];
     float weight[BLOCK];
-    for (int ibl = 0; ibl < nblock; ++ibl) {
-        const float* xbl = xrow + ibl * QK_K;
-        const float s2 = __fdiv_rn(__fmul_rn(1.5f, iqk_sum_sq<true>(xbl, QK_K)), (float)QK_K);
-        uint16_t extra = 0;
-        for (int ib = 0; ib < 8; ++ib) {
-            const float* xb = xbl + BLOCK * ib;
-            const float* qw = qw_row ? qw_row + ibl * QK_K + BLOCK * ib : nullptr;
-            iqk_fill_weights_q(xb, qw, BLOCK, s2, true, weight);
-            float amax = 0.0f, max = 0.0f, sumw = 0.0f;
-            for (int j = 0; j < BLOCK; ++j) {
-                const float av = fabsf(xb[j]);
-                if (av > amax) { amax = av; max = xb[j]; }
-                sumw = __fadd_rn(sumw, weight[j]);
-            }
-            all_sw[ibl * 8 + ib] = sumw;
-            if (amax < IQ2_KS_EPS) continue;
-            float d = __fdiv_rn(max, (float)kIQ2NL[7]);
-            float best = 0.0f, td = 0.0f, ts = 0.0f;
-            if (iq2ks_block_fit(d, xb, weight, kIQ2NL, &td, &ts)) { best = ts; d = td; }
-            bool is_shifted = false;
-            for (int s = 0; s < 2; ++s) {
-                const int8_t* cb = s ? (kIQ2NL + 4) : kIQ2NL;
-                for (int itry = -IQ2_KS_TRIES; itry <= IQ2_KS_TRIES; ++itry) {
-                    const float start = __fdiv_rn(max, __fmaf_rn(0.5f, (float)itry, (float)cb[0]));
-                    if (iq2ks_block_fit(start, xb, weight, cb, &td, &ts) && ts > best) {
-                        best = ts; d = td; is_shifted = (s != 0);
-                    }
-                }
-            }
-            all_scales[ibl * 8 + ib] = d;
-            if (is_shifted) extra |= (uint16_t)(1u << ib);
-        }
-        write_u16_le(blocks + ibl * BLOCK_IQ2_KS, extra);
-    }
-
-    int8_t* all_ls = ls_buf + row * nsub;
-    const float d = iqk_make_qx_scale(16, all_scales, all_sw, nsub, all_ls);
-    if (d == 0.0f) return;
     float l0[LANES] = {0}, l1[LANES] = {0};
-    for (int ibl = 0; ibl < nblock; ++ibl) {
-        const float* xbl = xrow + ibl * QK_K;
-        const float s2 = __fdiv_rn(__fmul_rn(1.5f, iqk_sum_sq<true>(xbl, QK_K)), (float)QK_K);
-        uint8_t* block = blocks + ibl * BLOCK_IQ2_KS;
-        uint8_t codes[4][32];
-        for (int ib = 0; ib < 8; ++ib) {
-            uint16_t extra = (uint16_t)block[0] | ((uint16_t)block[1] << 8);
-            const int8_t* cb = (extra & (1u << ib)) ? (kIQ2NL + 4) : kIQ2NL;
-            const float* xb = xbl + BLOCK * ib;
-            const float* qw = qw_row ? qw_row + ibl * QK_K + BLOCK * ib : nullptr;
-            iqk_fill_weights_q(xb, qw, BLOCK, s2, true, weight);
-            const float scale = all_scales[ibl * 8 + ib];
-            int ls = (int)all_ls[ibl * 8 + ib];
-            const float dl = __fmul_rn(d, (float)(ls - 16));
-            uint8_t c[32];
-            float rmse1 = iq2ks_rmse(dl, xb, weight, cb, c);
-            if (ls > 0 && dl > scale) {
-                uint8_t c2[32];
-                float rmse2 = iq2ks_rmse(__fmul_rn(d, (float)(ls - 17)), xb, weight, cb, c2);
-                if (rmse2 < rmse1) { ls -= 1; for (int j = 0; j < 32; ++j) c[j] = c2[j]; }
-            } else if (ls < 15 && dl < scale) {
-                uint8_t c2[32];
-                float rmse2 = iq2ks_rmse(__fmul_rn(d, (float)(ls - 15)), xb, weight, cb, c2);
-                if (rmse2 < rmse1) { ls += 1; for (int j = 0; j < 32; ++j) c[j] = c2[j]; }
-            }
-            const float lsf = (float)(ls - 16);
-            for (int k = 0; k < 4; ++k) {
-                for (int l = 0; l < LANES; ++l) {
-                    const int i = 8 * k + l;
-                    const float q = __fmul_rn(lsf, (float)cb[c[i]]);
-                    const float wq = __fmul_rn(weight[i], q);
-                    l0[l] = __fmaf_rn(wq, xb[i], l0[l]);
-                    l1[l] = __fmaf_rn(wq, q, l1[l]);
-                }
-            }
-            block[2 + ib / 2] |= (uint8_t)((ls & 0xf) << (4 * (ib % 2)));
-            extra |= (uint16_t)((ls >> 4) << (8 + ib));
-            write_u16_le(block, extra);
-            for (int j = 0; j < 32; ++j) codes[ib % 4][j] = c[j];
-            if (ib % 4 == 3) {
-                uint8_t* qs = block + 6 + 32 * (ib / 4);
-                for (int j = 0; j < 32; ++j) {
-                    qs[j] = (uint8_t)(codes[0][j] | (codes[1][j] << 2) | (codes[2][j] << 4) | (codes[3][j] << 6));
-                }
+    for (int isub = 0; isub < nsub; ++isub) {
+        const int64_t b = row * nsub + isub;
+        const int ib = isub % 8;
+        uint8_t* block = orow + F16_ROW_SCALE + isub / 8 * BLOCK_IQ2_KS;
+        block[0] |= (uint8_t)(shifted[b] << ib);
+        if (d == 0.0f) {
+            if (levels) for (int j = 0; j < BLOCK; ++j) levels[b * BLOCK + j] = 0.0f;
+            continue;
+        }
+        const RowBlock at = row_block(x, imatrix, rows_per_imatrix, cols, b);
+        iqk_fill_weights_q(at.xb, at.qw, BLOCK, iq2_ks_sigma2(at.xbl), true, weight);
+        const int8_t* cb = shifted[b] ? (kIQ2NL + 4) : kIQ2NL;
+        const float scale = scales[b];
+        int ls;
+        if (all_ls) {
+            ls = (int)all_ls[b];
+        } else {
+            ls = nearest_int(__fdiv_rn(scale, d));
+            ls = (ls < -IQ2_KS_LEVELS ? -IQ2_KS_LEVELS : (ls > IQ2_KS_LEVELS - 1 ? IQ2_KS_LEVELS - 1 : ls)) +
+                 IQ2_KS_LEVELS;
+        }
+        const float dl = __fmul_rn(d, (float)(ls - IQ2_KS_LEVELS));
+        uint8_t c[BLOCK];
+        const float rmse = iq2ks_rmse(dl, at.xb, weight, cb, c);
+        const int step = ls > 0 && dl > scale ? -1 : (ls < 15 && dl < scale ? 1 : 0);
+        if (step != 0) {
+            uint8_t c2[BLOCK];
+            if (iq2ks_rmse(__fmul_rn(d, (float)(ls + step - IQ2_KS_LEVELS)), at.xb, weight, cb, c2) < rmse) {
+                ls += step;
+                for (int j = 0; j < BLOCK; ++j) c[j] = c2[j];
             }
         }
+        const float lsf = (float)(ls - IQ2_KS_LEVELS);
+        uint8_t* qs = block + 6 + 32 * (ib / 4);
+        for (int j = 0; j < BLOCK; ++j) {
+            const float q = __fmul_rn(lsf, (float)cb[c[j]]);
+            const float wq = __fmul_rn(weight[j], q);
+            l0[j % LANES] = __fmaf_rn(wq, at.xb[j], l0[j % LANES]);
+            l1[j % LANES] = __fmaf_rn(wq, q, l1[j % LANES]);
+            qs[j] |= (uint8_t)(c[j] << (2 * (ib % 4)));
+            if (levels) levels[b * BLOCK + j] = q;
+        }
+        block[1] |= (uint8_t)((ls >> 4) << ib);
+        block[2 + ib / 2] |= (uint8_t)((ls & 0xf) << (4 * (ib % 2)));
     }
+    if (d == 0.0f) return;
     const float sumqx = hsum8_f32(l0), sumq2 = hsum8_f32(l1);
-    const float scale = sumq2 > 0.0f ? __fdiv_rn(sumqx, sumq2) : d;
-    write_f16_le(orow, scale);
+    if (sums) {
+        sums[2 * row] = __fadd_rn(sums[2 * row], sumqx);
+        sums[2 * row + 1] = __fadd_rn(sums[2 * row + 1], sumq2);
+        return;
+    }
+    write_f16_le(orow, sumq2 > 0.0f ? __fdiv_rn(sumqx, sumq2) : d);
 }
 
 static __device__ __forceinline__ int iq2_kl_index(const float g1_tbl[32], const float g2_tbl[32], float id,
@@ -338,151 +342,139 @@ static __device__ __forceinline__ float pair_sum(float sum, float a0, float a1, 
     return __fadd_rn(sum, __fmaf_rn(a0, b0, __fmul_rn(a1, b1)));
 }
 
-// IQ2_KL: one thread per row (`weights` holds `all_scales`)
-static __global__ void iq2_kl_row_kernel(const float* x, const float* imatrix, int64_t rows_per_imatrix,
-                                         int64_t rows, int cols, float* scales_buf, uint8_t* out) {
-    const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= rows) return;
+// each pair code's two values
+struct PairGrid {
     float g1[32], g2[32];
+};
+
+static __device__ void load_pair_grid(PairGrid* g) {
     for (int j = 0; j < 64; ++j) {
         const int i = (int)kIQ2KLIndex[j];
         if (i >= 0) {
-            g1[i] = (float)kIQ3NL[j / 8];
-            g2[i] = (float)kIQ3NL[j % 8];
+            g->g1[i] = (float)kIQ3NL[j / 8];
+            g->g2[i] = (float)kIQ3NL[j % 8];
         }
     }
-    const int nblock = cols / QK_K;
+}
+
+static __device__ void iq2_kl_weights(const RowBlock& at, float* weight) {
+    if (at.qw) {
+        const float s2 = __fmul_rn(iqk_sum_sq<true>(at.xbl, QK_K), IQ2_KL_SIGMA_FACTOR / (float)QK_K);
+        iqk_fill_weights_q(at.xb, at.qw, BLOCK, s2, false, weight);
+    } else {
+        for (int j = 0; j < BLOCK; ++j) weight[j] = fabsf(at.xb[j]);
+    }
+}
+
+// a block's fit (`sum w q x`, `sum w q q`) at the inverse scale `id`
+static __device__ void iq2_kl_fit(const PairGrid& g, float id, const float* xb, const float* w, float sums[2]) {
+    sums[0] = sums[1] = 0.0f;
+    for (int j = 0; j < BLOCK; j += 2) {
+        const int i = iq2_kl_index(g.g1, g.g2, id, xb[j], xb[j + 1], w[j], w[j + 1]);
+        const float q1 = g.g1[i], q2 = g.g2[i];
+        const float wq1 = __fmul_rn(w[j], q1), wq2 = __fmul_rn(w[j + 1], q2);
+        sums[0] = pair_sum(sums[0], wq1, wq2, xb[j], xb[j + 1]);
+        sums[1] = pair_sum(sums[1], wq1, wq2, q1, q2);
+    }
+}
+
+// IQ2_KL: a thread per 32-value block, its scale (0 for all but zeros)
+static __global__ void iq2_kl_search(const float* x, const float* imatrix, int64_t rows_per_imatrix, int64_t blocks,
+                                     int cols, float* scales) {
+    const int64_t b = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= blocks) return;
+    const RowBlock at = row_block(x, imatrix, rows_per_imatrix, cols, b);
+    scales[b] = 0.0f;
+    float max;
+    if (iqk_first_max(at.xb, BLOCK, &max) < IQ2_K_EPS) return;
+    PairGrid g;
+    load_pair_grid(&g);
+    float weight[BLOCK];
+    iq2_kl_weights(at, weight);
+    const float values0 = (float)kIQ3NL[0];
+    float d = __fdiv_rn(-max, values0), best = 0.0f;
+    for (int itry = -IQ2_KL_TRIES - 1; itry <= IQ2_KL_TRIES; ++itry) {
+        const bool first = itry == -IQ2_KL_TRIES - 1;
+        const float id = first ? __fdiv_rn(1.0f, d) : __fdiv_rn(__fadd_rn((float)itry, values0), max);
+        for (int sign = 0; sign < 2; ++sign) {
+            float s[2];
+            iq2_kl_fit(g, sign ? -id : id, at.xb, weight, s);
+            if ((first && !sign) || (s[1] > 0.0f && __fmul_rn(s[0], s[0]) > __fmul_rn(best, s[1]))) {
+                d = __fdiv_rn(s[0], s[1]);
+                best = __fmul_rn(d, s[0]);
+            }
+        }
+    }
+    scales[b] = d;
+}
+
+// as iq2_ks_encode, for IQ2_KL
+static __global__ void iq2_kl_encode(const float* x, const float* imatrix, int64_t rows_per_imatrix, int64_t rows,
+                                     int cols, const float* scales, const float* row_d, uint8_t* out, float* levels,
+                                     float* sums) {
+    const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
     const int nsub = cols / BLOCK;
-    const int64_t row_bytes = F16_ROW_SCALE + (int64_t)nblock * BLOCK_IQ2_KL;
-    const float* xrow = x + row * cols;
-    const float* qw_row = imatrix ? imatrix + (row / rows_per_imatrix) * cols : nullptr;
+    const int64_t row_bytes = F16_ROW_SCALE + (int64_t)(cols / QK_K) * BLOCK_IQ2_KL;
     uint8_t* orow = out + row * row_bytes;
     for (int64_t i = 0; i < row_bytes; ++i) orow[i] = 0;
-    uint8_t* blocks = orow + F16_ROW_SCALE;
-    float* all_scales = scales_buf + row * nsub;
-    for (int i = 0; i < nsub; ++i) all_scales[i] = 0.0f;
-
-    const float values0 = (float)kIQ3NL[0];
-    float max_scale = 0.0f, max_abs_scale = 0.0f;
-    float weight[BLOCK];
-    for (int ibl = 0; ibl < nblock; ++ibl) {
-        const float* xbl = xrow + ibl * QK_K;
-        const float s2 = __fmul_rn(iqk_sum_sq<true>(xbl, QK_K), IQ2_KL_SIGMA_FACTOR / (float)QK_K);
-        for (int ib = 0; ib < 8; ++ib) {
-            const float* xb = xbl + BLOCK * ib;
-            const float* qw = qw_row ? qw_row + ibl * QK_K + BLOCK * ib : nullptr;
-            if (qw) {
-                const bool keep = iqk_keep_imatrix_block(xb, qw, BLOCK);
-                for (int j = 0; j < BLOCK; ++j)
-                    weight[j] = __fmul_rn(keep ? qw[j] : IMATRIX_EPS, __fsqrt_rn(__fmaf_rn(xb[j], xb[j], s2)));
-            } else {
-                for (int j = 0; j < BLOCK; ++j) weight[j] = fabsf(xb[j]);
-            }
-            float amax = 0.0f, max = 0.0f;
-            for (int j = 0; j < BLOCK; ++j) {
-                const float av = fabsf(xb[j]);
-                if (av > amax) { amax = av; max = xb[j]; }
-            }
-            if (amax < IQ2_K_EPS) continue;
-            float d = __fdiv_rn(-max, values0);
-            float best = 0.0f;
-            for (int itry = -IQ2_KL_TRIES - 1; itry <= IQ2_KL_TRIES; ++itry) {
-                const float id = (itry == -IQ2_KL_TRIES - 1) ? __fdiv_rn(1.0f, d)
-                                                             : __fdiv_rn(__fadd_rn((float)itry, values0), max);
-                float p0 = 0.0f, p1 = 0.0f, m0 = 0.0f, m1 = 0.0f;
-                for (int j = 0; j < BLOCK; j += 2) {
-                    const int ip = iq2_kl_index(g1, g2, id, xb[j], xb[j + 1], weight[j], weight[j + 1]);
-                    const float pq1 = g1[ip], pq2 = g2[ip];
-                    p0 = pair_sum(p0, __fmul_rn(weight[j], pq1), __fmul_rn(weight[j + 1], pq2), xb[j], xb[j + 1]);
-                    p1 = pair_sum(p1, __fmul_rn(weight[j], pq1), __fmul_rn(weight[j + 1], pq2), pq1, pq2);
-                    const int im = iq2_kl_index(g1, g2, -id, xb[j], xb[j + 1], weight[j], weight[j + 1]);
-                    const float mq1 = g1[im], mq2 = g2[im];
-                    m0 = pair_sum(m0, __fmul_rn(weight[j], mq1), __fmul_rn(weight[j + 1], mq2), xb[j], xb[j + 1]);
-                    m1 = pair_sum(m1, __fmul_rn(weight[j], mq1), __fmul_rn(weight[j + 1], mq2), mq1, mq2);
-                }
-                if (itry == -IQ2_KL_TRIES - 1) {
-                    d = __fdiv_rn(p0, p1);
-                    best = __fmul_rn(d, p0);
-                    if (m1 > 0.0f && __fmul_rn(m0, m0) > __fmul_rn(best, m1)) {
-                        d = __fdiv_rn(m0, m1);
-                        best = __fmul_rn(d, m0);
-                    }
-                } else {
-                    if (p1 > 0.0f && __fmul_rn(p0, p0) > __fmul_rn(best, p1)) {
-                        d = __fdiv_rn(p0, p1);
-                        best = __fmul_rn(d, p0);
-                    }
-                    if (m1 > 0.0f && __fmul_rn(m0, m0) > __fmul_rn(best, m1)) {
-                        d = __fdiv_rn(m0, m1);
-                        best = __fmul_rn(d, m0);
-                    }
-                }
-            }
-            all_scales[ibl * 8 + ib] = d;
-            if (fabsf(d) > max_abs_scale) { max_abs_scale = fabsf(d); max_scale = d; }
-        }
-    }
-    if (max_abs_scale == 0.0f) return;
-    float d = __fdiv_rn(-max_scale, 32.0f);
+    if (levels) for (int j = 0; j < cols; ++j) levels[row * cols + j] = 0.0f;
+    const float d = row_d[row];
+    if (d == 0.0f) return;
+    PairGrid g;
+    load_pair_grid(&g);
     const float id = __fdiv_rn(1.0f, d);
-    float sumqx = 0.0f, sumq2 = 0.0f;
-    for (int ibl = 0; ibl < nblock; ++ibl) {
-        const float* xbl = xrow + ibl * QK_K;
-        const float s2 = __fmul_rn(iqk_sum_sq<true>(xbl, QK_K), IQ2_KL_SIGMA_FACTOR / (float)QK_K);
-        uint8_t* block = blocks + ibl * BLOCK_IQ2_KL;
-        for (int ib = 0; ib < 8; ++ib) {
-            const float* xb = xbl + BLOCK * ib;
-            const float* qw = qw_row ? qw_row + ibl * QK_K + BLOCK * ib : nullptr;
-            if (qw) {
-                const bool keep = iqk_keep_imatrix_block(xb, qw, BLOCK);
-                for (int j = 0; j < BLOCK; ++j)
-                    weight[j] = __fmul_rn(keep ? qw[j] : IMATRIX_EPS, __fsqrt_rn(__fmaf_rn(xb[j], xb[j], s2)));
-            } else {
-                for (int j = 0; j < BLOCK; ++j) weight[j] = fabsf(xb[j]);
+    float sumqx = sums ? sums[2 * row] : 0.0f, sumq2 = sums ? sums[2 * row + 1] : 0.0f;
+    float weight[BLOCK];
+    for (int isub = 0; isub < nsub; ++isub) {
+        const int64_t b = row * nsub + isub;
+        const int ib = isub % 8;
+        uint8_t* block = orow + F16_ROW_SCALE + isub / 8 * BLOCK_IQ2_KL;
+        const RowBlock at = row_block(x, imatrix, rows_per_imatrix, cols, b);
+        const float* xb = at.xb;
+        iq2_kl_weights(at, weight);
+        int ls = nearest_int(__fmul_rn(id, scales[b]));
+        ls = ls < -IQ2_KL_LEVELS ? -IQ2_KL_LEVELS : (ls > IQ2_KL_LEVELS - 1 ? IQ2_KL_LEVELS - 1 : ls);
+        float best_score = 3.402823466e+38f;
+        int best_ls = ls;
+        const int lo = ls - 1 < -IQ2_KL_LEVELS ? -IQ2_KL_LEVELS : ls - 1;
+        const int hi = ls + 1 > IQ2_KL_LEVELS - 1 ? IQ2_KL_LEVELS - 1 : ls + 1;
+        for (int ils = lo; ils <= hi; ++ils) {
+            const float dl = __fmul_rn(d, (float)ils);
+            const float idl = dl != 0.0f ? __fdiv_rn(1.0f, dl) : 0.0f;
+            float score = 0.0f;
+            for (int j = 0; j < BLOCK; j += 2) {
+                const int idx = iq2_kl_index(g.g1, g.g2, idl, xb[j], xb[j + 1], weight[j], weight[j + 1]);
+                const float d1 = __fmaf_rn(dl, g.g1[idx], -xb[j]);
+                const float d2 = __fmaf_rn(dl, g.g2[idx], -xb[j + 1]);
+                score = __fadd_rn(score, __fmaf_rn(__fmul_rn(weight[j], d1), d1,
+                                                   __fmul_rn(__fmul_rn(weight[j + 1], d2), d2)));
             }
-            int ls = nearest_int(__fmul_rn(id, all_scales[ibl * 8 + ib]));
-            ls = ls < -32 ? -32 : (ls > 31 ? 31 : ls);
-            float best_score = 3.402823466e+38f;
-            int best_ls = ls;
-            const int lo = ls - 1 < -32 ? -32 : ls - 1;
-            const int hi = ls + 1 > 31 ? 31 : ls + 1;
-            for (int ils = lo; ils <= hi; ++ils) {
-                const float dl = __fmul_rn(d, (float)ils);
-                const float idl = dl != 0.0f ? __fdiv_rn(1.0f, dl) : 0.0f;
-                float score = 0.0f;
-                for (int j = 0; j < BLOCK / 2; ++j) {
-                    const float x0 = xb[2 * j], x1 = xb[2 * j + 1];
-                    const float w0 = weight[2 * j], w1 = weight[2 * j + 1];
-                    const int idx = iq2_kl_index(g1, g2, idl, x0, x1, w0, w1);
-                    const float d1 = __fmaf_rn(dl, g1[idx], -x0);
-                    const float d2 = __fmaf_rn(dl, g2[idx], -x1);
-                    score = __fadd_rn(score, __fmaf_rn(__fmul_rn(w0, d1), d1, __fmul_rn(__fmul_rn(w1, d2), d2)));
-                }
-                if (score < best_score) { best_score = score; best_ls = ils; }
-            }
-            ls = best_ls;
-            const uint16_t uls = (uint16_t)(ls + 32);
-            block[2 + ib % 4] |= (uint8_t)((uls & 0xf) << (4 * (ib / 4)));
-            uint16_t scales_h = ((uint16_t)block[0] | ((uint16_t)block[1] << 8)) | (uint16_t)((uls >> 4) << (2 * ib));
-            write_u16_le(block, scales_h);
-            if (ls == 0) continue;
-            const float dl = __fmul_rn(d, (float)ls);
-            const float idl = __fdiv_rn(1.0f, dl);
-            for (int j = 0; j < BLOCK / 2; ++j) {
-                const float x0 = xb[2 * j], x1 = xb[2 * j + 1];
-                const float w0 = weight[2 * j], w1 = weight[2 * j + 1];
-                const int idx = iq2_kl_index(g1, g2, idl, x0, x1, w0, w1);
-                block[6 + 16 * (ib / 2) + j] |= (uint8_t)((idx & 0xf) << (4 * (ib % 2)));
-                block[70 + j] |= (uint8_t)((idx >> 4) << ib);
-                const float q1 = __fmul_rn((float)ls, g1[idx]);
-                const float q2 = __fmul_rn((float)ls, g2[idx]);
-                sumqx = pair_sum(sumqx, __fmul_rn(w0, q1), __fmul_rn(w1, q2), x0, x1);
-                sumq2 = pair_sum(sumq2, __fmul_rn(w0, q1), __fmul_rn(w1, q2), q1, q2);
-            }
+            if (score < best_score) { best_score = score; best_ls = ils; }
+        }
+        ls = best_ls;
+        const uint16_t uls = (uint16_t)(ls + IQ2_KL_LEVELS);
+        block[2 + ib % 4] |= (uint8_t)((uls & 0xf) << (4 * (ib / 4)));
+        block[ib / 4] |= (uint8_t)((uls >> 4) << (2 * (ib % 4)));
+        if (ls == 0) continue;
+        const float idl = __fdiv_rn(1.0f, __fmul_rn(d, (float)ls));
+        for (int j = 0; j < BLOCK; j += 2) {
+            const int idx = iq2_kl_index(g.g1, g.g2, idl, xb[j], xb[j + 1], weight[j], weight[j + 1]);
+            block[6 + 16 * (ib / 2) + j / 2] |= (uint8_t)((idx & 0xf) << (4 * (ib % 2)));
+            block[70 + j / 2] |= (uint8_t)((idx >> 4) << ib);
+            const float q1 = __fmul_rn((float)ls, g.g1[idx]), q2 = __fmul_rn((float)ls, g.g2[idx]);
+            const float wq1 = __fmul_rn(weight[j], q1), wq2 = __fmul_rn(weight[j + 1], q2);
+            sumqx = pair_sum(sumqx, wq1, wq2, xb[j], xb[j + 1]);
+            sumq2 = pair_sum(sumq2, wq1, wq2, q1, q2);
+            if (levels) { levels[b * BLOCK + j] = q1; levels[b * BLOCK + j + 1] = q2; }
         }
     }
-    if (sumq2 > 0.0f) d = __fdiv_rn(sumqx, sumq2);
-    write_f16_le(orow, __fmul_rn(IQ2_KL_FUDGE, d));
+    if (sums) {
+        sums[2 * row] = sumqx;
+        sums[2 * row + 1] = sumq2;
+        return;
+    }
+    write_f16_le(orow, __fmul_rn(IQ2_KL_FUDGE, sumq2 > 0.0f ? __fdiv_rn(sumqx, sumq2) : d));
 }
 
 extern "C" int launch_iq2_k_quantize(const void* source, int dtype, float* x, const float* imatrix,
@@ -498,20 +490,77 @@ extern "C" int launch_iq2_k_quantize(const void* source, int dtype, float* x, co
 extern "C" int launch_iq2_ks_quantize(const void* source, int dtype, float* x, const float* imatrix,
                                       int64_t rows_per_imatrix, int64_t rows, int cols, float* weights, float* terms,
                                       float* scales, uint8_t* shifted, float* row_d, uint8_t* out, cudaStream_t stream) {
-    (void)scales; (void)row_d;
     const int64_t values = rows * cols;
+    float* sw = weights;
+    int8_t* ls = (int8_t*)terms;
     to_f32<<<grid(values), THREADS, 0, stream>>>(source, dtype, values, x);
-    iq2_ks_row_kernel<<<grid(rows), THREADS, 0, stream>>>(x, imatrix, rows_per_imatrix, rows, cols, weights, terms,
-                                                          (int8_t*)shifted, out);
+    iq2_ks_search<<<grid(values / BLOCK), THREADS, 0, stream>>>(x, imatrix, rows_per_imatrix, values / BLOCK, cols,
+                                                                scales, sw, shifted);
+    iq2_ks_row_scale<<<grid(rows), THREADS, 0, stream>>>(scales, sw, rows, cols, ls, row_d);
+    iq2_ks_encode<<<grid(rows), THREADS, 0, stream>>>(x, imatrix, rows_per_imatrix, rows, cols, scales, shifted, ls,
+                                                      row_d, out, nullptr, nullptr);
     return (int)cudaGetLastError();
 }
 
 extern "C" int launch_iq2_kl_quantize(const void* source, int dtype, float* x, const float* imatrix,
                                       int64_t rows_per_imatrix, int64_t rows, int cols, float* weights, float* terms,
                                       float* scales, uint8_t* shifted, float* row_d, uint8_t* out, cudaStream_t stream) {
-    (void)terms; (void)scales; (void)shifted; (void)row_d;
+    (void)weights; (void)terms; (void)shifted;
     const int64_t values = rows * cols;
     to_f32<<<grid(values), THREADS, 0, stream>>>(source, dtype, values, x);
-    iq2_kl_row_kernel<<<grid(rows), THREADS, 0, stream>>>(x, imatrix, rows_per_imatrix, rows, cols, weights, out);
+    iq2_kl_search<<<grid(values / BLOCK), THREADS, 0, stream>>>(x, imatrix, rows_per_imatrix, values / BLOCK, cols,
+                                                                scales);
+    signed_row_scale<IQ2_KL_LEVELS><<<grid(rows), THREADS, 0, stream>>>(scales, rows, cols, 0, row_d, nullptr);
+    iq2_kl_encode<<<grid(rows), THREADS, 0, stream>>>(x, imatrix, rows_per_imatrix, rows, cols, scales, row_d, out,
+                                                      nullptr, nullptr);
+    return (int)cudaGetLastError();
+}
+
+// GPTQ's pieces, as launch_iq4_ks_row_scale and launch_iq4_ks_super_fixed: the kernels above over whole rows for their
+// scales, then over a super-block of each row against them
+extern "C" int launch_iq2_ks_row_scale(const float* x, const float* importance, int64_t rows,
+                                       int64_t rows_per_importance, int cols, float* weights, float* scales,
+                                       uint8_t* shifted, float* row_d, cudaStream_t stream) {
+    const int64_t blocks = rows * (cols / BLOCK);
+    float* sw = weights;
+    iq2_ks_search<<<grid(blocks), THREADS, 0, stream>>>(x, importance, rows_per_importance, blocks, cols, scales, sw,
+                                                        shifted);
+    iq2_ks_row_scale<<<grid(rows), THREADS, 0, stream>>>(scales, sw, rows, cols, nullptr, row_d);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_iq2_ks_super_fixed(const float* x, const float* importance, int64_t rows,
+                                         int64_t rows_per_importance, const float* row_d, float* weights,
+                                         float* scales, uint8_t* shifted, uint8_t* out, float* terms, float* levels,
+                                         float* sums, cudaStream_t stream) {
+    (void)terms;
+    const int64_t blocks = rows * (QK_K / BLOCK);
+    float* sw = weights;
+    iq2_ks_search<<<grid(blocks), THREADS, 0, stream>>>(x, importance, rows_per_importance, blocks, QK_K, scales, sw,
+                                                        shifted);
+    iq2_ks_encode<<<grid(rows), THREADS, 0, stream>>>(x, importance, rows_per_importance, rows, QK_K, scales, shifted,
+                                                      nullptr, row_d, out, levels, sums);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_iq2_kl_row_scale(const float* x, const float* importance, int64_t rows,
+                                       int64_t rows_per_importance, int cols, float* weights, float* scales,
+                                       uint8_t* shifted, float* row_d, cudaStream_t stream) {
+    (void)weights; (void)shifted;
+    const int64_t blocks = rows * (cols / BLOCK);
+    iq2_kl_search<<<grid(blocks), THREADS, 0, stream>>>(x, importance, rows_per_importance, blocks, cols, scales);
+    signed_row_scale<IQ2_KL_LEVELS><<<grid(rows), THREADS, 0, stream>>>(scales, rows, cols, 0, row_d, nullptr);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_iq2_kl_super_fixed(const float* x, const float* importance, int64_t rows,
+                                         int64_t rows_per_importance, const float* row_d, float* weights,
+                                         float* scales, uint8_t* shifted, uint8_t* out, float* terms, float* levels,
+                                         float* sums, cudaStream_t stream) {
+    (void)weights; (void)shifted; (void)terms;
+    const int64_t blocks = rows * (QK_K / BLOCK);
+    iq2_kl_search<<<grid(blocks), THREADS, 0, stream>>>(x, importance, rows_per_importance, blocks, QK_K, scales);
+    iq2_kl_encode<<<grid(rows), THREADS, 0, stream>>>(x, importance, rows_per_importance, rows, QK_K, scales, row_d,
+                                                      out, levels, sums);
     return (int)cudaGetLastError();
 }

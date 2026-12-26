@@ -253,6 +253,10 @@ pub trait DeviceMappedModelLoader {
     fn residual_activations(&self, _config: &str) -> bool {
         false
     }
+    /// Whether an `auto` dtype is f32 on CUDA, for a model measured to lose accuracy in bf16.
+    fn f32_by_default(&self, _config: &str) -> bool {
+        false
+    }
     /// weight_pack_factor only applies to quantized weights.
     fn layer_sizes_in_bytes(
         &self,

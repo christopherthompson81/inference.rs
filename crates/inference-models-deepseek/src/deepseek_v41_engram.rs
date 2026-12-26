@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use float8::F8E4M3;
-use inference_nn::{model::TokenWindow, utils::unvarbuilder::UnVarBuilder};
+use inference_nn::{
+    model::TokenWindow,
+    utils::{tokenizer::tokenizer_from_file, unvarbuilder::UnVarBuilder},
+};
 use inference_quant::{
     MappedBlocks, QuantMethod, ShardedVarBuilder, safetensors::MmapedSafetensors,
 };
@@ -192,7 +195,7 @@ impl EngramHash {
             (Some(map), _) => map.clone(),
             (None, Some(dir)) => {
                 let path = Path::new(dir).join(TOKENIZER_FILE);
-                let tokenizer = Tokenizer::from_file(&path).map_err(|e| {
+                let tokenizer = tokenizer_from_file(&path).map_err(|e| {
                     inference_tensor::Error::msg(format!(
                         "the Engram token map comes from {}: {e}",
                         path.display()

@@ -346,81 +346,80 @@ static __global__ void iq6_k_super_kernel(const float* x, const float* imatrix, 
     if (sumq2 > 0.0f) write_f16_le(o, __fdiv_rn(sumqx, sumq2));
 }
 
-// IQ5_KS: one thread per row (`weights` holds `all_scales`)
-static __global__ void iq5_ks_row_kernel(const float* x, const float* imatrix, int64_t rows_per_imatrix,
-                                         int64_t rows, int cols, float* scales_buf, uint8_t* out) {
-    const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= rows) return;
+static __device__ __forceinline__ float iq5_ks_sigma2(const float* xbl) {
+    return __fmul_rn(iqk_sum_sq<false>(xbl, QK_K), 2.0f / (float)QK_K);
+}
+
+// IQ5_KS: a thread per 32-value block, its scale (0 for all but zeros) and its codebook
+static __global__ void iq5_ks_search(const float* x, const float* imatrix, int64_t rows_per_imatrix, int64_t blocks,
+                                     int cols, float* scales, uint8_t* shifted) {
+    const int64_t b = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= blocks) return;
+    const RowBlock at = row_block(x, imatrix, rows_per_imatrix, cols, b);
+    scales[b] = 0.0f;
+    shifted[b] = 0;
+    float max;
+    if (iqk_first_max(at.xb, BLOCK, &max) < IQ2_K_EPS) return;
     float fvals[64];
     for (int i = 0; i < 64; ++i) fvals[i] = (float)kIQ5NL[i];
-    const int nblock = cols / QK_K;
+    float weight[BLOCK];
+    iqk_fill_weights_q(at.xb, at.qw, BLOCK, iq5_ks_sigma2(at.xbl), false, weight);
+    bool is_shifted = false;
+    scales[b] = iqk_find_best_scale(fvals, fvals + 32, kSimpleIQ5NL, 241, at.xb, weight, BLOCK, max, IQ5_KS_TRIES,
+                                    1.0f, &is_shifted);
+    shifted[b] = is_shifted;
+}
+
+// a thread per row, its super-blocks against `row_d`: an ordinary pass refits the header, GPTQ's (`sums` given, `cols`
+// 256) chains its fit onto `sums` and writes each value's level
+static __global__ void iq5_ks_encode(const float* x, const float* imatrix, int64_t rows_per_imatrix, int64_t rows,
+                                     int cols, const float* scales, const uint8_t* shifted, const float* row_d,
+                                     uint8_t* out, float* levels, float* sums) {
+    const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
     const int nsub = cols / BLOCK;
-    const int64_t row_bytes = F32_ROW_SCALE + (int64_t)nblock * BLOCK_IQ5_KS;
-    const float* xrow = x + row * cols;
-    const float* qw_row = imatrix ? imatrix + (row / rows_per_imatrix) * cols : nullptr;
+    const int64_t row_bytes = F32_ROW_SCALE + (int64_t)(cols / QK_K) * BLOCK_IQ5_KS;
     uint8_t* orow = out + row * row_bytes;
     for (int64_t i = 0; i < row_bytes; ++i) orow[i] = 0;
-    uint8_t* blocks = orow + F32_ROW_SCALE;
-    float* all_scales = scales_buf + row * nsub;
-    for (int i = 0; i < nsub; ++i) all_scales[i] = 0.0f;
-
-    float weight[BLOCK];
-    float amax_scale = 0.0f;
-    for (int ibl = 0; ibl < nblock; ++ibl) {
-        const float* xbl = xrow + ibl * QK_K;
-        const float s2 = __fmul_rn(iqk_sum_sq<false>(xbl, QK_K), 2.0f / (float)QK_K);
-        float* scales = all_scales + ibl * 8;
-        uint8_t* block = blocks + ibl * BLOCK_IQ5_KS;
-        for (int ib = 0; ib < 8; ++ib) {
-            const float* xb = xbl + BLOCK * ib;
-            const float* qw = qw_row ? qw_row + ibl * QK_K + BLOCK * ib : nullptr;
-            iqk_fill_weights_q(xb, qw, BLOCK, s2, false, weight);
-            float amax = 0.0f, max = 0.0f;
-            for (int j = 0; j < BLOCK; ++j) {
-                const float av = fabsf(xb[j]);
-                if (av > amax) { amax = av; max = xb[j]; }
-            }
-            if (amax < IQ2_K_EPS) continue;
-            bool is_shifted = false;
-            const float d = iqk_find_best_scale(fvals, fvals + 32, kSimpleIQ5NL, 241, xb, weight, BLOCK, max,
-                                                IQ5_KS_TRIES, 1.0f, &is_shifted);
-            if (is_shifted) block[ib] = 0x01;
-            scales[ib] = d;
-            amax_scale = fmaxf(amax_scale, fabsf(d));
-        }
-    }
-    const float d = __fdiv_rn(amax_scale, (float)IQ5_KS_SCALE_MAX);
+    const float d = row_d[row];
     write_f32_le(orow, d);
-    if (d == 0.0f) return;
-    const float id = __fdiv_rn(1.0f, d);
-    float sumqx = 0.0f, sumq2 = 0.0f;
-    for (int ibl = 0; ibl < nblock; ++ibl) {
-        const float* xbl = xrow + ibl * QK_K;
-        const float s2 = __fmul_rn(iqk_sum_sq<false>(xbl, QK_K), 2.0f / (float)QK_K);
-        const float* scales = all_scales + ibl * 8;
-        uint8_t* block = blocks + ibl * BLOCK_IQ5_KS;
-        for (int ib = 0; ib < 8; ++ib) {
-            const int8_t* cb = (block[ib] & 0x01) ? (kIQ5NL + 32) : kIQ5NL;
-            int l = nearest_int_fused_dev(0.5f, __fmaf_rn(id, scales[ib], (float)IQ5_KS_SCALE_MAX));
-            l = (l < 0 ? 0 : (l > IQ5_KS_SCALE_MAX ? IQ5_KS_SCALE_MAX : l)) << 1;
-            block[ib] |= (uint8_t)l;
-            l -= IQ5_KS_SCALE_MAX;
-            const float dl = __fmul_rn(d, (float)l);
-            const float idl = dl != 0.0f ? __fdiv_rn(1.0f, dl) : 0.0f;
-            const float* xb = xbl + BLOCK * ib;
-            const float* qw = qw_row ? qw_row + ibl * QK_K + BLOCK * ib : nullptr;
-            iqk_fill_weights_q(xb, qw, BLOCK, s2, false, weight);
-            for (int j = 0; j < BLOCK; ++j) {
-                const int idx = iqk_best_index_iq5nl(cb, __fmul_rn(idl, xb[j]));
-                block[8 + BLOCK * (ib / 2) + j] |= (uint8_t)((idx & 0xf) << (4 * (ib % 2)));
-                block[136 + j] |= (uint8_t)((idx >> 4) << ib);
-                const float q = (float)((int)cb[idx] * l);
-                sumqx = __fmaf_rn(__fmul_rn(weight[j], q), xb[j], sumqx);
-                sumq2 = __fmaf_rn(__fmul_rn(weight[j], q), q, sumq2);
-            }
+    const float id = d != 0.0f ? __fdiv_rn(1.0f, d) : 0.0f;
+    float sumqx = sums ? sums[2 * row] : 0.0f, sumq2 = sums ? sums[2 * row + 1] : 0.0f;
+    float weight[BLOCK];
+    for (int isub = 0; isub < nsub; ++isub) {
+        const int64_t b = row * nsub + isub;
+        const int ib = isub % 8;
+        uint8_t* block = orow + F32_ROW_SCALE + isub / 8 * BLOCK_IQ5_KS;
+        block[ib] = shifted[b];
+        if (d == 0.0f) {
+            if (levels) for (int j = 0; j < BLOCK; ++j) levels[b * BLOCK + j] = 0.0f;
+            continue;
+        }
+        const int8_t* cb = shifted[b] ? (kIQ5NL + 32) : kIQ5NL;
+        int l = nearest_int_fused_dev(0.5f, __fmaf_rn(id, scales[b], (float)IQ5_KS_SCALE_MAX));
+        l = (l < 0 ? 0 : (l > IQ5_KS_SCALE_MAX ? IQ5_KS_SCALE_MAX : l)) << 1;
+        block[ib] |= (uint8_t)l;
+        l -= IQ5_KS_SCALE_MAX;
+        const float dl = __fmul_rn(d, (float)l);
+        const float idl = dl != 0.0f ? __fdiv_rn(1.0f, dl) : 0.0f;
+        const RowBlock at = row_block(x, imatrix, rows_per_imatrix, cols, b);
+        iqk_fill_weights_q(at.xb, at.qw, BLOCK, iq5_ks_sigma2(at.xbl), false, weight);
+        for (int j = 0; j < BLOCK; ++j) {
+            const int idx = iqk_best_index_iq5nl(cb, __fmul_rn(idl, at.xb[j]));
+            block[8 + BLOCK * (ib / 2) + j] |= (uint8_t)((idx & 0xf) << (4 * (ib % 2)));
+            block[136 + j] |= (uint8_t)((idx >> 4) << ib);
+            const float q = (float)((int)cb[idx] * l);
+            sumqx = __fmaf_rn(__fmul_rn(weight[j], q), at.xb[j], sumqx);
+            sumq2 = __fmaf_rn(__fmul_rn(weight[j], q), q, sumq2);
+            if (levels) levels[b * BLOCK + j] = q;
         }
     }
-    if (sumq2 > 0.0f) write_f32_le(orow, __fdiv_rn(sumqx, sumq2));
+    if (sums) {
+        sums[2 * row] = sumqx;
+        sums[2 * row + 1] = sumq2;
+    } else if (sumq2 > 0.0f) {
+        write_f32_le(orow, __fdiv_rn(sumqx, sumq2));
+    }
 }
 
 extern "C" int launch_iq3_k_quantize(const void* source, int dtype, float* x, const float* imatrix,
@@ -466,9 +465,38 @@ extern "C" int launch_iq6_k_quantize(const void* source, int dtype, float* x, co
 extern "C" int launch_iq5_ks_quantize(const void* source, int dtype, float* x, const float* imatrix,
                                       int64_t rows_per_imatrix, int64_t rows, int cols, float* weights, float* terms,
                                       float* scales, uint8_t* shifted, float* row_d, uint8_t* out, cudaStream_t stream) {
-    (void)terms; (void)scales; (void)shifted; (void)row_d;
+    (void)weights; (void)terms;
     const int64_t values = rows * cols;
     to_f32<<<grid(values), THREADS, 0, stream>>>(source, dtype, values, x);
-    iq5_ks_row_kernel<<<grid(rows), THREADS, 0, stream>>>(x, imatrix, rows_per_imatrix, rows, cols, weights, out);
+    iq5_ks_search<<<grid(values / BLOCK), THREADS, 0, stream>>>(x, imatrix, rows_per_imatrix, values / BLOCK, cols,
+                                                                scales, shifted);
+    iq4k_row_scale<<<grid(rows), THREADS, 0, stream>>>(scales, rows, cols, 0, 1.0f, row_d, nullptr);
+    iq5_ks_encode<<<grid(rows), THREADS, 0, stream>>>(x, imatrix, rows_per_imatrix, rows, cols, scales, shifted, row_d,
+                                                      out, nullptr, nullptr);
+    return (int)cudaGetLastError();
+}
+
+// GPTQ's pieces, as launch_iq4_ks_row_scale and launch_iq4_ks_super_fixed
+extern "C" int launch_iq5_ks_row_scale(const float* x, const float* importance, int64_t rows,
+                                       int64_t rows_per_importance, int cols, float* weights, float* scales,
+                                       uint8_t* shifted, float* row_d, cudaStream_t stream) {
+    (void)weights;
+    const int64_t blocks = rows * (cols / BLOCK);
+    iq5_ks_search<<<grid(blocks), THREADS, 0, stream>>>(x, importance, rows_per_importance, blocks, cols, scales,
+                                                        shifted);
+    iq4k_row_scale<<<grid(rows), THREADS, 0, stream>>>(scales, rows, cols, 0, 1.0f, row_d, nullptr);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int launch_iq5_ks_super_fixed(const float* x, const float* importance, int64_t rows,
+                                         int64_t rows_per_importance, const float* row_d, float* weights,
+                                         float* scales, uint8_t* shifted, uint8_t* out, float* terms, float* levels,
+                                         float* sums, cudaStream_t stream) {
+    (void)weights; (void)terms;
+    const int64_t blocks = rows * (QK_K / BLOCK);
+    iq5_ks_search<<<grid(blocks), THREADS, 0, stream>>>(x, importance, rows_per_importance, blocks, QK_K, scales,
+                                                        shifted);
+    iq5_ks_encode<<<grid(rows), THREADS, 0, stream>>>(x, importance, rows_per_importance, rows, QK_K, scales, shifted,
+                                                      row_d, out, levels, sums);
     return (int)cudaGetLastError();
 }

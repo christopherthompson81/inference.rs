@@ -373,11 +373,12 @@ impl MultimodalLoader {
             .config
             .residual_activations
             .unwrap_or_else(|| self.inner.residual_activations(&config));
-        let residual_dtype = inference_nn::utils::normal::ResidualDType {
+        let auto_dtype = inference_nn::utils::normal::ModelAutoDType {
             dtype,
             residual: residual_activations,
+            f32_by_default: self.inner.f32_by_default(&config),
         };
-        let dtype: &dyn TryIntoDType = &residual_dtype;
+        let dtype: &dyn TryIntoDType = &auto_dtype;
         // the caches sized and made below take the model's precision
         let _residual = inference_tensor::residual::enter(residual_activations);
         let runtime_config = self

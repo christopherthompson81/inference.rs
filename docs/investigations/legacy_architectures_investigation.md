@@ -183,3 +183,26 @@ q/k/v layout taken out.
 
 **Implication:** the four families are covered. Left open: ruGPT-3 XL's real checkpoint, the full Flint, and an `auto` dtype that
 keeps Pythia out of bf16.
+
+## Run 10 - 2026-12-26 07:10
+
+**Question:** which GPT-NeoX sizes does bf16 hurt, so that `auto` can keep them out of it?
+
+**Command:** the perplexity example on four Pythias, CUDA, each dtype against the model's own f32 scores (`--kld-base`, 8 chunks of
+512 tokens of this repository's README).
+
+**Finding:**
+
+| Model | hidden size | PPL f32 | PPL bf16 | KLD bf16 | KLD f16 |
+| --- | --- | --- | --- | --- | --- |
+| 160M | 768 | 25.58 | 41.56 | 0.50143 | 0.01215 |
+| 410M | 1,024 | 19.33 | 19.56 | 0.03261 | 0.00103 |
+| 1.4B | 2,048 | 16.74 | 16.88 | 0.00598 | 0.00012 |
+| 2.8B | 2,560 | 15.61 | 15.85 | 0.01254 | 0.00024 |
+
+The first 512 tokens alone, the README's HTML header, had been too easy to judge by: PPL 1.6002 in f32 and 1.6217 in bf16 for the 410M.
+
+**Implication:** `auto` is f32 on CUDA for GPT-NeoX models up to 1,024 wide (410M, 1.6 GB of weights), and bf16 above, where the loss is
+small and f32 would double gigabytes. f16 does better than bf16 at every size and costs nothing, but transformers' attention
+overflows in it on the 160M (Run 8), so it is not made a default from these four models. `tune` sized models without a family's own
+dtype; it takes the same rule now.

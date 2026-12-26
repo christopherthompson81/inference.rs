@@ -15,6 +15,8 @@ use crate::{
 };
 
 const QUERY_KEY_VALUE: &str = "query_key_value";
+// Pythia's keys lose too much to bf16 up to the 410M; from the 1B on (2,048 wide) the loss is small
+const F32_HIDDEN_SIZE: usize = 1024;
 const PROJECTIONS: &[AnyMoeLoraTarget; 2] = &[
     AnyMoeLoraTarget::up("dense_h_to_4h"),
     AnyMoeLoraTarget::down("dense_4h_to_h"),
@@ -116,6 +118,7 @@ impl GptNeoXConfig {
             layer_windows: vec![None; self.num_hidden_layers],
             tie_word_embeddings: self.tie_word_embeddings,
             quantization_config: self.quantization_config.clone(),
+            f32_by_default: self.hidden_size <= F32_HIDDEN_SIZE,
             ..Default::default()
         })
     }

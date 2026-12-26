@@ -202,7 +202,7 @@ GPT-2 (`GPT2LMHeadModel`, e.g. `openai-community/gpt2`) and ruGPT-3 XL (`RuGPT3X
 
 ## GPT-NeoX and Pythia
 
-GPT-NeoX models (`GPTNeoXForCausalLM`, e.g. `EleutherAI/pythia-160m`) load from safetensors or llama.cpp's `gptneox` GGUFs. They are base models with no chat template: use `/v1/completions`. Run Pythia with `--dtype f32`: its attention keys do not survive bf16, which a GPU picks by default (Pythia 160M scores a perplexity of 37 in it and 24 in f32).
+GPT-NeoX models (`GPTNeoXForCausalLM`, e.g. `EleutherAI/pythia-160m`) load from safetensors or llama.cpp's `gptneox` GGUFs. They are base models with no chat template: use `/v1/completions`. The small ones, up to Pythia 410M, run in f32 on CUDA unless `--dtype` says otherwise, because bf16 costs them accuracy (Pythia 160M scores a perplexity of 42 in it and 26 in f32). The larger ones run in bf16, as other models do.
 
 ## T5
 

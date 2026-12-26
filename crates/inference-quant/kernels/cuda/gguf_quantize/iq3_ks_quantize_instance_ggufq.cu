@@ -168,28 +168,6 @@ static __global__ void iq3_ks_search(const float* x, const float* weights, int64
     }
 }
 
-// per row: the block scale of largest magnitude (the first, in order) over -16, and the f16 header
-static __global__ void iq3_ks_row_scale(const float* scales, int64_t rows, int cols, float* row_d, uint8_t* out) {
-    const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= rows) return;
-    const int per_row = cols / BLOCK;
-    float amax_scale = 0.0f, max_scale = 0.0f;
-    for (int ib = 0; ib < per_row; ++ib) {
-        const float s = scales[row * per_row + ib];
-        if (fabsf(s) > amax_scale) {
-            amax_scale = fabsf(s);
-            max_scale = s;
-        }
-    }
-    const float d = __fdiv_rn(-max_scale, 16.0f);
-    row_d[row] = d;
-    if (!out) return;
-    const uint16_t h = to_f16_bits(d);
-    uint8_t* orow = out + row * (F16_HEADER + (int64_t)(cols / QK_K) * BLOCK_BYTES);
-    orow[0] = (uint8_t)h;
-    orow[1] = (uint8_t)(h >> 8);
-}
-
 // a thread per super-block: its codebook bits, 5-bit block scales and 3-bit indices, and each value's level
 static __global__ void iq3_ks_super(const float* x, int64_t supers, int cols, const float* scales,
                                     const uint8_t* shifted, const float* row_d, uint8_t* out, float* levels) {
@@ -265,7 +243,8 @@ extern "C" int launch_iq3_ks_quantize(const void* source, int dtype, float* x, c
     to_f32<<<grid(rows * cols), THREADS, 0, stream>>>(source, dtype, rows * cols, x);
     iq3_ks_weights<<<grid(blocks), THREADS, 0, stream>>>(x, imatrix, rows_per_imatrix, blocks, cols, weights);
     iq3_ks_search<<<grid(blocks * BLOCK), THREADS, 0, stream>>>(x, weights, blocks, scales, shifted);
-    iq3_ks_row_scale<<<grid(rows), THREADS, 0, stream>>>(scales, rows, cols, row_d, out);
+    signed_row_scale<-SCALE_LO><<<grid(rows), THREADS, 0, stream>>>(
+        scales, rows, cols, F16_HEADER + (int64_t)(cols / QK_K) * BLOCK_BYTES, row_d, out);
     iq3_ks_super<<<grid(supers), THREADS, 0, stream>>>(x, supers, cols, scales, shifted, row_d, out, levels);
     iq3_ks_refit<<<grid(rows), THREADS, 0, stream>>>(x, weights, rows, cols, row_d, levels, out);
     return (int)cudaGetLastError();
@@ -294,7 +273,7 @@ extern "C" int launch_iq3_ks_row_scale(const float* x, const float* importance, 
     const int64_t blocks = rows * (cols / BLOCK);
     iq3_ks_weights<<<grid(blocks), THREADS, 0, stream>>>(x, importance, rows_per_importance, blocks, cols, weights);
     iq3_ks_search<<<grid(blocks * BLOCK), THREADS, 0, stream>>>(x, weights, blocks, scales, shifted);
-    iq3_ks_row_scale<<<grid(rows), THREADS, 0, stream>>>(scales, rows, cols, row_d, nullptr);
+    signed_row_scale<-SCALE_LO><<<grid(rows), THREADS, 0, stream>>>(scales, rows, cols, 0, row_d, nullptr);
     return (int)cudaGetLastError();
 }
 

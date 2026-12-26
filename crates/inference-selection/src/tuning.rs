@@ -574,11 +574,6 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
     let backend = backend_from_devices(&devices);
     let paged_attn = backend != TuneBackend::Cpu && paged_attn_supported();
 
-    let dtype = {
-        let model_dtype = get_model_dtype(&req.model)?;
-        let refs = devices.iter().collect::<Vec<_>>();
-        model_dtype.try_into_dtype(&refs)?
-    };
     let topology = topology_from_model(&req.model)?;
 
     let loader_normal = AutoNormalLoader;
@@ -594,6 +589,13 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
         TuneKind::Multimodal => loader_multimodal.with_processor_budgets(&config, &preprocessor)?,
         TuneKind::Normal | TuneKind::Embedding => Cow::Borrowed(config.as_str()),
     };
+
+    let dtype = inference_nn::utils::normal::ModelAutoDType {
+        dtype: &get_model_dtype(&req.model)?,
+        residual: loader.residual_activations(&config),
+        f32_by_default: loader.f32_by_default(&config),
+    }
+    .try_into_dtype(&devices.iter().collect::<Vec<_>>())?;
 
     let max_edge = match &req.model {
         ModelSelected::MultimodalPlain { max_edge, .. } | ModelSelected::Run { max_edge, .. } => {
