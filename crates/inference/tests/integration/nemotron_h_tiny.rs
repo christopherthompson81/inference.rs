@@ -112,8 +112,7 @@ const BF16_LOGPROB_TOLERANCE: f32 = 0.1;
 const CIMATRIX: &str = "collected.cimatrix";
 const PREFIX_CACHE_SEQS: usize = 4;
 const PAGED_BLOCK: usize = 32;
-// Metal caps its paged cache at the context's K/V in whole MiB, and 4096 tokens of this one's take half of one
-const POSITIONS: usize = if cfg!(feature = "metal") { 16384 } else { 4096 };
+const POSITIONS: usize = 4096;
 const MTP_N_PREDICT: usize = 2;
 // enough steps that drafts are rejected at several positions, each replaying the Mamba state
 const MTP_MAX_LEN: usize = 24;
