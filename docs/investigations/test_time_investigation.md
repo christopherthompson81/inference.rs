@@ -660,6 +660,10 @@ Finding:
   | 4096, 2, 4 | 70.7 | 29.0 | 100.4 | 31.7 |
   | 512, 32, 128 | 44.9 | 23.9 | 56.0 | 24.2 |
 
+- In the full suite after it: CPU tests 102 s, CUDA tests 307 s (not a quiet run, so not comparable with 251 s). The
+  matrices hold a GPU to twice the CPU's own error for a dtype, and the CPU's F16 error on `deepseek_ocr` fell, so CUDA
+  (2.7e-3) and Vulkan (3.0e-3), whose kernels did not change, joined the gap lists there.
+
 Implication: time a kernel at the sizes real models use before trusting a gain on tiny checkpoints. Still open: the
 sweeps over every tiny model (`image_sizes_tiny`, `chunks_tiny`, `kept_prefix_tiny`) load each model up to 12 times, and
 keep 2 to 3 cores busy on CUDA.
