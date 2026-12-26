@@ -2,8 +2,9 @@
 //! weights are dense, from their GGUF blocks on the CPU, else on the gather path.
 
 use inference_quant::{
-    QuantMethod, QuantMethodConfig, QuantizedExpertKeys, Shard, ShardedVarBuilder, UnquantLinear,
-    apply_immediate_isq_with_key, should_apply_immediate_isq,
+    QuantMethod, QuantMethodConfig, QuantizedConfig, QuantizedExpertKeys, Shard, ShardedVarBuilder,
+    UnquantLinear, apply_immediate_isq_with_key, checkpoint_ungated_experts,
+    should_apply_immediate_isq,
 };
 use inference_tensor::nn::Linear;
 use inference_tensor::{D, DType, Device, Result, Tensor};
@@ -30,6 +31,7 @@ impl UngatedExpertsWeights {
         cfg: &MoEExpertsConfig,
         experts_vb: ShardedVarBuilder,
         comm: &Arc<inference_quant::Comm>,
+        quantization_config: &Option<QuantizedConfig>,
     ) -> Result<Self> {
         if comm.world_size() > 1 {
             inference_tensor::bail!("Experts without a gate projection run on one device.");
@@ -56,6 +58,30 @@ impl UngatedExpertsWeights {
             return Ok(Self {
                 up: load(&keys.up, experts_vb.pp("up_proj"))?,
                 down: load(&keys.down, experts_vb.pp("down_proj"))?,
+            });
+        }
+        let names = cfg.expert_proj_names;
+        let packed = |config: &QuantizedConfig| -> Result<bool> {
+            let expert = experts_vb.pp(0).pp(names.up);
+            Ok(config.resolve_checkpoint(&expert.prefix())?.is_some())
+        };
+        if let Some(config) = quantization_config
+            && packed(config)?
+        {
+            let [up, down] = checkpoint_ungated_experts(
+                config,
+                &experts_vb,
+                cfg.num_experts,
+                [cfg.hidden_size, cfg.moe_intermediate_size],
+                [names.up, names.down],
+            )?;
+            let layer = |layer, name, key| {
+                let vb = experts_vb.pp(0).pp(name);
+                apply_immediate_isq_with_key(layer, vb, Some(key), Some(Shard::default()))
+            };
+            return Ok(Self {
+                up: layer(up, names.up, keys.up)?,
+                down: layer(down, names.down, keys.down)?,
             });
         }
         if experts_vb.contains_tensor(NEMO_UP) {
@@ -206,7 +232,7 @@ impl UngatedExpertsWeights {
     ) -> Result<Option<Tensor>> {
         let (tokens, k) = (forward.shape.num_tokens, config.num_experts_per_tok);
         if !forward.xs.device().is_vulkan()
-            || !matches!(config.act, crate::layers::Activation::Relu2)
+            || config.act.squared_relu_cap().is_none()
             || forward.lora.is_some()
             || down.stats_snapshot().is_some()
             || up.has_bias()
@@ -226,12 +252,7 @@ impl UngatedExpertsWeights {
         let Some(hidden) = up_q.vulkan_expert_mat_vec(&xs, &ids, k)? else {
             return Ok(None);
         };
-        let Some(ys) = down_q.vulkan_expert_mat_vec(
-            &inference_tensor::nn::ops::relu_sqr(&hidden)?,
-            &ids,
-            1,
-        )?
-        else {
+        let Some(ys) = down_q.vulkan_expert_mat_vec(&hidden.apply(&config.act)?, &ids, 1)? else {
             return Ok(None);
         };
         let weights = forward
@@ -254,11 +275,13 @@ impl UngatedExpertsWeights {
         use inference_quant::cpu_experts::{CpuExpertGate, CpuExperts, supports_resident};
         // Vulkan runs the CPU's expert kernels on its host-visible activations until it has its own
         let device = forward.xs.device();
-        if !(device.is_cpu() || device.is_vulkan())
-            || !matches!(config.act, crate::layers::Activation::Relu2)
-        {
+        let Some(cap) = config
+            .act
+            .squared_relu_cap()
+            .filter(|_| device.is_cpu() || device.is_vulkan())
+        else {
             return Ok(None);
-        }
+        };
         let (Some(up_blocks), Some(down_blocks)) = (up.cpu_gguf_blocks(), down.cpu_gguf_blocks())
         else {
             return Ok(None);
@@ -276,7 +299,7 @@ impl UngatedExpertsWeights {
             return Ok(None);
         }
         let experts = CpuExperts {
-            gate: CpuExpertGate::SquaredRelu,
+            gate: CpuExpertGate::SquaredRelu { cap },
             up: up_proj,
             down: down_proj,
             down_rotation: None,

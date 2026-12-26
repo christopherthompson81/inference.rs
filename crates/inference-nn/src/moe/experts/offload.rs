@@ -44,18 +44,19 @@ const PROJECTIONS: usize = 3;
 
 type Layout = (inference_quant::GgufType, usize, usize);
 
-/// How a layer's experts activate: a gate projection under a GLU, or none (`down(relu(up(x))^2)`, Nemotron-H's).
+/// How a layer's experts activate: a gate projection under a GLU, or none (`down(relu(up(x))^2)`, Nemotron-H's, `up`
+/// softly capped first where there is a cap).
 #[derive(Clone, Copy)]
 pub(super) enum OffloadGate {
     Glu(MoeGlu),
-    SquaredRelu,
+    SquaredRelu { cap: Option<f32> },
 }
 
 impl OffloadGate {
     fn projections(self) -> usize {
         match self {
             Self::Glu(_) => PROJECTIONS,
-            Self::SquaredRelu => PROJECTIONS - 1,
+            Self::SquaredRelu { .. } => PROJECTIONS - 1,
         }
     }
 }
@@ -274,8 +275,8 @@ impl Shared {
                     gate: projection(&self.host[0], gate_scales),
                     act,
                 },
-                OffloadGate::SquaredRelu => {
-                    inference_quant::cpu_experts::CpuExpertGate::SquaredRelu
+                OffloadGate::SquaredRelu { cap } => {
+                    inference_quant::cpu_experts::CpuExpertGate::SquaredRelu { cap }
                 }
             },
             up: projection(up, up_scales),
@@ -961,7 +962,7 @@ impl OffloadedExperts {
             (OffloadGate::Glu(_), &[gate, up, down]) => {
                 indexed_mmvq_scaled([gate, up, down], &hits, hit_config, slot_scales)?
             }
-            (OffloadGate::SquaredRelu, &[up, down]) => {
+            (OffloadGate::SquaredRelu { .. }, &[up, down]) => {
                 indexed_mmvq_ungated_with([up, down], &hits, hit_config)?
             }
             _ => unreachable!("a layer's projections match its gate"),
@@ -1289,7 +1290,7 @@ impl OffloadedExperts {
                 true,
                 expert_scales(scales),
             )?,
-            (OffloadGate::SquaredRelu, &[up, down]) => {
+            (OffloadGate::SquaredRelu { .. }, &[up, down]) => {
                 grouped_ungated_with([up, down], &pass, pass_config, true)?
             }
             _ => unreachable!("a layer's projections match its gate"),
@@ -1384,6 +1385,8 @@ mod tests {
     const TOPK: usize = 2;
     const SLOTS: usize = 3;
     const PROMPT: usize = 40;
+    // low enough that the test's activations bend under it
+    const SOFT_CAP: f64 = 0.5;
     // a UE4M3 byte of exponent 1, mantissa 0
     const NVFP4_TEST_SCALE: u8 = 0x08;
 
@@ -2027,7 +2030,15 @@ mod tests {
             GgufType::Iq3Kt,
         ];
         types.sort_by_key(|ty| std::cmp::Reverse(ty.row_bytes(HIDDEN)));
-        for ty in types {
+        // one type also under a soft cap
+        let acts = |ty| match ty {
+            GgufType::Iq2Xxs => &[Activation::Relu2, Activation::SoftcapRelu2(SOFT_CAP)][..],
+            _ => &[Activation::Relu2],
+        };
+        for (ty, act) in types
+            .into_iter()
+            .flat_map(|ty| acts(ty).iter().map(move |&act| (ty, act)))
+        {
             let dims = [[EXPERTS, INTER, HIDDEN], [EXPERTS, HIDDEN, INTER]];
             let bytes = [
                 random_blocks(ty, INTER, HIDDEN, 11),
@@ -2039,7 +2050,9 @@ mod tests {
                 SLOTS,
                 TOPK,
                 cuda,
-                OffloadGate::SquaredRelu,
+                OffloadGate::SquaredRelu {
+                    cap: act.squared_relu_cap().expect("a squared ReLU"),
+                },
             )?;
             offloaded.staging_experts = 3;
             let resident = (0..2)
@@ -2058,7 +2071,7 @@ mod tests {
             let config = MoEForwardConfig {
                 num_experts: EXPERTS,
                 num_experts_per_tok: TOPK,
-                act: Activation::Relu2,
+                act,
             };
             for step in 0..12 {
                 let run = run(&device, 2, step)?;
@@ -2132,7 +2145,7 @@ mod tests {
             SLOTS,
             TOPK,
             cuda,
-            OffloadGate::SquaredRelu,
+            OffloadGate::SquaredRelu { cap: None },
         )?;
         let shared = Arc::downgrade(&offloaded.shared);
         // the thread picks the layer up first, as it does with any layer that served

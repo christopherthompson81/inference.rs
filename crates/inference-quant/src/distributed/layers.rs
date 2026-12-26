@@ -2189,16 +2189,16 @@ pub struct CheckpointExpertStack {
     pub scales: Option<Vec<f32>>,
 }
 
-/// A checkpoint's NVFP4, MXFP4 or packed int4 experts under `experts_vb` (`<expert>.<projection>`) as gate, up and down
-/// stacks of llama.cpp blocks, for a device to hold in host memory; None for other formats.
+/// A checkpoint's NVFP4, MXFP4 or packed int4 experts under `experts_vb` (`<expert>.<projection>`) as stacks of llama.cpp
+/// blocks, one for each of `names` (down's last), for a device to hold in host memory; None for other formats.
 pub fn checkpoint_expert_stacks(
     config: &QuantizedConfig,
     experts_vb: &ShardedVarBuilder,
     num_experts: usize,
     hidden_size: usize,
     intermediate_size: usize,
-    names: [&str; 3],
-) -> Result<Option<[CheckpointExpertStack; 3]>> {
+    names: &[&str],
+) -> Result<Option<Vec<CheckpointExpertStack>>> {
     use crate::fp8_config::CheckpointLinearSpec;
 
     let loader = CheckpointExpertLoad {
@@ -2206,14 +2206,13 @@ pub fn checkpoint_expert_stacks(
         experts_vb,
         num_experts,
     };
-    let [gate, up, down] = names;
-    let shapes = [
-        (hidden_size, intermediate_size, gate),
-        (hidden_size, intermediate_size, up),
-        (intermediate_size, hidden_size, down),
-    ];
-    let mut stacks = Vec::with_capacity(3);
-    for (in_dim, out_dim, name) in shapes {
+    let mut stacks = Vec::with_capacity(names.len());
+    for (i, &name) in names.iter().enumerate() {
+        let (in_dim, out_dim) = if i + 1 == names.len() {
+            (intermediate_size, hidden_size)
+        } else {
+            (hidden_size, intermediate_size)
+        };
         let (builders, spec) = loader.resolve(name)?;
         let (ty, bytes, scales) = match spec {
             Some(CheckpointLinearSpec::Nvfp4(spec)) => {
@@ -2247,7 +2246,26 @@ pub fn checkpoint_expert_stacks(
             scales,
         });
     }
-    Ok(stacks.try_into().ok())
+    Ok(Some(stacks))
+}
+
+/// Ungated checkpoint experts under `experts_vb` as their `[up, down]` layers, kept in the checkpoint's format.
+pub fn checkpoint_ungated_experts(
+    config: &QuantizedConfig,
+    experts_vb: &ShardedVarBuilder,
+    num_experts: usize,
+    [hidden_size, intermediate_size]: [usize; 2],
+    [up, down]: [&str; 2],
+) -> Result<[Arc<dyn QuantMethod>; 2]> {
+    let loader = CheckpointExpertLoad {
+        config,
+        experts_vb,
+        num_experts,
+    };
+    Ok([
+        loader.projection(hidden_size, intermediate_size, up)?,
+        loader.projection(intermediate_size, hidden_size, down)?,
+    ])
 }
 
 impl CheckpointExpertLoad<'_> {

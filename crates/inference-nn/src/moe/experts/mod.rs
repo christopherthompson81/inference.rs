@@ -450,8 +450,15 @@ impl MoEExperts {
             #[cfg(feature = "cuda")]
             if let (Some(slots), Some(device)) =
                 (vb.moe_expert_cache(), offload::cuda_device(&layer_device))
-                && let Some(offloaded) =
-                    Self::load_offloaded_ungated(cfg, &vb.pp(dir), comm, slots, device, act)?
+                && let Some(offloaded) = Self::load_offloaded_ungated(
+                    cfg,
+                    &vb.pp(dir),
+                    comm,
+                    slots,
+                    device,
+                    act,
+                    quantization_config,
+                )?
             {
                 return Ok(Self::from_backend(
                     MoEExpertsBackendImpl::Offloaded(offloaded),
@@ -462,7 +469,7 @@ impl MoEExperts {
                 ));
             }
             let experts_vb = vb.pp(dir).set_device(layer_device);
-            return Self::new_ungated(cfg, experts_vb, comm, act);
+            return Self::new_ungated(cfg, experts_vb, comm, quantization_config, act);
         }
         #[cfg(feature = "cuda")]
         if let (Some(slots), Some(device)) =
@@ -644,7 +651,7 @@ impl MoEExperts {
         act: Activation,
     ) -> Result<Self> {
         if !cfg.gated {
-            return Self::new_ungated(cfg, experts_vb, comm, act);
+            return Self::new_ungated(cfg, experts_vb, comm, quantization_config, act);
         }
         if experts_vb.device().is_vulkan()
             && let Some((vulkan, rotations)) =
@@ -737,9 +744,11 @@ impl MoEExperts {
         cfg: &MoEExpertsConfig,
         experts_vb: ShardedVarBuilder,
         comm: &Arc<inference_quant::Comm>,
+        quantization_config: &Option<QuantizedConfig>,
         act: Activation,
     ) -> Result<Self> {
-        let weights = ungated::UngatedExpertsWeights::load(cfg, experts_vb, comm)?;
+        let weights =
+            ungated::UngatedExpertsWeights::load(cfg, experts_vb, comm, quantization_config)?;
         Ok(Self::from_backend(
             MoEExpertsBackendImpl::Ungated(weights),
             None,
@@ -1025,12 +1034,15 @@ impl MoEExperts {
             cfg.num_experts,
             cfg.hidden_size,
             cfg.moe_intermediate_size,
-            [names.gate, names.up, names.down],
+            &[names.gate, names.up, names.down],
         )?
         else {
             return Ok(None);
         };
-        let Some(kind) = stacks[0]
+        let [gate, up, down] = &stacks[..] else {
+            unreachable!("a stack for each name")
+        };
+        let Some(kind) = gate
             .ty
             .vulkan_block_kind()
             .filter(|&kind| kind != inference_tensor::vulkan::BlockKind::Mxfp4)
@@ -1053,7 +1065,6 @@ impl MoEExperts {
                 .map(|scales| Tensor::new(scales.as_slice(), device))
                 .transpose()
         };
-        let [gate, up, down] = &stacks;
         vulkan_offload::VulkanOffloadedExperts::new(
             host_vb.load_id(),
             [host(gate, kind), host(up, kind), host(down, kind)],
@@ -1112,13 +1123,22 @@ impl MoEExperts {
         slots: usize,
         device: &inference_tensor::CudaDevice,
         act: Activation,
+        quantization_config: &Option<QuantizedConfig>,
     ) -> Result<Option<Box<offload::OffloadedExperts>>> {
-        if act != Activation::Relu2 || comm.world_size() > 1 {
+        let Some(cap) = act.squared_relu_cap().filter(|_| comm.world_size() == 1) else {
             return Ok(None);
-        }
+        };
         let host_vb = experts_vb.clone().set_device(Device::Cpu);
+        let gate = offload::OffloadGate::SquaredRelu { cap };
         let Some(source) = host_vb.weight_source() else {
-            return Ok(None);
+            return Self::load_offloaded_checkpoint(
+                cfg,
+                &host_vb,
+                quantization_config,
+                slots,
+                device,
+                gate,
+            );
         };
         let keys = inference_quant::QuantizedExpertKeys::new(&host_vb.prefix());
         let [Some(up), Some(down)] = [&keys.up, &keys.down].map(|key| {
@@ -1136,7 +1156,7 @@ impl MoEExperts {
             slots,
             cfg.num_experts_per_tok,
             device,
-            offload::OffloadGate::SquaredRelu,
+            gate,
         )
         .map(|experts| Some(Box::new(experts)))
     }
@@ -1193,7 +1213,7 @@ impl MoEExperts {
                 quantization_config,
                 slots,
                 device,
-                glu,
+                offload::OffloadGate::Glu(glu),
             )
             .map(|experts| experts.map(|e| (e, ExpertRotations::default())));
         };
@@ -1244,7 +1264,7 @@ impl MoEExperts {
         quantization_config: &Option<QuantizedConfig>,
         slots: usize,
         device: &inference_tensor::CudaDevice,
-        glu: inference_quant::MoeGlu,
+        gate: offload::OffloadGate,
     ) -> Result<Option<Box<offload::OffloadedExperts>>> {
         let Some(config) = quantization_config else {
             return Ok(None);
@@ -1253,17 +1273,22 @@ impl MoEExperts {
             return Ok(None);
         }
         let names = cfg.expert_proj_names;
+        let names = [names.gate, names.up, names.down];
         let Some(stacks) = inference_quant::checkpoint_expert_stacks(
             config,
             host_vb,
             cfg.num_experts,
             cfg.hidden_size,
             cfg.moe_intermediate_size,
-            [names.gate, names.up, names.down],
+            &names[usize::from(!cfg.gated)..],
         )?
         else {
             return Ok(None);
         };
+        // the ungated kernels take no scales
+        if !cfg.gated && stacks.iter().any(|s| s.scales.is_some()) {
+            return Ok(None);
+        }
         if !stacks
             .iter()
             .all(|s| inference_quant::cpu_experts::supports(s.ty, s.dims[2]))
@@ -1274,13 +1299,16 @@ impl MoEExperts {
             .iter()
             .map(|s| inference_quant::HostExpertStack::new(s.ty, s.dims, &s.bytes, device))
             .collect::<Result<Vec<_>>>()?;
-        let scales = stacks.map(|s| s.scales);
+        let mut scales = [None, None, None];
+        for (scale, stack) in scales.iter_mut().zip(stacks).filter(|_| cfg.gated) {
+            *scale = stack.scales;
+        }
         offload::OffloadedExperts::new_scaled(
             host,
             slots,
             cfg.num_experts_per_tok,
             device,
-            offload::OffloadGate::Glu(glu),
+            gate,
             scales,
             None,
         )

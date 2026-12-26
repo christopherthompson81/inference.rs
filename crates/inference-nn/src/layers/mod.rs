@@ -2756,6 +2756,8 @@ pub enum Activation {
     NewGelu,
     Relu,
     Relu2,
+    /// `relu(c tanh(x / c))^2` over the cap `c` (NemoChonk).
+    SoftcapRelu2(f64),
     Relu6,
     Silu,
     Sigmoid,
@@ -2797,6 +2799,17 @@ impl Activation {
     }
 }
 
+impl Activation {
+    /// The soft cap on what a squared ReLU squares, `None` within for no cap; `None` for any other activation.
+    pub fn squared_relu_cap(self) -> Option<Option<f32>> {
+        match self {
+            Self::Relu2 => Some(None),
+            Self::SoftcapRelu2(cap) => Some(Some(cap as f32)),
+            _ => None,
+        }
+    }
+}
+
 impl Module for Activation {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
@@ -2805,6 +2818,9 @@ impl Module for Activation {
             Self::NewGelu => xs.gelu(),
             Self::Relu => xs.relu(),
             Self::Relu2 => inference_tensor::nn::ops::relu_sqr(xs),
+            &Self::SoftcapRelu2(cap) => {
+                inference_tensor::nn::ops::relu_sqr(&((xs / cap)?.tanh()? * cap)?)
+            }
             Self::Relu6 => xs.clamp(0f32, 6f32),
             Self::Silu => xs.silu(),
             Self::Sigmoid => inference_tensor::nn::ops::sigmoid(xs),
@@ -2845,6 +2861,7 @@ impl TryInto<inference_tensor::nn::Activation> for Activation {
             Self::LeakyRelu(x) => Ok(inference_tensor::nn::Activation::LeakyRelu(x)),
             Self::GeluPytorchTanh => Ok(inference_tensor::nn::Activation::GeluPytorchTanh),
             Self::QuickGelu
+            | Self::SoftcapRelu2(..)
             | Self::SoftcapSilu(..)
             | Self::ClampedSilu(..)
             | Self::SwigluOai(..) => {

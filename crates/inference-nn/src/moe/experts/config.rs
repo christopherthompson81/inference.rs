@@ -72,8 +72,19 @@ impl ExpertProjNames {
         up: "up",
         down: "down",
     };
+    /// NemoChonk's ungated experts, `w2(act(w1(x)))`; there is no gate to name.
+    pub const UNGATED_MISTRAL: Self = Self {
+        gate: "",
+        up: "w1",
+        down: "w2",
+    };
     /// Every naming family any model uses; source-weight probing tries each.
-    pub const KNOWN: [Self; 3] = [Self::DEFAULT, Self::MIXTRAL, Self::BARE];
+    pub const KNOWN: [Self; 4] = [
+        Self::DEFAULT,
+        Self::MIXTRAL,
+        Self::BARE,
+        Self::UNGATED_MISTRAL,
+    ];
 }
 
 /// Which expert kernel runs the forward.
