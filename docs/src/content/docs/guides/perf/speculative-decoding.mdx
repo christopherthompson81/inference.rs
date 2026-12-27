@@ -233,9 +233,9 @@ inference serve -m Qwen/Qwen3.8-27B --quant 4 \
 ```
 
 Drafting is greedy (the Markov chain picks the argmax at each position, as the reference does), and a drafter that
-ships its own YaRN scaling uses it. The Markov head may be `vanilla`, `gated` or `rnn` (a recurrent state carried across
-the block). A drafter over a reduced vocabulary scores with its own `lm_head` and names the target's tokens through its
-`d2t` table. The confidence head's early cutoff is not supported: the head loads but is unused.
+ships its own YaRN scaling uses it. The Markov head may be `vanilla` or `rnn` (a recurrent state carried across the
+block); `gated` is refused. A drafter over a reduced vocabulary scores with its own `lm_head` and names the target's
+tokens through its `d2t` table. The confidence head's early cutoff is not supported: the head loads but is unused.
 
 CohereLabs' drafter for North-Mini-Code (an `rnn` head over 32,000 tokens) and iFlytek's for Spark X2.6 4B load the same
 way:
