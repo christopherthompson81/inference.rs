@@ -72,6 +72,8 @@ let model = inference::ModelBuilder::new("google/gemma-4-E4B-it")
 | DSpark | DeepSeek V4 and V4.1 | Built into the checkpoint (`--mtp`), or beside it (`--mtp-checkpoint`) | Supported with paged attention |
 | DFlash | HunyuanOCR | The checkpoint's `dflash/` directory (`--mtp-model`) | Supported with paged attention |
 | DFlash / DFlash 2 / DSpark / DSpine | Qwen3.5, Qwen3.8, Qwen3.8-Flash-Next, Inkling 2 (DFlash 2) | DFlash, DSpark and DSpine draft checkpoints (`--mtp-model`) | Supported with paged attention |
+| DSpark | North-Mini-Code, Spark 2.5 and 2.6 | DSpark draft checkpoints and GGUFs (`--mtp-model`) | Supported with paged attention |
+| LiLiCorr | Nemotron 3.5 Bolt | LiLiCorr draft checkpoints and GGUFs (`--mtp-model`) | Supported with paged attention |
 | EAGLE-3 | Llama, Qwen3 (dense and MoE) and the other models on the shared decoder, Qwen3.5 / Qwen3.6, gpt-oss, Gemma 4 | EAGLE-3 draft checkpoints (`--mtp-model`) | Supported with paged attention on CUDA |
 
 Legacy target/draft speculative decoding has been removed. New speculative decoding features use the MTP proposer/target path.
@@ -114,6 +116,10 @@ inference serve --format gguf -m <dir> \
   -f "Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf;Qwen3.8-Flash-Next-UD-IQ4_XS-00002-of-00003.gguf;Qwen3.8-Flash-Next-UD-IQ4_XS-00003-of-00003.gguf;mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf" \
   --mtp
 ```
+
+A Qwen3.5 or Qwen3.8 head file may score a reduced vocabulary: its own `output.weight` over the kept tokens and a `d2t`
+table of the target's ids for them. Such a file also replaces the head of a model that has one, and drafts can only
+name the kept tokens; the target still verifies with its whole vocabulary.
 
 Qwen3.8-Flash-Next's head drafts from the target's hyper-connection streams before the final mixer, through one QSA
 and MoE block with its own mixer. Its DFlash 2 drafter taps the mean of the four streams.
@@ -212,12 +218,14 @@ accepts ~7 of 7 drafts on math/code and much less on thinking-mode reasoning tra
 of its training distribution. As everywhere in this engine, drafts are verified by the target:
 greedy output is byte-identical to non-speculative decoding.
 
-## DSpark (Qwen3.5 / Qwen3.8)
+## DSpark (Qwen3.5 / Qwen3.8, North-Mini-Code, Spark)
 
 DSpark drafters (DeepSeek's DeepSpec, also trained with SpecForge) are DFlash drafters with a low-rank Markov head:
 each draft's logits gain a bias keyed on the previous token, so the drafts chain across the block. They draft from
 every row of the block, the anchor included, so a block of 7 yields 7 drafts and an 8-wide verify. Pass one as
-`--mtp-model`; inference.rs detects it from `architectures` (`DSparkDraftModel`, `Qwen3DSparkModel`):
+`--mtp-model`, as a safetensors repository or a `.gguf` file; inference.rs detects it from `architectures`
+(`DSparkDraftModel`, `Qwen3DSparkModel`, `CohereDSparkModel`, `SparkX25DSparkDraftModel`), the speculators format's
+`speculators_model_type`, or the GGUF's metadata:
 
 ```bash
 inference serve -m Qwen/Qwen3.8-27B --quant 4 \
@@ -225,8 +233,20 @@ inference serve -m Qwen/Qwen3.8-27B --quant 4 \
 ```
 
 Drafting is greedy (the Markov chain picks the argmax at each position, as the reference does), and a drafter that
-ships its own YaRN scaling uses it. Not yet supported: the confidence head's early cutoff (the head loads but is
-unused), the speculators export format (`DSparkSpeculator`), reduced draft vocabularies, and non-Qwen3 backbones.
+ships its own YaRN scaling uses it. The Markov head may be `vanilla` or `rnn` (a recurrent state carried across the
+block); `gated` is refused. A drafter over a reduced vocabulary scores with its own `lm_head` and names the target's
+tokens through its `d2t` table. The confidence head's early cutoff is not supported: the head loads but is unused.
+
+CohereLabs' drafter for North-Mini-Code (an `rnn` head over 32,000 tokens) and iFlytek's for Spark X2.6 4B load the same
+way:
+
+```bash
+inference serve -m XHToken/Spark-X2.6-4B --mtp-model XHToken/Spark-X2.6-4B-DSpark
+```
+
+On an RTX 3090, Spark's 7 drafts take the Q8_0 target from 149 to 273 tok/s on code and 368 on a word problem, and lose
+10% on open prose. On the MoE targets fewer drafts pay better: North-Mini-Code gains at 3 on code and math only, and
+Qwen3.6 35B's reduced-vocabulary drafter (RedHatAI) gains at 4 on every prompt tried, 249 against 166 tok/s on code.
 
 Published DSpark drafters attend to the whole context rather than a window. On CUDA such a drafter (and any DFlash
 drafter with a full-attention layer) keeps its context in the target's paged KV cache as extra layers, at the model's
@@ -278,6 +298,27 @@ RTX 3090 with a 4-bit GGUF target, 7 drafts accept about as DFlash 2's do; 15 ac
 word problem) for a step about 20% longer, which pays where drafts are accepted deep (a word problem 269 against 228
 tok/s) and not on code or review text, where 7 stays faster. Not supported: the terminal token residual, reduced draft vocabularies,
 and the reference's confidence-based dynamic verification.
+
+## LiLiCorr (Nemotron 3.5 Bolt)
+
+[LiLiCorr](https://arxiv.org/abs/2608.20530) drafters are DFlash drafters whose drafts are a walk through the lattice of
+each row's top candidates, scored together by a small transformer. Pass NVIDIA's drafter for Nemotron 3.5 Bolt as
+`--mtp-model`, as its safetensors repository or as the `.gguf` file itself; inference.rs detects it from `architectures`
+(`LiLiCorrDraftModel`) or the GGUF's metadata, and keeps its NVFP4 weights as stored:
+
+```bash
+inference serve --format gguf -m nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF \
+  -f NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf \
+  --mtp-model nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr
+```
+
+Drafting is probabilistic at a sampling temperature (each draft drawn from the walk's distribution) and greedy otherwise
+or with `--mtp-draft-sampling greedy`. A drafter weight type (`--mtp-draft-isq`) leaves the scorer as stored. Not
+supported: a drafter with its own `lm_head`, and tree drafting.
+
+`--mtp-n-predict 3` is the best fixed depth on an RTX 3090: with every expert on the GPU it decodes code at 117 tok/s
+and a word problem at 131, against 87 plain, and prose at 85. The model fills a 24 GB card, so beside the drafter some of
+its experts move to host memory unless the layers are mapped by hand (`-n 0:88`, with a short `--pa-context-len`).
 
 ## EAGLE-3 (Llama, Qwen3, Qwen3.5 / Qwen3.6, gpt-oss, Gemma 4)
 

@@ -305,6 +305,16 @@ impl GgufBindingResolver for HashMap<String, GgufTensorBinding> {
 }
 
 const GGML_TYPE_I32: u32 = 26;
+const GGML_TYPE_I64: u32 = 27;
+
+// an integer tensor's dtype, read as stored
+fn integer_dtype(raw: u32) -> Option<DType> {
+    match raw {
+        GGML_TYPE_I32 => Some(DType::I32),
+        GGML_TYPE_I64 => Some(DType::I64),
+        _ => None,
+    }
+}
 
 pub struct GgufWeightSource {
     archive: Arc<GgufArchive>,
@@ -587,11 +597,12 @@ impl GgufWeightSource {
     fn materialize_stored(&self, binding: &GgufTensorBinding, device: &Device) -> Result<Tensor> {
         match binding {
             GgufTensorBinding::Tensor(name)
-                if self.archive.tensor_info(name)?.dtype().raw() == GGML_TYPE_I32 =>
+                if let Some(dtype) =
+                    integer_dtype(self.archive.tensor_info(name)?.dtype().raw()) =>
             {
                 let info = self.archive.tensor_info(name)?;
                 let bytes = self.archive.tensor_data(name)?.into_bytes();
-                Tensor::from_raw_buffer(&bytes, DType::I32, info.shape(), device)
+                Tensor::from_raw_buffer(&bytes, dtype, info.shape(), device)
             }
             GgufTensorBinding::Tensor(name) if self.is_fp8(name)? => {
                 let dims = self.archive.tensor_info(name)?.shape();
@@ -1921,7 +1932,8 @@ fn validate_binding_storage(
     match binding {
         GgufTensorBinding::Tensor(name) => {
             let dtype = archive.tensor_info(name)?.dtype();
-            let own_path = matches!(dtype.raw(), GGML_TYPE_I32 | GGML_TYPE_F8_E4M3)
+            let own_path = integer_dtype(dtype.raw()).is_some()
+                || dtype.raw() == GGML_TYPE_F8_E4M3
                 || stored_scales(dtype.raw()).is_some();
             if !own_path && dtype.gguf_type().is_none() {
                 inference_tensor::bail!(
@@ -2140,11 +2152,8 @@ fn infer_binding_dtype(
 ) -> Result<DType> {
     match binding {
         GgufTensorBinding::Tensor(name) => {
-            if archive.tensor_info(name)?.dtype().raw() == GGML_TYPE_I32 {
-                Ok(DType::I32)
-            } else {
-                Ok(source_dtype)
-            }
+            let raw = archive.tensor_info(name)?.dtype().raw();
+            Ok(integer_dtype(raw).unwrap_or(source_dtype))
         }
         GgufTensorBinding::Mxfp4Blocks(name) | GgufTensorBinding::Mxfp4Scales(name) => {
             let info = archive.tensor_info(name)?;

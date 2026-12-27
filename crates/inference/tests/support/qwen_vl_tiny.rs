@@ -362,7 +362,7 @@ fn record_qwen3_5(moe: bool, mtp: bool) -> anyhow::Result<tempfile::TempDir> {
     recording::record_checkpoint_with_shapes(
         &files,
         MOE_LAYERS + usize::from(mtp),
-        MLX_PROBES,
+        &[MLX_PROBES, &["mtp.d2t"]].concat(),
         shapes,
         |vb, metadata| {
             Qwen3_5Model::new(&cfg, vb, true, metadata, AttentionImplementation::Eager).map(|_| ())

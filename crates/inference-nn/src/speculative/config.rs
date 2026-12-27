@@ -2,15 +2,17 @@ use std::path::PathBuf;
 
 /// The `architectures` entry naming a DSpine drafter (`DSpineDraftModel`).
 pub const DSPINE_ARCHITECTURE: &str = "DSpine";
+pub const LILICORR_ARCHITECTURE: &str = "LiLiCorr";
 
-/// Whether an `architectures` entry names a drafter checkpoint the drafters crate loads: DFlash, DFlash 2, DSpark or
-/// DSpine.
+/// Whether an `architectures` entry names a drafter checkpoint the drafters crate loads: DFlash, DFlash 2, DSpark,
+/// DSpine, UBTree or LiLiCorr.
 pub fn is_drafter_architecture(name: &str) -> bool {
     name.contains("DFlash")
         || name.contains("Dflash")
         || name.contains("DSpark")
         || name.contains(DSPINE_ARCHITECTURE)
         || name.contains(UBTREE_ARCHITECTURE)
+        || name.contains(LILICORR_ARCHITECTURE)
 }
 
 const UBTREE_ARCHITECTURE: &str = "UBTree";

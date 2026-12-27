@@ -13,8 +13,8 @@ use inference_quant::QuantMethod;
 use inference_tensor::{DType, Device, Result, Tensor, Var};
 
 use super::{
-    DFlashDraftModel, DFlashPagedCache, DFlashProposalBatch, Markov, PagedDraftMeta,
-    PagedDraftSlots, PoolDraftMeta, WindowedKvQuery, dflash_rope_from_positions,
+    DFlashDraftModel, DFlashPagedCache, DFlashProposalBatch, PagedDraftMeta, PagedDraftSlots,
+    PoolDraftMeta, WindowedKvQuery, dflash_rope_from_positions,
 };
 
 // the fewest block-table columns a graph keeps; wider tables round up to a power of two, so a growing context
@@ -247,6 +247,7 @@ impl DFlashDraftModel {
             || !self.uses_paged_kv()
             || self.selector.is_some()
             || self.dspine.is_some()
+            || self.lilicorr.is_some()
             || run.seq_ids.is_empty()
             || run.n_predict == 0
         {
@@ -282,7 +283,7 @@ impl DFlashDraftModel {
             return Ok(None);
         }
         let rows = self.paged_graph_rows(key, run)?;
-        let contexts = self.paged_graph_contexts(key, run.seq_ids)?;
+        let contexts = self.stacked_head_contexts(run.seq_ids, key.batch_bucket)?;
         if let Some(position) = state.entries.iter().position(|entry| {
             entry.key == key
                 && Arc::ptr_eq(&entry.token_embedding, run.token_embedding)
@@ -405,38 +406,6 @@ impl DFlashDraftModel {
         })
     }
 
-    /// Each row's recurrent Markov head context `[bucket, hidden]`, padded rows zero.
-    fn paged_graph_contexts(
-        &self,
-        key: PagedGraphKey,
-        seq_ids: &[usize],
-    ) -> Result<Option<Tensor>> {
-        if !matches!(self.markov, Some(Markov::Recurrent(_))) {
-            return Ok(None);
-        }
-        let contexts = self
-            .markov_contexts
-            .lock()
-            .expect("dflash markov contexts poisoned");
-        let rows = seq_ids
-            .iter()
-            .map(|seq_id| {
-                contexts.get(seq_id).cloned().ok_or_else(|| {
-                    inference_tensor::Error::msg(
-                        "a recurrent Markov draft for a sequence with no committed context",
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let stacked = Tensor::stack(&rows, 0)?;
-        let pad = key.batch_bucket - seq_ids.len();
-        if pad == 0 {
-            return Ok(Some(stacked));
-        }
-        let padding = Tensor::zeros((pad, stacked.dim(1)?), stacked.dtype(), stacked.device())?;
-        Ok(Some(Tensor::cat(&[&stacked, &padding], 0)?))
-    }
-
     /// The pass over a graph's buffers: the drafts `[bucket, drafts]`.
     fn paged_graph_pass(
         &self,
@@ -497,7 +466,7 @@ impl DFlashDraftModel {
             },
             run.paged,
         )?;
-        drafted.markov_context = buffers.contexts.as_ref().map(Var::as_detached_tensor);
+        drafted.head_context = buffers.contexts.as_ref().map(Var::as_detached_tensor);
         let mut logits = run.lm_head.forward(&drafted.rows)?;
         if (self.output_multiplier - 1.0).abs() > f64::EPSILON {
             logits = (logits * self.output_multiplier)?;

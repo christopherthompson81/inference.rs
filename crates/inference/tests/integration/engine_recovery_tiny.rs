@@ -42,8 +42,9 @@ const DFLASH_WINDOW: usize = 16;
 const PATIENCE: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(20);
 const PANIC_TEXT: &str = "injected on the engine thread";
+const ACTIVE_BLOCKS: &str = "inference_kv_cache_blocks_active";
 const HELD_GAUGES: [&str; 5] = [
-    "inference_kv_cache_blocks_active",
+    ACTIVE_BLOCKS,
     "inference_kv_cache_blocks_available",
     "inference_kv_cache_blocks_prefix_cached",
     "inference_recurrent_state_slots_used",
@@ -71,6 +72,25 @@ fn held(metrics: &PrometheusHandle) -> Vec<String> {
         .collect::<Vec<_>>();
     held.sort();
     held
+}
+
+// What an idle engine holds: the last step publishes before the reply's blocks are free.
+async fn held_idle(metrics: &PrometheusHandle) -> anyhow::Result<Vec<String>> {
+    let started = Instant::now();
+    loop {
+        tokio::time::sleep(10 * POLL).await;
+        let held = held(metrics);
+        let busy = held
+            .iter()
+            .any(|line| line.starts_with(ACTIVE_BLOCKS) && !line.ends_with(" 0"));
+        if !busy {
+            return Ok(held);
+        }
+        anyhow::ensure!(
+            started.elapsed() < PATIENCE,
+            "an idle engine holds blocks: {held:?}"
+        );
+    }
 }
 
 // the gauges settle just after the last reply
@@ -128,9 +148,7 @@ async fn assert_recovers_drafting(
     let model = load().await?;
     let expected = traces_of(&model).await?;
     anyhow::ensure!(drafts == (drafted(&model)? > 0), "drafts: {drafts}");
-    // the last step publishes before the reply's blocks are free
-    tokio::time::sleep(10 * POLL).await;
-    let expected_held = held(&metrics);
+    let expected_held = held_idle(&metrics).await?;
     for crashed in 1..=CRASHES {
         crash(&model).await?;
         let after = traces_of(&model)

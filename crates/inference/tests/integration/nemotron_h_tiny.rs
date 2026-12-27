@@ -130,6 +130,8 @@ const DSPARK_WINDOW: usize = 32;
 // DSpark drafts from the anchor row too, so its block of 3 rows yields as many drafts as DFlash's 4
 const DSPARK_BLOCK: usize = 3;
 const DSPARK_MARKOV_RANK: usize = 8;
+const LILICORR_BLOCK: usize = 4;
+const LILICORR_WINDOW: usize = 32;
 
 /// The checkpoint's attention width and, for latent MoE, the routed experts' width.
 #[derive(Clone, Copy)]
@@ -607,6 +609,55 @@ async fn a_dspark_drafter_drafts_on_cuda_without_changing_greedy_output() -> any
         Some(DSPARK_MARKOV_RANK),
     )?;
     external_drafter_keeps_greedy_output(&drafter, DSPARK_BLOCK).await
+}
+
+// the recurrent head over a reduced vocabulary, inside the drafter's decode graph
+#[tokio::test]
+async fn a_cohere_dspark_drafter_drafts_on_cuda_without_changing_greedy_output()
+-> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let drafter = tiny_drafter::tiny_cohere_dspark(
+        &DRAFTER_TARGET,
+        DSPARK_BLOCK,
+        DSPARK_WINDOW,
+        DSPARK_MARKOV_RANK,
+    )?;
+    external_drafter_keeps_greedy_output(&drafter, DSPARK_BLOCK).await
+}
+
+// Spark's gated layers and tap norms, inside the drafter's decode graph
+#[tokio::test]
+async fn a_spark_dspark_drafter_drafts_on_cuda_without_changing_greedy_output() -> anyhow::Result<()>
+{
+    if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let drafter = tiny_drafter::tiny_spark_dspark(
+        &DRAFTER_TARGET,
+        DSPARK_BLOCK,
+        DSPARK_WINDOW,
+        DSPARK_MARKOV_RANK,
+    )?;
+    external_drafter_keeps_greedy_output(&drafter, DSPARK_BLOCK).await
+}
+
+// LiLiCorr with every layer windowed, as Bolt's: its scorer reads each sequence's last committed row inside the graph
+#[tokio::test]
+async fn a_lilicorr_drafter_drafts_on_cuda_without_changing_greedy_output() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let drafter = tiny_drafter::tiny_lilicorr(
+        &DRAFTER_TARGET,
+        LILICORR_BLOCK,
+        serde_json::json!({
+            "layer_types": ["sliding_attention"],
+            "sliding_window": LILICORR_WINDOW,
+        }),
+    )?;
+    external_drafter_keeps_greedy_output(&drafter, LILICORR_BLOCK - 1).await
 }
 
 async fn external_drafter_keeps_greedy_output(

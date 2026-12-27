@@ -30,6 +30,10 @@ macro_rules! decoder_loader {
         $crate::decoder_loader!($loader, $config, |_: &$config, spec, vb| (spec, vb));
     };
     ($loader:ident, $config:ty, $place:expr) => {
+        $crate::decoder_loader!($loader, $config, $place, |model, _| model);
+    };
+    // `$drafters` attaches what an external drafter needs, given the paged cache's planned sequences
+    ($loader:ident, $config:ty, $place:expr, $drafters:expr) => {
         impl $loader {
             fn spec(config: &str) -> anyhow::Result<$crate::decoder::DecoderSpec> {
                 Ok(<$config>::from_json(config)?.decoder_spec()?)
@@ -47,9 +51,14 @@ macro_rules! decoder_loader {
                 let is_gptx = self.is_gptx_for(config, &metadata)?;
                 let config = <$config>::from_json(config)?;
                 let (spec, vb) = ($place)(&config, config.decoder_spec()?, vb);
-                Ok(Box::new(<$crate::decoder::CausalLm>::new(
-                    &spec, vb, is_gptx, metadata, attention,
-                )?))
+                let serving = metadata.paged_kv.and_then(|layout| layout.serving_capacity);
+                let model =
+                    <$crate::decoder::CausalLm>::new(&spec, vb, is_gptx, metadata, attention)?;
+                let drafters: fn(
+                    $crate::decoder::CausalLm,
+                    Option<usize>,
+                ) -> $crate::decoder::CausalLm = $drafters;
+                Ok(Box::new(drafters(model, serving)))
             }
 
             fn is_gptx(&self, config: &str) -> anyhow::Result<bool> {

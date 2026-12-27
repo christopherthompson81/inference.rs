@@ -55,7 +55,6 @@ const FC_NORMS: &str = "fcs";
 const FC_INPUT_NORM: &str = "input_norm";
 const FINAL_NORM: &str = "norm";
 const LM_HEAD: &str = "lm_head";
-const D2T: &str = "d2t";
 const EMBED_TOKENS: &str = "embed_tokens";
 const EMBED_TOKENS_WEIGHT: &str = "embed_tokens.weight";
 // the target-to-draft id mask, which nothing reads
@@ -751,8 +750,19 @@ impl Eagle3Drafter {
             isq(spec.replicated_linear(cfg.hidden_size, draft_vocab, false, vb.pp(LM_HEAD))?)?;
         let vocab = (draft_vocab != target.vocab_size)
             .then(|| {
+                let archive = cfg
+                    .gguf
+                    .as_ref()
+                    .map(|path| inference_quant::GgufArchive::open([path]))
+                    .transpose()?;
+                let ids = crate::speculative::draft_target_ids(
+                    &vb,
+                    archive.as_ref(),
+                    draft_vocab,
+                    target.vocab_size,
+                )?;
                 draft_vocab_map(
-                    draft_offsets(&vb, cfg.gguf.as_deref())?,
+                    &ids,
                     draft_vocab,
                     target.vocab_size,
                     target.device,
@@ -900,54 +910,13 @@ fn gguf_var_builder(path: &Path, device: &Device, dtype: DType) -> Result<Sharde
 }
 
 // each target id's draft id (`target = draft + d2t[draft]`), the floor's column past the draft vocabulary otherwise
-// the draft-to-target offsets: a checkpoint's `d2t` tensor, or a GGUF's, which llama.cpp stores as the target ids
-fn draft_offsets(vb: &ShardedVarBuilder, gguf: Option<&Path>) -> Result<Vec<i64>> {
-    let Some(path) = gguf else {
-        return vb
-            .get_unchecked_dtype(D2T, DType::I64)?
-            .to_device(&Device::Cpu)?
-            .to_vec1::<i64>();
-    };
-    let archive = inference_quant::GgufArchive::open([path])?;
-    let data = archive.tensor_data(D2T)?;
-    Ok(data
-        .bytes()
-        .as_chunks::<{ std::mem::size_of::<i64>() }>()
-        .0
-        .iter()
-        .map(|bytes| i64::from_le_bytes(*bytes))
-        .zip(0i64..)
-        .map(|(target, draft)| target - draft)
-        .collect())
-}
-
 fn draft_vocab_map(
-    d2t: Vec<i64>,
+    ids: &[u32],
     draft_vocab: usize,
     target_vocab: usize,
     device: &Device,
     dtype: DType,
 ) -> Result<DraftVocab> {
-    if d2t.len() != draft_vocab {
-        inference_tensor::bail!(
-            "the EAGLE-3 `d2t` has {} entries for a {draft_vocab}-token draft vocabulary",
-            d2t.len()
-        );
-    }
-    let ids = d2t
-        .iter()
-        .enumerate()
-        .map(|(id, offset)| {
-            u32::try_from(id as i64 + offset)
-                .ok()
-                .filter(|&t| (t as usize) < target_vocab)
-                .ok_or_else(|| {
-                    msg(format!(
-                        "EAGLE-3 draft id {id} maps outside the target vocabulary"
-                    ))
-                })
-        })
-        .collect::<Result<Vec<_>>>()?;
     #[allow(clippy::cast_possible_truncation)]
     let mut gather = vec![draft_vocab as u32; target_vocab];
     for (draft, &target) in ids.iter().enumerate() {

@@ -1,4 +1,5 @@
 pub mod config;
+pub mod draft_vocab;
 pub mod logging;
 pub mod mtp;
 #[cfg(all(feature = "cuda", target_family = "unix"))]
@@ -10,9 +11,11 @@ pub mod target;
 pub mod tree;
 
 pub use config::{
-    CHECKPOINT_DRAFTER_WEIGHTS, DSPINE_ARCHITECTURE, MtpConfig, MtpDraftSamplingMethod,
-    MtpRuntimeConfig, SpeculativeConfig, config_carries_drafter, is_drafter_architecture,
+    CHECKPOINT_DRAFTER_WEIGHTS, DSPINE_ARCHITECTURE, LILICORR_ARCHITECTURE, MtpConfig,
+    MtpDraftSamplingMethod, MtpRuntimeConfig, SpeculativeConfig, config_carries_drafter,
+    is_drafter_architecture,
 };
+pub use draft_vocab::{checked_ids, draft_target_ids};
 pub use logging::{SpeculativeAttachInfo, SpeculativeAttachKind};
 pub use policy::{
     AUTO_DEPTHS, AUTO_EXTRA_DEPTH_GRAPH_MAX_BATCH, AUTO_MAX_DEPTH, SpeculativeBatchObservation,

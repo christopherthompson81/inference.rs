@@ -87,13 +87,20 @@ macro_rules! impl_cohere_loader {
                 normal_loading_metadata: NormalLoadingMetadata,
                 attention_mechanism: AttentionImplementation,
             ) -> Result<Box<dyn NormalModel + Send + Sync>> {
-                Ok(Box::new(Model::new(
+                let serving = normal_loading_metadata
+                    .paged_kv
+                    .and_then(|layout| layout.serving_capacity);
+                let model = Model::new(
                     &CohereConfig::from_json(config)?.decoder_spec($generation)?,
                     vb,
                     self.is_gptx_for(config, &normal_loading_metadata)?,
                     normal_loading_metadata,
                     attention_mechanism,
-                )?))
+                )?;
+                Ok(Box::new(model.with_external_drafters(
+                    inference_drafters::host::attach_to_decoder,
+                    serving,
+                )))
             }
 
             fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {

@@ -68,6 +68,7 @@ mod pack_factor;
 mod packed_int4;
 mod pending_layer;
 mod pertensor_fp8;
+mod reduced_head;
 pub mod rotary;
 pub mod safetensors;
 mod scalar_fp8;
@@ -322,6 +323,7 @@ pub use gguf::{
     unquantized_activation_pair,
 };
 pub use gguf::{gptaq, iq_quantize, requantize};
+pub use reduced_head::ReducedHead;
 /// Runs `f`; without CUDA there are no tile-ordered matvecs to share an input's quantized activations.
 #[cfg(not(feature = "cuda"))]
 pub fn with_shared_input<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {

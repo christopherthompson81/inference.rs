@@ -7,4 +7,7 @@ pub mod draft_head;
 pub mod dspine;
 pub mod host;
 mod inkling;
+mod lilicorr;
+mod markov;
 pub mod ubtree;
+mod walk;

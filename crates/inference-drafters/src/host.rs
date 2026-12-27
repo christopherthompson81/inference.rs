@@ -326,8 +326,11 @@ impl ExternalDrafter {
             table: target.token_embedding(),
             embed: &embed,
         };
-        self.drafter
-            .precapture_cuda_graphs(n, embedding, &target.draft_lm_head())
+        self.drafter.precapture_cuda_graphs(
+            n,
+            embedding,
+            &self.drafter.scoring_head(target.draft_lm_head()),
+        )
     }
 
     /// The noise rows `[anchor, mask, ...]` that draft `n` tokens, `[batch, rows, hidden]`, embedded in one call.
@@ -501,7 +504,7 @@ impl ExternalDrafter {
             return Ok(None);
         }
         if self.tree && drafter.has_selector() && target.verifies_trees() {
-            let lm_head = target.draft_lm_head();
+            let lm_head = drafter.scoring_head(target.draft_lm_head());
             let noise =
                 self.noise_embedding(target, ctx.sampled_tokens, drafter.max_drafts(), device)?;
             let hidden = drafter.draft_hidden_batch(
@@ -565,7 +568,7 @@ impl ExternalDrafter {
                 inverse_temperatures,
                 uniforms,
             });
-        let lm_head = target.draft_lm_head();
+        let lm_head = drafter.scoring_head(target.draft_lm_head());
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         if sampling.is_none()
             && let Some(paged) = dflash_paged_cache(drafter, &ctx.cache)
@@ -626,6 +629,7 @@ impl ExternalDrafter {
                 &hidden,
                 ctx.sampled_tokens,
                 sampling,
+                target.token_embedding(),
                 &lm_head,
             )?)
             .map(Some)

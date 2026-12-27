@@ -22,6 +22,8 @@ const MOE_INTERMEDIATE: usize = 32;
 const EXPERTS: usize = 4;
 // The alternate MLX layout the loaders probe for; leaving it absent selects the HF names.
 const MLX_NAMES: &[&str] = &["vision_tower.", "language_model."];
+// the optional table of an MTP head over a reduced vocabulary
+const REDUCED_HEAD_IDS: &str = "mtp.d2t";
 
 fn text() -> Value {
     json!({
@@ -202,7 +204,8 @@ fn sizing_matches_the_loaded_weights(
     let base = config(patched(text, json!({ "mtp_num_hidden_layers": 1 })));
     let with_mtp = patched(base.clone(), json!({ "_inference_mtp": true }));
     shapes.extend(experts_under(std::iter::once("mtp.layers.0".to_string())));
-    let (_, seen) = load_synthesized(MLX_NAMES, shapes, DType::F32, |vb| {
+    let absent = [MLX_NAMES, &[REDUCED_HEAD_IDS]].concat();
+    let (_, seen) = load_synthesized(&absent, shapes, DType::F32, |vb| {
         loader.load(
             &with_mtp.to_string(),
             vb,
