@@ -42,7 +42,7 @@ inference serve --format gguf -m <repo or folder> -f <file>.gguf
 
 `lfm2-d1` chooses each question's labels from its type and keys (a choice's single-letter keys, else `A`, `B`, ...; a score's level digits; `yes` / `no` for a noul) and scores each by its best spelling. It and `vllm-d3` accept a null `state`.
 
-`lfm3-d1` (LiquidAI's d1-2B, e.g. `LiquidAI/d1-2B-GGUF`) asks as `lfm2-d1` does; a `score` is its median level, not the expected one. Its full-attention layers read the prompt both ways, so the whole prompt runs in one pass and the server keeps no prefix cache for it. The `multiple`, `number`, `text`, `date` and `box` questions that LiquidAI's own code also asks are not part of the API here. The [LFM Open License](/guides/models/model-family-notes/#lfm3) limits its commercial use.
+`lfm3-d1` (LiquidAI's d1-2B, e.g. `LiquidAI/d1-2B-GGUF`) asks as `lfm2-d1` does; a `score` is its median level, not the expected one. Its full-attention layers read the prompt both ways, so the whole prompt runs in one pass and the server keeps no prefix cache for it. The `multiple`, `number`, `text`, `date` and `box` questions that LiquidAI's own code also asks are not part of the API here. `lfm3-d1-omni` (d1-Omni-2B) is the same over LFM3-Omni and also hears audio clips (below). The [LFM Open License](/guides/models/model-family-notes/#lfm3) limits the commercial use of both.
 
 `clef` (its own `clef` architecture over Qwen3.5) decides every question of a request together: one prompt lists them all, and a joint head scores each option from the question and option spans of that prompt. Like `kev`, it answers decisions only.
 
@@ -54,7 +54,7 @@ inference serve --format gguf -m <repo or folder> -f <file>.gguf
 
 ### Images and audio
 
-`openjev`, `pplx-decider`, `vllm-d3`, `lfm2-d1`, `lfm3-d1`, `h2o-lightning`, `clef` and `lfm2-d1-omni` read images when the model loads with its projector (an `mmproj*.gguf` beside the model, or `--mmproj`). Send them as data URLs in `files` (or `images`), or as `image_url` parts of a chat-message `state`, which leave the state:
+`openjev`, `pplx-decider`, `vllm-d3`, `lfm2-d1`, `lfm3-d1`, `lfm3-d1-omni`, `h2o-lightning`, `clef` and `lfm2-d1-omni` read images when the model loads with its projector (an `mmproj*.gguf` beside the model, or `--mmproj`). Send them as data URLs in `files` (or `images`), or as `image_url` parts of a chat-message `state`, which leave the state:
 
 ```json
 {"state": "A photo from the street.",
@@ -66,6 +66,8 @@ inference serve --format gguf -m <repo or folder> -f <file>.gguf
 A request takes up to 8. A model may calibrate its answers on images apart (h2o-lightning's `image` temperature).
 
 `lfm2-d1-omni` also reads one audio clip (a WAV, MP3, FLAC or OGG data URL in `files`, or an `input_audio` part of a chat-message `state`), resampled to 16 kHz, padded to half a second and cut at 30 s. A request has images or one clip, not both. The media go ahead of the prompt, which is then cut to 896 tokens beside images and 15360 beside audio, and its answers with media are uncalibrated (temperature 1), as llama.cpp's are. Where many large images leave the prompt no room in the 16384 positions, the request is refused (llama.cpp would cut the prompt further).
+
+`lfm3-d1-omni` reads images and clips together, sent the same ways, in the order the request gives them; the order can change the answer. Spoken questions and videos, which LiquidAI's own code also takes, are not part of the API here.
 
 ## Asking questions
 

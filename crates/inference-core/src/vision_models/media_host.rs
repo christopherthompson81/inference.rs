@@ -520,6 +520,7 @@ pub(crate) fn media_processor_with_placeholder(
         special_tokens,
         template_action,
         image_placeholder,
+        audio_placeholder: None,
         user_control_tokens: &[],
         prompt_prefix: "",
     })
@@ -530,6 +531,7 @@ pub(crate) struct MediaProcessor {
     pub special_tokens: &'static [&'static str],
     pub template_action: MessagesAction,
     pub image_placeholder: Option<String>,
+    pub audio_placeholder: Option<String>,
     pub user_control_tokens: &'static [&'static str],
     pub prompt_prefix: &'static str,
 }
@@ -537,6 +539,10 @@ pub(crate) struct MediaProcessor {
 impl Processor for MediaProcessor {
     fn image_placeholder(&self) -> Option<String> {
         self.image_placeholder.clone()
+    }
+
+    fn audio_placeholder(&self) -> Option<String> {
+        self.audio_placeholder.clone()
     }
 
     fn inputs_processor(&self) -> Arc<dyn InputsProcessor> {

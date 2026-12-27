@@ -1059,13 +1059,28 @@ pub fn check_media(
         }
         return Ok(());
     }
-    if audios > 0 {
+    if audios > 0 && profile.audio_placeholder.is_none() {
         return fail("this decision model does not take audio");
     }
-    if profile.image_placeholder.is_none() {
+    if images > 0 && profile.image_placeholder.is_none() {
         return fail(NO_PROJECTOR);
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Audio,
+}
+
+/// The text each of a request's media takes in the prompt, in the request's order.
+pub fn media_placeholders(profile: &LabelDecision, order: &[MediaKind]) -> Value {
+    let placeholder = |kind: &MediaKind| match kind {
+        MediaKind::Image => profile.image_placeholder.as_deref().unwrap_or_default(),
+        MediaKind::Audio => profile.audio_placeholder.as_deref().unwrap_or_default(),
+    };
+    json!(order.iter().map(placeholder).collect::<Vec<_>>())
 }
 
 /// The request's own media markers made plain text, as llama.cpp's server makes them, in the state and questions.
@@ -1433,6 +1448,11 @@ mod tests {
         d3.image_placeholder = Some("<img>".into());
         assert!(check_media(&d3, 1, 0).is_ok());
         assert!(check_media(&d3, 0, 1).is_err());
+        d3.audio_placeholder = Some("<sound>".into());
+        assert!(check_media(&d3, 2, 1).is_ok());
+        let order = [MediaKind::Image, MediaKind::Audio, MediaKind::Image];
+        let placed = media_placeholders(&d3, &order);
+        assert_eq!(placed, json!(["<img>", "<sound>", "<img>"]));
     }
 
     #[test]

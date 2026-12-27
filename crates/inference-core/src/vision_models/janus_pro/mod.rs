@@ -23,6 +23,7 @@ processor_factory!(JanusProLoader => |model_config, processor_config, _, _| {
         special_tokens: &[],
         template_action: MessagesAction::Keep,
         image_placeholder: None,
+        audio_placeholder: None,
         user_control_tokens: &[],
         prompt_prefix: if system_prompt { DEFAULT_SYSTEM_PROMPT } else { "" },
     })

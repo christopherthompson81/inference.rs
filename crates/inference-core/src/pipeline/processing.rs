@@ -69,6 +69,10 @@ pub trait Processor {
     fn image_placeholder(&self) -> Option<String> {
         None
     }
+    /// As `image_placeholder`, for one audio clip.
+    fn audio_placeholder(&self) -> Option<String> {
+        None
+    }
     fn retain_prefix_cached_images(&self) -> bool {
         false
     }

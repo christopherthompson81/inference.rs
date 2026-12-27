@@ -707,6 +707,7 @@ impl MultimodalLoader {
                 .map(|decision| {
                     let mut decision = (*decision).clone();
                     decision.image_placeholder = processor.image_placeholder();
+                    decision.audio_placeholder = processor.audio_placeholder();
                     Arc::new(decision)
                 }),
             audio_transcriber: self.inner.audio_transcriber(&config),

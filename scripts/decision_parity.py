@@ -6,7 +6,7 @@ A confidence is derived from the probabilities and jumps where two options tie, 
 Not part of local_ci.sh: it needs an `inference` and a llama.cpp build and the files in a local directory.
 
 usage: decision_parity.py MODEL.gguf MMPROJ.gguf --llama-server BINARY [--inference BINARY] [--port 18494]
-         [--image FILE]... [--audio FILE.wav]... [--dtype auto] [--tolerance 0.06] [--alone]
+         [--image FILE]... [--audio FILE.wav]... [--dtype auto] [--tolerance 0.06] [--mixed] [--alone]
 """
 
 import argparse
@@ -77,6 +77,7 @@ def main():
     parser.add_argument("--port", type=int, default=18494)
     parser.add_argument("--image", action="append", default=[])
     parser.add_argument("--audio", action="append", default=[])
+    parser.add_argument("--mixed", action="store_true", help="also ask about the first image and clip together")
     parser.add_argument("--alone", action="store_true",
                         help="one question a request: llama.cpp reads those of a request in one prompt for lfm3-d1")
     parser.add_argument("--dtype", default="auto")
@@ -86,6 +87,10 @@ def main():
     for kind, files in (("image", args.image), ("audio", args.audio)):
         for i, file in enumerate(files):
             requests[f"{kind} {i}"] = {"state": None, "files": [data_url(file, kind)], "questions": MEDIA_QUESTIONS}
+    if args.mixed:
+        files = [data_url(args.audio[0], "audio"), data_url(args.image[0], "image")]
+        requests["clip, image"] = {"state": None, "files": files, "questions": MEDIA_QUESTIONS}
+        requests["image, clip"] = {"state": None, "files": files[::-1], "questions": MEDIA_QUESTIONS}
     if args.alone:
         requests = {f"{name}, {key}": body | {"questions": {key: question}}
                     for name, body in requests.items() for key, question in body["questions"].items()}

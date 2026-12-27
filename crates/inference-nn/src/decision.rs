@@ -590,6 +590,8 @@ pub struct LabelDecision {
     pub marker: Option<u32>,
     /// the text one image takes in the rendered prompt, when the model loaded with its projector
     pub image_placeholder: Option<String>,
+    /// as `image_placeholder`, for one audio clip
+    pub audio_placeholder: Option<String>,
     /// the codes a per-question family may label with (`d1_codes`) that are one token, with and without a leading
     /// space
     pub single_tokens: HashMap<String, u32>,
@@ -635,6 +637,7 @@ impl LabelDecision {
             single_tokens: HashMap::new(),
             marker: None,
             image_placeholder: None,
+            audio_placeholder: None,
         })
     }
 
