@@ -7369,8 +7369,67 @@ mod tests {
         Ok(())
     }
 
+    // each test process builds every pipeline, so these share one
+    crate::gpu_cases!(
+        vulkan_cases,
+        [
+            vulkan_elementwise_ops_match_the_cpu,
+            vulkan_qsa_scores_match_the_gathered_sums,
+            vulkan_tensors_compute_as_the_cpu_does,
+            vulkan_half_conversions_match_the_cpu,
+            vulkan_e4m3_conversions_match_the_cpu,
+            a_half_weight_linear_matches_its_f32_layer,
+            vulkan_quantized_matmuls_match_the_dequantized_weight,
+            vulkan_weight_encoders_write_the_cpu_bytes,
+            vulkan_expert_matvecs_match_the_dequantized_experts,
+            vulkan_moe_combine_sums_each_rows_routes,
+            vulkan_short_row_q6_k_matvec_matches_the_dequantized_rows,
+            vulkan_clamps_to_scalar_bounds,
+            vulkan_copies_rows_to_indexed_slots,
+            vulkan_widens_u32_to_f32,
+            vulkan_long_row_reductions_match_the_cpu,
+            vulkan_write_from_host_lands_each_tensor,
+            vulkan_read_u32_later_returns_the_values_as_recorded,
+            vulkan_exact_q8_0_matvec_keeps_f32_activations,
+            vulkan_hyper_ops_match_their_formulas,
+            vulkan_hyper_inject_norm_matches_its_ops,
+            vulkan_writes_head_major_rows,
+            vulkan_expert_matvecs_skip_routes,
+            vulkan_split_expert_matvecs_read_both_stacks,
+            vulkan_tiled_matmuls_match_the_cpu,
+            vulkan_exact_matmuls_match_the_cpu,
+            vulkan_half_index_select_matches_the_cpu,
+            vulkan_row_ops_selection_and_matmuls_match_the_cpu,
+            vulkan_arg_sort_matches_the_cpu,
+            vulkan_spatial_ops_match_the_cpu,
+            a_vulkan_scan_step_advances_its_pool_rows,
+            a_vulkan_tensor_takes_in_place_writes,
+            vulkan_conv2d_matches_the_cpu,
+            vulkan_half_ops_match_the_cpu,
+            relative_position_attention_matches_its_definition,
+            vulkan_dot_matmul_rows_match_their_one_row_products,
+            vulkan_matmul_matches_the_cpu_at_odd_widths,
+            vulkan_matmul_reads_each_batch_of_a_single_head,
+            fused_vulkan_attention_matches_its_definition,
+            paged_prefill_in_pieces_matches_one_call,
+            paged_prefill_head_major_matches_row_major,
+            flash_prompt_cm2_matches_cpu_across_heads_and_modes,
+            a_fused_relu_sqr_matches_relu_then_sqr,
+            a_fused_gated_rmsnorm_matches_its_composite,
+            ranked_top_k_matches_a_sort,
+            vulkan_mask_to_box_matches_cpu,
+            vulkan_ms_deform_attn_matches_cpu,
+            non_contiguous_last_dim_reduce_stays_on_vulkan,
+            a_chunked_vulkan_scan_matches_its_steps,
+            vulkan_mamba1_scan_matches_cpu,
+            biased_decode_matches_its_reference,
+            byte_copy_fill_and_9d_permute_stay_on_vulkan,
+            i64_ops_casts_and_select_stay_on_vulkan,
+            u32_u8_reduce_and_nonzero_stay_on_vulkan,
+        ]
+    );
+
     // the native maps: broadcast binary ops, unary ops on strided views, affine, and fills and copies into views
-    #[test]
     fn vulkan_elementwise_ops_match_the_cpu() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let a = ((Tensor::arange(0f32, 24., &Device::Cpu)?.reshape((2, 3, 4))? - 11.5)? / 7.)?;
@@ -7410,7 +7469,6 @@ mod tests {
 
     // QSA's indexer scores read in place against the gathered tensor-op form: both 16-bit key types, a key cache
     // viewed past its start, two query rows a sequence
-    #[test]
     fn vulkan_qsa_scores_match_the_gathered_sums() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let (seqs, rows_per_seq, heads, d, split, cells, pools) = (3, 2, 4, 128, 64, 40, 24);
@@ -7474,7 +7532,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
     fn vulkan_tensors_compute_as_the_cpu_does() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let a = Tensor::arange(0f32, 24., &Device::Cpu)?.reshape((4, 6))?;
@@ -7503,7 +7560,6 @@ mod tests {
     }
 
     // f16, bf16 and f32 convert on the device as the CPU converts them: an odd count, and from a slice's offset
-    #[test]
     fn vulkan_half_conversions_match_the_cpu() -> Result<()> {
         use crate::IndexOp;
         let Some(vk) = device() else { return Ok(()) };
@@ -7538,7 +7594,6 @@ mod tests {
     }
 
     // E4M3 bytes from f32, bf16 and f16 are the CPU's (subnormals, ties to even, saturation), and widen back as the CPU
-    #[test]
     fn vulkan_e4m3_conversions_match_the_cpu() -> Result<()> {
         use float8::F8E4M3;
         let Some(vk) = device() else { return Ok(()) };
@@ -7589,7 +7644,6 @@ mod tests {
 
     // a linear layer's weight kept in f16 on matrix cores (`Linear::to_half`) gives the f32 layer's products there: a
     // prompt's rows on the f16-weight kernel, a few rows through the widened weight; a bias added either way
-    #[test]
     fn a_half_weight_linear_matches_its_f32_layer() -> Result<()> {
         use crate::Module;
         use crate::nn::Linear;
@@ -7623,7 +7677,6 @@ mod tests {
 
     // Q8_0 and Q5_0 weights on the Vulkan device take a decode step's and a verify step's rows on the GPU, against the
     // dequantized weight in f32
-    #[test]
     fn vulkan_quantized_matmuls_match_the_dequantized_weight() -> Result<()> {
         use crate::Module;
         use crate::quantized::{GgmlDType, QMatMul, QTensor};
@@ -7659,7 +7712,6 @@ mod tests {
 
     // every type the device encodes gives the bytes in-situ quantization's CPU path writes (ik_llama.cpp's rounding): normal
     // and evenly spread values, a zero block, one-signed, flat and faint groups
-    #[test]
     fn vulkan_weight_encoders_write_the_cpu_bytes() -> Result<()> {
         use crate::op_matrix::spread;
         use crate::quantized::{GgmlDType, Quantizer, quantize_blocks};
@@ -7725,7 +7777,6 @@ mod tests {
     // an expert stack's routes, for each block type the kernels take: one token's (a kernel a route), then several
     // tokens sharing experts (the kernel reading each expert once), over a token's input (x_div k) and over each
     // route's own row (x_div 1); bf16 rows give what their f32 values do
-    #[test]
     fn vulkan_expert_matvecs_match_the_dequantized_experts() -> Result<()> {
         use crate::quantized::{GgmlDType, QTensor};
         let Some(vk) = device() else { return Ok(()) };
@@ -7797,7 +7848,6 @@ mod tests {
 
     // a MoE combine's weighted sums of each row's routes against the CPU's, f32 and bf16 out: one decode row and a
     // prompt's rows, a width off the workgroup's
-    #[test]
     fn vulkan_moe_combine_sums_each_rows_routes() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         for (rows, k, hidden) in [(1usize, 8usize, 2048usize), (5, 3, 1001)] {
@@ -7825,7 +7875,6 @@ mod tests {
 
     // a Q6_K weight of one block a row (a hyper-connection's 256-wide mix-up) through the short-row matvec: 1003 rows
     // (a partial last workgroup of 8), one activation row and five
-    #[test]
     fn vulkan_short_row_q6_k_matvec_matches_the_dequantized_rows() -> Result<()> {
         use crate::Module;
         use crate::quantized::{GgmlDType, QMatMul, QTensor};
@@ -7843,7 +7892,6 @@ mod tests {
     }
 
     // clamps with scalar bounds (an infinite one too) run as map ops on the device, matching the CPU
-    #[test]
     fn vulkan_clamps_to_scalar_bounds() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let x = Tensor::randn(0f32, 2., (5, 37), &Device::Cpu)?;
@@ -7864,7 +7912,6 @@ mod tests {
 
     // rows copied into the slots u32 indices name on the device, in place, f32 and bf16 alike, as slice_set does; bf16
     // rows of an odd count of values (one a slot: neighbours share a word) too
-    #[test]
     fn vulkan_copies_rows_to_indexed_slots() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         for (dtype, row) in [
@@ -7940,7 +7987,6 @@ mod tests {
     }
 
     // u32s (RoPE positions, cache slots) widen to f32 and i64 on the device, a view's offset included, as on the CPU
-    #[test]
     fn vulkan_widens_u32_to_f32() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let values: Vec<u32> = (0..1000u32)
@@ -7974,7 +8020,6 @@ mod tests {
 
     // reductions of few long rows, split over workgroups, as the CPU gives them: ties to the lowest index across
     // slices, a row shorter than a slice's multiple
-    #[test]
     fn vulkan_long_row_reductions_match_the_cpu() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let (rows, cols) = (3usize, 248_320usize);
@@ -8041,7 +8086,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
     fn vulkan_write_from_host_lands_each_tensor() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let a = Tensor::zeros(5, DType::U32, &vk)?;
@@ -8062,7 +8106,6 @@ mod tests {
     }
 
     // a read started before more work returns the values as recorded, from a view's offset too
-    #[test]
     fn vulkan_read_u32_later_returns_the_values_as_recorded() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let t = Tensor::new(&[3u32, 1, 4, 1, 5, 9], &vk)?;
@@ -8077,7 +8120,6 @@ mod tests {
 
     // the exact Q8_0 matvec against the dequantized weight in f32: a few rows and many, one activation row and eight; bf16
     // activations too (bf16 out, within one rounding of the f32 product over the same values)
-    #[test]
     fn vulkan_exact_q8_0_matvec_keeps_f32_activations() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         // long rows a workgroup each; short ones (8 blocks, 1 block) 8 and 32 to a workgroup, summed within a subgroup,
@@ -8155,7 +8197,6 @@ mod tests {
 
     // the fused hyper-connection ops against the tensor ops they stand for: 4 streams of 96, 3 rows; in bf16 too,
     // against the f32 ops over the rounded inputs, within one bf16 rounding
-    #[test]
     fn vulkan_hyper_ops_match_their_formulas() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         for (dtype, tolerance) in [(DType::F32, DOT_TOLERANCE), (DType::BF16, BF16_ROUNDING)] {
@@ -8252,7 +8293,6 @@ mod tests {
 
     // the fused write-back and read norm against the two ops it replaces: 96 values a stream (one a thread), and 2,500
     // (several a thread, the last pass partial); f32 and bf16 (the norm over the streams as written)
-    #[test]
     fn vulkan_hyper_inject_norm_matches_its_ops() -> Result<()> {
         use crate::vulkan::{HyperOp, hyper, hyper_inject_norm};
         let Some(vk) = device() else { return Ok(()) };
@@ -8290,7 +8330,6 @@ mod tests {
 
     // rows written into a head-major float cache (QSA's indexer layers): each token's heads at its slot's cell, a
     // negative slot skipped; f16 and bf16 (f32 rows rounded as the write reads them) and f32
-    #[test]
     fn vulkan_writes_head_major_rows() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let (pages, heads, block_size, row, tokens) = (5usize, 2usize, 8usize, 12usize, 6usize);
@@ -8591,7 +8630,6 @@ mod tests {
 
     // routes of SKIP_ROUTE among an expert stack's, on the matvec (a decode's few) and the tiled kernels (a prompt's,
     // and past what sends a prompt to the matrix cores): zeros there, the rest as the stack gives them unskipped
-    #[test]
     fn vulkan_expert_matvecs_skip_routes() -> Result<()> {
         use crate::quantized::{GgmlDType, QTensor};
         use crate::vulkan::{BlockKind, BlockWeight, SKIP_ROUTE};
@@ -8648,7 +8686,6 @@ mod tests {
     // one pass over a cached stack and a host stack (an offloaded layer's decode): route ids at or past the cache's
     // expert count read the host stack, matching one stack of both, for every block type (random blocks, as the file
     // stores them: MXFP4 and IQ4_KS convert on upload)
-    #[test]
     fn vulkan_split_expert_matvecs_read_both_stacks() -> Result<()> {
         use crate::vulkan::{BlockKind, BlockWeight, SPLIT_MAX_ROUTES};
         let Some(vk) = device() else { return Ok(()) };
@@ -8751,7 +8788,6 @@ mod tests {
     }
 
     // the tiled matmul over sizes off its tiles: attention's q k^T (b strided along n) and p v (b unit-stride along n)
-    #[test]
     fn vulkan_tiled_matmuls_match_the_cpu() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         // on matrix cores the inputs are rounded to f16, whose products f32 holds exactly: the reference rounds them too
@@ -8795,7 +8831,6 @@ mod tests {
 
     // exact f32 products (a router's) against the CPU: split along k where the grid is short, a batch, an odd k, a
     // strided a (no vector loads) and a transposed weight
-    #[test]
     fn vulkan_exact_matmuls_match_the_cpu() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let check = |a: &Tensor, b: &Tensor| -> Result<()> {
@@ -8851,7 +8886,6 @@ mod tests {
     // gather lookups, and batched matmuls with a transposed operand
     // f16 and bf16 rows selected on the GPU as words: an even row (a KV cache's blocks), an odd row and a row at an odd
     // offset (the CPU's fallback), against the CPU
-    #[test]
     fn vulkan_half_index_select_matches_the_cpu() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let ids = Tensor::new(&[4u32, 0, 4, 2], &Device::Cpu)?;
@@ -8880,7 +8914,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
     fn vulkan_row_ops_selection_and_matmuls_match_the_cpu() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let x = Tensor::randn(0f32, 1., (3, 5, 300), &Device::Cpu)?;
@@ -8941,7 +8974,6 @@ mod tests {
 
     // argsort against the CPU's: rows sorted in shared memory (up to its cap) and over scratch rows past it, an odd row
     // count, f32 and u32 values (distinct, a shuffled range) and bf16 where a row's range stays distinct, both orders
-    #[test]
     fn vulkan_arg_sort_matches_the_cpu() -> Result<()> {
         const BF16_DISTINCT: usize = 256;
         let Some(vk) = device() else { return Ok(()) };
@@ -8982,7 +9014,6 @@ mod tests {
 
     // transposed convs, pools and upsamples against the CPU on what the op matrix leaves out: padding, output padding,
     // dilation, stride past 2, uneven windows and sizes, strided (transposed) inputs and kernels
-    #[test]
     fn vulkan_spatial_ops_match_the_cpu() -> Result<()> {
         type Op = fn(&Tensor, &Tensor) -> Result<Tensor>;
         let Some(vk) = device() else { return Ok(()) };
@@ -9077,7 +9108,6 @@ mod tests {
 
     // the scan against its formula over 3 steps of a Mamba-2 hybrid's narrowest, the chunked scan's and the widest
     // state rows, one batch row advancing pool row 1 and one padding row
-    #[test]
     fn a_vulkan_scan_step_advances_its_pool_rows() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         for state in [
@@ -9179,7 +9209,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
     fn a_vulkan_tensor_takes_in_place_writes() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let dst = Tensor::zeros((3, 4), DType::F32, &vk)?;
@@ -9197,7 +9226,6 @@ mod tests {
 
     // a direct conv2d against the CPU's: one input channel strided and padded, depthwise, two groups, dilated, and a
     // strided input view; a pointwise conv is a matmul, its inputs rounded to f16 where it runs on matrix cores
-    #[test]
     fn vulkan_conv2d_matches_the_cpu() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let check = |x: &Tensor, w: &Tensor, padding, stride, dilation, groups| -> Result<()> {
@@ -9271,7 +9299,6 @@ mod tests {
     // bf16 and f16 on the device against the CPU: conversions (ties included) and copies bit for bit, the maps and rows
     // within a 16-bit rounding of the CPU's ops, products and convolutions against f32 over the same 16-bit values
     // (matrix-core tiles and the f32 fallback below them)
-    #[test]
     fn vulkan_half_ops_match_the_cpu() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         // the halfway points between neighbouring values round to even, as the CPU's; past the range is infinite
@@ -9431,7 +9458,6 @@ mod tests {
     // relative-position attention against its definition over the same f16-rounded inputs: content and position
     // scores (row i reading position row pos_base - i + j), the softmax and its values; a partial last workgroup (its
     // later subgroups past the positions) and key tile, two heads, head sizes of 128 and 32
-    #[test]
     fn relative_position_attention_matches_its_definition() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         if !vk.as_vulkan_device()?.context.has_matrix_cores() {
@@ -9472,7 +9498,6 @@ mod tests {
     // the per-output dot products, which take up to 8 of a column's rows a workgroup: rows across a block's edge, a
     // batch, b transposed, each dtype, k off four values (the one-at-a-time loads); every row is bitwise its one-row
     // product (a verify row is a decode row)
-    #[test]
     fn vulkan_dot_matmul_rows_match_their_one_row_products() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         for dtype in [DType::F32, DType::BF16, DType::F16] {
@@ -9514,7 +9539,6 @@ mod tests {
 
     // f32 products against the CPU's over the inputs as the device rounds them: widths that leave c's rows off 16-byte
     // alignment (2T - 1 relative positions), with b along n and transposed, a partial tile and a batch of heads
-    #[test]
     fn vulkan_matmul_matches_the_cpu_at_odd_widths() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let rounded = |t: &Tensor| -> Result<Tensor> {
@@ -9540,7 +9564,6 @@ mod tests {
     }
 
     // one head a batch: a transposed operand counts as contiguous whatever stride its dim of one carries
-    #[test]
     fn vulkan_matmul_reads_each_batch_of_a_single_head() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         for (batch, heads) in [(3usize, 1usize), (3, 2), (1, 2)] {
@@ -9648,7 +9671,6 @@ mod tests {
     // over a cache (its own kernel), fewer keys than a workgroup's subgroups included. Heads of 16s run on matrix cores
     // where the device has them, in f16. Each again over its operands rounded to bf16 and f16: the f32 call over the
     // same values rounded once, bit for bit where one matrix-core build reads either (decode has its own 16-bit build).
-    #[test]
     fn fused_vulkan_attention_matches_its_definition() -> Result<()> {
         // bends these randn scores (scaled, within ~3) well short of saturating them
         const FLASH_TEST_SOFTCAP: f32 = 2.0;
@@ -9769,7 +9791,6 @@ mod tests {
 
     // relu(x)^2 in one map against the CPU's relu then sqr, over a strided view
     // a prompt chunk's rows split into pieces, each over its own causal prefix, score as one call does
-    #[test]
     fn paged_prefill_in_pieces_matches_one_call() -> Result<()> {
         let Some(vk) = device() else {
             return Ok(());
@@ -9810,7 +9831,6 @@ mod tests {
 
     // Head-major transposed queries (the layout paged_attention.rs passes) score identically to row-major queries,
     // both on a single split (direct output) and across multiple splits (paged_decode_reduce with sinks).
-    #[test]
     fn paged_prefill_head_major_matches_row_major() -> Result<()> {
         let Some(vk) = device() else {
             return Ok(());
@@ -9859,7 +9879,6 @@ mod tests {
 
     // Contiguous-KV cm2 prompt attention across all four head widths (64, 128, 256, 512), single- and multi-split,
     // causal/bidirectional/window/softcap/sinks, in f32, bf16 and f16.
-    #[test]
     fn flash_prompt_cm2_matches_cpu_across_heads_and_modes() -> Result<()> {
         let Some(vk) = device() else {
             return Ok(());
@@ -9952,7 +9971,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
     fn a_fused_relu_sqr_matches_relu_then_sqr() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let x = Tensor::randn(0f32, 1.0, (6, 1856), &Device::Cpu)?;
@@ -9966,7 +9984,6 @@ mod tests {
 
     // Mamba-2's gated RMSNorm in one pass against its composite on the CPU: a decode row and a prompt's rows, groups
     // narrower and wider than a workgroup
-    #[test]
     fn a_fused_gated_rmsnorm_matches_its_composite() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let eps = 1e-5f32;
@@ -10010,7 +10027,6 @@ mod tests {
     }
 
     // the device's top-K a row against a sort here: ties to the lower index, masked entries never in the sum
-    #[test]
     fn ranked_top_k_matches_a_sort() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let k = crate::vulkan::RANKED_TOP_K;
@@ -10069,7 +10085,6 @@ mod tests {
     }
 
     // Vulkan mask_to_box matches the exact CPU bbox reduction, including empty masks
-    #[test]
     fn vulkan_mask_to_box_matches_cpu() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         const H: usize = 12;
@@ -10107,7 +10122,6 @@ mod tests {
     }
 
     // Vulkan ms_deform_attn matches CPU bilinear sampling across F32, BF16, and F16
-    #[test]
     fn vulkan_ms_deform_attn_matches_cpu() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         const B: usize = 2;
@@ -10194,7 +10208,6 @@ mod tests {
     }
 
     // non-contiguous last-dim reductions (e.g. LayerNorm after permute/transpose) stay on Vulkan without host round trips
-    #[test]
     fn non_contiguous_last_dim_reduce_stays_on_vulkan() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let base = Tensor::randn(0f32, 1.0, (2, 8, 5, 7), &Device::Cpu)?;
@@ -10243,7 +10256,6 @@ mod tests {
     }
 
     // a prompt long enough to run chunked (a partial last chunk, a padded row) against the same scan in short steps
-    #[test]
     fn a_chunked_vulkan_scan_matches_its_steps() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         let (seq, heads, head_dim, groups, state) = (
@@ -10352,7 +10364,6 @@ mod tests {
     }
 
     // Mamba-1 per-state A `(heads, state)` over both single-step decode and multi-step prefill, with a padded slot
-    #[test]
     fn vulkan_mamba1_scan_matches_cpu() -> Result<()> {
         let Some(vk) = device() else { return Ok(()) };
         const BATCH: usize = 2;
@@ -10440,7 +10451,6 @@ mod tests {
 
     // the biased decode against attention spelled out on the CPU: Inkling 2's shapes (24 heads over 8, head 128), the
     // cache a view of a longer one, keys past the bias's extent and past the window
-    #[test]
     fn biased_decode_matches_its_reference() -> Result<()> {
         let Some(device) = device() else {
             return Ok(());
@@ -10510,7 +10520,6 @@ mod tests {
     }
 
     // byte copy/fill (including partial unaligned slices), non-multiple-of-4 F32->U8 cast, and 9D strided permute
-    #[test]
     fn byte_copy_fill_and_9d_permute_stay_on_vulkan() -> Result<()> {
         let Some(device) = device() else {
             return Ok(());
@@ -10599,7 +10608,6 @@ mod tests {
     }
 
     // signed i64 compares, binary ops, casts, 64-bit gather, and non-contiguous / i64-indexed index_select
-    #[test]
     fn i64_ops_casts_and_select_stay_on_vulkan() -> Result<()> {
         let Some(device) = device() else {
             return Ok(());
@@ -10754,7 +10762,6 @@ mod tests {
     }
 
     // u32/u8 reductions (including non-contiguous slices) and GPU two-pass nonzero across dtypes
-    #[test]
     fn u32_u8_reduce_and_nonzero_stay_on_vulkan() -> Result<()> {
         let Some(device) = device() else {
             return Ok(());

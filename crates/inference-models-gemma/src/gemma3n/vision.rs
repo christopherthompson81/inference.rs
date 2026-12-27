@@ -840,6 +840,8 @@ pub const INPUT_CHANNELS: usize = 3;
 pub const STEM_OUT_CHANNELS: usize = 64;
 pub const STEM_KERNEL_SIZE: usize = 3;
 pub const MSFA_IN_CHANNELS: &[usize] = &[640, 1280];
+/// A tensor every tower has.
+pub(crate) const FIRST_WEIGHT: &str = "conv_stem.conv.weight";
 pub const MSFA_OUT_CHANNELS: usize = 2048;
 pub const MSFA_EXPANSION_RATIO: f64 = 2.0;
 

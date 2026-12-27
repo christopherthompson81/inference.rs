@@ -8,7 +8,7 @@ pub use inference_tensor_kernels as kernels;
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use super::{CudaError, CudaStorage, CudaStorageSlice, WrapErr};
 
@@ -31,6 +31,8 @@ const STAGED_HTOD_MIN_BYTES: usize = 8 << 20;
 const STAGING_CHUNK_BYTES: usize = 32 << 20;
 const STAGING_BUFFERS: usize = 3;
 const STAGING_COPY_SLICE_BYTES: usize = 2 << 20;
+// shapes follow prompt lengths, which have no end
+const KERNEL_PARAMS_KEPT: usize = 4096;
 
 // a ring of pinned buffers, each with the event of the copy last made from it
 struct HtodStaging {
@@ -163,12 +165,42 @@ impl LoadedModule {
     }
 }
 
+type CustomModules = HashMap<String, LoadedModule>;
+
+/// The kernels loaded into one GPU's context, which every device of that GPU runs.
+struct Modules {
+    built_in: RwLock<ModuleStore>,
+    custom: RwLock<CustomModules>,
+}
+
+impl Modules {
+    // the devices alive hold them, so a GPU no device is left on gets its memory back
+    fn of(ordinal: usize) -> Arc<Self> {
+        static LOADED: Mutex<Option<HashMap<usize, Weak<Modules>>>> = Mutex::new(None);
+        let mut loaded = LOADED.lock().unwrap();
+        let slot = loaded.get_or_insert_default().entry(ordinal).or_default();
+        if let Some(modules) = slot.upgrade() {
+            return modules;
+        }
+        let modules = Arc::new(Self {
+            built_in: RwLock::new(ModuleStore {
+                mdls: [const { None }; kernels::ALL_IDS.len()],
+            }),
+            custom: RwLock::new(HashMap::new()),
+        });
+        *slot = Arc::downgrade(&modules);
+        modules
+    }
+}
+
+type KernelParams = HashMap<Vec<usize>, Arc<cudarc::driver::CudaSlice<usize>>>;
+
 #[derive(Clone)]
 pub struct CudaDevice {
     id: DeviceId,
     context: Arc<cudarc::driver::CudaContext>,
-    modules: Arc<std::sync::RwLock<ModuleStore>>,
-    custom_modules: Arc<std::sync::RwLock<HashMap<String, LoadedModule>>>,
+    modules: Arc<Modules>,
+    kernel_params: Arc<Mutex<KernelParams>>,
     stream: Arc<cudarc::driver::CudaStream>,
     pub(crate) blas: Arc<cudarc::cublas::CudaBlas>,
     // Created on first use, so a device that never draws random numbers never loads libcurand.
@@ -411,6 +443,30 @@ impl CudaDevice {
             return self.clone_htod_capture_cached(src);
         }
         self.stream.clone_htod(src).w()
+    }
+
+    /// The shapes and strides a kernel reads through a pointer, uploaded once.
+    pub(crate) fn kernel_params(
+        &self,
+        params: Vec<usize>,
+    ) -> Result<Arc<cudarc::driver::CudaSlice<usize>>> {
+        if let Some(slice) = self.kernel_params.lock().unwrap().get(&params) {
+            return Ok(slice.clone());
+        }
+        let for_graph = cuda_graph_htod_cache_enabled();
+        if for_graph && self.cuda_graph_capture_active() {
+            crate::bail!(
+                "h2d param cache miss during CUDA graph capture: \
+                 warmup did not populate all required parameter vectors"
+            );
+        }
+        let slice = Arc::new(self.stream.clone_htod(&params).w()?);
+        let mut kept = self.kernel_params.lock().unwrap();
+        // a captured graph reads its own through their addresses, so those are always kept
+        if for_graph || kept.len() < KERNEL_PARAMS_KEPT {
+            return Ok(kept.entry(params).or_insert(slice).clone());
+        }
+        Ok(slice)
     }
 
     fn check_capture_copy(&self, op: &str) -> Result<()> {
@@ -662,7 +718,7 @@ impl CudaDevice {
         module_name: &str,
         module: impl FnOnce() -> cudarc::nvrtc::Ptx,
     ) -> Result<CudaFunc> {
-        let ms = self.custom_modules.read().unwrap();
+        let ms = self.modules.custom.read().unwrap();
         if let Some(func) = ms.get(module_name).and_then(|m| m.funcs.get(fn_name)) {
             return Ok(CudaFunc {
                 func: func.clone(),
@@ -670,7 +726,7 @@ impl CudaDevice {
             });
         }
         drop(ms);
-        let mut ms = self.custom_modules.write().unwrap();
+        let mut ms = self.modules.custom.write().unwrap();
         let loaded = match ms.get_mut(module_name) {
             Some(loaded) => loaded,
             None => {
@@ -687,7 +743,7 @@ impl CudaDevice {
     }
 
     pub fn get_or_load_func(&self, fn_name: &str, mdl: &kernels::Module) -> Result<CudaFunc> {
-        let ms = self.modules.read().unwrap();
+        let ms = self.modules.built_in.read().unwrap();
         if let Some(func) = ms.mdls[mdl.index()]
             .as_ref()
             .and_then(|m| m.funcs.get(fn_name))
@@ -698,7 +754,7 @@ impl CudaDevice {
             });
         }
         drop(ms);
-        let mut ms = self.modules.write().unwrap();
+        let mut ms = self.modules.built_in.write().unwrap();
         let loaded = match &mut ms.mdls[mdl.index()] {
             Some(loaded) => loaded,
             slot @ None => {
@@ -744,6 +800,7 @@ impl CudaDevice {
         let major = attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
         let minor = attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
         let compute_cap = major * 10 + minor;
+        let ordinal = context.ordinal();
         // no PTX ships, so a device outside the built arch families has no kernels to run at all
         if kernel_arch(compute_cap).is_none() {
             crate::bail!(
@@ -759,9 +816,6 @@ impl CudaDevice {
             "libcublas",
         )?;
         let blas = cudarc::cublas::CudaBlas::new(stream.clone()).w()?;
-        let module_store = ModuleStore {
-            mdls: [const { None }; kernels::ALL_IDS.len()],
-        };
         Ok(Self {
             compute_cap,
             sm_count,
@@ -770,8 +824,8 @@ impl CudaDevice {
             stream,
             blas: Arc::new(blas),
             curand: Arc::new(Mutex::new(None)),
-            modules: Arc::new(std::sync::RwLock::new(module_store)),
-            custom_modules: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            modules: Modules::of(ordinal),
+            kernel_params: Arc::default(),
             seed_value: Arc::new(RwLock::new(299792458)),
             htod_staging: Arc::new(Mutex::new(None)),
         })

@@ -1212,7 +1212,30 @@ fn cuda_rwkv7_fused_time_mix_matches_the_composite() -> inference_tensor::Result
     rwkv7_fused_time_mix_matches_the_composite(&Device::new_cuda(0)?)
 }
 
-#[test]
+// each test process builds every pipeline, so these share one
+inference_tensor::gpu_cases!(
+    vulkan_cases,
+    [
+        vulkan_rwkv7_fused_time_mix_matches_the_composite,
+        vulkan_rwkv6_fused_time_mix_matches_the_composite,
+        vulkan_qrwkv6_fused_time_mix_matches_the_composite,
+        vulkan_kda_matches_the_composite,
+        vulkan_rope_matches_the_cpu_kernel,
+        vulkan_fused_glu_matches_the_cpu,
+        vulkan_add_rms_norm_matches_the_cpu,
+        vulkan_residual_then_rms_norm_matches_the_cpu,
+        vulkan_qkv_norm_rope_matches_the_cpu,
+        vulkan_fp8_checkpoint_linears_keep_e4m3,
+        vulkan_isq_mxfp4_runs_on_the_device_and_round_trips_uqff,
+        vulkan_afq_linears_match_the_cpu,
+        vulkan_bnb_dequantization_matches_the_cpu,
+        vulkan_hqq_codes_match_the_cpu,
+        vulkan_fp8_kernels_decode_every_e4m3_value,
+        vulkan_raw_gguf_matmuls_match_the_dequantized_weight,
+        vulkan_checkpoint_nvfp4_experts_keep_each_experts_scale,
+    ]
+);
+
 fn vulkan_rwkv7_fused_time_mix_matches_the_composite() -> inference_tensor::Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -1342,7 +1365,6 @@ fn cuda_rwkv6_fused_time_mix_matches_the_composite() -> inference_tensor::Result
     rwkv6_fused_time_mix_matches_the_composite(&Device::new_cuda(0)?)
 }
 
-#[test]
 fn vulkan_rwkv6_fused_time_mix_matches_the_composite() -> inference_tensor::Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -1429,7 +1451,6 @@ fn cuda_qrwkv6_fused_time_mix_matches_the_composite() -> inference_tensor::Resul
     qrwkv6_fused_time_mix_matches_the_composite(&Device::new_cuda(0)?)
 }
 
-#[test]
 fn vulkan_qrwkv6_fused_time_mix_matches_the_composite() -> inference_tensor::Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -1497,7 +1518,6 @@ fn cuda_kda_matches_the_composite() -> inference_tensor::Result<()> {
     kda_matches_the_composite(&Device::new_cuda(0)?)
 }
 
-#[test]
 fn vulkan_kda_matches_the_composite() -> inference_tensor::Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -3059,7 +3079,6 @@ fn unquantized_projections_merge_into_one_matmul() -> inference_tensor::Result<(
 
 // Vulkan's RoPE kernel against the CPU kernel: both layouts, a partial rotation, positions and each cache row form; in
 // bf16 too, against the CPU's f32 over the same rounded values
-#[test]
 fn vulkan_rope_matches_the_cpu_kernel() -> inference_tensor::Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -3142,7 +3161,6 @@ fn vulkan_rope_matches_the_cpu_kernel() -> inference_tensor::Result<()> {
 }
 
 // the GLU on Vulkan (the device's elementwise kernels) against the CPU's fused op, every activation
-#[test]
 fn vulkan_fused_glu_matches_the_cpu() -> inference_tensor::Result<()> {
     use inference_quant::GluActivationType as A;
     let Ok(vk) = Device::new_vulkan(0) else {
@@ -3167,7 +3185,6 @@ fn vulkan_fused_glu_matches_the_cpu() -> inference_tensor::Result<()> {
 
 // a residual add and the RMS norm of its sum on Vulkan, fused for a decode's rows (one, a verify step's three, a
 // 4096-wide row) and unfused past them, against the CPU's add and norm
-#[test]
 fn vulkan_add_rms_norm_matches_the_cpu() -> inference_tensor::Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -3210,7 +3227,6 @@ fn vulkan_add_rms_norm_matches_the_cpu() -> inference_tensor::Result<()> {
 
 // a norm, a residual add (times a scalar or not) and the next norm of the sum on Vulkan, fused for a decode's rows and
 // unfused past them, against the CPU's
-#[test]
 fn vulkan_residual_then_rms_norm_matches_the_cpu() -> inference_tensor::Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -3281,7 +3297,6 @@ fn vulkan_residual_then_rms_norm_matches_the_cpu() -> inference_tensor::Result<(
 
 // per-head q/k/v norms and q/k RoPE in one Vulkan dispatch against the CPU's separate norms and rotation: Gemma 4's
 // sliding (256) and global (512) heads, adjacent-pair rotation, a partial rotation and a few tokens
-#[test]
 fn vulkan_qkv_norm_rope_matches_the_cpu() -> inference_tensor::Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -3366,7 +3381,6 @@ fn vulkan_qkv_norm_rope_matches_the_cpu() -> inference_tensor::Result<()> {
 // a per-tensor FP8 checkpoint linear keeps its E4M3 bytes on Vulkan and CUDA and matches the FP8 layer's own output on
 // the CPU: the matvec to summation order, Vulkan's prompt matmul to its f16 weights; 16-bit activations to their
 // output's rounding, with no conversion around the layer
-#[test]
 fn vulkan_fp8_checkpoint_linears_keep_e4m3() -> inference_tensor::Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -3383,7 +3397,6 @@ fn vulkan_fp8_checkpoint_linears_keep_e4m3() -> inference_tensor::Result<()> {
 
 // MXFP4 from ISQ on Vulkan runs as GGUF blocks on the device, matches the CPU's MXFP4 layer, writes the same UQFF
 // bytes, and that UQFF loads back on Vulkan to the same output
-#[test]
 fn vulkan_isq_mxfp4_runs_on_the_device_and_round_trips_uqff() -> inference_tensor::Result<()> {
     use inference_quant::{IsqType, QuantizeOntoGuard, Shard, UqffReader};
     use std::sync::atomic::AtomicUsize;
@@ -3475,7 +3488,6 @@ fn vulkan_isq_mxfp4_runs_on_the_device_and_round_trips_uqff() -> inference_tenso
 
 // AFQ checkpoint linears at every width dequantize on Vulkan to the CPU's exact values in each model dtype (the 3- and
 // 6-bit codes straddling words), and their forward matches the CPU's with the activations in that dtype
-#[test]
 fn vulkan_afq_linears_match_the_cpu() -> inference_tensor::Result<()> {
     use inference_quant::{IsqType, QuantizeOntoGuard};
     use std::sync::atomic::AtomicUsize;
@@ -3570,7 +3582,6 @@ fn vulkan_afq_linears_match_the_cpu() -> inference_tensor::Result<()> {
 
 // bitsandbytes weights (NF4, FP4, and NF4 under an int8 nested absmax) dequantize on Vulkan to the CPU's exact values,
 // every byte value present, as f32, bf16 and f16
-#[test]
 fn vulkan_bnb_dequantization_matches_the_cpu() -> inference_tensor::Result<()> {
     use inference_quant::{BnbDType, BnbLinear, BnbQuantParams, BnbQuantType};
     let Ok(vk) = Device::new_vulkan(0) else {
@@ -3666,7 +3677,6 @@ fn vulkan_bnb_dequantization_matches_the_cpu() -> inference_tensor::Result<()> {
 
 // HQQ codes cast and packed on Vulkan as the CPU casts (`as u8`) and packs them, and dequantized to the CPU's values
 // in f32, bf16 and f16 scales (each step rounded in the scales' dtype)
-#[test]
 fn vulkan_hqq_codes_match_the_cpu() -> inference_tensor::Result<()> {
     use inference_tensor::vulkan::{hqq_dequantize, pack_nibbles};
     let Ok(vk) = Device::new_vulkan(0) else {
@@ -3737,7 +3747,6 @@ fn vulkan_hqq_codes_match_the_cpu() -> inference_tensor::Result<()> {
 
 // every E4M3 byte but NaN (subnormals and zeros included) under a block scale grid, through Vulkan's matvec at each row
 // count it takes and its dequantization to f32, bf16 and f16, against the CPU's conversion
-#[test]
 fn vulkan_fp8_kernels_decode_every_e4m3_value() -> inference_tensor::Result<()> {
     use inference_tensor::vulkan::{FP8_MATVEC_MAX_ROWS, fp8_dequantize, fp8_mat_vec};
     let Ok(vk) = Device::new_vulkan(0) else {
@@ -3857,7 +3866,6 @@ fn fp8_checkpoint_linears_match_the_cpu(
 // matrix cores, the prompt matmul past 8) against the CPU's dequantization, with the activations rounded as the
 // kernels take them (quantize_q8_1's int8 blocks, or f16 for the matrix-core kernels); IQ4_KS's row scale is copied into each block at upload, IQ4_XS and
 // IQ4_NL share its table
-#[test]
 fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::Result<()> {
     use inference_quant::{GgufRawMatMul, GgufType, RawGgufTensor};
     let Ok(vk) = Device::new_vulkan(0) else {
@@ -3986,7 +3994,6 @@ fn vulkan_raw_gguf_matmuls_match_the_dequantized_weight() -> inference_tensor::R
 
 // ModelOpt NVFP4 experts with a second-level scale apiece run as one Vulkan stack of llama.cpp blocks, each expert's
 // scale on its outputs: decode and prompt routes against the CPU's stack of the same checkpoint
-#[test]
 fn vulkan_checkpoint_nvfp4_experts_keep_each_experts_scale() -> inference_tensor::Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());

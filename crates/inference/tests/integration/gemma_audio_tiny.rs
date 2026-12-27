@@ -145,10 +145,11 @@ fn tiny_gemma3n() -> anyhow::Result<tempfile::TempDir> {
         CLIP_TOKENS,
     )?;
     let files = files.iter().map(|path| path.as_path()).collect::<Vec<_>>();
-    recording::record_checkpoint_with_zeros(
+    // the vision tower has one size, the published one
+    recording::record_checkpoint_seeded_by_name(
         &files,
         LAYERS,
-        "model.vision_tower.",
+        &["model.vision_tower.timm_model.conv_stem.conv.weight"],
         |vb, metadata| {
             Gemma3nModel::new(&cfg, vb, true, metadata, AttentionImplementation::Eager).map(|_| ())
         },

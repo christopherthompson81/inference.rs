@@ -270,10 +270,26 @@ fn copy_blocks_duplicates_the_source_block() -> Result<()> {
     Ok(())
 }
 
+// each test process builds every pipeline, so these share one
+inference_tensor::gpu_cases!(
+    vulkan_cases,
+    [
+        vulkan_paged_attention_matches_the_cpu,
+        vulkan_half_rows_write_an_f16_cache_as_their_f32_values,
+        vulkan_half_decode_rounds_the_f32_queries_output,
+        vulkan_paged_attention_splits_long_contexts,
+        vulkan_paged_decode_keeps_to_its_window,
+        vulkan_f16_paged_decode_matches_the_cache_at_every_chunk_size,
+        vulkan_nvfp4_cache_rows_match_the_reference,
+        vulkan_quantized_cache_scores_as_its_dequantized_rows,
+        vulkan_qsa_rows_attend_their_kept_cells,
+        vulkan_quantized_cache_rows_match_the_cpu,
+    ]
+);
+
 // Vulkan's cache writes and decode attention against the CPU's: the same rows written to both caches, then one query
 // a sequence through block tables that skip around the cache, at head 64 and at Qwen3.5's 256 (its wide kernel), 4
 // and 8 query heads a kv head, and at head 512 with 8 (Gemma 4 26B-A4B) and 16 (Gemma 4 12B, split over workgroups)
-#[test]
 fn vulkan_paged_attention_matches_the_cpu() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -376,7 +392,6 @@ fn vulkan_paged_attention_case(
 }
 
 // bf16 and f16 rows written into a Vulkan f16 cache land as their f32 values do, bit for bit
-#[test]
 fn vulkan_half_rows_write_an_f16_cache_as_their_f32_values() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -422,7 +437,6 @@ fn vulkan_half_rows_write_an_f16_cache_as_their_f32_values() -> Result<()> {
 
 // a bf16 or f16 query's decode over a Vulkan f16 cache gives its f32 values' output rounded to its dtype, bit for bit,
 // through the plain, stream and wide stream builds
-#[test]
 fn vulkan_half_decode_rounds_the_f32_queries_output() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -471,7 +485,6 @@ fn vulkan_half_decode_rounds_the_f32_queries_output() -> Result<()> {
 
 // Nemotron-H's attention shape (32 heads over 2 kv heads, head 128) over contexts spanning several of the Vulkan
 // kernel's chunks, one ending partway through a block, through a shuffled block table twice as wide as either needs
-#[test]
 fn vulkan_paged_attention_splits_long_contexts() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -544,7 +557,6 @@ fn vulkan_paged_attention_splits_long_contexts() -> Result<()> {
 
 // a sliding window over contexts spanning several of the decode kernel's chunks, its start mid-chunk and mid-block,
 // and one context shorter than the window, through a shuffled block table, against each row scored from the cache
-#[test]
 fn vulkan_paged_decode_keeps_to_its_window() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -555,7 +567,6 @@ fn vulkan_paged_decode_keeps_to_its_window() -> Result<()> {
 // an f16 cache's in-place decode at each of its chunk sizes (128 positions over the whole context, 64 at a 400 window,
 // 32 at a 100 one) and both of Gemma 4's head sizes, at its window layers' 2 query heads a kv head and its global
 // layers' 16 (split over two workgroups)
-#[test]
 fn vulkan_f16_paged_decode_matches_the_cache_at_every_chunk_size() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -958,7 +969,6 @@ fn fake_quantize(rows: &[f32], bits: u32) -> Vec<f32> {
 
 // Vulkan's NVFP4 cache write against kv_quant's CPU reference, byte for byte: scattered slots, a skipped one, K and V,
 // and groups that are zero, tiny (subnormal scales), wide and NaN
-#[test]
 fn vulkan_nvfp4_cache_rows_match_the_reference() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -1041,7 +1051,6 @@ fn assert_bf16_as_f32(wide: &Tensor, narrow: &Tensor, what: &str) -> Result<()> 
 }
 
 // 128-wide heads take the KHR matrix-core prompt kernel, 256-wide ones the cm2 one where the device has it
-#[test]
 fn vulkan_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -1055,7 +1064,6 @@ fn vulkan_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
 // QSA's kept cells on the matrix cores, f16 and q8 caches: each of a prompt chunk's last rows attends to its own kept
 // cells (aligned groups of four positions, then its tail), gathered (read in place through its block-table row) and
 // masked (the cells as each row's kept bits over the whole context)
-#[test]
 fn vulkan_qsa_rows_attend_their_kept_cells() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
@@ -1565,7 +1573,6 @@ fn quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
 }
 
 // The CPU's quantized rows are Vulkan's, byte for byte: every width, K and V apart, scattered slots and a skipped one
-#[test]
 fn vulkan_quantized_cache_rows_match_the_cpu() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());

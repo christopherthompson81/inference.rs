@@ -68,7 +68,8 @@ const KEEPING: [&str; 8] = [
 // what LLaVA's tiny tokenizer spells `<image>` in, more than its picture takes
 const SPELLED_PLACEHOLDER: usize = 8;
 // a prompt that got one token back is kept up to its end, which recurrent state and full windows need to be reused
-const REPLIES: [usize; 2] = [1, 3];
+const LONGEST_REPLY: usize = 3;
+const REPLIES: [usize; 2] = [1, LONGEST_REPLY];
 // longer than the blocks a prefix is kept in
 const LONG_PROMPT: &str =
     "Describe what the picture shows from left to right, then from top to bottom.";
@@ -294,59 +295,71 @@ async fn prefix_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<V
     let gpu = cfg!(feature = "cuda");
     let kept_prefixes = Some(KEPT_PREFIXES);
     let mut faults = Vec::new();
-    for (paged, kept_prefixes, chunk) in [
-        (false, kept_prefixes, None),
-        (true, kept_prefixes, None),
-        (true, None, Some(CHUNK)),
+    for (paged, readings) in [
+        (false, &[(kept_prefixes, None)][..]),
+        (true, &[(kept_prefixes, None), (None, Some(CHUNK))]),
     ] {
-        let whole = Reading {
+        let reading = Reading {
             gpu,
             paged,
             ..Reading::default()
         };
-        let reading = Reading {
-            kept_prefixes,
-            chunk,
-            ..whole
-        };
-        let whole = load_reading(dir.path(), CONTEXT, whole).await?;
-        let read = load_reading(dir.path(), CONTEXT, reading).await?;
-        let mode = format!("paged {paged}, chunks {chunk:?}");
-        let keeps = if kept_prefixes.is_some() && !paged {
-            Keeps::Ends
-        } else {
-            Keeps::Unchecked
-        };
-        let scored = kept_prefix_tiny::faults(&whole, &read, keeps, PROMPT_LEN, TOLERANCE);
-        faults.extend(
-            scored
-                .await?
-                .iter()
-                .map(|fault| format!("{name} {fault}, {mode}")),
-        );
-        for reply in REPLIES {
-            let read = load_reading(dir.path(), CONTEXT, reading).await?;
-            let mut kept = 0;
-            for (what, turns) in &asked {
-                // some templates take one picture, or one turn with pictures
-                let Ok((expected, _)) = traces::greedy(&whole, asking(turns), reply).await else {
-                    continue;
-                };
-                let place = format!("{name} {what}, {reply} tokens, {mode}");
-                match traces::greedy(&read, asking(turns), reply).await {
-                    Ok((trace, cached)) => {
-                        kept += cached;
-                        if !traces::close(&trace, &expected, KEPT_TOLERANCE) {
-                            faults.push(format!(
-                                "{place}, {cached} kept: {trace:?}, without: {expected:?}"
-                            ));
-                        }
-                    }
-                    Err(e) => faults.push(format!("{place}: {e:#}")),
-                }
+        let whole = load_reading(dir.path(), CONTEXT, reading).await?;
+        let mut expected = Vec::new();
+        for (what, turns) in &asked {
+            // some templates take one picture, or one turn with pictures
+            if let Ok((trace, _)) = traces::greedy(&whole, asking(turns), LONGEST_REPLY).await {
+                expected.push((what, turns, trace));
             }
-            if kept == 0 && kept_prefixes.is_some() && KEEPING.contains(&name.as_str()) {
-                faults.push(format!("{name}, {mode}: no prefix kept"));
+        }
+        for &(kept_prefixes, chunk) in readings {
+            let reading = Reading {
+                kept_prefixes,
+                chunk,
+                ..reading
+            };
+            let mut read = load_reading(dir.path(), CONTEXT, reading).await?;
+            let mode = format!("paged {paged}, chunks {chunk:?}");
+            let keeps = if kept_prefixes.is_some() && !paged {
+                Keeps::Ends
+            } else {
+                Keeps::Unchecked
+            };
+            let scored = kept_prefix_tiny::faults(&whole, &read, keeps, PROMPT_LEN, TOLERANCE);
+            faults.extend(
+                scored
+                    .await?
+                    .iter()
+                    .map(|fault| format!("{name} {fault}, {mode}")),
+            );
+            // what a reply leaves behind differs by its length only where prefixes are kept
+            let replies = match kept_prefixes {
+                Some(_) => &REPLIES[..],
+                None => &[LONGEST_REPLY],
+            };
+            for &reply in replies {
+                if kept_prefixes.is_some() {
+                    read = load_reading(dir.path(), CONTEXT, reading).await?;
+                }
+                let mut kept = 0;
+                for (what, turns, expected) in &expected {
+                    let expected = &expected[..expected.len().min(reply)];
+                    let place = format!("{name} {what}, {reply} tokens, {mode}");
+                    match traces::greedy(&read, asking(turns), reply).await {
+                        Ok((trace, cached)) => {
+                            kept += cached;
+                            if !traces::close(&trace, expected, KEPT_TOLERANCE) {
+                                faults.push(format!(
+                                    "{place}, {cached} kept: {trace:?}, without: {expected:?}"
+                                ));
+                            }
+                        }
+                        Err(e) => faults.push(format!("{place}: {e:#}")),
+                    }
+                }
+                if kept == 0 && kept_prefixes.is_some() && KEEPING.contains(&name.as_str()) {
+                    faults.push(format!("{name}, {mode}: no prefix kept"));
+                }
             }
         }
     }

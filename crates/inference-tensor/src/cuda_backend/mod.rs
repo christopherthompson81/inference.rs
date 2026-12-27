@@ -10,8 +10,7 @@ use cudarc::driver::{
 };
 use half::{bf16, f16};
 pub use inference_tensor_kernels as kernels;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 #[cfg(feature = "cudnn")]
 pub mod cudnn;
@@ -47,12 +46,7 @@ fn grid_stride_config(elem_count: usize) -> LaunchConfig {
 // The largest y and z grid dims, which im2col spends on the patch rows and the batch, and a split softmax on its rows
 pub(crate) const MAX_GRID_YZ: usize = 65535;
 
-type ParamCache = HashMap<(DeviceId, Vec<usize>), Arc<CudaSlice<usize>>>;
-
-static CUDA_PARAM_CACHE: OnceLock<Mutex<ParamCache>> = OnceLock::new();
-
 pub enum SlicePtrOrNull<T> {
-    Ptr(CudaSlice<T>),
     Cached(Arc<CudaSlice<T>>),
     Null,
 }
@@ -60,7 +54,6 @@ pub enum SlicePtrOrNull<T> {
 impl<T: DeviceRepr> SlicePtrOrNull<T> {
     pub fn builder_arg<'a, 'b: 'a>(&'b self, builder: &mut cudarc::driver::LaunchArgs<'a>) {
         match self {
-            SlicePtrOrNull::Ptr(slice) => builder.arg(slice),
             SlicePtrOrNull::Cached(slice) => builder.arg(slice.as_ref()),
             SlicePtrOrNull::Null => builder.arg(&0usize),
         };
@@ -87,29 +80,7 @@ impl crate::scalar::Scalar {
 
 impl SlicePtrOrNull<usize> {
     pub fn params_from_vec(dev: &CudaDevice, params: Vec<usize>) -> Result<Self> {
-        if device::cuda_graph_htod_cache_enabled() {
-            let key = (dev.id(), params.clone());
-            let cache = CUDA_PARAM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-            if let Some(slice) = cache.lock().unwrap().get(&key).cloned() {
-                return Ok(SlicePtrOrNull::Cached(slice));
-            }
-
-            let is_capturing = dev.cuda_stream().capture_status()
-                == Ok(cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE);
-            if is_capturing {
-                crate::bail!(
-                    "h2d param cache miss during CUDA graph capture: \
-                     warmup did not populate all required parameter vectors"
-                );
-            }
-
-            let slice = Arc::new(dev.cuda_stream().clone_htod(&params).w()?);
-            let mut cache = cache.lock().unwrap();
-            let slice = cache.entry(key).or_insert_with(|| slice).clone();
-            return Ok(SlicePtrOrNull::Cached(slice));
-        }
-
-        Ok(SlicePtrOrNull::Ptr(dev.clone_htod(&params)?))
+        dev.kernel_params(params).map(SlicePtrOrNull::Cached)
     }
 
     pub fn params_from_layout(dev: &CudaDevice, l: &Layout) -> Result<Self> {
