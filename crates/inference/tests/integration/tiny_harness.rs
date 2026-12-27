@@ -774,10 +774,11 @@ pub(crate) async fn spelled_placeholders_stay_text(
         Ok(model.send_chat_request(request).await?.usage.prompt_tokens)
     };
     for placeholder in placeholders {
-        let harmless = prompt_tokens(&"z".repeat(placeholder.chars().count())).await?;
+        // first, before a cached prompt can cover its image
         let spelled = prompt_tokens(placeholder)
             .await
             .map_err(|error| anyhow::anyhow!("{placeholder}: {error}"))?;
+        let harmless = prompt_tokens(&"z".repeat(placeholder.chars().count())).await?;
         anyhow::ensure!(
             spelled == harmless,
             "{placeholder}: {spelled} prompt tokens instead of {harmless}"
