@@ -30,7 +30,7 @@ fn validate_kv_cache_scales(
     Ok(())
 }
 
-pub use cache::{copy_blocks, swap_blocks};
+pub use cache::copy_blocks;
 pub use gather_kv::gather_kv_cache;
 pub use paged_attention::{paged_attention, reshape_and_cache};
 pub use scale_update::kv_scale_update;

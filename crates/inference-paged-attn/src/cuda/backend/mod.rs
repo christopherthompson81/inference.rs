@@ -7,7 +7,7 @@ mod mla;
 mod quant_cache;
 mod reshape_cache;
 mod scale_update;
-pub use cache::{copy_blocks, swap_blocks};
+pub use cache::copy_blocks;
 pub use context_attention_mla::context_attention_fwd_mla;
 pub use fa3::{
     FA3_DECODE_MAX_QUERY_LEN, Fa3DecodeMetadata, Fa3DecodeParams, Fa3DecodeSchedule,
