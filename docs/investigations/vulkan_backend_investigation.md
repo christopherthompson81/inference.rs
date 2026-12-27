@@ -3180,5 +3180,11 @@ over the input as it lies, and a one-row transposed convolution as a matmul and 
 - The fold first read its products a row a step (62 ms a call at 12.3M outputs); the product transposed puts them in order.
 - The flow head's time embedding, the same every frame, is now computed once a chunk of text.
 
+- PP-DocLayoutV3's tiny model then left its tolerance (boxes off by 0.12). The convolutions were not the cause: with
+  every f32 product exact, both the old and the new kernels are within 3e-6 of the CPU, and without, the old ones jump as
+  far on two of five inputs nudged by 1e-7 to 3e-6. Matrix cores round the products' inputs to f16, and a box is where its
+  mask passes a threshold. The model now runs its products exact. At its published size (random weights, 800 x 800, 300
+  queries) a page takes ~450 ms, from ~985 ms; without exact products it would take ~380 ms.
+
 **Left:** 16-bit transposed convolutions, dilated ones, 2D ones, and unfolded f32 inputs past 512 MiB stay on the direct
 kernels. The frame loop is single-row products now. Measured on this GPU alone.
