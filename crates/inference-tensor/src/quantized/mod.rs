@@ -1704,6 +1704,15 @@ impl QTensor {
         Ok(None)
     }
 
+    /// The blocks where they are on Metal.
+    #[cfg(feature = "metal")]
+    pub fn metal_storage(&self) -> Option<&metal::QMetalStorage> {
+        match &self.storage {
+            QStorage::Metal(storage) => Some(storage),
+            _ => None,
+        }
+    }
+
     /// This `rows x cols` weight as a Vulkan block weight, where it is on Vulkan and the kernels take its type.
     pub fn vulkan_block_weight(&self) -> Result<Option<crate::vulkan::BlockWeight>> {
         #[cfg(feature = "vulkan")]

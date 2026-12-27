@@ -8,6 +8,7 @@ inference_metal_compile::metal_source_set! {
         "bnb_dequantize",
         "flash_attn",
         "fused_glu",
+        "gguf_experts",
         "gguf_raw",
         "hqq_dequantize",
         "hqq_bitpack",
