@@ -23,14 +23,25 @@ mod device;
 mod kernels;
 pub use device::{DeviceId, MetalDevice};
 
-// the gemm kernels step the batch by the stride before the matrix's, which means nothing on a dimension of 1
-fn matmul_strides(layout: &Layout) -> Vec<usize> {
-    let matrix = layout.dims().len() - 2;
-    std::iter::zip(layout.dims(), layout.stride())
-        .enumerate()
-        .filter(|&(i, (&dim, _))| i >= matrix || dim != 1)
-        .map(|(_, (_, &stride))| stride)
-        .collect()
+// `None` where the gemm kernels can't read the layout; the stride of a batch dimension of 1 means nothing to them
+fn matmul_strides(layout: &Layout) -> Option<Vec<usize>> {
+    let (dims, strides) = (layout.dims(), layout.stride());
+    let matrix = dims.len() - 2;
+    let (rows, cols) = (dims[matrix], dims[matrix + 1]);
+    let (row_stride, col_stride) = (strides[matrix], strides[matrix + 1]);
+    let row_major = (col_stride == 1 || cols == 1) && (row_stride == cols || rows == 1);
+    let col_major = (row_stride == 1 || rows == 1) && (col_stride == rows || cols == 1);
+    let batch = std::iter::zip(dims, strides)
+        .take(matrix)
+        .filter(|&(&dim, _)| dim != 1);
+    let evenly_spaced = std::iter::zip(batch.clone(), batch.clone().skip(1))
+        .all(|((_, outer), (dim, inner))| *outer == dim * inner);
+    ((row_major || col_major) && evenly_spaced).then(|| {
+        batch
+            .map(|(_, &stride)| stride)
+            .chain([row_stride, col_stride])
+            .collect()
+    })
 }
 
 pub fn buffer_o<'a>(buffer: &'a Buffer, l: &Layout, dtype: DType) -> BufferOffset<'a> {
@@ -1752,6 +1763,14 @@ impl BackendStorage for MetalStorage {
         lhs_l: &Layout,
         rhs_l: &Layout,
     ) -> Result<Self> {
+        let Some(lhs_strides) = matmul_strides(lhs_l) else {
+            let (lhs, lhs_l) = self.contiguous_copy(lhs_l)?;
+            return lhs.matmul(rhs, (b, m, n, k), &lhs_l, rhs_l);
+        };
+        let Some(rhs_strides) = matmul_strides(rhs_l) else {
+            let (rhs, rhs_l) = rhs.contiguous_copy(rhs_l)?;
+            return self.matmul(&rhs, (b, m, n, k), lhs_l, &rhs_l);
+        };
         let buffer = self
             .device
             .new_buffer_builder()
@@ -1775,10 +1794,10 @@ impl BackendStorage for MetalStorage {
             &self.device.kernels,
             dtype,
             (b, m, n, k),
-            &matmul_strides(lhs_l),
+            &lhs_strides,
             lhs_l.start_offset() * self.dtype.size_in_bytes(),
             &self.buffer,
-            &matmul_strides(rhs_l),
+            &rhs_strides,
             rhs_l.start_offset() * rhs.dtype.size_in_bytes(),
             &rhs.buffer,
             &buffer,
@@ -1938,6 +1957,13 @@ struct GroupedConv1dParams {
 }
 
 impl MetalStorage {
+    fn contiguous_copy(&self, layout: &Layout) -> Result<(Self, Layout)> {
+        // SAFETY: the copy writes every element
+        let mut copy = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
+        self.copy_strided_src(&mut copy, 0, layout)?;
+        Ok((copy, Layout::contiguous(layout.shape())))
+    }
+
     fn grouped_conv1d(
         &self,
         layout: &Layout,
@@ -2634,6 +2660,129 @@ mod tests {
             let diff = diff.to_scalar::<f32>()?;
             assert!(diff < TOLERANCE, "{rows} rows: off by {diff}");
         }
+        Ok(())
+    }
+
+    type View = Box<dyn Fn(&Tensor) -> Result<Tensor>>;
+
+    // whole numbers small enough that every product and sum of COLS of them is exact in bf16 too
+    fn small_integers(dims: &[usize]) -> Result<Tensor> {
+        let count = dims.iter().product::<usize>();
+        let data = (0..count).map(|i| (i * 7 % 11) as f32 - 5.);
+        Tensor::from_vec(data.collect::<Vec<_>>(), dims, &Device::Cpu)
+    }
+
+    // each a tensor and how to view it as `dims`
+    fn matrix_views(dims: &[usize]) -> Result<Vec<(&'static str, Tensor, View)>> {
+        let (batch, matrix) = dims.split_at(dims.len() - 2);
+        let with = |head: &[usize], tail: &[usize]| small_integers(&[head, tail].concat());
+        let target = dims.to_vec();
+        let last = dims.len() - 1;
+        let (rows, cols) = (matrix[0], matrix[1]);
+        let mut reversed = dims.to_vec();
+        reversed.reverse();
+        let backwards = (0..dims.len()).rev().collect::<Vec<_>>();
+        let mut views: Vec<(&'static str, Tensor, View)> = vec![
+            ("contiguous", with(dims, &[])?, Box::new(|t| Ok(t.clone()))),
+            (
+                "transposed",
+                with(batch, &[cols, rows])?,
+                Box::new(|t| t.t()),
+            ),
+            (
+                "every other column",
+                with(dims, &[2])?,
+                Box::new(move |t| t.narrow(last + 1, 1, 1)?.squeeze(last + 1)),
+            ),
+            (
+                "some of the columns",
+                with(batch, &[rows, cols + 3])?,
+                Box::new(move |t| t.narrow(last, 2, cols)),
+            ),
+            (
+                "dimensions reversed",
+                with(&reversed, &[])?,
+                Box::new(move |t| t.permute(backwards.clone())),
+            ),
+            (
+                "one strided matrix for the batch",
+                with(matrix, &[2])?,
+                Box::new(move |t| t.i((.., .., 1))?.broadcast_as(target.clone())),
+            ),
+        ];
+        if let &[outer, inner] = batch {
+            views.push((
+                "a matrix for each outer batch",
+                with(&[outer], matrix)?,
+                Box::new(move |t| t.unsqueeze(1)?.broadcast_as((outer, inner, rows, cols))),
+            ));
+        }
+        Ok(views)
+    }
+
+    #[test]
+    fn matmul_reads_any_layout() -> Result<()> {
+        let metal = Device::new_metal(0)?;
+        let batches: [&[usize]; 4] = [&[], &[3], &[1, 3], &[2, 3]];
+        // one row or column takes the gemv kernel
+        for (batch, rows, columns) in batches
+            .into_iter()
+            .flat_map(|batch| [(ROWS, 4), (1, 4), (ROWS, 1)].map(|(m, n)| (batch, m, n)))
+        {
+            let lhs_views = matrix_views(&[batch, &[rows, COLS]].concat())?;
+            let rhs_views = matrix_views(&[batch, &[COLS, columns]].concat())?;
+            for (lhs_name, lhs, lhs_view) in &lhs_views {
+                for (rhs_name, rhs, rhs_view) in &rhs_views {
+                    let expected = lhs_view(lhs)?
+                        .contiguous()?
+                        .matmul(&rhs_view(rhs)?.contiguous()?)?;
+                    let expected = expected.flatten_all()?.to_vec1::<f32>()?;
+                    for dtype in [DType::F32, DType::F16, DType::BF16] {
+                        let on_metal = |t: &Tensor| t.to_dtype(dtype)?.to_device(&metal);
+                        let product =
+                            lhs_view(&on_metal(lhs)?)?.matmul(&rhs_view(&on_metal(rhs)?)?)?;
+                        let product = product.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+                        assert_eq!(
+                            product.flatten_all()?.to_vec1::<f32>()?,
+                            expected,
+                            "{batch:?} {rows}x{columns} {dtype:?}: {lhs_name} by {rhs_name}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn matmul_copies_only_what_the_kernels_cannot_read() -> Result<()> {
+        for batch in [&[][..], &[3], &[2, 3]] {
+            for (name, base, view) in matrix_views(&[batch, &[ROWS, COLS]].concat())? {
+                let read = matmul_strides(view(&base)?.layout()).is_some();
+                // the reverse of a lone matrix is its transpose
+                let readable = matches!(name, "contiguous" | "transposed")
+                    || name == "dimensions reversed" && batch.is_empty();
+                assert_eq!(read, readable, "{batch:?} {name}");
+            }
+            let shared = small_integers(&[ROWS, COLS])?.broadcast_left(batch)?;
+            assert!(matmul_strides(shared.layout()).is_some());
+            assert!(matmul_strides(shared.t()?.layout()).is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conv_transpose1d_reads_part_of_a_longer_input() -> Result<()> {
+        const KERNEL: usize = 3;
+        let metal = Device::new_metal(0)?;
+        let input = small_integers(&[2, COLS, 12])?;
+        let kernel = small_integers(&[COLS, 4, KERNEL])?;
+        let run = |device: &Device| -> Result<Vec<f32>> {
+            let part = input.to_device(device)?.narrow(2, 5, 6)?;
+            let out = part.conv_transpose1d(&kernel.to_device(device)?, 0, 0, KERNEL, 1, 1)?;
+            out.flatten_all()?.to_vec1::<f32>()
+        };
+        assert_eq!(run(&metal)?, run(&Device::Cpu)?);
         Ok(())
     }
 }
