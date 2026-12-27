@@ -597,9 +597,13 @@ fn reference(
     })
 }
 
-pub(crate) fn f32_cpu_cache() {
-    // the reference's cache is F32, ours F16 by default
-    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+// the reference's cache is F32, ours F16 by default, and it rounds no activations, as our CPU kernels do to int8: enough
+// to change what the sparse attention picks
+pub(crate) fn exact_cpu() {
+    unsafe {
+        std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1");
+        std::env::set_var(inference_tensor::quantized::CPU_EXACT_ENV, "1");
+    }
 }
 
 pub(crate) async fn load_on(dir: &Path, device: &str, paged: bool) -> anyhow::Result<Model> {
@@ -642,7 +646,7 @@ async fn check_on_gpu(device: &str, tol: f32, decoded_tol: f32) -> anyhow::Resul
 
 #[tokio::test]
 async fn published_layout_matches_transformers() -> anyhow::Result<()> {
-    f32_cpu_cache();
+    exact_cpu();
     check_on("cpu", SPARSE_TOPK, CPU_TOL).await
 }
 
@@ -696,7 +700,7 @@ async fn published_layout_vulkan_matches_transformers() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn published_layout_converts_to_gguf() -> anyhow::Result<()> {
-    f32_cpu_cache();
+    exact_cpu();
     for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
         let tiny = build_tiny(experts, SPARSE_TOPK)?;
         let reference = reference(experts, SPARSE_TOPK, tiny.published.path())?;
@@ -805,7 +809,7 @@ pub(crate) fn assert_residual_is_the_rest(
 }
 
 async fn uqff_reload_on(device: &str) -> anyhow::Result<()> {
-    f32_cpu_cache();
+    exact_cpu();
     // a CUDA build has no paged attention on the CPU, which MTP needs
     let paged = device != "cpu" || cfg!(not(any(feature = "cuda", feature = "vulkan")));
     for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
@@ -891,7 +895,7 @@ async fn uqff_reloads_as_written_cuda() -> anyhow::Result<()> {
 #[test]
 fn published_mtp_layer_matches_its_decoded_weights() -> anyhow::Result<()> {
     const TOKENS: usize = 5;
-    f32_cpu_cache();
+    exact_cpu();
     for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
         let tiny = build_tiny(experts, SPARSE_TOPK)?;
         let rng = &mut StdRng::seed_from_u64(WEIGHT_SEED);
@@ -937,7 +941,7 @@ async fn drafts_change_nothing_on(device: &str, tol: f32) -> anyhow::Result<()> 
 #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
 #[tokio::test]
 async fn published_mtp_layer_drafts() -> anyhow::Result<()> {
-    f32_cpu_cache();
+    exact_cpu();
     drafts_change_nothing_on("cpu", CPU_TOL).await
 }
 
@@ -1141,6 +1145,7 @@ pub(crate) fn write_dspark_gguf(
 /// Two sequences of other lengths drafted together, as the published code drafts each alone.
 #[test]
 fn dspark_drafts_as_published() -> anyhow::Result<()> {
+    exact_cpu();
     let checkpoint = build_dspark(ExpertDtype::Fp4)?;
     let (tapped, golden) = dspark_reference("deepseek_v4_dspark", checkpoint.path())?;
 
@@ -1379,7 +1384,7 @@ pub(crate) async fn dspark_changes_nothing(
 #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
 #[tokio::test]
 async fn dspark_drafts() -> anyhow::Result<()> {
-    f32_cpu_cache();
+    exact_cpu();
     dspark_changes_nothing_on("cpu", CPU_TOL).await
 }
 
@@ -1404,7 +1409,7 @@ async fn dspark_drafts_vulkan() -> anyhow::Result<()> {
 /// V4-Flash-DSpark and Vision-Exp hold a DSpark drafter under `mtp.`: no part of the model, and no MTP layer.
 #[tokio::test]
 async fn dspark_drafter_tensors_are_no_mtp_layer() -> anyhow::Result<()> {
-    f32_cpu_cache();
+    exact_cpu();
     let tiny = build_tiny(ExpertDtype::Fp4, SPARSE_TOPK)?;
     let reference = reference(ExpertDtype::Fp4, SPARSE_TOPK, tiny.published.path())?;
     let dir = tiny.published.path();

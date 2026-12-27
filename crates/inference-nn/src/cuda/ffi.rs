@@ -215,6 +215,15 @@ inference_tensor::kernel_library! {
         ) -> i32;
         pub fn hc_scaled_silu_f32(x: *const c_void, out: *mut c_void, n: i64, scale: f32, stream: i64) -> i32;
         pub fn hc_inject_weights_f32(x: *const c_void, out: *mut c_void, n: i64, scale: f32, stream: i64) -> i32;
+        pub fn hc_sinkhorn(
+            x: *const c_void,
+            out: *mut c_void,
+            matrices: i64,
+            streams: i32,
+            iters: i32,
+            eps: f32,
+            stream: i64,
+        ) -> i32;
         pub fn hc_inject_add_f32(
             streams_in: *const c_void,
             output: *const c_void,

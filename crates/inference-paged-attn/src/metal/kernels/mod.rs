@@ -178,17 +178,24 @@ pub fn call_copy_blocks(
     value_cache_offset: usize,
     block_mapping: &Buffer,
     block_mapping_offset: usize,
-    num_pairs: u64,
-    numel_per_block_key: u64,
-    numel_per_block_value: u64,
+    num_pairs: usize,
+    numel_per_block_key: i32,
+    numel_per_block_value: i32,
 ) -> Result<(), MetalKernelError> {
     let name = match ty {
         DType::F32 => "copy_blocks_float",
         DType::BF16 => "copy_blocks_bfloat16_t",
         DType::F16 => "copy_blocks_half",
+        DType::F8E4M3 | DType::U8 => "copy_blocks_uchar",
         other => {
             return Err(MetalKernelError::DTypeMismatch {
-                expected: vec![DType::F32, DType::F16, DType::BF16],
+                expected: vec![
+                    DType::F32,
+                    DType::F16,
+                    DType::BF16,
+                    DType::F8E4M3,
+                    DType::U8,
+                ],
                 got: other,
             });
         }
@@ -198,10 +205,6 @@ pub fn call_copy_blocks(
     let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
 
-    assert_eq!(
-        numel_per_block_key, numel_per_block_value,
-        "key and value blocks must be the same size"
-    );
     // key_cache and value_cache are read+written by copy_blocks; mark as outputs.
     encoder.set_output_buffer(0, Some(key_cache), key_cache_offset);
     encoder.set_output_buffer(1, Some(value_cache), value_cache_offset);
@@ -210,12 +213,13 @@ pub fn call_copy_blocks(
     encoder.set_bytes(4, &numel_per_block_value);
 
     let thread_groups_count = MTLSize {
-        width: num_pairs as usize,
+        width: num_pairs,
         height: 1,
         depth: 1,
     };
     let thread_group_size = MTLSize {
-        width: (numel_per_block_key.min(1024)) as usize,
+        width: (numel_per_block_key.max(numel_per_block_value) as usize)
+            .min(pipeline.max_total_threads_per_threadgroup()),
         height: 1,
         depth: 1,
     };

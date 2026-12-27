@@ -64,6 +64,32 @@ pub fn slaney_filterbank_to(
         .collect()
 }
 
+/// Filters by the bins each weighs, a few of the spectrum's: the first of them and the weights from there.
+pub struct FilterBands(Vec<(usize, Vec<f32>)>);
+
+impl FilterBands {
+    /// `filters`: `[n_mels][bins]`.
+    pub fn new(filters: &[Vec<f32>]) -> Self {
+        let band = |filter: &Vec<f32>| {
+            let first = filter.iter().position(|&w| w != 0.0).unwrap_or(0);
+            let end = filter.iter().rposition(|&w| w != 0.0).map_or(0, |l| l + 1);
+            (first, filter[first..end].to_vec())
+        };
+        Self(filters.iter().map(band).collect())
+    }
+
+    /// Each filter's sum over one frame's `spectrum`.
+    pub fn sums<'a>(&'a self, spectrum: &'a [f32]) -> impl Iterator<Item = f32> + 'a {
+        (self.0.iter()).map(|(first, weights)| {
+            weights
+                .iter()
+                .zip(&spectrum[*first..])
+                .map(|(w, p)| w * p)
+                .sum()
+        })
+    }
+}
+
 /// `[n_mels][n_fft / 2 + 1]` triangles on the HTK mel scale over 0 to Nyquist, not normalized, as torchaudio's
 /// `melscale_fbanks` has them.
 pub fn htk_filterbank(sample_rate: u32, n_fft: usize, n_mels: usize) -> Vec<Vec<f32>> {
@@ -155,6 +181,7 @@ impl MagnitudeLogMel {
         let window: Vec<f32> = (0..n_fft)
             .map(|n| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / n_fft as f32).cos())
             .collect();
+        let bands = FilterBands::new(&self.filters);
         let fft = plan_forward_f32(n_fft);
         let padded = len + 2 * pad;
         let frames = if padded < n_fft {
@@ -174,16 +201,9 @@ impl MagnitudeLogMel {
                     .iter()
                     .map(|c| (c.norm_sqr() + self.magnitude_eps).sqrt())
                     .collect();
-                self.filters
-                    .iter()
-                    .map(|f| {
-                        f.iter()
-                            .zip(&mags)
-                            .map(|(w, m)| w * m)
-                            .sum::<f32>()
-                            .max(self.floor)
-                            .ln()
-                    })
+                bands
+                    .sums(&mags)
+                    .map(|sum| sum.max(self.floor).ln())
                     .collect()
             })
             .collect()
@@ -470,6 +490,15 @@ mod tests {
     #[test]
     fn filterbank_matches_librosa() {
         let fb = slaney_filterbank(16000, 512, 128);
+        let spectrum: Vec<f32> = (0..257).map(|i| (i * 37 % 101) as f32 * 0.13).collect();
+        let dense: Vec<f32> = fb
+            .iter()
+            .map(|f| f.iter().zip(&spectrum).map(|(w, p)| w * p).sum())
+            .collect();
+        assert_eq!(
+            FilterBands::new(&fb).sums(&spectrum).collect::<Vec<_>>(),
+            dense
+        );
         assert_eq!((fb.len(), fb[0].len()), (128, 257));
         let close = |a: f32, b: f32| (a - b).abs() <= 1e-4 * b.abs();
         assert!(close(fb[0][1], 0.028_377_542), "{}", fb[0][1]);

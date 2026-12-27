@@ -3292,3 +3292,44 @@ Q6_K down projection among IQ4_XS ones; resident it runs. On the CPU, exact mode
 for a call of 1024 or more tokens.
 
 **Left:** that path's memory; other expert models against their originals.
+
+## Run 122 - 2026-12-26 20:45 to 21:15
+
+**Question:** why does an expert layer of mixed types take tens of GB (#1795), and can it run from its blocks?
+
+**Commands:** `inference bench --device cpu` at 32, 512 and 1024 prompt tokens under a 36 GB memory cap, and `quantize kld
+--resident` over 3 chunks of 512 WikiText-2 tokens against an `INFERENCE_CPU_EXACT=1` base; both on Qwen3.6-35B-A3B
+MXFP4_MOE. Ryzen 7840U, Radeon 780M.
+
+**Finding:** the file's gate and up experts are MXFP4 and its down experts Q5_K or Q6_K. The CPU's block kernels have both, but
+resident MXFP4 was kept off them, and one such projection takes the whole layer to the gather path. That expanded the full
+Q5_K stack to floats, then copied a matrix per token and route. MXFP4 now runs from its blocks there, dense projections too:
+
+| prompt tokens | peak before | peak after | prompt T/s | decode T/s |
+| --- | --- | --- | --- | --- |
+| 32 | 36 GB | 15.7 GB | 0.6 to 9.7 | 0.1 to 8.5 |
+| 512 | over the cap | 20.4 GB | 25.9 | 10.0 |
+| 1024 | over the cap | 21.8 GB | 26.7 | 10.1 |
+
+Rounding the activations to int8 costs what it does on Vulkan: KLD 0.0062 on the CPU and 0.0051 on Vulkan, over the
+unrounded base.
+
+The gather path is left for the exact mode and for types without block kernels. On the CPU it now expands one expert at a
+time, and on Vulkan it runs a K-quant stack from its blocks: the streamed scoring that failed at layer 35 in Run 121 completes.
+
+**Tradeoff:** DeepSeek V4's sparse attention is why MXFP4 was exact on the CPU: on its tiny random model, rounding moves the logits
+by 0.08 (V4.1 by 1.8), as it changes which keys are picked. The parity tests with MXFP4 weights now set
+`INFERENCE_CPU_EXACT=1`. A real V4 was not measured; it does not fit this machine.
+
+**Left:** Metal's gather of a K-quant stack still expands all of it. CUDA's runs from the blocks already.
+
+## Run 123 - 2026-12-26 22:09
+
+**Question:** which of the 3090's MXFP4 gaps close now that the CPU rounds activations as the GPUs do (Run 122)?
+
+**Command:** `cuda_extras_matrix_matches_its_gap_list` and `vulkan_extras_matrix_matches_its_gap_list` on an RTX 3090.
+
+**Finding:** all three on CUDA (now 0.08 in f32 and f16, 0.14 in bf16). On Vulkan only the bf16 one (0.15); f32 (0.15) and f16
+(0.18) are still past their limits, which the 780M's are not. No new gap on either.
+
+**Implication:** the lists are rewritten. What stays on Vulkan is of the size of its NVFP4 gaps (0.17 and 0.19).

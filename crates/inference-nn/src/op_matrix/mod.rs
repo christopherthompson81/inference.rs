@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use inference_quant::requantize::{Quantizer, quantize_matrix, writable_types};
 use inference_quant::{GgufType, QuantMethod, gguf_linear};
-use inference_tensor::op_matrix::{Case, check_gaps, spread, sweep};
-use inference_tensor::quantized::gguf_file;
+use inference_tensor::op_matrix::{
+    Case, Entry, apply_tolerances, check_gaps, cpu_gemm_sums_in_f16, spread, sweep,
+};
+use inference_tensor::quantized::{CPU_EXACT_ENV, cpu_exact, gguf_file};
 use inference_tensor::{DType, Device, DeviceLocation, Result, Tensor};
 
 mod attention;
@@ -29,6 +31,12 @@ const COLS: usize = 2816;
 const ROWS: [usize; 5] = [1, 3, 8, 70, 200];
 // activations rounded to int8 blocks leave each backend <= 5.1e-3 RMS error a row
 const QUANTIZED_TOLERANCE: f32 = 1e-2;
+// F16 products summed in f16 over COLS (`cpu_gemm_sums_in_f16`), and through an expert's two: 1.5x the largest error an
+// Apple M5 measures (1.0e-2 and 9.1e-3)
+const F16_GEMM_TOLERANCE: f32 = 1.5e-2;
+const F16_GEMM_EXPERT_TOLERANCE: f32 = 1.4e-2;
+const F16_GEMM_ROWS: [usize; 3] = [8, 70, 200];
+const F16_GEMM_EXPERTS: [&str; 2] = ["experts_dense_70_tokens", "experts_dense_200_tokens"];
 const WEIGHT_SEED: u64 = 31;
 const ACTIVATION_SEED: u64 = 32;
 // the loader's default for decoders: tile the weights the multi-row matvec reads where the device takes them
@@ -440,6 +448,33 @@ fn all() -> Vec<Case> {
     .concat()
 }
 
+// the cases whose F16 products a gemm sums in f16: dequantized weights (their F32 run is the reference) over more rows
+// than are summed in f32, and unquantized experts
+fn with_f16_gemm_limits(cases: Vec<Case>, entries: &[Entry]) -> Vec<Case> {
+    let of_rows = |name: &str| {
+        F16_GEMM_ROWS
+            .iter()
+            .any(|r| name.ends_with(&format!("_{r}_rows")))
+    };
+    let dense = |name: &str| {
+        entries
+            .iter()
+            .any(|e| e.case == name && e.dtype == Some(DType::F32) && e.measured == Some(0.0))
+    };
+    cases
+        .into_iter()
+        .map(|case| {
+            if of_rows(&case.name) && dense(&case.name) {
+                case.with_dtype_tolerance(DType::F16, F16_GEMM_TOLERANCE)
+            } else if F16_GEMM_EXPERTS.contains(&case.name.as_str()) {
+                case.with_dtype_tolerance(DType::F16, F16_GEMM_EXPERT_TOLERANCE)
+            } else {
+                case
+            }
+        })
+        .collect()
+}
+
 fn gap_list(backend: &str) -> String {
     format!(
         "{}/src/op_matrix/{backend}.gaps",
@@ -450,7 +485,15 @@ fn gap_list(backend: &str) -> String {
 // the paged cache on its own list, where the build has a paged backend for the device (a CUDA build has none on the
 // CPU, and the loader turns paging off there)
 fn check(device: &Device, backend: &str) {
-    check_gaps(&sweep(device, &all()), &gap_list(backend));
+    let run = |cases: Vec<Case>| {
+        let entries = sweep(device, &cases);
+        if device.is_cpu() && cpu_gemm_sums_in_f16() {
+            let cases = with_f16_gemm_limits(cases, &entries);
+            return apply_tolerances(entries, &cases);
+        }
+        entries
+    };
+    check_gaps(&run(all()), &gap_list(backend));
     if crate::utils::paged_attn_supported_on(device) {
         check_gaps(
             &sweep(device, &paged::paged_cases()),
@@ -458,7 +501,7 @@ fn check(device: &Device, backend: &str) {
         );
     }
     check_gaps(
-        &sweep(device, &loaders::loader_cases()),
+        &run(loaders::loader_cases()),
         &gap_list(&format!("{backend}-loaders")),
     );
 }
@@ -466,6 +509,23 @@ fn check(device: &Device, backend: &str) {
 #[test]
 fn cpu_quantized_op_matrix_matches_its_gap_list() {
     check(&Device::Cpu, "cpu");
+}
+
+// weights dequantized, so each case holds its dtype's own limit rather than the int8 kernels'
+#[test]
+fn exact_cpu_quantized_op_matrix_matches_its_gap_list() {
+    // SAFETY: nextest gives each test its own process
+    unsafe { std::env::set_var(CPU_EXACT_ENV, "1") };
+    assert!(
+        cpu_exact(),
+        "the switch was read before this test: run it alone"
+    );
+    for (mut cases, list) in [(all(), "cpu"), (loaders::loader_cases(), "cpu-loaders")] {
+        for case in &mut cases {
+            case.tolerance = None;
+        }
+        check_gaps(&sweep(&Device::Cpu, &cases), &gap_list(list));
+    }
 }
 
 #[cfg(feature = "cuda")]

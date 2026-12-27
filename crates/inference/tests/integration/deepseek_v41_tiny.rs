@@ -19,7 +19,7 @@ use crate::deepseek_v4_published_tiny::{
     CPU_TOL, DECODE_STEPS, DSPARK_BLOCK, DSPARK_NOISE, DSPARK_RANK, DSPARK_STAGES, ExpertDtype,
     HC_MULT, HEAD_DIM, HEADS, HIDDEN, MOE_INTER, O_GROUPS, O_LORA, PROMPT_ROWS, Q_LORA, QK_ROPE,
     VOCAB, Weights, assert_residual_is_the_rest, check_dspark, checkpoint_dir, dspark_reference,
-    f32_cpu_cache, load_model, load_model_with, load_on, prompt, publish_in_blocks, save_stored,
+    exact_cpu, load_model, load_model_with, load_on, prompt, publish_in_blocks, save_stored,
     traces::uqff_files, write_dspark_gguf,
 };
 use crate::gguf_embedding_tiny::tokens_by_id;
@@ -500,7 +500,7 @@ fn reference(name: &str, dir: &Path) -> anyhow::Result<ReferenceLogits> {
 
 #[tokio::test]
 async fn matches_the_published_code() -> anyhow::Result<()> {
-    f32_cpu_cache();
+    exact_cpu();
     let dir = build(&TINY, &TINY.weights()?, INDEX_TOPK)?;
     let reference = reference("deepseek_v41", dir.path())?;
     for paged in [false, true] {
@@ -555,6 +555,7 @@ async fn matches_the_published_code_on_cuda() -> anyhow::Result<()> {
 
 #[test]
 fn dspark_drafts_as_published() -> anyhow::Result<()> {
+    exact_cpu();
     let dir = build(&TINY, &TINY.weights()?, INDEX_TOPK)?;
     let (tapped, golden) = dspark_reference("deepseek_v41_dspark", dir.path())?;
     let model = load_model(dir.path())?;
@@ -820,7 +821,7 @@ fn write_mmproj(values: &HashMap<String, Tensor>, path: &Path) -> anyhow::Result
 #[tokio::test]
 async fn gguf_matches_the_published_code() -> anyhow::Result<()> {
     const FILE: &str = "model.gguf";
-    f32_cpu_cache();
+    exact_cpu();
     let weights = TINY.weights()?;
     let dir = build(&TINY, &weights, INDEX_TOPK)?;
     let reference = reference("deepseek_v41", dir.path())?;
@@ -842,7 +843,7 @@ async fn gguf_matches_the_published_code() -> anyhow::Result<()> {
 #[cfg(any(feature = "cuda", not(feature = "vulkan")))]
 #[tokio::test]
 async fn dspark_drafts() -> anyhow::Result<()> {
-    f32_cpu_cache();
+    exact_cpu();
     // a CUDA build has no paged attention on the CPU, which drafting needs
     #[cfg(not(feature = "cuda"))]
     let (device, tol, index_topk) = ("cpu", CPU_TOL, INDEX_TOPK);
@@ -864,7 +865,7 @@ async fn dspark_drafts() -> anyhow::Result<()> {
 /// Two images, the second shrunk to the most tokens one may take.
 #[tokio::test]
 async fn images_match_the_published_code() -> anyhow::Result<()> {
-    f32_cpu_cache();
+    exact_cpu();
     let dims = Dims {
         vision: Some(TINY_VISION),
         ..TINY
@@ -964,7 +965,7 @@ fn uqff_leaves_no_tensor_out() -> anyhow::Result<()> {
 #[tokio::test]
 async fn uqff_reloads_as_written() -> anyhow::Result<()> {
     const FILE: &str = "tiny.uqff";
-    f32_cpu_cache();
+    exact_cpu();
     let dir = build(&TINY, &TINY.weights()?, INDEX_TOPK)?;
     let written = tempfile::tempdir()?;
     let builder = |dir: &Path| {

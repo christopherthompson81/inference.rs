@@ -1714,6 +1714,53 @@ mod vulkan_block_tests {
         Ok(())
     }
 
+    // the gather path's products, for a stack whose neighbours are of other types: every shape the experts call it with
+    #[test]
+    fn vulkan_gathers_run_a_stack_from_its_blocks() -> Result<()> {
+        use inference_tensor::quantized::{GgmlDType, QMatMul, QTensor};
+        const ROUTES: usize = 2;
+        const BATCH: (usize, usize) = (2, 5);
+        let Ok(vk) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let (b, s) = BATCH;
+        let w = Tensor::randn(0f32, 1.0, (EXPERTS, ROWS, COLS), &cpu)?;
+        let picks: Vec<u32> = (0..b * s * ROUTES)
+            .map(|j| ((j * 2 + j / 4) % EXPERTS) as u32)
+            .collect();
+        let ids = Tensor::from_vec(picks.clone(), (b, s, ROUTES), &vk)?;
+        for dtype in [GgmlDType::Q5K, GgmlDType::Q6K] {
+            let stack = QTensor::quantize_onto(&w, dtype, &vk)?;
+            let dense = stack.dequantize(&cpu)?;
+            let stack = QMatMul::from_qtensor(stack)?;
+            for (per, dims) in [
+                (1, vec![b, s, 1, 1, COLS]),
+                (ROUTES, vec![b, s, ROUTES, COLS]),
+            ] {
+                let x = Tensor::randn(0f32, 1.0, (b * s, per, COLS), &cpu)?;
+                let want = (0..b * s * ROUTES)
+                    .map(|j| {
+                        let row = x.get(j / ROUTES)?.narrow(0, j % ROUTES % per, 1)?;
+                        row.matmul(&dense.get(picks[j] as usize)?.t()?)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let got = inference_quant::cpu_indexed_moe_forward(
+                    &stack,
+                    &x.reshape(dims.as_slice())?.to_device(&vk)?,
+                    &ids,
+                )?;
+                assert_eq!(got.dims(), &[b, s, ROUTES, ROWS]);
+                assert_close(
+                    &got.reshape((b * s * ROUTES, ROWS))?,
+                    &Tensor::cat(&want, 0)?,
+                    &format!("{dtype:?}, {per} rows a token"),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     // blocks wider than 64 values over rows of an odd count of them, so each kernel's last group of blocks is a partial one
     #[test]
     fn vulkan_wide_blocks_match_the_reference_over_uneven_rows() -> Result<()> {

@@ -1279,6 +1279,28 @@ impl QTensor {
         self.storage.size_in_bytes()
     }
 
+    /// The floats of matrix `index` of this `(experts, rows, cols)` stack in host memory, `(rows, cols)`.
+    pub fn dequantize_expert(&self, index: usize) -> Result<Tensor> {
+        let (experts, rows, cols) = self.shape.dims3()?;
+        if index >= experts {
+            crate::bail!("expert {index} is out of range for {experts} experts");
+        }
+        let data = self.data()?;
+        let bytes = data.len() / experts;
+        let storage = QStorage::from_data(
+            Cow::Borrowed(&data[index * bytes..][..bytes]),
+            &Device::Cpu,
+            self.dtype(),
+        )?;
+        let floats = storage.dequantize(rows * cols)?;
+        Ok(crate::tensor::from_storage(
+            floats,
+            (rows, cols),
+            crate::op::BackpropOp::none(),
+            false,
+        ))
+    }
+
     pub fn data(&self) -> Result<Cow<'_, [u8]>> {
         self.storage.data()
     }
@@ -1304,7 +1326,7 @@ impl QTensor {
     }
 }
 
-/// Set to run quantized weights on the CPU without rounding activations ([`cpu_exact`]).
+/// Set to run the CPU's reference path ([`cpu_exact`]).
 pub const CPU_EXACT_ENV: &str = "INFERENCE_CPU_EXACT";
 
 #[derive(Clone, Debug)]
@@ -1827,8 +1849,8 @@ impl crate::CustomOp1 for QTensor {
     }
 }
 
-/// Whether CPU matmuls take a quantized weight's floats and unrounded f32 activations ([`CPU_EXACT_ENV`]): slow,
-/// the reference the int8 kernels are measured against.
+/// Whether CPU matmuls take a quantized weight's floats and unrounded f32 activations, and 16-bit float ops that
+/// accumulate run in f32 and round once ([`CPU_EXACT_ENV`]): slow, the reference faster kernels are measured against.
 pub fn cpu_exact() -> bool {
     static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *EXACT.get_or_init(|| std::env::var(CPU_EXACT_ENV).is_ok_and(|v| !v.is_empty() && v != "0"))

@@ -6,6 +6,7 @@ use inference_tensor::nn::Linear;
 use inference_tensor::{DType, Device, Result, Shape, Tensor};
 use rayon::prelude::*;
 
+use super::cpu::exact_on;
 use super::kernel::GgufType;
 use crate::{IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedSerde};
 
@@ -1298,7 +1299,9 @@ impl QuantMethod for GgufRawMatMul {
     // One expert dequantized at a time, then its matmul over the inputs routed to it; `a` is per token or per slot
     fn gather_forward_raw(&self, a: &Tensor, indices: &Tensor) -> Result<Tensor> {
         // F16 sums overflow as in `forward_raw`
-        if self.expert_scales.as_ref().is_some_and(|s| s.rank() == 2) && a.dtype() != DType::F32 {
+        if a.dtype() != DType::F32
+            && (self.expert_scales.as_ref().is_some_and(|s| s.rank() == 2) || exact_on(a))
+        {
             return self
                 .gather_forward_raw(&a.to_dtype(DType::F32)?, indices)?
                 .to_dtype(a.dtype());
@@ -1379,7 +1382,7 @@ impl QuantMethod for GgufRawMatMul {
 
     fn forward_raw(&self, a: &Tensor) -> Result<Tensor> {
         // the blocks' values run to 2688 before their row's scale, past what F16 sums hold
-        if self.row_scales.is_some() && a.dtype() != DType::F32 {
+        if a.dtype() != DType::F32 && (self.row_scales.is_some() || exact_on(a)) {
             return self
                 .forward_raw(&a.to_dtype(DType::F32)?)?
                 .to_dtype(a.dtype());

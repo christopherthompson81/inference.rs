@@ -9088,9 +9088,10 @@ mod tests {
             ),
         ];
         for (name, x, k, op) in cases {
-            for (dtype, tol) in [(DType::F32, 1e-4), (DType::BF16, 0.1)] {
+            for (dtype, tol) in [(DType::F32, 1e-4), (DType::BF16, 1e-2)] {
                 let (x, k) = (x.to_dtype(dtype)?, k.to_dtype(dtype)?);
-                let want = op(&x, &k)?.to_dtype(DType::F32)?;
+                // the CPU's own 16-bit sums are as far off as the device's
+                let want = op(&x.to_dtype(DType::F32)?, &k.to_dtype(DType::F32)?)?;
                 let got = op(&x.to_device(&vk)?, &k.to_device(&vk)?)?
                     .to_dtype(DType::F32)?
                     .to_device(&Device::Cpu)?;

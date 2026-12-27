@@ -2054,6 +2054,29 @@ fn elu<T: num_traits::Float>(v: T, alpha: T) -> T {
 }
 
 impl CpuStorage {
+    /// Under [`crate::quantized::cpu_exact`], a 16-bit float operand's span widened to f32, for an op to run on and
+    /// [`Self::narrowed`] to round once; `None` for any other dtype or with the switch off.
+    pub(crate) fn widened_if_exact(&self, l: &Layout) -> Option<(Self, Layout)> {
+        if !crate::quantized::cpu_exact() {
+            return None;
+        }
+        let (values, l) = match self {
+            Self::F16(v) => widen_half(v, l),
+            Self::BF16(v) => widen_half(v, l),
+            _ => return None,
+        };
+        Some((Self::F32(values), l))
+    }
+
+    /// An f32 result rounded to the 16-bit `dtype` its op's operands had.
+    pub(crate) fn narrowed(self, dtype: DType) -> Result<Self> {
+        match (&self, dtype) {
+            (Self::F32(v), DType::F16) => Ok(Self::F16(f16::narrow_vec(v))),
+            (Self::F32(v), DType::BF16) => Ok(Self::BF16(bf16::narrow_vec(v))),
+            _ => crate::bail!("cannot round {:?} to {dtype:?}", self.dtype()),
+        }
+    }
+
     pub fn as_slice<D: WithDType>(&self) -> Result<&[D]> {
         D::cpu_storage_as_slice(self)
     }
@@ -2667,6 +2690,9 @@ impl BackendStorage for CpuStorage {
     fn reduce_op(&self, op: ReduceOp, layout: &Layout, reduce_dims: &[usize]) -> Result<Self> {
         match op {
             ReduceOp::Sum => {
+                if let Some((src, l)) = self.widened_if_exact(layout) {
+                    return src.reduce_op(op, &l, reduce_dims)?.narrowed(self.dtype());
+                }
                 let src_dims = layout.dims();
                 let mut dst_dims = src_dims.to_vec();
                 for &dim in reduce_dims.iter() {
@@ -2732,6 +2758,11 @@ impl BackendStorage for CpuStorage {
         kernel_size: (usize, usize),
         stride: (usize, usize),
     ) -> Result<Self> {
+        if let Some((src, l)) = self.widened_if_exact(layout) {
+            return src
+                .avg_pool2d(&l, kernel_size, stride)?
+                .narrowed(self.dtype());
+        }
         AvgPool2D(kernel_size, stride).map(self, layout)
     }
 
@@ -3186,6 +3217,13 @@ impl BackendStorage for CpuStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConvTranspose1D,
     ) -> Result<Self> {
+        if let (Some((src, l)), Some((w, kernel_l))) =
+            (self.widened_if_exact(l), kernel.widened_if_exact(kernel_l))
+        {
+            return src
+                .conv_transpose1d(&l, &w, &kernel_l, params)?
+                .narrowed(self.dtype());
+        }
         let can_use_col2im = kernel_l.is_contiguous()
             && params.dilation == 1
             && params.padding == 0
@@ -3255,6 +3293,13 @@ impl BackendStorage for CpuStorage {
         if params.groups > 1 {
             return GroupedConv::conv2d(params).map(self, l, kernel, kernel_l);
         }
+        if let (Some((src, l)), Some((w, kernel_l))) =
+            (self.widened_if_exact(l), kernel.widened_if_exact(kernel_l))
+        {
+            return src
+                .conv2d(&l, &w, &kernel_l, params)?
+                .narrowed(self.dtype());
+        }
         Conv2D(params).map(self, l, kernel, kernel_l)
     }
 
@@ -3265,6 +3310,13 @@ impl BackendStorage for CpuStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConvTranspose2D,
     ) -> Result<Self> {
+        if let (Some((src, l)), Some((w, kernel_l))) =
+            (self.widened_if_exact(l), kernel.widened_if_exact(kernel_l))
+        {
+            return src
+                .conv_transpose2d(&l, &w, &kernel_l, params)?
+                .narrowed(self.dtype());
+        }
         ConvTranspose2D(params).map(self, l, kernel, kernel_l)
     }
 
@@ -3312,6 +3364,14 @@ impl BackendStorage for CpuStorage {
         src_l: &Layout,
         dim: usize,
     ) -> Result<()> {
+        if let (Some((mut dst, dst_l)), Some((src, src_l))) =
+            (self.widened_if_exact(l), src.widened_if_exact(src_l))
+        {
+            dst.scatter_add_set(&dst_l, ids, ids_l, &src, &src_l, dim)?;
+            return dst
+                .narrowed(self.dtype())?
+                .copy_strided_src(self, l.start_offset(), &dst_l);
+        }
         match ids {
             Self::U8(ids) => Scatter::<_, Add>::new(ids, ids_l, dim).map(self, l, src, src_l),
             Self::U32(ids) => Scatter::<_, Add>::new(ids, ids_l, dim).map(self, l, src, src_l),
@@ -3331,6 +3391,13 @@ impl BackendStorage for CpuStorage {
         src_l: &Layout,
         dim: usize,
     ) -> Result<Self> {
+        if let (Some((dst, l)), Some((src, src_l))) =
+            (self.widened_if_exact(l), src.widened_if_exact(src_l))
+        {
+            return dst
+                .index_add(&l, ids, ids_l, &src, &src_l, dim)?
+                .narrowed(self.dtype());
+        }
         match ids {
             Self::U8(ids) => {
                 let ids = match ids_l.contiguous_offsets() {
@@ -3382,9 +3449,10 @@ impl BackendStorage for CpuStorage {
         if let (Self::BF16(lhs_v), Self::BF16(rhs_v)) = (self, rhs) {
             return Ok(Self::BF16(half_matmul(lhs_v, lhs_l, rhs_v, rhs_l, bmnk)?));
         }
-        // gemm's f16 kernels sum a few rows in f16 (2e-2 of the RMS at one row); more rows keep its f16 gemm
+        // gemm's f16 kernels sum in f16 where the CPU multiplies it (2e-2 of the RMS at one row): a few rows sum in f32,
+        // more only on the exact path
         if let (Self::F16(lhs_v), Self::F16(rhs_v)) = (self, rhs)
-            && bmnk.1 <= HALF_GEMV_MAX_ROWS
+            && (bmnk.1 <= HALF_GEMV_MAX_ROWS || crate::quantized::cpu_exact())
         {
             return Ok(Self::F16(half_matmul(lhs_v, lhs_l, rhs_v, rhs_l, bmnk)?));
         }
@@ -3827,6 +3895,96 @@ mod tests {
             .contiguous()?
             .to_vec3::<f32>()?;
         assert_eq!(got[1], vec![vec![0., 3.], vec![1., 4.], vec![2., 5.]]);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_16_bit_ops_are_the_f32_ops_rounded_once() -> Result<()> {
+        use crate::nn::ops;
+        use crate::quantized::{CPU_EXACT_ENV, cpu_exact};
+
+        type Op = fn(&Tensor, &Tensor) -> Result<Tensor>;
+        // SAFETY: nextest gives each test its own process
+        unsafe { std::env::set_var(CPU_EXACT_ENV, "1") };
+        assert!(
+            cpu_exact(),
+            "the switch was read before this test: run it alone"
+        );
+        // repeated, so many sources add into one element
+        fn ids(n: usize, below: usize) -> Result<Tensor> {
+            Tensor::from_vec(
+                (0..n).map(|i| (i % below) as u32).collect(),
+                n,
+                &Device::Cpu,
+            )
+        }
+        let cases: [(&str, &[usize], &[usize], Op); 16] = [
+            ("matmul", &[9, 700], &[700, 40], |x, w| x.matmul(w)),
+            ("cumsum", &[9, 700], &[1], |x, _| x.cumsum(1)),
+            // a kernel under conv1d_direct's width, which only f32 takes
+            ("conv1d", &[2, 64, 50], &[24, 64, 3], |x, w| {
+                x.conv1d(w, 2, 1, 1, 1)
+            }),
+            (
+                "conv_transpose1d by col2im",
+                &[2, 64, 25],
+                &[64, 12, 8],
+                |x, w| x.conv_transpose1d(w, 0, 0, 2, 1, 1),
+            ),
+            ("conv_transpose1d", &[2, 64, 25], &[64, 12, 8], |x, w| {
+                x.conv_transpose1d(w, 1, 0, 2, 1, 1)
+            }),
+            ("conv2d", &[2, 32, 17, 19], &[12, 32, 3, 3], |x, w| {
+                x.conv2d(w, 1, 1, 1, 1)
+            }),
+            ("conv2d 1x1", &[2, 64, 17, 19], &[12, 64, 1, 1], |x, w| {
+                x.conv2d(w, 0, 1, 1, 1)
+            }),
+            (
+                "conv_transpose2d",
+                &[2, 64, 9, 10],
+                &[64, 6, 4, 4],
+                |x, w| x.conv_transpose2d(w, 1, 0, 2, 1),
+            ),
+            ("avg_pool2d", &[2, 8, 16, 18], &[1], |x, _| x.avg_pool2d(8)),
+            ("sum over the first dim", &[700, 9], &[1], |x, _| x.sum(0)),
+            ("mean", &[9, 700], &[1], |x, _| x.mean(1)),
+            ("scatter_add", &[9, 7], &[9, 700], |x, w| {
+                x.scatter_add(&ids(700, 7)?.broadcast_as((9, 700))?.contiguous()?, w, 1)
+            }),
+            ("index_add", &[7, 9], &[700, 9], |x, w| {
+                x.index_add(&ids(700, 7)?, w, 0)
+            }),
+            ("softmax over the last dim", &[9, 700], &[1], |x, _| {
+                ops::softmax_last_dim(x)
+            }),
+            ("softmax over the first dim", &[700, 9], &[1], |x, _| {
+                ops::softmax(x, 0)
+            }),
+            ("rms_norm", &[9, 700], &[700], |x, w| {
+                ops::rms_norm(x, w, 1e-5)
+            }),
+        ];
+        for dtype in [DType::F16, DType::BF16] {
+            let mut rounded_twice = Vec::new();
+            for (name, x, w, op) in &cases {
+                let x = Tensor::randn(0f32, 1., *x, &Device::Cpu)?.to_dtype(dtype)?;
+                let w = Tensor::randn(0f32, 1., *w, &Device::Cpu)?.to_dtype(dtype)?;
+                let got = op(&x, &w)?;
+                assert_eq!(got.dtype(), dtype, "{name}");
+                let want = op(&x.to_dtype(DType::F32)?, &w.to_dtype(DType::F32)?)?;
+                let values = |t: Tensor| {
+                    t.to_dtype(dtype)?
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()
+                };
+                if values(got)? != values(want)? {
+                    rounded_twice.push(*name);
+                }
+            }
+            assert!(rounded_twice.is_empty(), "{dtype:?}: {rounded_twice:?}");
+        }
         Ok(())
     }
 

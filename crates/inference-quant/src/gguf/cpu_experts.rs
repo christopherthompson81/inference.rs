@@ -2,6 +2,7 @@
 //! the routes a GPU expert cache misses, or a whole layer's experts on the CPU.
 
 use inference_tensor::quantized::GgmlType;
+use inference_tensor::quantized::cpu_exact;
 use inference_tensor::quantized::k_quants::{BlockQ8K, QK_K};
 use inference_tensor::{Result, bail};
 
@@ -64,15 +65,10 @@ pub fn supports(ty: GgufType, cols: usize) -> bool {
         || (cpu_dot::supports_32(ty) && cols.is_multiple_of(ty.block_size()))
 }
 
-/// Whether weights of this type that live on the CPU skip these kernels. They round activations to int8, which changes
-/// what DeepSeek V4's sparse attention selects; experts offloaded from a GPU take them, as its kernels round too.
-pub(super) fn resident_stays_exact(ty: GgufType) -> bool {
-    ty == GgufType::Mxfp4 || inference_tensor::quantized::cpu_exact()
-}
-
-/// [`supports`] for experts that live on the CPU rather than being offloaded from a GPU.
+/// [`supports`] for experts that live on the CPU rather than being offloaded from a GPU: not in the exact mode, as these
+/// kernels round activations to int8.
 pub fn supports_resident(ty: GgufType, cols: usize) -> bool {
-    !resident_stays_exact(ty) && supports(ty, cols)
+    !cpu_exact() && supports(ty, cols)
 }
 
 /// One projection of every expert: `experts` matrices of `rows x cols`, expert-major, as GGUF stores `*_exps`.

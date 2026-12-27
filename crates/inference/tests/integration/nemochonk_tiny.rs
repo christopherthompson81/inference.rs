@@ -279,6 +279,7 @@ async fn logits_match_on(
     dtype: ModelDType,
     tol: Option<f32>,
 ) -> anyhow::Result<()> {
+    unsafe { std::env::set_var(inference_tensor::quantized::CPU_EXACT_ENV, "1") };
     // the default f16 cache rounds by more than EXACT_TOL
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     let native = text_checkpoint()?;
@@ -418,6 +419,7 @@ fn drafting_checkpoint(mtp: &Drafts) -> anyhow::Result<tempfile::TempDir> {
 }
 
 async fn drafts_match_in(dtype: ModelDType) -> anyhow::Result<()> {
+    unsafe { std::env::set_var(inference_tensor::quantized::CPU_EXACT_ENV, "1") };
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     let Some(device) = paged_device() else {
         return Ok(());
@@ -459,6 +461,7 @@ async fn drafts_match_in(dtype: ModelDType) -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn images_match_llama_cpp() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(inference_tensor::quantized::CPU_EXACT_ENV, "1") };
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     let golden = golden(SCORE)?;
     let native = vision_checkpoint()?;
