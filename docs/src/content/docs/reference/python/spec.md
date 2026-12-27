@@ -792,6 +792,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `MultimodalLoaderType.DOTS3_NOTE_MM` | `'dots3_note_mm'` |
 | `MultimodalLoaderType.MIMO_V2_MM` | `'mimo_v2_mm'` |
 | `MultimodalLoaderType.HUNYUAN_VL` | `'hunyuan_vl'` |
+| `MultimodalLoaderType.HY_V4_FLASH_VL` | `'hy_v4_flash_vl'` |
 | `MultimodalLoaderType.MINIMAX_M3_VL` | `'minimax_m3_vl'` |
 
 
@@ -869,6 +870,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.HUNYUANV1MOE` | `'hunyuanv1moe'` |
 | `NormalLoaderType.HY_V3` | `'hy_v3'` |
 | `NormalLoaderType.HY_V4` | `'hy_v4'` |
+| `NormalLoaderType.HY_V4_FLASH` | `'hy_v4_flash'` |
 | `NormalLoaderType.QWEN3NEXT` | `'qwen3next'` |
 | `NormalLoaderType.QWEN3_5` | `'qwen3_5'` |
 | `NormalLoaderType.QWEN3_5MOE` | `'qwen3_5moe'` |

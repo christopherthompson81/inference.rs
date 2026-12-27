@@ -25,6 +25,7 @@ use super::{
     },
     higgs_audio_bindings::{self, build_higgs_audio_bindings, synthesize_higgs_audio_config},
     hunyuan_vl_bindings::{self, build_hunyuan_vl_bindings, synthesize_hunyuan_vl_config},
+    hy4_flash_vl_bindings::{self, build_hy4_flash_vl_bindings, synthesize_hy4_flash_vl_config},
     idefics3_bindings::build_idefics3_bindings,
     internvl_bindings::{self, build_internvl_bindings, synthesize_internvl_config},
     janus_pro_bindings::{self, build_janus_pro_bindings, synthesize_janus_pro_config},
@@ -134,6 +135,7 @@ pub enum NativeMultimodalGgufFamily {
     Sarashina2Vision,
     SenseNovaU1,
     HunyuanVl,
+    Hy4FlashVl,
     Step3Vl,
     Step3p7,
     Ultravox,
@@ -228,6 +230,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::MimoV2Mm
                 | NativeMultimodalGgufFamily::Dots3NoteMm
                 | NativeMultimodalGgufFamily::MuseSpark
+                | NativeMultimodalGgufFamily::Hy4FlashVl
         ))
     )
 }
@@ -282,6 +285,7 @@ impl NativeMultimodalGgufFamily {
             Self::Sarashina2Vision => MultimodalLoaderType::Sarashina2Vision,
             Self::SenseNovaU1 => MultimodalLoaderType::SenseNovaU1,
             Self::HunyuanVl => MultimodalLoaderType::HunYuanVL,
+            Self::Hy4FlashVl => MultimodalLoaderType::Hy4FlashVl,
             Self::Step3Vl => MultimodalLoaderType::Step3Vl,
             Self::Step3p7 => MultimodalLoaderType::Step3p7,
             Self::Ultravox => MultimodalLoaderType::Ultravox,
@@ -334,6 +338,7 @@ impl NativeMultimodalGgufFamily {
             Self::Phi4Vision => synthesize_phi4_vision_config(archive).map(Some),
             Self::Qwen2Audio => synthesize_qwen2_audio_config(archive).map(Some),
             Self::HunyuanVl => synthesize_hunyuan_vl_config(archive).map(Some),
+            Self::Hy4FlashVl => synthesize_hy4_flash_vl_config(archive).map(Some),
             Self::Step3Vl | Self::Step3p7 => synthesize_step3_vl_config(archive).map(Some),
             Self::Ultravox => synthesize_ultravox_config(archive).map(Some),
             Self::VoxtralChat => synthesize_voxtral_config(archive).map(Some),
@@ -411,7 +416,8 @@ impl NativeMultimodalGgufFamily {
             | Self::VoxtralChat
             | Self::YoutuVl
             | Self::Dots3NoteMm
-            | Self::Ling3Vl => RopePairing::Adjacent,
+            | Self::Ling3Vl
+            | Self::Hy4FlashVl => RopePairing::Adjacent,
         }
     }
 
@@ -471,6 +477,7 @@ impl NativeMultimodalGgufFamily {
             Self::Phi4Vision => build_phi4_vision_bindings(archive),
             Self::Qwen2Audio => build_qwen2_audio_bindings(archive),
             Self::HunyuanVl => build_hunyuan_vl_bindings(archive),
+            Self::Hy4FlashVl => build_hy4_flash_vl_bindings(archive),
             Self::Step3Vl | Self::Step3p7 => build_step3_vl_bindings(archive),
             Self::Ultravox => build_ultravox_bindings(archive),
             Self::VoxtralChat => build_voxtral_bindings(archive),
@@ -485,7 +492,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 68] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 69] = [
     (
         cohere2_vision_bindings::PROJECTOR,
         cohere2_vision_bindings::TEXT_ARCHITECTURE,
@@ -791,6 +798,11 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 68] = [
         hunyuan_vl_bindings::PROJECTOR,
         hunyuan_vl_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::HunyuanVl,
+    ),
+    (
+        hy4_flash_vl_bindings::PROJECTOR,
+        hy4_flash_vl_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::Hy4FlashVl,
     ),
     (
         step3_vl_bindings::PROJECTOR,

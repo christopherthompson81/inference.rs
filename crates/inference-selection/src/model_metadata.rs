@@ -412,6 +412,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("tencent/Hy4-preview")],
             },
+            Self::Hy4Flash => ArchMetadata {
+                families: &["Hy4-flash"],
+                modalities: m,
+                examples: &[ex!("tencent/Hy4-flash"), ex!("tencent/Hy4.1-flash")],
+            },
             Self::Qwen3Next => ArchMetadata {
                 families: &["Qwen3-Next", "Qwen3-Coder-Next"],
                 modalities: m,
@@ -1287,6 +1292,11 @@ impl SupportedArch for MultimodalLoaderType {
                 families: &["HunyuanVL", "HunyuanOCR"],
                 modalities: &[Text, Vision],
                 examples: &[ex!("tencent/HunyuanOCR")],
+            },
+            Self::Hy4FlashVl => ArchMetadata {
+                families: &["Hy4-flash"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("tencent/Hy4-flash"), ex!("tencent/Hy4.1-flash")],
             },
             Self::MinimaxM3Vl => ArchMetadata {
                 families: &["MiniMax-M3"],

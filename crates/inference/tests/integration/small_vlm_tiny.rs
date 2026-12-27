@@ -14,6 +14,7 @@ use inference::{
 };
 use inference_models_deepseek::{
     bailing_moe_v3_vl::{BailingMoeV3VlConfig, inputs_processor::LingImagePrompt},
+    hy4_flash_vl::{Hy4FlashVlConfig, inputs_processor::Hy4FlashImagePrompt},
     mistral4::MistralSmall4Config,
     youtu_vl::{YoutuVlConfig, inputs_processor::YoutuImagePrompt},
 };
@@ -1375,4 +1376,11 @@ async fn lfm3_audio_answers_from_a_quantized_head() -> anyhow::Result<()> {
 #[tokio::test]
 async fn glm5v_answers_as_published() -> anyhow::Result<()> {
     chats_as_published(&Path::new(FIXTURES).join("glm5v")).await
+}
+
+#[tokio::test]
+async fn hy4_flash_vl_answers_as_published() -> anyhow::Result<()> {
+    let name = "hy4_flash_vl";
+    let config = Hy4FlashVlConfig::read(&config(name)?)?;
+    answers_as_published(name, &Hy4FlashImagePrompt::new(&config)).await
 }

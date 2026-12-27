@@ -111,9 +111,8 @@ fn refused(name: &str, video: bool) -> Vec<Size> {
         "qwen2_vl" | "qwen2_5_vl" | "qwen3_vl" | "qwen3_vl_moe" | "qwen3_5_moe" | "exaone4_5"
         | "paddleocr_vl" | "glm4v" | "glm_ocr" | "minimax_m3_vl" | "sensenova_u1"
         | "qwen3_omni" | "qwen2_5_omni" | "mimo_v2_mm" | "ling3_vl" | "lfm3_vl" | "lfm3_omni"
-        | "hunyuan_vl" | "lighton_ocr3" | "dots_ocr" | "dots3_note" | "sarashina2_vision" => {
-            THIN.to_vec()
-        }
+        | "hunyuan_vl" | "hy4_flash_vl" | "lighton_ocr3" | "dots_ocr" | "dots3_note"
+        | "sarashina2_vision" => THIN.to_vec(),
         "nemotron_omni" if !video => THIN.to_vec(),
         "deepseek_ocr" | "deepseek_v4_vl" => TALL.to_vec(),
         "lighton_ocr" => [&THIN[..], &SMALL[..]].concat(),

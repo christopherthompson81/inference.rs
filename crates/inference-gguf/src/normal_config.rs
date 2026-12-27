@@ -567,6 +567,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_hy4,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Hy4Flash,
+        build: build_hy4_flash,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Hy3,
         build: build_hy3,
     },
@@ -2470,7 +2474,8 @@ pub fn add_metadata_fields(
     let token_map = metadata.get(V41_TOKEN_MAP).and_then(values_usize);
     let apertus = matches!(loader, NormalLoaderType::Apertus);
     let talkie = matches!(loader, NormalLoaderType::Talkie);
-    if !apertus && !talkie && token_map.is_none() {
+    let hy4_flash = matches!(loader, NormalLoaderType::Hy4Flash);
+    if !apertus && !talkie && !hy4_flash && token_map.is_none() {
         return Ok(config);
     }
     let mut fields: JsonMap<String, JsonValue> = serde_json::from_str(&config)?;
@@ -2479,6 +2484,26 @@ pub fn add_metadata_fields(
     }
     if talkie && let Some(scale) = metadata.get("talkie.logit_scale").and_then(value_f64) {
         fields.insert("logit_scale".into(), json!(scale));
+    }
+    if hy4_flash {
+        if let Some(m) = metadata
+            .get("hy_v4_flash.ple.layer_multipliers")
+            .and_then(values_usize)
+        {
+            fields.insert("_engram_gguf_multipliers".into(), json!(m));
+        }
+        if let Some(o) = metadata
+            .get("hy_v4_flash.ple.head_offsets")
+            .and_then(values_usize)
+        {
+            fields.insert("_engram_gguf_offsets".into(), json!(o));
+        }
+        if let Some(tm) = metadata
+            .get("hy_v4_flash.engram.token_map")
+            .and_then(values_usize)
+        {
+            fields.insert("_engram_gguf_token_map".into(), json!(tm));
+        }
     }
     if let Some(token_map) = token_map {
         fields.insert(V41_TOKEN_MAP_FIELD.into(), json!(token_map));
@@ -3972,6 +3997,211 @@ fn build_hy4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
             .and_then(|clamps| clamps.first().copied())
             .unwrap_or(0.0)
     );
+    Ok(config)
+}
+
+fn build_hy4_flash(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let layers = transformer_block_count(metadata)?;
+    let swa_flags = metadata
+        .bool_array("attention.sliding_window_pattern", layers)?
+        .ok_or_else(|| {
+            NormalConfigSynthesisError::new("hy_v4_flash missing attention.sliding_window_pattern")
+        })?;
+    let layer_types: Vec<&str> = swa_flags
+        .iter()
+        .map(|&swa| {
+            if swa {
+                "sliding_attention"
+            } else {
+                "deepseek_sparse_attention"
+            }
+        })
+        .collect();
+
+    let head_counts = metadata.required_usize_values("attention.head_count")?;
+    let sparse_heads = swa_flags
+        .iter()
+        .enumerate()
+        .find_map(|(i, &swa)| (!swa).then(|| head_counts.get(i).copied()).flatten())
+        .or_else(|| head_counts.first().copied())
+        .ok_or_else(|| {
+            NormalConfigSynthesisError::new("hy_v4_flash attention.head_count is empty")
+        })?;
+    let swa_heads = swa_flags
+        .iter()
+        .enumerate()
+        .find_map(|(i, &swa)| swa.then(|| head_counts.get(i).copied()).flatten())
+        .unwrap_or(sparse_heads);
+
+    let dense = metadata
+        .optional_usize("leading_dense_block_count")?
+        .unwrap_or(0);
+    let mlp_kinds: Vec<&str> = (0..layers)
+        .map(|layer| if layer < dense { "dense" } else { "sparse" })
+        .collect();
+
+    let qk_rope_head_dim = metadata.required_usize("rope.dimension_count")?;
+    let key_length_mla = metadata.required_usize("attention.key_length_mla")?;
+    let qk_nope_head_dim = key_length_mla
+        .checked_sub(qk_rope_head_dim)
+        .ok_or_else(|| {
+            NormalConfigSynthesisError::new("hy_v4_flash key_length_mla < rope.dimension_count")
+        })?;
+    let v_head_dim = metadata.required_usize("attention.value_length_mla")?;
+    let q_lora_rank = metadata.required_usize("attention.q_lora_rank")?;
+    let kv_lora_rank = metadata.required_usize("attention.kv_lora_rank")?;
+
+    let sparse_theta = metadata.rope_theta(None)?;
+    let sliding_theta = metadata
+        .optional_f64("rope.freq_base_swa")?
+        .unwrap_or(sparse_theta);
+    let mrope_sections = metadata
+        .optional_usize_values("rope.dimension_sections")?
+        .filter(|s| s.len() >= 3 && s[..3].iter().sum::<usize>() > 0)
+        .map(|s| s[..3].to_vec());
+    let make_rope = |theta: f64| match &mrope_sections {
+        Some(sec) => json!({
+            "rope_theta": theta,
+            "rope_type": "default",
+            "mrope_section": sec,
+            "mrope_interleaved": true,
+        }),
+        None => json!({
+            "rope_theta": theta,
+            "rope_type": "default",
+        }),
+    };
+
+    let clamps = metadata.optional_raw_f64_values(&metadata.key("swiglu_clamp_exp"))?;
+    let swiglu_limit = clamps
+        .and_then(|clamps| clamps.first().copied())
+        .unwrap_or(0.0);
+
+    let moe_intermediate = metadata
+        .optional_usize_values("expert_feed_forward_length")?
+        .and_then(|v| v.first().copied())
+        .ok_or_else(|| {
+            NormalConfigSynthesisError::new("hy_v4_flash missing expert_feed_forward_length")
+        })?;
+
+    let mut config = json!({
+        "architectures": ["HYV4FlashForCausalLM"],
+        "model_type": "hy_v4_flash",
+        "vocab_size": metadata.vocab_size()?,
+        "hidden_size": metadata.required_uniform_usize("embedding_length")?,
+        "intermediate_size": metadata.required_usize("feed_forward_length")?,
+        "num_hidden_layers": layers,
+        "num_attention_heads": sparse_heads,
+        "swa_num_attention_heads": swa_heads,
+        "max_position_embeddings": metadata.required_usize("context_length")?,
+        "rms_norm_eps": metadata.norm_epsilon()?,
+        "hidden_act": "silu",
+        "tie_word_embeddings": !metadata.has_tensor("output.weight"),
+        "attention_bias": false,
+        "layer_types": layer_types,
+        "sliding_window": metadata.required_usize("attention.sliding_window")?,
+        "sandwich_norm": true,
+        "q_lora_rank": q_lora_rank,
+        "kv_lora_rank": kv_lora_rank,
+        "qk_nope_head_dim": qk_nope_head_dim,
+        "qk_rope_head_dim": qk_rope_head_dim,
+        "v_head_dim": v_head_dim,
+    });
+    config["gated_mla"] = json!(metadata.has_tensor_marker(".attn_gate."));
+    config["gating_type"] = json!("elementwise");
+    config["learnable_sink"] = json!(metadata.has_tensor_marker(".attn_sinks."));
+    config["use_dsa"] = json!(true);
+    config["use_compressed_indexer"] = json!(true);
+    config["compressed_indexer_compress_ratio"] = json!(
+        metadata
+            .optional_usize("attention.indexer.kpool")?
+            .unwrap_or(4)
+    );
+    config["index_n_heads"] = json!(metadata.required_usize("attention.indexer.head_count")?);
+    config["index_head_dim"] = json!(metadata.required_usize("attention.indexer.key_length")?);
+    config["index_topk"] = json!(metadata.required_usize("attention.indexer.top_k")?);
+    config["enable_ihc"] = json!(true);
+    config["hc_mult"] = json!(metadata.required_usize("hyper_connection.count")?);
+    config["n_routed_experts"] = json!(metadata.required_usize("expert_count")?);
+    config["n_shared_experts"] = json!(metadata.required_usize("expert_shared_count")?);
+    config["num_experts_per_tok"] = json!(metadata.required_usize("expert_used_count")?);
+    config["moe_intermediate_size"] = json!(moe_intermediate);
+    config["routed_scaling_factor"] = json!(
+        metadata
+            .optional_f64("expert_weights_scale")?
+            .unwrap_or(1.0)
+    );
+    config["norm_topk_prob"] = json!(
+        metadata
+            .optional_bool("expert_weights_norm")?
+            .unwrap_or(true)
+    );
+    config["n_group"] = json!(metadata.optional_usize("expert_group_count")?.unwrap_or(1));
+    config["topk_group"] = json!(
+        metadata
+            .optional_usize("expert_group_used_count")?
+            .unwrap_or(1)
+    );
+    config["mlp_layer_types"] = json!(mlp_kinds);
+    config["swiglu_limit"] = json!(swiglu_limit);
+    config["rope_parameters"] = json!({
+        "deepseek_sparse_attention": make_rope(sparse_theta),
+        "sliding_attention": make_rope(sliding_theta),
+    });
+    config["num_nextn_predict_layers"] = json!(
+        metadata
+            .optional_usize("nextn_predict_layers")?
+            .unwrap_or(0)
+    );
+
+    for (key, name) in [
+        ("hyper_connection.epsilon", "hc_eps"),
+        ("hyper_connection.magnitude", "hc_magnitude"),
+    ] {
+        if let Some(value) = metadata.optional_f64(key)? {
+            config[name] = json!(value);
+        }
+    }
+    if let Some(latent) = metadata.optional_usize("expert_latent_length")? {
+        config["routed_expert_hidden_size"] = json!(latent);
+    }
+
+    if let Some(ple_layers) = metadata.optional_usize_values("ple.layers")? {
+        let ngram_size = metadata.required_usize("ple.ngram_size")?;
+        let heads_per_ngram = metadata.required_usize("ple.heads_per_ngram")?;
+        let head_dim = metadata.required_usize("embedding_length_per_layer_input")?;
+        let n_cols = (ngram_size - 1) * heads_per_ngram;
+        let multipliers = metadata.required_usize_values("ple.layer_multipliers")?;
+        let offsets = metadata.required_usize_values("ple.head_offsets")?;
+        let primes = metadata.required_usize_values("ple.head_vocab_sizes")?;
+        let pad_id = metadata.required_usize("engram.pad_token_id")?;
+        let token_map = metadata.required_usize_values("engram.token_map")?;
+
+        let mut layer_vocab_sizes = serde_json::Map::new();
+        let mut ids_1based = Vec::with_capacity(ple_layers.len());
+        for (e, &layer_0) in ple_layers.iter().enumerate() {
+            let id_1 = layer_0 + 1;
+            ids_1based.push(id_1);
+            let slice = &primes[e * n_cols..(e + 1) * n_cols];
+            let groups: Vec<Vec<usize>> =
+                slice.chunks(heads_per_ngram).map(|c| c.to_vec()).collect();
+            layer_vocab_sizes.insert(id_1.to_string(), json!(groups));
+        }
+
+        config["engram_enable"] = json!(true);
+        config["engram_layer_ids"] = json!(ids_1based);
+        config["engram_max_ngram_size"] = json!(ngram_size);
+        config["engram_n_head_per_ngram"] = json!(heads_per_ngram);
+        config["engram_n_embed_per_ngram"] = json!(heads_per_ngram * head_dim);
+        config["engram_pad_id"] = json!(pad_id);
+        config["engram_layer_head_vocab_sizes"] = JsonValue::Object(layer_vocab_sizes);
+        config["_engram_gguf_multipliers"] = json!(multipliers);
+        config["_engram_gguf_offsets"] = json!(offsets);
+        config["_engram_gguf_token_map"] = json!(token_map);
+    } else {
+        config["engram_enable"] = json!(false);
+    }
+
     Ok(config)
 }
 
@@ -6964,7 +7194,8 @@ mod tests {
     mod models {
         pub use inference_models_deepseek::{
             bailing_moe_v3, deepseek, deepseek_v4, dots3_note, glm_moe_dsa, glm4, glm4_moe,
-            glm4_moe_lite, hy4, kimi_k3, kimi_linear, minicpm3, mistral4, plm, sarvam_mla,
+            glm4_moe_lite, hy4, hy4_flash, kimi_k3, kimi_linear, minicpm3, mistral4, plm,
+            sarvam_mla,
         };
         pub use inference_models_gemma::{gemma, gemma2};
         pub use inference_models_llama::{
@@ -7412,6 +7643,7 @@ mod tests {
             NormalLoaderType::DeepSeekV2
                 | NormalLoaderType::Mistral4
                 | NormalLoaderType::Hy4
+                | NormalLoaderType::Hy4Flash
                 | NormalLoaderType::BailingMoeV3
                 | NormalLoaderType::Dots3Note
                 | NormalLoaderType::DeepSeekV3
@@ -7445,6 +7677,7 @@ mod tests {
                     | NormalLoaderType::Glm5Next
                     | NormalLoaderType::Dots3Note
                     | NormalLoaderType::Hy4
+                    | NormalLoaderType::Hy4Flash
             ) {
                 insert_u32(
                     &mut metadata,
@@ -7471,8 +7704,38 @@ mod tests {
                     .map(str::to_string),
                 );
             }
-            if matches!(loader, NormalLoaderType::Hy4) {
+            if matches!(loader, NormalLoaderType::Hy4 | NormalLoaderType::Hy4Flash) {
                 insert_u32(&mut metadata, architecture, "hyper_connection.count", 4);
+            }
+            if matches!(loader, NormalLoaderType::Hy4Flash) {
+                insert_u32(&mut metadata, architecture, "expert_count", 8);
+                insert_u32(&mut metadata, architecture, "expert_used_count", 2);
+                insert_u32(&mut metadata, architecture, "expert_shared_count", 1);
+                insert_u32(
+                    &mut metadata,
+                    architecture,
+                    "expert_feed_forward_length",
+                    128,
+                );
+                insert_u32(&mut metadata, architecture, "attention.sliding_window", 16);
+                insert_u32(&mut metadata, architecture, "attention.indexer.kpool", 4);
+                insert_f32(&mut metadata, architecture, "rope.freq_base_swa", 10000.0);
+                metadata.insert(
+                    format!("{}.attention.sliding_window_pattern", architecture.as_str()),
+                    GgufValue::Array(
+                        (0..LAYER_COUNT)
+                            .map(|layer| GgufValue::Bool(layer > 0))
+                            .collect(),
+                    ),
+                );
+                metadata.insert(
+                    format!("{}.attention.head_count", architecture.as_str()),
+                    GgufValue::Array(
+                        (0..LAYER_COUNT)
+                            .map(|layer| GgufValue::U32(if layer > 0 { 8 } else { 4 }))
+                            .collect(),
+                    ),
+                );
             }
             if matches!(loader, NormalLoaderType::Dots3Note) {
                 for (key, value) in [
@@ -7904,6 +8167,9 @@ mod tests {
             }
             NormalLoaderType::Hy4 => {
                 assert_deserializes(loader, config, models::hy4::Config::from_json)
+            }
+            NormalLoaderType::Hy4Flash => {
+                assert_deserializes(loader, config, models::hy4_flash::Config::from_json)
             }
             NormalLoaderType::BailingMoeV3 => assert_deserializes(
                 loader,

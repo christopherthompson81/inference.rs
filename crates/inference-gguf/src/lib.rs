@@ -21,6 +21,7 @@ pub mod granite_multimodal_bindings;
 pub mod hf_convert;
 mod higgs_audio_bindings;
 mod hunyuan_vl_bindings;
+mod hy4_flash_vl_bindings;
 pub mod idefics3_bindings;
 mod inkling2_bindings;
 pub mod inkling2_vision_bindings;

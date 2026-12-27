@@ -34,7 +34,7 @@ const INDEX_FILE: &str = "model.safetensors.index.json";
 const UNINDEXED_FILES: [&str; 2] = ["model.safetensors", "residual.safetensors"];
 
 /// NumPy's `default_rng(seed)`: PCG64 seeded through `SeedSequence`.
-struct Pcg64 {
+pub(crate) struct Pcg64 {
     state: u128,
     increment: u128,
 }
@@ -42,7 +42,7 @@ struct Pcg64 {
 impl Pcg64 {
     const MULTIPLIER: u128 = 0x2360_ED05_1FC6_5DA4_4385_DF64_9FCC_F645;
 
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         const POOL: usize = 4;
         const INIT_A: u32 = 0x43b0_d7e5;
         const MULT_A: u32 = 0x931e_8875;
@@ -98,7 +98,7 @@ impl Pcg64 {
 
     /// `integers(0, bound)` for a bound past 32 bits, which NumPy draws with Lemire's method.
     #[allow(clippy::cast_possible_truncation)]
-    fn below(&mut self, bound: u64) -> u64 {
+    pub(crate) fn below(&mut self, bound: u64) -> u64 {
         let mut product = u128::from(self.next()) * u128::from(bound);
         if (product as u64) < bound {
             let threshold = bound.wrapping_neg() % bound;

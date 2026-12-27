@@ -1752,7 +1752,7 @@ fn bind_root_tensors(
     }
     bind(archive, bindings, "lm_head.weight", "output.weight");
     bind(archive, bindings, "lm_head.bias", "output.bias");
-    if matches!(loader, NormalLoaderType::Hy4) {
+    if matches!(loader, NormalLoaderType::Hy4 | NormalLoaderType::Hy4Flash) {
         for part in ["fn", "base", "scale"] {
             let native = format!("model.hc_head.hc_head_{part}");
             bind(
@@ -1762,6 +1762,9 @@ fn bind_root_tensors(
                 &format!("output_hc_{part}.weight"),
             );
         }
+    }
+    if matches!(loader, NormalLoaderType::Hy4Flash) {
+        bind(archive, bindings, "per_layer_tok_embd.weight", NGRAM_TABLES);
     }
     // vllm-decision2's option head keeps llama.cpp's names, an added ERNIE MTP layer Hugging Face's
     for name in archive.tensors().keys() {
@@ -1891,11 +1894,19 @@ fn bind_block_tensor(
         "post_attention_norm" => Some(match loader {
             NormalLoaderType::GLM4 => format!("{p}.post_self_attn_layernorm.{suffix}"),
             NormalLoaderType::Lfm3 => format!("{p}.post_operator_norm.{suffix}"),
+            NormalLoaderType::Hy4Flash => format!("{p}.self_attn.post_proj_norm.{suffix}"),
             _ => format!("{p}.post_attention_layernorm.{suffix}"),
         }),
         "post_ffw_norm" => Some(match loader {
             NormalLoaderType::GLM4 => format!("{p}.post_mlp_layernorm.{suffix}"),
             NormalLoaderType::Lfm3 => format!("{p}.post_ffn_norm.{suffix}"),
+            NormalLoaderType::Hy4Flash => {
+                if archive.contains_tensor(&format!("blk.{layer}.ffn_gate_inp.weight")) {
+                    format!("{p}.mlp.combine_output_norm.{suffix}")
+                } else {
+                    format!("{p}.mlp.post_fc2_norm.{suffix}")
+                }
+            }
             NormalLoaderType::Gemma2
             | NormalLoaderType::Olmo2
             | NormalLoaderType::Olmo3
@@ -1955,7 +1966,7 @@ fn bind_block_tensor(
         "attn_gate" if matches!(loader, NormalLoaderType::Lfm3) => {
             Some(format!("{p}.self_attn.gate_proj.{suffix}"))
         }
-        "attn_gate" if matches!(loader, NormalLoaderType::Hy4) => {
+        "attn_gate" if matches!(loader, NormalLoaderType::Hy4 | NormalLoaderType::Hy4Flash) => {
             Some(format!("{p}.self_attn.linear_gate.{suffix}"))
         }
         "attn_gate" if matches!(loader, NormalLoaderType::Beam) => Some(match suffix {
@@ -1984,7 +1995,7 @@ fn bind_block_tensor(
         "attn_k_norm" => Some(format!("{p}.self_attn.{}.{suffix}", k_norm_name(loader))),
         "attn_sub_norm" => Some(format!("{p}.self_attn.attn_sub_norm.{suffix}")),
         "ffn_sub_norm" => Some(format!("{p}.mlp.ffn_sub_norm.{suffix}")),
-        "attn_sinks" if matches!(loader, NormalLoaderType::Hy4) => {
+        "attn_sinks" if matches!(loader, NormalLoaderType::Hy4 | NormalLoaderType::Hy4Flash) => {
             Some(format!("{p}.self_attn.learnable_sink_param"))
         }
         "attn_sinks" if matches!(loader, NormalLoaderType::MimoV2) => {
@@ -1995,18 +2006,32 @@ fn bind_block_tensor(
         }
         "attn_sinks" => Some(format!("{p}.self_attn.sinks")),
         "hc_attn_fn" | "hc_attn_base" | "hc_attn_scale"
-            if matches!(loader, NormalLoaderType::Hy4) =>
+            if matches!(loader, NormalLoaderType::Hy4 | NormalLoaderType::Hy4Flash) =>
         {
             Some(format!(
                 "{p}.hc_attn_layer.hc_pre.{}",
                 role.replace("attn_", "")
             ))
         }
-        "hc_ffn_fn" | "hc_ffn_base" | "hc_ffn_scale" if matches!(loader, NormalLoaderType::Hy4) => {
+        "hc_ffn_fn" | "hc_ffn_base" | "hc_ffn_scale"
+            if matches!(loader, NormalLoaderType::Hy4 | NormalLoaderType::Hy4Flash) =>
+        {
             Some(format!(
                 "{p}.hc_mlp_layer.hc_pre.{}",
                 role.replace("ffn_", "")
             ))
+        }
+        "ffn_routed_down" if matches!(loader, NormalLoaderType::Hy4Flash) => {
+            Some(format!("{p}.mlp.routed_expert_down_proj.{suffix}"))
+        }
+        "ffn_routed_up" if matches!(loader, NormalLoaderType::Hy4Flash) => {
+            Some(format!("{p}.mlp.routed_expert_up_proj.{suffix}"))
+        }
+        "engram_kv" | "engram_kv_b" | "engram_gate" | "engram_lookup_norm" | "engram_pre_gamma"
+        | "engram_hc_scale"
+            if matches!(loader, NormalLoaderType::Hy4Flash) =>
+        {
+            Some(format!("{p}.engram_layer.{role}.{suffix}"))
         }
         "ffn_gate" if !is_granite(loader) => dense_mlp_target(loader, &p, "gate", suffix),
         "ffn_up" if !is_granite(loader) => dense_mlp_target(loader, &p, "up", suffix),
@@ -2051,14 +2076,44 @@ fn bind_block_tensor(
         "attn_q_a_norm" => Some(format!("{p}.self_attn.q_a_layernorm.{suffix}")),
         "attn_kv_a_mqa" => Some(format!("{p}.self_attn.kv_a_proj_with_mqa.{suffix}")),
         "attn_kv_a_norm" => Some(format!("{p}.self_attn.kv_a_layernorm.{suffix}")),
-        "indexer.proj" => Some(format!("{p}.self_attn.indexer.weights_proj.{suffix}")),
-        "indexer.attn_k" => Some(format!("{p}.self_attn.indexer.wk.{suffix}")),
-        "indexer.attn_q_b" => Some(format!("{p}.self_attn.indexer.wq_b.{suffix}")),
+        "indexer.proj" => Some(match loader {
+            NormalLoaderType::Hy4Flash => {
+                format!("{p}.self_attn.compressed_indexer.head_weight_projection.{suffix}")
+            }
+            _ => format!("{p}.self_attn.indexer.weights_proj.{suffix}"),
+        }),
+        "indexer.attn_k" => Some(match loader {
+            NormalLoaderType::Hy4Flash => {
+                format!("{p}.self_attn.compressed_indexer.token_key_projection.{suffix}")
+            }
+            _ => format!("{p}.self_attn.indexer.wk.{suffix}"),
+        }),
+        "indexer.attn_q_b" => Some(match loader {
+            NormalLoaderType::Hy4Flash => {
+                format!("{p}.self_attn.compressed_indexer.query_projection.{suffix}")
+            }
+            _ => format!("{p}.self_attn.indexer.wq_b.{suffix}"),
+        }),
+        "indexer_compressor_value" if matches!(loader, NormalLoaderType::Hy4Flash) => Some(
+            format!("{p}.self_attn.compressed_indexer.key_value_projection.{suffix}"),
+        ),
+        "indexer_compressor_gate" if matches!(loader, NormalLoaderType::Hy4Flash) => Some(format!(
+            "{p}.self_attn.compressed_indexer.key_gate_projection.{suffix}"
+        )),
+        "indexer_compressor_ape" if matches!(loader, NormalLoaderType::Hy4Flash) => {
+            Some(format!("{p}.self_attn.compressed_indexer.intra_group_ape"))
+        }
+        "indexer_compressor_norm" if matches!(loader, NormalLoaderType::Hy4Flash) => Some(format!(
+            "{p}.self_attn.compressed_indexer.key_norm.{suffix}"
+        )),
         "indexer.q_proj" => Some(format!("{p}.self_attn.index_q_proj.{suffix}")),
         "indexer.k_proj" => Some(format!("{p}.self_attn.index_k_proj.{suffix}")),
         "indexer.q_norm" => Some(format!("{p}.self_attn.index_q_norm.{suffix}")),
         "indexer.k_norm" => Some(match loader {
             NormalLoaderType::MinimaxM3 => format!("{p}.self_attn.index_k_norm.{suffix}"),
+            NormalLoaderType::Hy4Flash => {
+                format!("{p}.self_attn.compressed_indexer.token_key_norm.{suffix}")
+            }
             _ => format!("{p}.self_attn.indexer.k_norm.{suffix}"),
         }),
         "shortconv.in_proj" => Some(format!("{p}.conv.in_proj.{suffix}")),
@@ -2160,6 +2215,7 @@ fn bind_composite_tensors(
             | NormalLoaderType::GlmMoeDsa
             | NormalLoaderType::Mistral4
             | NormalLoaderType::Hy4
+            | NormalLoaderType::Hy4Flash
             | NormalLoaderType::Dots3Note => {
                 bind_deepseek_kv_b(archive, layer, bindings)?;
             }

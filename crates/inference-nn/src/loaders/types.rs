@@ -299,6 +299,13 @@ macro_rules! normal_loader_table {
                 loader: Hy4Loader,
                 feature: "models-deepseek",
             },
+            Hy4Flash {
+                cli: "hy_v4_flash",
+                hf: "HYV4FlashForCausalLM",
+                model_type: "hy_v4_flash",
+                loader: Hy4FlashLoader,
+                feature: "models-deepseek",
+            },
             Qwen3Next { cli: "qwen3next", hf: "Qwen3NextForCausalLM", model_type: "qwen3_next", loader: Qwen3NextLoader, feature: "models-qwen" },
             Qwen3_5 { cli: "qwen3_5", hf: "Qwen3_5ForCausalLM", model_type: "qwen3_5_text", loader: Qwen3_5TextLoader, feature: "models-qwen" },
             Qwen3_5Moe { cli: "qwen3_5moe", hf: "Qwen3_5MoeForCausalLM", model_type: "qwen3_5_moe_text", loader: Qwen3_5MoeTextLoader, feature: "models-qwen" },
@@ -989,6 +996,12 @@ macro_rules! multimodal_loader_table {
                 loader: HunYuanVLLoader,
                 feature: "models-other",
             },
+            Hy4FlashVl {
+                cli: "hy_v4_flash_vl",
+                hf: "HYV4FlashForConditionalGeneration",
+                loader: Hy4FlashVlLoader,
+                feature: "models-deepseek",
+            },
             MinimaxM3Vl {
                 cli: "minimax_m3_vl",
                 hf: "MiniMaxM3SparseForConditionalGeneration"
@@ -1032,6 +1045,7 @@ impl NormalLoaderType {
                 | Self::Rnd1
                 | Self::Hy3
                 | Self::Hy4
+                | Self::Hy4Flash
                 | Self::Step3p5
                 | Self::SarvamMla
                 | Self::MimoV2
@@ -1052,6 +1066,7 @@ impl MultimodalLoaderType {
                 | Self::Glm4vMoe
                 | Self::Glm5v
                 | Self::Glm5NextVl
+                | Self::Hy4FlashVl
                 | Self::MinimaxM3Vl
                 | Self::MistralSmall4
                 | Self::Cohere2Vision

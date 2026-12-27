@@ -290,6 +290,7 @@ pub struct ModelForwardContext<'a> {
     positions: ForwardPositions<'a>,
     rope_positions: HashMap<(DeviceLocation, usize), Tensor>,
     rope_tables: Option<RopeTables>,
+    position_planes: Option<Tensor>,
     token_experts: Option<TokenExperts>,
     context_lens: &'a [(usize, usize)],
     position_ids: &'a [usize],
@@ -316,6 +317,7 @@ impl<'a> ModelForwardContext<'a> {
             positions: ForwardPositions::Text { seqlen_offsets },
             rope_positions: HashMap::new(),
             rope_tables: None,
+            position_planes: None,
             token_experts: None,
             context_lens,
             position_ids,
@@ -341,6 +343,7 @@ impl<'a> ModelForwardContext<'a> {
             positions: ForwardPositions::Text { seqlen_offsets },
             rope_positions: HashMap::new(),
             rope_tables: None,
+            position_planes: None,
             token_experts: None,
             context_lens,
             position_ids,
@@ -421,6 +424,15 @@ impl<'a> ModelForwardContext<'a> {
                 entry.insert(Tensor::arange(0u32, end, device)?).clone()
             }
         })
+    }
+
+    /// Stores multi-plane position ids (`[planes, batch, seq_len]`) for per-layer M-RoPE with distinct thetas.
+    pub fn set_position_planes(&mut self, planes: Tensor) {
+        self.position_planes = Some(planes);
+    }
+
+    pub fn position_planes(&self) -> Option<&Tensor> {
+        self.position_planes.as_ref()
     }
 
     /// Which of the step's tokens each layer's vision weights take.

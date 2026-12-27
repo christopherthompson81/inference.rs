@@ -17,7 +17,7 @@ use crate::{
     decoder::{
         CausalLm, DecoderLayer, DecoderStack, LayerActs, LayerAttention, LayerBuilder, LayerFfn,
         LayerLoad, LayerNorms, MlpKind, MtpHead, MtpHeadParts, MtpPlace, MtpSpec, Norm, NormKind,
-        NormNames, StackShape, StandardMtpBlock, build_layer,
+        NormNames, PreLayerHook, StackShape, StandardMtpBlock, build_layer,
     },
     device_map::{DeviceMapper, DummyDeviceMapper},
     layers::{Activation, Mlp, PlainMlp, RmsNorm},
@@ -497,6 +497,13 @@ impl LayerFfn for MoeOrMlp {
     }
 }
 
+/// Optional factory producing a [`PreLayerHook`] for each decoder layer.
+pub type PreHookFactory = Arc<
+    dyn Fn(&LayerLoad<'_>, &ShardedVarBuilder) -> Result<Option<Arc<dyn PreLayerHook>>>
+        + Send
+        + Sync,
+>;
+
 /// The family attention `T` and its MoE or MLP, layer by layer.
 struct FamilyLayers<'a, T: FamilyAttention> {
     cfg: &'a FamilyConfig<T::Config>,
@@ -505,6 +512,7 @@ struct FamilyLayers<'a, T: FamilyAttention> {
     real_device: Device,
     dsa_shared: Arc<crate::dsa::DsaSharedState>,
     plain_mlp: bool,
+    pre_hook: Option<PreHookFactory>,
 }
 
 impl<T: FamilyAttention> LayerBuilder for FamilyLayers<'_, T> {
@@ -565,6 +573,17 @@ impl<T: FamilyAttention> LayerBuilder for FamilyLayers<'_, T> {
         };
         Ok((attn, ffn))
     }
+
+    fn pre_hook(
+        &self,
+        load: &LayerLoad<'_>,
+        vb: &ShardedVarBuilder,
+    ) -> Result<Option<Arc<dyn PreLayerHook>>> {
+        match &self.pre_hook {
+            Some(factory) => factory(load, vb),
+            None => Ok(None),
+        }
+    }
 }
 
 pub type FamilyModel<T> = CausalLm<T, MoeOrMlp>;
@@ -573,6 +592,7 @@ fn family_shape<'a, C>(
     cfg: &'a FamilyConfig<C>,
     layer_windows: &'a [Option<usize>],
     model_prefix: &'static str,
+    norm_names: NormNames,
 ) -> StackShape<'a> {
     let module_names = crate::decoder::ModuleNames {
         model: model_prefix,
@@ -590,7 +610,7 @@ fn family_shape<'a, C>(
         quantization_config: &cfg.quantization_config,
         norm: NormKind::Rms,
         last_norm_kind: None,
-        norm_names: NormNames::PRE,
+        norm_names,
         parallel_residual: false,
         learned_positions: None,
         module_names,
@@ -641,6 +661,31 @@ pub fn new_family_model_plain_mlp<T: FamilyAttention>(
         attention_mechanism,
         "model",
         true,
+        NormNames::PRE,
+        None,
+    )
+}
+
+/// As [`new_family_model`], with custom sandwich/post norm names and an optional per-layer pre-hook (Hy4-flash).
+pub fn new_family_model_with_extras<T: FamilyAttention>(
+    cfg: &FamilyConfig<T::Config>,
+    vb: ShardedVarBuilder,
+    is_gptx: bool,
+    normal_loading_metadata: NormalLoadingMetadata,
+    attention_mechanism: AttentionImplementation,
+    norm_names: NormNames,
+    pre_hook: Option<PreHookFactory>,
+) -> Result<FamilyModel<T>> {
+    new_family_model_inner(
+        cfg,
+        vb,
+        is_gptx,
+        normal_loading_metadata,
+        attention_mechanism,
+        "model",
+        false,
+        norm_names,
+        pre_hook,
     )
 }
 
@@ -662,9 +707,12 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
         attention_mechanism,
         model_prefix,
         false,
+        NormNames::PRE,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn new_family_model_inner<T: FamilyAttention>(
     cfg: &FamilyConfig<T::Config>,
     vb: ShardedVarBuilder,
@@ -673,9 +721,11 @@ fn new_family_model_inner<T: FamilyAttention>(
     attention_mechanism: AttentionImplementation,
     model_prefix: &'static str,
     plain_mlp: bool,
+    norm_names: NormNames,
+    pre_hook: Option<PreHookFactory>,
 ) -> Result<FamilyModel<T>> {
     let layer_windows = cfg.layer_windows();
-    let mut shape = family_shape(cfg, &layer_windows, model_prefix);
+    let mut shape = family_shape(cfg, &layer_windows, model_prefix, norm_names);
     if plain_mlp {
         shape.mlp = MlpKind::Plain {
             projections: &PLAIN_UP_DOWN,
@@ -690,6 +740,7 @@ fn new_family_model_inner<T: FamilyAttention>(
     let rebuild = {
         let cfg = cfg.clone();
         let dsa_shared = Arc::new(crate::dsa::DsaSharedState::default());
+        let pre_hook = pre_hook.clone();
         Box::new(move |load: &LayerLoad<'_>, vb: ShardedVarBuilder| {
             let rope = |cfg: &FamilyConfig<T::Config>| -> Result<_> {
                 let rope = T::rope(cfg, dtype, load.device, is_gptx)?;
@@ -703,9 +754,10 @@ fn new_family_model_inner<T: FamilyAttention>(
                 real_device: load.device.clone(),
                 dsa_shared: dsa_shared.clone(),
                 plain_mlp,
+                pre_hook: pre_hook.clone(),
             };
             let layer_windows = cfg.layer_windows();
-            let mut layer_shape = family_shape(&cfg, &layer_windows, model_prefix);
+            let mut layer_shape = family_shape(&cfg, &layer_windows, model_prefix, norm_names);
             if plain_mlp {
                 layer_shape.mlp = MlpKind::Plain {
                     projections: &PLAIN_UP_DOWN,
@@ -746,6 +798,7 @@ fn new_family_model_inner<T: FamilyAttention>(
                 real_device: real_device.clone(),
                 dsa_shared: Arc::new(crate::dsa::DsaSharedState::default()),
                 plain_mlp,
+                pre_hook: pre_hook.clone(),
             })
         },
     )?;
@@ -864,6 +917,7 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
             post: None,
         },
         streams: None,
+        pre_hook: None,
         gated_residuals: None,
         layer_gains: None,
         residual_mlp: None,

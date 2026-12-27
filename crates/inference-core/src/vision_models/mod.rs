@@ -60,6 +60,8 @@ pub(crate) mod granite_speech;
 pub(crate) mod higgs_audio;
 #[cfg(feature = "models-other")]
 pub(crate) mod hunyuan_vl;
+#[cfg(feature = "models-deepseek")]
+pub(crate) mod hy4_flash_vl;
 #[cfg(feature = "models-llama")]
 pub(crate) mod idefics2;
 #[cfg(feature = "models-llama")]

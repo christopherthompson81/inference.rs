@@ -78,6 +78,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `HunYuanMoEV1ForCausalLM` | HunYuan MoE | <details><summary><code>tencent/Hunyuan-A13B-Instruct</code></summary><code>inference run -m tencent/Hunyuan-A13B-Instruct</code></details> |
 | `HYV3ForCausalLM` | Hy3 | <details><summary><code>tencent/Hy3</code></summary><code>inference run -m tencent/Hy3</code></details> |
 | `HYV4ForCausalLM` | Hy4 | <details><summary><code>tencent/Hy4-preview</code></summary><code>inference run -m tencent/Hy4-preview</code></details> |
+| `HYV4FlashForCausalLM` | Hy4-flash | <details><summary><code>tencent/Hy4-flash</code>, <code>tencent/Hy4.1-flash</code></summary><code>inference run -m tencent/Hy4-flash</code><br><code>inference run -m tencent/Hy4.1-flash</code></details> |
 | `Qwen3NextForCausalLM` | Qwen3-Next, Qwen3-Coder-Next | <details><summary><code>Qwen/Qwen3-Next-80B-A3B-Instruct</code></summary><code>inference run -m Qwen/Qwen3-Next-80B-A3B-Instruct</code></details> |
 | `Qwen3_5ForCausalLM` | Qwen3.5 | No published example |
 | `Qwen3_5MoeForCausalLM` | Qwen3.5 MoE | No published example |
@@ -237,6 +238,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Dots3NoteForCausalLM` | dots3-note | <details><summary><code>dots-studio/dots3-note-prev</code></summary><code>inference run -m dots-studio/dots3-note-prev</code></details> |
 | `MiMoV2ForCausalLM` | MiMo-V2.5, MiMo-V2.6 | <details><summary><code>XiaomiMiMo/MiMo-V2.5</code>, <code>XiaomiMiMo/MiMo-V2.6-Flash-RL</code></summary><code>inference run -m XiaomiMiMo/MiMo-V2.5</code><br><code>inference run -m XiaomiMiMo/MiMo-V2.6-Flash-RL</code></details> |
 | `HunYuanVLForConditionalGeneration` | HunyuanVL, HunyuanOCR | <details><summary><code>tencent/HunyuanOCR</code></summary><code>inference run -m tencent/HunyuanOCR</code></details> |
+| `HYV4FlashForConditionalGeneration` | Hy4-flash | <details><summary><code>tencent/Hy4-flash</code>, <code>tencent/Hy4.1-flash</code></summary><code>inference run -m tencent/Hy4-flash</code><br><code>inference run -m tencent/Hy4.1-flash</code></details> |
 | `MiniMaxM3SparseForConditionalGeneration` | MiniMax-M3 | <details><summary><code>MiniMaxAI/MiniMax-M3</code></summary><code>inference run -m MiniMaxAI/MiniMax-M3</code></details> |
 
 ## Image generation

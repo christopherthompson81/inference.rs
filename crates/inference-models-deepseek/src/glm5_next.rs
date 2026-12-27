@@ -911,6 +911,7 @@ fn build_mtp_head(
     };
     let layer = DecoderLayer {
         streams: None,
+        pre_hook: None,
         gated_residuals: None,
         layer_gains: None,
         residual_mlp: None,

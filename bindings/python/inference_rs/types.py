@@ -290,6 +290,7 @@ class MultimodalLoaderType(str, Enum):
     DOTS3_NOTE_MM = "dots3_note_mm"
     MIMO_V2_MM = "mimo_v2_mm"
     HUNYUAN_VL = "hunyuan_vl"
+    HY_V4_FLASH_VL = "hy_v4_flash_vl"
     MINIMAX_M3_VL = "minimax_m3_vl"
 
 
@@ -357,6 +358,7 @@ class NormalLoaderType(str, Enum):
     HUNYUANV1MOE = "hunyuanv1moe"
     HY_V3 = "hy_v3"
     HY_V4 = "hy_v4"
+    HY_V4_FLASH = "hy_v4_flash"
     QWEN3NEXT = "qwen3next"
     QWEN3_5 = "qwen3_5"
     QWEN3_5MOE = "qwen3_5moe"

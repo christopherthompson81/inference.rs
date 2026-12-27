@@ -1682,7 +1682,9 @@ impl Qwen3VLRotaryEmbedding {
 pub struct DeepSeekV2RotaryEmbedding {
     sin: Tensor,
     cos: Tensor,
+    inv_freq: Tensor,
     half_split: bool,
+    mrope_sections: Option<[usize; 3]>,
 }
 
 #[derive(Debug, Clone, inference_json::FromJson, Serialize)]
@@ -1705,6 +1707,9 @@ pub enum DeepSeekV2RopeScaling {
     },
     /// One divisor for each frequency: LongRoPE within its original context.
     Factors { factors: Vec<f32> },
+    /// Interleaved 3D M-RoPE sections (Hy4-flash).
+    #[serde(skip)]
+    MropeInterleaved { sections: [usize; 3] },
 }
 
 pub struct DeepSeekV2RopeConfig {
@@ -1750,7 +1755,9 @@ impl DeepSeekV2RotaryEmbedding {
         Ok(Self {
             sin,
             cos,
+            inv_freq: inv_freq.squeeze(0)?,
             half_split: cfg.half_split,
+            mrope_sections: None,
         })
     }
 
@@ -1849,7 +1856,9 @@ impl DeepSeekV2RotaryEmbedding {
         Ok(Self {
             sin,
             cos,
+            inv_freq: inv_freq.squeeze(0)?,
             half_split: cfg.half_split,
+            mrope_sections: None,
         })
     }
 
@@ -1881,8 +1890,17 @@ impl DeepSeekV2RotaryEmbedding {
             Some(DeepSeekV2RopeScaling::Factors { factors }) => {
                 Self::new_plain(cfg, factors, dtype, dev)
             }
+            Some(DeepSeekV2RopeScaling::MropeInterleaved { sections }) => {
+                let mut rope = Self::new_plain(cfg, &[], dtype, dev)?;
+                rope.mrope_sections = Some(*sections);
+                Ok(rope)
+            }
             None => Self::new_plain(cfg, &[], dtype, dev),
         }
+    }
+
+    pub fn mrope_sections(&self) -> Option<[usize; 3]> {
+        self.mrope_sections
     }
 
     pub fn forward(&self, q: &Tensor, k: &Tensor, positions: &Tensor) -> Result<(Tensor, Tensor)> {
@@ -1908,6 +1926,81 @@ impl DeepSeekV2RotaryEmbedding {
         positions: &Tensor,
     ) -> Result<(Tensor, Tensor)> {
         apply_rotary_qk(q, k, &self.cos, &self.sin, positions, true)
+    }
+
+    /// Rotates a single `[bs, heads, seq_len, dim]` tensor by `positions` with half-split (NeoX) pairing.
+    pub fn forward_one_neox(&self, x: &Tensor, positions: &Tensor) -> Result<Tensor> {
+        apply_rotary_q(x, &self.cos, &self.sin, positions, true)
+    }
+
+    /// Rotates a single `[bs, heads, seq_len, dim]` tensor by `positions`.
+    pub fn forward_one(&self, x: &Tensor, positions: &Tensor) -> Result<Tensor> {
+        apply_rotary_q(x, &self.cos, &self.sin, positions, self.half_split)
+    }
+
+    /// Rotates a single `[bs, heads, seq_len, dim]` tensor by per-token `(cos, sin)` tables.
+    pub fn forward_one_tables(
+        &self,
+        x: &Tensor,
+        (cos, sin): &(Tensor, Tensor),
+        rows: &Tensor,
+    ) -> Result<Tensor> {
+        apply_rotary_q(x, cos, sin, rows, self.half_split)
+    }
+
+    /// Per-position `(cos, sin)` rows of shape `[N, dim / 2]` from the precomputed 1D tables.
+    pub fn cos_sin_for_positions(&self, positions: &Tensor) -> Result<(Tensor, Tensor)> {
+        let flat = positions.flatten_all()?.to_device(self.cos.device())?;
+        Ok((
+            self.cos.index_select(&flat, 0)?,
+            self.sin.index_select(&flat, 0)?,
+        ))
+    }
+
+    /// Interleaved 3D M-RoPE `(cos, sin)` of shape `[bs * seq_len, dim / 2]` from `planes: [3, bs, seq_len]`.
+    pub fn mrope_interleaved_tables(
+        &self,
+        planes: &Tensor,
+        sections: [usize; 3],
+        dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        let half_dim = self.inv_freq.dim(0)?;
+        if sections.iter().sum::<usize>() != half_dim {
+            inference_tensor::bail!(
+                "interleaved M-RoPE sections {sections:?} do not sum to {half_dim}"
+            );
+        }
+        let dev = self.inv_freq.device();
+        let (_, bs, seq_len) = planes.dims3()?;
+        let flat_planes =
+            planes
+                .to_device(dev)?
+                .to_dtype(DType::F32)?
+                .reshape((3, bs * seq_len, 1))?;
+        let freqs = flat_planes.broadcast_mul(&self.inv_freq.reshape((1, 1, half_dim))?)?;
+        let freqs_t = freqs.i(0)?;
+        let freqs_h = freqs.i(1)?;
+        let freqs_w = freqs.i(2)?;
+        let mut h_mask = vec![0u8; half_dim];
+        let mut w_mask = vec![0u8; half_dim];
+        for i in (1..(sections[1] * 3).min(half_dim)).step_by(3) {
+            h_mask[i] = 1;
+        }
+        for i in (2..(sections[2] * 3).min(half_dim)).step_by(3) {
+            w_mask[i] = 1;
+        }
+        let h_mask = Tensor::from_vec(h_mask, (1, half_dim), dev)?;
+        let w_mask = Tensor::from_vec(w_mask, (1, half_dim), dev)?;
+        let merged = h_mask
+            .broadcast_as((bs * seq_len, half_dim))?
+            .where_cond(&freqs_h, &freqs_t)?;
+        let merged = w_mask
+            .broadcast_as((bs * seq_len, half_dim))?
+            .where_cond(&freqs_w, &merged)?;
+        Ok((
+            merged.cos()?.to_dtype(dtype)?,
+            merged.sin()?.to_dtype(dtype)?,
+        ))
     }
 }
 

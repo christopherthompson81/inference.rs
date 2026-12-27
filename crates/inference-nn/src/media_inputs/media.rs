@@ -213,6 +213,8 @@ pub struct MultimodalData {
     pub rope_vid_grid_thw: Option<Tensor>,
     /// Fixed offset between token indices and post-media MRoPE positions.
     pub mrope_position_delta: Option<i64>,
+    /// Complete prompt M-RoPE positions, preserved across prefix-cache image drops.
+    pub prompt_positions: Option<super::image_prompt::PromptPositions>,
     pub has_changed_prompt: bool,
     /// The prompt arrived as tokens (a decision template tokenized piece by piece), so expansion splices each image's
     /// placeholder run into them instead of re-tokenizing the expanded text.
@@ -246,6 +248,7 @@ impl MultimodalData {
             rope_img_grid_thw: None,
             rope_vid_grid_thw: None,
             mrope_position_delta: None,
+            prompt_positions: None,
             has_changed_prompt: false,
             keep_prompt_tokens: false,
             mm_features: Vec::new(),

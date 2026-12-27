@@ -38,6 +38,8 @@ mod glm5_next_vl;
 mod glm5v;
 mod glm_moe_dsa;
 mod hy4;
+mod hy4_flash;
+mod hy4_flash_vl;
 mod kda_mla;
 mod kimi_k3;
 mod kimi_k3_vl;
@@ -69,6 +71,8 @@ pub use glm5_next::*;
 pub use glm5_next_vl::*;
 pub use glm5v::*;
 pub use hy4::*;
+pub use hy4_flash::*;
+pub use hy4_flash_vl::*;
 pub use kda_mla::*;
 pub use kimi_k3::*;
 pub use kimi_k3_vl::*;
@@ -96,6 +100,7 @@ inference_nn::boxed_loaders!(
     Glm5NextLoader,
     GlmMoeDsaLoader,
     Hy4Loader,
+    Hy4FlashLoader,
     KimiK3Loader,
     KimiLinearLoader,
     MiniCpm3Loader,
@@ -113,6 +118,7 @@ inference_nn::boxed_loaders!(
     Glm4vMoeLoader,
     Glm5NextVlLoader,
     Glm5vLoader,
+    Hy4FlashVlLoader,
     KimiK25Loader,
     KimiK3VlLoader,
     KimiVlLoader,

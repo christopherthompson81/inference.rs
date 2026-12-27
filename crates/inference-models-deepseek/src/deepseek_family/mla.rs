@@ -282,10 +282,24 @@ impl LayerAttention for MlaAttention {
         } else {
             None
         };
+        let layer_mrope = if let (Some(rotary_emb), Some(planes)) =
+            (&self.rotary_emb, ctx.position_planes())
+            && let Some(sections) = rotary_emb.mrope_sections()
+            && self.dims.qk_rope_head_dim > 0
+            && let Some(qp) = &q_pe
+        {
+            let tables = rotary_emb.mrope_interleaved_tables(planes, sections, qp.dtype())?;
+            let rows = Tensor::arange(0u32, (bs * seq_len) as u32, qp.device())?;
+            Some((tables, rows, planes.clone(), sections))
+        } else {
+            None
+        };
         if let (Some(rotary_emb), Some(positions), Some(qp), Some(kp)) =
             (&self.rotary_emb, &rope_positions, &q_pe, &k_pe)
         {
-            let (qp, kp) = if ctx.has_rope_tables() {
+            let (qp, kp) = if let Some((tables, rows, _, _)) = &layer_mrope {
+                rotary_emb.forward_tables(qp, kp, tables, rows)?
+            } else if ctx.has_rope_tables() {
                 let rows = ctx.rope_table_rows(qp.device(), bs * seq_len)?;
                 rotary_emb.forward_tables(qp, kp, ctx.rope_tables(qp.device())?, &rows)?
             } else {
@@ -326,11 +340,15 @@ impl LayerAttention for MlaAttention {
             let q_resid = q_resid
                 .as_ref()
                 .ok_or_else(|| inference_tensor::Error::msg("DSA indexer requires q_lora_rank"))?;
-            Some(indexer.project_and_rotate(
+            let mrope_tbl = layer_mrope.as_ref().map(|(t, r, _, _)| (t, r));
+            let mrope_planes = layer_mrope.as_ref().map(|(_, _, p, s)| (p.clone(), *s));
+            Some(indexer.project_and_rotate_mrope(
                 xs,
                 q_resid,
-                self.rotary_emb.as_deref(),
+                self.rotary_emb.clone(),
                 rope_positions.as_ref(),
+                mrope_tbl,
+                mrope_planes,
             )?)
         } else {
             None
@@ -805,7 +823,7 @@ impl LayerAttention for MlaAttention {
             uvb.pp("q_a_layernorm").add(&norm.norm);
         }
         if let Some(DsaLayer::Full { indexer, .. }) = &self.dsa {
-            indexer.add_residual(&uvb.pp("indexer"));
+            indexer.add_residual(&uvb.pp(indexer.cfg().names.prefix));
         }
     }
 
@@ -830,7 +848,7 @@ impl LayerAttention for MlaAttention {
             gate.add_projection(uvb);
         }
         if let Some(DsaLayer::Full { indexer, .. }) = &self.dsa {
-            indexer.add_projections(&uvb.pp("indexer"));
+            indexer.add_projections(&uvb.pp(indexer.cfg().names.prefix));
         }
     }
 }
@@ -1105,7 +1123,7 @@ impl MlaAttention {
                             mla.label
                         ))
                     })?;
-                    let vb_idx = vb.pp("indexer");
+                    let vb_idx = vb.pp(dsa.names.prefix);
                     let indexer = DsaIndexer::load(
                         cfg.hidden_size,
                         q_lora_rank,
@@ -1133,7 +1151,7 @@ impl MlaAttention {
             None => None,
         };
 
-        if mla.sinks.is_some() && dsa.is_none() {
+        if mla.sinks.is_some() && dsa.is_none() && cfg.window.is_none() {
             inference_tensor::bail!("{}: attention sinks need the DSA indexer", mla.label);
         }
         let sinks = mla
