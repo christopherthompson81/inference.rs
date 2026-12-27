@@ -241,7 +241,7 @@ be trusted?
 
 **Implication:** five goldens have the reference they need. Refact's two readings have to be settled on the real checkpoint.
 
-## Run 12 - 2026-12-26 23:12
+## Run 12 - 2026-12-26 22:54
 
 **Question:** does ALiBi over the paged cache answer as the eager attention does, on prompts that run whole, in chunks, side by side
 and from a kept prefix?
@@ -265,7 +265,7 @@ ALiBi, because a rank would need its own heads' slopes.
 
 **Implication:** Jais pages now too, and the families below need nothing of their own.
 
-## Run 13 - 2026-12-26 23:00
+## Run 13 - 2026-12-26 22:54 and 23:11
 
 **Question:** do the four families match their goldens from safetensors, llama.cpp's GGUF alone, and the GGUF beside its config, and
 does our converter write what llama.cpp's writes?
@@ -310,7 +310,7 @@ After that: 541 tests pass on CUDA and 529 on the CPU, and all six GGUFs we conv
 MPT's clip, bias, scale, position table, biases and q/k norms, and Baichuan's choice between RoPE and ALiBi, are config edits the tests
 make themselves (`wrong`). The CPU paged kernel's slope passed unseen on CUDA builds, whose CPU layers run eager; Run 15 has it.
 
-## Run 15 - 2026-12-26 22:21, 23:30 and 23:43
+## Run 15 - 2026-12-26 22:21, 23:30 and 23:42
 
 **Question:** do real checkpoints score, answer and convert as their references do?
 
@@ -368,6 +368,53 @@ Against llama.cpp on CUDA, ours in the dtype `auto` picks:
 Bloom's 560M too (the 1.1B is wider and was not measured). Refact stays in bf16, at Pythia 2.8B's loss. Its 0.0020 from
 llama.cpp on both devices is the norms.
 
-Left open: the f32 path gathers and scores in blocks, so a 560M prompt is slower than fattn would be; no speed was measured. ALiBi has
+Left open: the f32 path gathers and scores in blocks, so a 560M is slower than with fattn (Run 19 measures it). ALiBi has
 no paged path on Vulkan and Metal and none under tensor parallelism. MPT with `prefix_lm`, or with both `clip_qkv` and `qk_ln`, is refused.
 Baichuan's float checkpoints and its tokenizer from `tokenizer.model` beside safetensors were not run.
+
+## Run 17 - 2026-12-27 00:52
+
+**Question:** does the branch still pass on the current master, its commits folded so that each one was compiled?
+
+**Command:** a rebase onto 787e8e2f4; `scripts/local_ci.sh --lint`; `--cuda` with the filter of Run 13.
+
+**Finding:** no conflicts, lint clean, 541 tests pass.
+
+## Run 18 - 2026-12-27 00:56 and 01:01
+
+**Question:** does ALiBi work on Vulkan, which has no paged path for it?
+
+**Command:** a new test, `alibi_on_vulkan`, in the `--vulkan` mode: Bloom, MPT, Refact, Baichuan 13B and Jais from their f32 safetensors
+against the golden scores, with paged attention asked for and not. Then Bloom 560M's GGUF, 40 chunks of 512 tokens of this
+repository's text, on the 3090 through Vulkan against our own CPU f32 scores.
+
+**Finding:** the test passes in 0.9 s, each score within 2e-2. On the real model:
+
+| Run | PPL | KLD (mean) | Same top token |
+| --- | --- | --- | --- |
+| CPU f32 | 31.58 | 0 | 100% |
+| Vulkan f32 | 31.61 | under 0.00001 | 99.95% |
+| Vulkan f16 | 31.68 | 0.0017 | 95.8% |
+| Vulkan bf16 | 35.45 | 0.113 | 74.5% |
+
+**Implication:** nothing to fix, and nothing for the docs beyond the line that says these load without paged attention there. bf16 costs
+the 560M the same as on CUDA, so it is the model and not a backend.
+
+## Run 19 - 2026-12-27 01:06 and 01:10
+
+**Question:** what does Bloom 560M's f32 default cost on CUDA?
+
+**Command:** `inference bench -m bloom-560m --dtype <d> --prompt-len 512,1900 --gen-len 128 --depth 4,1500 --iterations 3` on the 3090, a
+dev build of the CLI; f32 and bf16 twice, alternating.
+
+**Finding:** tokens a second:
+
+| dtype | Prompt of 512 | Prompt of 1,900 | Decode at 4 | Decode at 1,500 |
+| --- | --- | --- | --- | --- |
+| f32 (gathered) | 12,320 and 12,360 | 8,210 and 8,190 | 115 and 108 | 94 and 94 |
+| bf16 (fattn, paged) | 34,390 and 34,760 | 41,740 and 41,600 | 444 and 444 | 378 and 377 |
+| f16 (fattn, paged), once | 34,910 | 40,440 | 441 | 375 |
+
+**Implication:** f32 costs a factor of four in decode and up to five in prompts, more than its bytes, since it leaves fattn for the
+gathered path. f16 runs at bf16's speed and at f32's accuracy here (Run 16: PPL 25.42 for 25.38, KLD 0.0016). The default stays f32, as
+Pythia's does; f16 as the default of both small models is a choice still to make.

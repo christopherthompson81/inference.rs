@@ -26,6 +26,9 @@ use crate::tiny_harness::{
 #[path = "../support/traces.rs"]
 mod traces;
 
+#[cfg(feature = "vulkan")]
+use crate::tiny_models::VULKAN;
+
 pub(crate) const FIXTURES: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/published_tiny");
 const TOKENIZER_FILES: [&str; 2] = ["tokenizer.json", "tokenizer_config.json"];
@@ -37,6 +40,8 @@ const CPU_TOL: f32 = 2e-4;
 const CUDA_TOL: f32 = 2e-2;
 // the references move by up to 0.12 when their linears round to BF16
 const BF16_CUDA_TOL: f32 = 1.5e-1;
+#[cfg(feature = "vulkan")]
+const VULKAN_TOL: f32 = 2e-2;
 // a wrong variant must miss the reference by this much for the fixture to count as able to see it
 const VISIBLE: f32 = 5.0 * CUDA_TOL;
 
@@ -521,6 +526,35 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
             failures.push(format!(
                 "{name}: {edit} moves the logits by only {difference}"
             ));
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// ALiBi runs without paged attention there, asked for or not.
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn alibi_on_vulkan() -> anyhow::Result<()> {
+    if Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    let mut failures = Vec::new();
+    for name in ["bloom", "mpt", "refact", "baichuan_13b", "jais"] {
+        let golden = golden(name)?;
+        let dir = checkpoint(name, None)?;
+        for paged in [false, true] {
+            let label = format!("{name} on Vulkan paged={paged}");
+            let model = load_safetensors(dir.path(), Some(VULKAN), paged).await?;
+            let checked = assert_matches_reference_logits(
+                &label,
+                &model,
+                &golden.prompt,
+                &golden.reference,
+                VULKAN_TOL,
+            )
+            .await;
+            failures.extend(checked.err().map(|e| format!("{label}: {e:#}")));
         }
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
