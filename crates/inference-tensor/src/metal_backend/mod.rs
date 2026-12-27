@@ -1885,7 +1885,7 @@ impl BackendStorage for MetalStorage {
                 DType::I32 => candle_metal_kernels::copy2d::I32,
                 DType::I16 => candle_metal_kernels::copy2d::I16,
                 DType::U32 => candle_metal_kernels::copy2d::U32,
-                DType::U8 => candle_metal_kernels::copy2d::U8,
+                DType::U8 | DType::F8E4M3 => candle_metal_kernels::copy2d::U8,
                 dtype => crate::bail!("Metal copy2d {dtype:?} not implemented"),
             };
             let encoder = self.device.command_encoder()?;

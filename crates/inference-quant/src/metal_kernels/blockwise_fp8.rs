@@ -11,8 +11,8 @@ pub fn call_dequant_blockwise_fp8(
     ep: impl EncoderProvider,
     kernels: &Kernels,
     ty: DType,
-    weight: &Buffer,
-    scales: &Buffer,
+    (weight, weight_offset): (&Buffer, usize),
+    (scales, scales_offset): (&Buffer, usize),
     output: &Buffer,
     weight_height: u32,
     weight_width: u32,
@@ -68,7 +68,12 @@ pub fn call_dequant_blockwise_fp8(
 
     set_params!(
         encoder,
-        (weight, scales, Output::new(output), &dequant_params)
+        (
+            (weight, weight_offset),
+            (scales, scales_offset),
+            Output::new(output),
+            &dequant_params
+        )
     );
 
     let tg = MTLSize {
