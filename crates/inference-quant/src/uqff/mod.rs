@@ -753,6 +753,12 @@ impl ShardedVarBuilder {
         self.weight_source.as_ref()
     }
 
+    pub fn is_gguf(&self) -> bool {
+        self.weight_source
+            .as_ref()
+            .is_some_and(|source| source.is_gguf())
+    }
+
     pub fn with_uqff_reader(self, reader: Arc<UqffReader>) -> Self {
         self.with_weight_source(reader)
     }

@@ -24,6 +24,7 @@ const MEDIA_STEPS: usize = 2;
 
 // models that load on one device alone, and how they say so
 const REFUSED: &[(&str, &str)] = &[
+    ("hrm_text", "loops over its layers runs on one device"),
     ("inkling2", "its layers cannot be split"),
     ("inkling2_text", "its layers cannot be split"),
     ("nanbeige", "loops over its layers runs on one device"),

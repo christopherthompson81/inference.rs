@@ -46,7 +46,17 @@ const VULKAN_TOLERANCE: f32 = 1e-3;
 // a chunk reads the ones before it from the f16 cache: these models move as far on the CPU between an f16 and an f32 one
 #[cfg(feature = "vulkan")]
 const VULKAN_TOLERANCES: Tolerances = &[
-    (1e-2, &["deepseek_v32", "deepseek_v4", "hy4", "llama4"]),
+    (
+        1e-2,
+        &[
+            "deepseek_v32",
+            "deepseek_v4",
+            "hy4",
+            "hy4_flash",
+            "llama4",
+            "small_vlm/hy4_flash_vl",
+        ],
+    ),
     (3e-2, &["glm_moe_dsa"]),
     (3e-1, &["dots3", "glm_moe_dsa_fp8"]),
     // the int8 activations of its MXFP4 experts widen the cache's rounding

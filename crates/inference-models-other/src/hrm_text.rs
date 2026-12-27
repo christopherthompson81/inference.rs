@@ -316,6 +316,16 @@ impl HrmTextModel {
         let loading_isq = normal_loading_metadata.loading_isq;
         let dtype = vb.dtype();
         let lps = cfg.layers_per_stack();
+        let total_slots = cfg.total_cache_slots();
+        // Each physical layer serves multiple KV cache slots across cycles, so all slots must stay on one device.
+        if (0..total_slots).any(|slot| {
+            !mapper
+                .device_for(slot, false)
+                .unwrap_or(&device)
+                .same_device(&device)
+        }) {
+            inference_tensor::bail!("a stack that loops over its layers runs on one device");
+        }
         let vb_m = vb.pp("model");
         let embed_tokens = embedding(
             cfg.vocab_size,
@@ -367,7 +377,6 @@ impl HrmTextModel {
         };
         let l_layers = build_stack("L_module", 0)?;
         let h_layers = build_stack("H_module", lps)?;
-        let total_slots = cfg.total_cache_slots();
         let meta = ModelConfigMetadata {
             max_seq_len: cfg.max_position_embeddings,
             num_layers: total_slots,

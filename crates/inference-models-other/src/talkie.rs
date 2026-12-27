@@ -106,7 +106,7 @@ impl TalkieConfig {
         mut spec: DecoderSpec,
         vb: ShardedVarBuilder,
     ) -> (DecoderSpec, ShardedVarBuilder) {
-        if vb.weight_source().is_some() {
+        if vb.is_gguf() {
             spec.inverse_rope = false;
         }
         let parts = [

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use inference_quant::{
     QuantMethod, QuantizedConfig, ReplicatedLayer, ShardedVarBuilder, TrackedModule,
 };
-use inference_tensor::{DType, Device, Result, Tensor};
+use inference_tensor::{DType, Device, IndexOp, Result, Tensor};
 
 use super::{
     CausalLm, DecoderLayer, LayerAttention, LayerFfn, LayerLoad, ModuleNames, PositionTable,
@@ -59,6 +59,7 @@ pub(super) struct LayerRebuild<A, F> {
     /// The untied head's prefix, and whether it has a bias.
     pub head: Option<(String, bool)>,
     pub planes: TextPlanes,
+    pub has_embed_skip: bool,
 }
 
 struct Unit<A, F> {
@@ -70,7 +71,16 @@ struct Unit<A, F> {
 impl<A: LayerAttention, F: LayerFfn> Unit<A, F> {
     fn run(&self, xs: &Tensor, tokens: Option<&[&[u32]]>) -> Result<Tensor> {
         WholeRun::over(xs, tokens, |run| {
-            let mut xs = xs.clone();
+            let has_skip = self
+                .layers
+                .first()
+                .is_some_and(|(_, layer)| layer.layer_gains.is_some())
+                && xs.rank() == 4;
+            let (mut xs, embed_skip) = if has_skip {
+                (xs.i((.., .., 0, ..))?, Some(xs.i((.., .., 1, ..))?))
+            } else {
+                (xs.clone(), None)
+            };
             for (layer_idx, layer) in &self.layers {
                 let attn = &layer.self_attn;
                 let mask = run.mask(attn.sliding_window())?;
@@ -82,7 +92,7 @@ impl<A: LayerAttention, F: LayerFfn> Unit<A, F> {
                 let mut cache = attn.needs_cache().then(|| run.cache());
                 xs = layer.forward(
                     &xs,
-                    None,
+                    embed_skip.as_ref(),
                     &mask,
                     cache.as_mut(),
                     &mut run.ctx,
@@ -90,7 +100,10 @@ impl<A: LayerAttention, F: LayerFfn> Unit<A, F> {
                     None,
                 )?;
             }
-            Ok(xs)
+            match embed_skip {
+                Some(skip) => Tensor::stack(&[&xs, &skip], 2),
+                None => Ok(xs),
+            }
         })
     }
 }
@@ -177,6 +190,13 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
     }
 
     /// The model as the layers a run builds one at a time, where its stack rebuilds them.
+    fn has_embed_skip(&self) -> bool {
+        self.stack
+            .rebuild
+            .as_ref()
+            .is_some_and(|rebuild| rebuild.has_embed_skip)
+    }
+
     pub fn layer_stream(&self) -> Option<&dyn LayerStream> {
         self.stack.rebuild.as_ref().map(|_| self as _)
     }
@@ -210,7 +230,12 @@ impl<A: LayerAttention, F: LayerFfn> LayerStream for CausalLm<A, F> {
     fn embed(&self, ids: &Tensor) -> Result<Tensor> {
         let table = self.stack.learned_positions.as_ref();
         let xs = from_the_start(self.stack.embed(ids)?, table.map(|(_, table)| table))?;
-        self.stack.spread(xs)
+        let xs = self.stack.spread(xs)?;
+        if self.has_embed_skip() {
+            Tensor::stack(&[&xs, &xs], 2)
+        } else {
+            Ok(xs)
+        }
     }
 
     fn build_layer(&self, layer: usize, device: &Device) -> Result<Box<dyn StreamedLayer>> {
@@ -238,7 +263,12 @@ impl<A: LayerAttention, F: LayerFfn> LayerStream for CausalLm<A, F> {
         ids.iter()
             .map(|ids| {
                 let xs = self.stack.embed_with(&*table, ids)?;
-                self.stack.spread(from_the_start(xs, positions.as_ref())?)
+                let xs = self.stack.spread(from_the_start(xs, positions.as_ref())?)?;
+                if self.has_embed_skip() {
+                    Tensor::stack(&[&xs, &xs], 2)
+                } else {
+                    Ok(xs)
+                }
             })
             .collect()
     }
@@ -263,6 +293,11 @@ impl<A: LayerAttention, F: LayerFfn> LayerStream for CausalLm<A, F> {
     }
 
     fn final_norm(&self, xs: &Tensor) -> Result<Tensor> {
+        let xs = if self.has_embed_skip() && xs.rank() == 4 {
+            xs.i((.., .., 0, ..))?
+        } else {
+            xs.clone()
+        };
         self.stack
             .collapse_and_norm(&xs.to_device(&self.stack.device)?)
     }
