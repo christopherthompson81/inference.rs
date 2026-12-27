@@ -15,8 +15,8 @@ pub(super) fn exact_on(a: &Tensor) -> bool {
     a.device().is_cpu() && cpu_exact()
 }
 
-/// Each route's product with its expert's matrix of a quantized `(experts, rows, cols)` stack: by the packed CPU or the
-/// Vulkan kernels where they take it, else over the experts' floats.
+/// Each route's product with its expert's matrix of a quantized `(experts, rows, cols)` stack: by the packed CPU,
+/// Metal or Vulkan kernels where they take it, else over the experts' floats.
 ///
 /// `x` is `(tokens, 1 or k, cols)` with `(tokens, k)` indices, or keeps the batch apart: `(b, s, 1, 1, cols)` or
 /// `(b, s, k, cols)` with `(b, s, k)`.
@@ -69,6 +69,12 @@ fn flat_indexed_moe_forward(qtensor: &QTensor, x: &Tensor, ids: &Tensor) -> Resu
         let out = qtensor.vulkan_expert_mat_vec(&rows.contiguous()?, &ids, k / per)?;
         return out
             .map(|out| out.reshape((tokens, k, ()))?.to_dtype(x.dtype()))
+            .transpose();
+    }
+    #[cfg(feature = "metal")]
+    if x.device().is_metal() {
+        return super::metal_experts::expert_products(qtensor, x, ids, None)?
+            .map(|out| out.to_dtype(x.dtype()))
             .transpose();
     }
     if !x.device().is_cpu() {

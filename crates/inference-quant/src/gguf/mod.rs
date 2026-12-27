@@ -61,6 +61,8 @@ pub mod kernel;
 mod kt_dequant;
 mod kt_quantize;
 pub mod mapped;
+#[cfg(feature = "metal")]
+mod metal_experts;
 #[cfg(any(feature = "cuda", test))]
 mod nvfp4_tiled;
 #[cfg(all(feature = "cuda", has_marlin_kernels))]
@@ -722,7 +724,6 @@ impl QuantMethod for GgufMatMul {
         // - x: (n_tokens, 1, hidden_dim) or (n_tokens, n_experts_per_tok, hidden_dim)
         // - indices: (n_tokens, n_experts_per_tok)
         // - weights (self): (n_experts, out_features, in_features)
-        // For CPU and Metal, and weights whose rows fit no block: use dequantize-then-matmul approach
         #[cfg(feature = "cuda")]
         let res = match &self.w {
             QMatMul::QTensor(weight) if x.device().is_cuda() => {
