@@ -1,4 +1,5 @@
-// Qwen3.8-Flash-Next's hyper-connection reads and writes, each fused into one launch (see cuda/hyper.rs).
+// Hyper-connection steps, each fused into one launch (see cuda/hyper.rs): Qwen3.8-Flash-Next's reads and writes, and
+// the Sinkhorn normalization of manifold-constrained mixes.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -135,6 +136,51 @@ __global__ void hc_inject_add_kernel(const T *__restrict__ streams_in,
                            load_f(inject + row * streams + s));
 }
 
+// SINKHORN_STREAMS in cuda/hyper.rs
+constexpr int kSinkhornStreams = 8;
+
+// Columns, then rows and columns `iters - 1` times, divided by their sums: a
+// thread per (streams, streams) matrix, row-major. With `Streams` known at
+// compile time the matrix stays in registers; 0 takes `count` streams.
+template <int Streams>
+__global__ void hc_sinkhorn_kernel(const float *__restrict__ x,
+                                   float *__restrict__ out, int64_t matrices,
+                                   int count, int iters, float eps) {
+  const int streams = Streams > 0 ? Streams : count;
+  const int64_t at = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (at >= matrices) {
+    return;
+  }
+  const int n = streams * streams;
+  constexpr int kWidth = Streams > 0 ? Streams : kSinkhornStreams;
+  float m[kWidth * kWidth];
+  for (int i = 0; i < n; ++i) {
+    m[i] = x[at * n + i];
+  }
+  // a pass over the lines `step` apart, of elements `stride` apart
+  const auto divide = [&](int step, int stride) {
+    for (int line = 0; line < streams; ++line) {
+      float sum = 0.0f;
+      for (int i = 0; i < streams; ++i) {
+        sum += m[line * step + i * stride];
+      }
+      const float inv = 1.0f / (sum + eps);
+      for (int i = 0; i < streams; ++i) {
+        m[line * step + i * stride] *= inv;
+      }
+    }
+  };
+  for (int iter = 0; iter < iters; ++iter) {
+    if (iter > 0) {
+      divide(streams, 1);
+    }
+    divide(1, streams);
+  }
+  for (int i = 0; i < n; ++i) {
+    out[at * n + i] = m[i];
+  }
+}
+
 int blocks_for(int64_t n) {
   return (int)((n + kHyperThreads - 1) / kHyperThreads);
 }
@@ -189,3 +235,17 @@ int blocks_for(int64_t n) {
 
 HYPER_ENTRIES(bf16, __nv_bfloat16)
 HYPER_ENTRIES(f32, float)
+
+extern "C" int hc_sinkhorn(const void *x, void *out, int64_t matrices,
+                           int streams, int iters, float eps, int64_t stream) {
+  if (streams > kSinkhornStreams) {
+    return (int)cudaErrorInvalidValue;
+  }
+  // the published models' stream count
+  const auto kernel =
+      streams == 4 ? hc_sinkhorn_kernel<4> : hc_sinkhorn_kernel<0>;
+  kernel<<<blocks_for(matrices), kHyperThreads, 0,
+           reinterpret_cast<cudaStream_t>(stream)>>>(
+      (const float *)x, (float *)out, matrices, streams, iters, eps);
+  return (int)cudaGetLastError();
+}

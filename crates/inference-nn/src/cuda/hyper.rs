@@ -1,11 +1,15 @@
 //! Qwen3.8-Flash-Next's hyper-connection elementwise work, each step one launch: the grouped norm a block reads its
-//! streams through, the low-rank mix's activation, the mean over streams, the write-back weights and the write-back.
+//! streams through, the low-rank mix's activation, the mean over streams, the write-back weights and the write-back; and
+//! the Sinkhorn normalization of manifold-constrained mixes.
 
 use inference_tensor::cuda_backend::cudarc::driver::{DevicePtr, DevicePtrMut};
 use inference_tensor::{
     CpuStorage, CudaStorage, CustomOp1, CustomOp2, CustomOp3, DType, Layout, Result, Shape, Tensor,
     backend::BackendStorage,
 };
+
+// the most streams the Sinkhorn kernel takes: kSinkhornStreams in hyper.cu
+const SINKHORN_STREAMS: usize = 8;
 
 #[derive(Clone, Copy)]
 enum HyperOp {
@@ -257,6 +261,70 @@ pub fn inject_add(streams_in: &Tensor, output: &Tensor, inject: &Tensor) -> Resu
         &inject.contiguous()?,
         &HyperOp::InjectAdd { streams, hidden },
     )
+}
+
+struct Sinkhorn {
+    streams: usize,
+    iters: usize,
+    eps: f32,
+}
+
+impl CustomOp1 for Sinkhorn {
+    fn name(&self) -> &'static str {
+        "hc-sinkhorn"
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        inference_tensor::bail!("hc-sinkhorn runs on CUDA only")
+    }
+
+    fn cuda_fwd(&self, x: &CudaStorage, layout: &Layout) -> Result<(CudaStorage, Shape)> {
+        let device = x.device();
+        let stream = device.cuda_stream();
+        let count = layout.shape().elem_count();
+        let matrices = i64::try_from(count / (self.streams * self.streams))
+            .map_err(inference_tensor::Error::wrap)?;
+        let x = x.as_cuda_slice::<f32>()?.slice(layout.start_offset()..);
+        // SAFETY: the kernel writes every element
+        let mut out = unsafe { device.alloc::<f32>(count)? };
+        let (x_ptr, x_guard) = x.device_ptr(&stream);
+        let (out_ptr, out_guard) = out.device_ptr_mut(&stream);
+        // SAFETY: both are contiguous device buffers of `count` values
+        let status = unsafe {
+            super::ffi::hc_sinkhorn(
+                x_ptr as *const core::ffi::c_void,
+                out_ptr as *mut core::ffi::c_void,
+                matrices,
+                int(self.streams)?,
+                int(self.iters)?,
+                self.eps,
+                stream.cu_stream() as i64,
+            )
+        };
+        drop((x_guard, out_guard));
+        if status != 0 {
+            inference_tensor::bail!("hc-sinkhorn failed with status {status}");
+        }
+        let out = CudaStorage::wrap_cuda_slice(out, device.clone());
+        Ok((out, layout.shape().clone()))
+    }
+}
+
+/// Whether [`sinkhorn`] takes `x`: F32 square matrices of up to 8 streams on a CUDA device.
+pub fn takes_sinkhorn(x: &Tensor) -> bool {
+    let square = matches!(*x.dims(), [.., rows, cols] if rows == cols && (1..=SINKHORN_STREAMS).contains(&cols));
+    x.device().is_cuda() && x.dtype() == DType::F32 && square
+}
+
+/// `x`'s last two dimensions divided by their column sums, then `iters - 1` times by their row and column sums.
+#[allow(clippy::cast_possible_truncation)]
+pub fn sinkhorn(x: &Tensor, iters: usize, eps: f64) -> Result<Tensor> {
+    let streams = *x.dims().last().unwrap_or(&1);
+    x.contiguous()?.apply_op1_no_bwd(&Sinkhorn {
+        streams,
+        iters,
+        eps: eps as f32,
+    })
 }
 
 #[cfg(test)]
