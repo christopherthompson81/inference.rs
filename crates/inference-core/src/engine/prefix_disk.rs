@@ -1,12 +1,39 @@
 use inference_tensor::{Result, Tensor};
 
-use super::Engine;
+use super::{
+    Engine,
+    recurrent_slot::{hybrid_cache, longest_held_prefix},
+};
 use crate::{
-    get_mut_arcmutex, paged_attention::block_hash::compute_block_hashes, pipeline::Pipeline,
+    get_mut_arcmutex, kv_cache::RecurrentSnapshotSlot,
+    paged_attention::block_hash::compute_block_hashes, pipeline::Pipeline,
     prefix_store::LoadedPrefix, sequence::Sequence,
 };
 
+// a hit leaves the last token to compute, as the scheduler's match does
+fn usable_blocks(tokens: usize, block_size: usize, hashed: usize) -> usize {
+    (tokens.saturating_sub(1) / block_size).min(hashed)
+}
+
 impl Engine {
+    /// The snapshot the scheduler would restore for a paged request, if the recurrent pool still holds it.
+    pub(super) fn matched_paged_snapshot(&self, seq: &Sequence) -> Option<RecurrentSnapshotSlot> {
+        let block_size = get_mut_arcmutex!(self.scheduler).block_size()?;
+        let pipeline = get_mut_arcmutex!(self.pipeline);
+        let hybrid = hybrid_cache(&*pipeline)?;
+        let tokens = seq.get_toks();
+        let hashes = compute_block_hashes(
+            tokens,
+            block_size,
+            seq.mm_features(),
+            &seq.block_hash_keys(),
+        );
+        let usable = usable_blocks(tokens.len(), block_size, hashes.len());
+        let mut prefix_cacher = get_mut_arcmutex!(self.prefix_cacher);
+        longest_held_prefix(Some(&hybrid), &mut prefix_cacher, &hashes, usable)
+            .map(|(_, checkpoint)| checkpoint.recurrent_snapshot)
+    }
+
     /// Rebuilds a stored prefix in the GPU cache when the disk holds a longer one, so the scheduler's ordinary prefix
     /// match then finds it. A failure only costs the hit.
     pub(super) fn promote_stored_prefix(&self, seq: &Sequence) {
@@ -32,27 +59,18 @@ impl Engine {
         if hashes.is_empty() {
             return Ok(());
         }
-        // a hit leaves the last token to compute, as the scheduler's match does
-        let usable = (tokens.len().saturating_sub(1) / block_size).min(hashes.len());
+        let usable = usable_blocks(tokens.len(), block_size, hashes.len());
         // an entry whose snapshot the recurrent pool took back holds nothing, so it must not shadow a stored one
         let on_gpu = {
             let pipeline = get_mut_arcmutex!(self.pipeline);
             let mut prefix_cacher = get_mut_arcmutex!(self.prefix_cacher);
-            loop {
-                let Some((n_blocks, checkpoint)) =
-                    prefix_cacher.peek_longest_paged_recurrent_prefix(&hashes, usable)
-                else {
-                    break 0;
-                };
-                if pipeline
-                    .cache()
-                    .hybrid()
-                    .recurrent_snapshot_held(checkpoint.recurrent_snapshot)
-                {
-                    break n_blocks;
-                }
-                prefix_cacher.drop_paged_recurrent_prefix(&hashes[..n_blocks]);
-            }
+            longest_held_prefix(
+                hybrid_cache(&*pipeline).as_deref(),
+                &mut prefix_cacher,
+                &hashes,
+                usable,
+            )
+            .map_or(0, |(n_blocks, _)| n_blocks)
         };
         let values = hashes[..usable]
             .iter()
