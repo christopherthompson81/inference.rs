@@ -66,9 +66,7 @@ pub(crate) fn load_kda_mla_mixer(
     if is_full_attention {
         let paged_attn = match attention_mechanism {
             AttentionImplementation::Eager => None,
-            AttentionImplementation::PagedAttention => {
-                Some(PagedAttention::new(ctx.cfg.attn.v_head_dim, device, None)?)
-            }
+            AttentionImplementation::PagedAttention => Some(PagedAttention::new(device)?),
         };
         Ok(KdaMlaMixer::Mla(Box::new(MlaAttention::load(
             ctx, rope, vb_attn, paged_attn,

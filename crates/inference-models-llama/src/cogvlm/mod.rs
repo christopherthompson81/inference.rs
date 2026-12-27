@@ -445,9 +445,7 @@ impl ExpertAttention {
         };
         let paged_attn = match load.attention {
             AttentionImplementation::Eager => None,
-            AttentionImplementation::PagedAttention => {
-                Some(PagedAttention::new(head_dim, load.device, None)?)
-            }
+            AttentionImplementation::PagedAttention => Some(PagedAttention::new(load.device)?),
         };
         Ok(Self {
             language: expert("language", false)?,
@@ -615,7 +613,7 @@ fn stack_shape<'a>(cfg: &'a CogVlmConfig, layer_windows: &'a [Option<usize>]) ->
         learned_positions: None,
         module_names: ModuleNames::HF,
         embed_scale: None,
-        embed_norm: false,
+        embed_norm: None,
         gated_residuals: None,
         final_logit_softcap: None,
         mlp: MlpKind::Gated,

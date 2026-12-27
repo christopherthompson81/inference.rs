@@ -1747,11 +1747,7 @@ impl Model {
                         "Inkling 2 runs paged attention on CUDA only; pass --paged-attn off"
                     );
                 }
-                Some(PagedAttention::new(
-                    cfg.head_dim,
-                    &normal_loading_metadata.real_device,
-                    None,
-                )?)
+                Some(PagedAttention::new(&normal_loading_metadata.real_device)?)
             }
             AttentionImplementation::Eager => None,
         };

@@ -908,6 +908,10 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.SMALLTHINKER` | `'smallthinker'` |
 | `NormalLoaderType.GROVEMOE` | `'grovemoe'` |
 | `NormalLoaderType.GPT2` | `'gpt2'` |
+| `NormalLoaderType.BLOOM` | `'bloom'` |
+| `NormalLoaderType.MPT` | `'mpt'` |
+| `NormalLoaderType.REFACT` | `'refact'` |
+| `NormalLoaderType.BAICHUAN` | `'baichuan'` |
 | `NormalLoaderType.GPT_NEOX` | `'gpt_neox'` |
 | `NormalLoaderType.FLINT` | `'flint'` |
 | `NormalLoaderType.MELLUM` | `'mellum'` |

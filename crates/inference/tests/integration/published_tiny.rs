@@ -26,6 +26,9 @@ use crate::tiny_harness::{
 #[path = "../support/traces.rs"]
 mod traces;
 
+#[cfg(feature = "vulkan")]
+use crate::tiny_models::VULKAN;
+
 pub(crate) const FIXTURES: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/published_tiny");
 const TOKENIZER_FILES: [&str; 2] = ["tokenizer.json", "tokenizer_config.json"];
@@ -37,6 +40,8 @@ const CPU_TOL: f32 = 2e-4;
 const CUDA_TOL: f32 = 2e-2;
 // the references move by up to 0.12 when their linears round to BF16
 const BF16_CUDA_TOL: f32 = 1.5e-1;
+#[cfg(feature = "vulkan")]
+const VULKAN_TOL: f32 = 2e-2;
 // a wrong variant must miss the reference by this much for the fixture to count as able to see it
 const VISIBLE: f32 = 5.0 * CUDA_TOL;
 
@@ -527,6 +532,35 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// ALiBi runs without paged attention there, asked for or not.
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn alibi_on_vulkan() -> anyhow::Result<()> {
+    if Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    let mut failures = Vec::new();
+    for name in ["bloom", "mpt", "refact", "baichuan_13b", "jais"] {
+        let golden = golden(name)?;
+        let dir = checkpoint(name, None)?;
+        for paged in [false, true] {
+            let label = format!("{name} on Vulkan paged={paged}");
+            let model = load_safetensors(dir.path(), Some(VULKAN), paged).await?;
+            let checked = assert_matches_reference_logits(
+                &label,
+                &model,
+                &golden.prompt,
+                &golden.reference,
+                VULKAN_TOL,
+            )
+            .await;
+            failures.extend(checked.err().map(|e| format!("{label}: {e:#}")));
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
 /// Prompts of different lengths together, each the golden one with some of its answer already given.
 #[tokio::test]
 async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
@@ -544,6 +578,13 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "rugpt3xl",
         "gpt_neox",
         "gpt_neox_sequential",
+        "jais",
+        "bloom",
+        "mpt",
+        "mpt_learned",
+        "refact",
+        "baichuan",
+        "baichuan_13b",
         "flint",
         "mellum",
         "laguna",
@@ -860,7 +901,7 @@ async fn jais2() -> anyhow::Result<()> {
 async fn jais() -> anyhow::Result<()> {
     check_published(Published {
         name: "jais",
-        paged: false,
+        paged: true,
         gguf_alone: true,
         wrong: vec![
             json!({"max_alibi_bias": 4.0}),
@@ -1079,6 +1120,101 @@ async fn gpt_neox_sequential() -> anyhow::Result<()> {
         paged: true,
         gguf_alone: true,
         wrong: vec![json!({"use_parallel_residual": true})],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn bloom() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "bloom",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![json!({"layer_norm_epsilon": 0.1})],
+    })
+    .await
+}
+
+/// The fixture's `attn_config` with some fields changed.
+fn mpt_attention(name: &str, edit: Value) -> anyhow::Result<Value> {
+    let config = std::fs::read_to_string(Path::new(FIXTURES).join(name).join("config.json"))?;
+    let config: Value = serde_json::from_str(&config)?;
+    let mut attention = config["attn_config"].clone();
+    for (key, value) in edit.as_object().into_iter().flatten() {
+        attention[key] = value.clone();
+    }
+    Ok(json!({"attn_config": attention}))
+}
+
+/// Grouped K/V, a clip and a bias over 16, as in Replit's code model.
+#[tokio::test]
+async fn mpt() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "mpt",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            mpt_attention("mpt", json!({"alibi_bias_max": 8}))?,
+            mpt_attention("mpt", json!({"clip_qkv": null}))?,
+            json!({"logit_scale": 2.0}),
+        ],
+    })
+    .await
+}
+
+/// A position table in ALiBi's place, biases, and norms of the queries and keys.
+#[tokio::test]
+async fn mpt_learned() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "mpt_learned",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"learned_pos_emb": false}),
+            json!({"no_bias": true}),
+            mpt_attention("mpt_learned", json!({"qk_ln": false}))?,
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn refact() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "refact",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![json!({"layer_norm_epsilon": 0.1})],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn baichuan() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "baichuan",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"max_position_embeddings": null}),
+            json!({"norm_head": false}),
+        ],
+    })
+    .await
+}
+
+/// Baichuan's larger size, which biases by distance and has no RoPE.
+#[tokio::test]
+async fn baichuan_13b() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "baichuan_13b",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"max_position_embeddings": 128}),
+            json!({"norm_head": false}),
+        ],
     })
     .await
 }

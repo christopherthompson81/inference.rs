@@ -68,6 +68,10 @@ Fine-tunes and model sizes within a family use the same entry.
 | K-EXAONE | `exaone-moe` |
 | GPT-2 and ruGPT-3 XL | `gpt2` |
 | GPT-NeoX and Pythia | `gptneox` |
+| Bloom | `bloom` |
+| MPT and Replit Code | `mpt` |
+| Refact | `refact` |
+| Baichuan 1 and 2 | `baichuan` |
 | Flint | `flint` |
 | Mellum 2 | `mellum` |
 | InternLM 2 and 2.5 | `internlm2` |

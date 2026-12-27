@@ -96,11 +96,17 @@ const FIXTURES: &str = concat!(
     "/../inference/tests/fixtures/published_tiny"
 );
 
+const REFACT_FUSED: [(&str, &str); 3] = [
+    ("attn.q.", "attn.q_proj."),
+    ("attn.kv.", "attn.k_proj."),
+    ("mlp.gate_up_proj.", "mlp.gate_proj."),
+];
+
 /// What a spec says of its layers against the published names and shapes: every byte counted, MTP heads included, and every
 /// projection quantized but the routers and the embeddings.
 #[test]
 fn decoder_specs_account_for_their_checkpoints() {
-    let loaders: [(&str, &dyn NormalModelLoader); 12] = [
+    let loaders: [(&str, &dyn NormalModelLoader); 18] = [
         ("hy3", &Hy3Loader),
         ("step3p5", &Step3p5Loader),
         ("kolibri", &AfmoeLoader),
@@ -109,6 +115,12 @@ fn decoder_specs_account_for_their_checkpoints() {
         ("gpt2", &Gpt2Loader),
         ("rugpt3xl", &Gpt2Loader),
         ("gpt_neox", &GptNeoXLoader),
+        ("bloom", &BloomLoader),
+        ("mpt", &MptLoader),
+        ("mpt_learned", &MptLoader),
+        ("refact", &RefactLoader),
+        ("baichuan", &BaichuanLoader),
+        ("baichuan_13b", &BaichuanLoader),
         ("laguna", &AfmoeLoader),
         ("k2_horizon_mova", &K2HorizonLoader),
         ("smallthinker", &SmallThinkerLoader),
@@ -149,6 +161,7 @@ fn decoder_specs_account_for_their_checkpoints() {
                 "embed_positions",
                 "embed_tokens",
                 "norm",
+                "word_embeddings",
                 ".attn.bias",
                 "wte",
                 "wpe",
@@ -159,7 +172,13 @@ fn decoder_specs_account_for_their_checkpoints() {
             ];
             let wanted = view.shape().len() > 1
                 && (tensor.contains(".experts.") || !kept.iter().any(|part| tensor.contains(part)));
-            if quantized.iter().any(|regex| regex.is_match(tensor)) != wanted {
+            // what a module loads its part of a fused tensor as
+            let module = REFACT_FUSED
+                .iter()
+                .find(|(stored, _)| name == "refact" && tensor.contains(stored))
+                .map(|(stored, module)| tensor.replace(stored, module));
+            let module = module.as_deref().unwrap_or(tensor);
+            if quantized.iter().any(|regex| regex.is_match(module)) != wanted {
                 wrong.push(format!("{name}: {tensor} {:?}", view.shape()));
             }
         }

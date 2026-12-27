@@ -47,6 +47,10 @@ struct fattn_layout {
     const int32_t * keep_lens;
     // nonzero: the mma kernel sums the softmax-weighted values in f32 (fattn_mma_f32_values_built), not f16
     int32_t f32_values;
+    // with a max_bias, the implicit mask holds each visible key's distance times this, for the head's ALiBi slope; past
+    // alibi_trained keys (if positive) the distances shrink to that many
+    float   alibi_scale;
+    int32_t alibi_trained;
 };
 
 // Rows of sequence s's Q and dst: its packed start and length, or s's batch slot of ne01 rows.

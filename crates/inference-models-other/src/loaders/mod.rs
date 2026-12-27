@@ -21,10 +21,12 @@ use regex::Regex;
 use crate::paddleocr_vl::{PaddleOcrVlModel, config::Config as PaddleOcrVlConfig};
 
 mod afmoe;
+mod baichuan;
 mod bailing_moe;
 mod beam;
 mod bert;
 mod bitnet;
+mod bloom;
 mod cohere;
 mod cohere_vision;
 mod ernie4_5;
@@ -52,12 +54,14 @@ mod minimax_m3;
 mod minimax_m3_vl;
 mod modern_bert;
 mod modern_bert_decision;
+mod mpt;
 mod neo_bert;
 mod nomic_bert;
 mod olmo;
 mod paddleocr_vl;
 mod plamo;
 mod plamo3;
+mod refact;
 mod seed_oss;
 mod smallthinker;
 mod spark2_5;
@@ -70,10 +74,12 @@ mod t5;
 mod sizing_tests;
 
 pub use afmoe::*;
+pub use baichuan::*;
 pub use bailing_moe::*;
 pub use beam::*;
 pub use bert::*;
 pub use bitnet::*;
+pub use bloom::*;
 pub use cohere::*;
 pub use cohere_vision::*;
 pub use ernie4_5::*;
@@ -101,12 +107,14 @@ pub use minimax_m3::*;
 pub use minimax_m3_vl::*;
 pub use modern_bert::*;
 pub use modern_bert_decision::*;
+pub use mpt::*;
 pub use neo_bert::*;
 pub use nomic_bert::*;
 pub use olmo::*;
 pub use paddleocr_vl::*;
 pub use plamo::*;
 pub use plamo3::*;
+pub use refact::*;
 pub use seed_oss::*;
 pub use smallthinker::*;
 pub use spark2_5::*;
@@ -131,7 +139,11 @@ inference_nn::boxed_loaders!(
     ExaoneMoeLoader,
     FlintLoader,
     Gpt2Loader,
+    BaichuanLoader,
+    BloomLoader,
     GptNeoXLoader,
+    MptLoader,
+    RefactLoader,
     GptOssLoader,
     HunYuanDenseV1Loader,
     HunYuanMoEV1Loader,

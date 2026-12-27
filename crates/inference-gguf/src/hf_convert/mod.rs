@@ -398,6 +398,12 @@ pub(crate) enum PartOp {
     RotaryPermute {
         heads: usize,
     },
+    // The same over rows `[start..start + len]`, as Baichuan's fused projection holds q and k
+    SliceRotaryPermute {
+        start: usize,
+        len: usize,
+        heads: usize,
+    },
     // Splits a 3D `[n_expert, 2*n_ff, n_embd]` tensor along axis 1 into its first (`second=false`) or second half
     SplitHalf {
         second: bool,
@@ -811,6 +817,12 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         }
         "GPT2LMHeadModel" => Some(Architecture::Gpt(gpt::GptFamily::Gpt2)),
         "RuGPT3XLForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::RuGpt3Xl)),
+        "BloomForCausalLM" | "BloomModel" => Some(Architecture::Gpt(gpt::GptFamily::Bloom)),
+        "MPTForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Mpt)),
+        "GPTRefactForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Refact)),
+        "BaichuanForCausalLM" | "BaiChuanForCausalLM" => {
+            Some(Architecture::Gpt(gpt::GptFamily::Baichuan))
+        }
         "GPTNeoXForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::NeoX)),
         "FlintForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Flint)),
         "MellumForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Mellum)),
@@ -1117,6 +1129,15 @@ impl HfGgufSource {
             PartOp::None => {}
             PartOp::RotaryPermute { heads } => {
                 raw = rotary_permute(&raw, &source.shape, source.dtype.size(), heads)
+                    .with_context(|| format!("permuting {} for {}", part.name, plan.name))?;
+            }
+            PartOp::SliceRotaryPermute { start, len, heads } => {
+                let width = source.dtype.size();
+                raw = slice_axis0(&raw, &source.shape, width, start, len)
+                    .with_context(|| format!("slicing {} for {}", part.name, plan.name))?;
+                let mut shape = source.shape.to_vec();
+                shape[0] = len;
+                raw = rotary_permute(&raw, &shape, width, heads)
                     .with_context(|| format!("permuting {} for {}", part.name, plan.name))?;
             }
             PartOp::SplitHalf { second } => {

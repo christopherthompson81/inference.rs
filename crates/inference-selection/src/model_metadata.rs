@@ -626,6 +626,26 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("openai-community/gpt2")],
             },
+            Self::Bloom => ArchMetadata {
+                families: &["Bloom", "Bloomz"],
+                modalities: m,
+                examples: &[ex!("bigscience/bloom-560m")],
+            },
+            Self::Mpt => ArchMetadata {
+                families: &["MPT"],
+                modalities: m,
+                examples: &[ex!("replit/replit-code-v1_5-3b")],
+            },
+            Self::Refact => ArchMetadata {
+                families: &["Refact"],
+                modalities: m,
+                examples: &[ex!("refactai/Refact-1_6B-fim")],
+            },
+            Self::Baichuan => ArchMetadata {
+                families: &["Baichuan 1", "Baichuan 2"],
+                modalities: m,
+                examples: &[ex!("baichuan-inc/Baichuan2-7B-Chat")],
+            },
             Self::GptNeoX => ArchMetadata {
                 families: &["GPT-NeoX", "Pythia"],
                 modalities: m,

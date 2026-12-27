@@ -47,12 +47,14 @@ impl AttentionMask {
     }
 }
 
+mod alibi;
 mod backends;
 mod dispatch;
 pub mod flash_params;
 
 pub use flash_params::{FlashKMeta, FlashParams};
 
+pub use alibi::{Alibi, AlibiBias, AlibiScaling, paged_alibi_runs_on};
 pub use dispatch::AttentionDispatch;
 
 pub use backends::cpu::fast_exp;

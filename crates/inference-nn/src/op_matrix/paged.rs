@@ -88,7 +88,7 @@ fn run(
     };
     let engine = CacheEngine::new(&model, &config, i.dtype(), device, vec![None], false)?;
     let (k_cache, v_cache) = engine.get_kv_cache()[0].clone();
-    let layer = PagedAttention::new(head_dim, device, None)?;
+    let layer = PagedAttention::new(device)?;
     let params = SdpaParams {
         n_kv_groups: GROUPS,
         softcap: None,

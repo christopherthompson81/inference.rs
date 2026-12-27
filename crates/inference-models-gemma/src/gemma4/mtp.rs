@@ -736,7 +736,7 @@ impl Gemma4MtpAttention {
                 },
             )?)
         };
-        let paged_attn = PagedAttention::new(head_dim, device, None)?;
+        let paged_attn = PagedAttention::new(device)?;
         let sdpa_params = SdpaParams {
             n_kv_groups: num_heads / num_kv_heads,
             softcap: None,

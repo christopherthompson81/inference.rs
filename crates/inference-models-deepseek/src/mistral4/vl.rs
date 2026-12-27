@@ -1,5 +1,5 @@
 //! Mistral Small 4 (`Mistral3ForConditionalGeneration` over a `mistral4` text config): Pixtral's tower and Mistral 3's
-//! projector in front of [`Mistral4`](super::Mistral4).
+//! projector in front of [`Mistral4`].
 
 use inference_quant::{QuantizedConfig, ShardedVarBuilder};
 use inference_tensor::Result;

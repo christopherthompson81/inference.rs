@@ -80,6 +80,8 @@ mod ffi {
         pub full_lens: *const core::ffi::c_void,
         pub keep_lens: *const core::ffi::c_void,
         pub f32_values: i32,
+        pub alibi_scale: f32,
+        pub alibi_trained: i32,
     }
 
     #[repr(C)]
@@ -298,6 +300,17 @@ fn validate_operands(q: &Tensor, k: &Tensor, v: &Tensor, opts: &FattnOptions) ->
             "fattn's chunk is an implicit mask (no mask tensor) and must be in 1..=i32::MAX"
         );
     }
+    if let Some(alibi) = opts.alibi
+        && (opts.mask.is_some()
+            || alibi.max_bias <= 0.
+            || alibi
+                .trained
+                .is_some_and(|t| t == 0 || t > i32::MAX as usize))
+    {
+        inference_tensor::bail!(
+            "fattn's ALiBi is an implicit mask (no mask tensor) with a positive max_bias, got {alibi:?}"
+        );
+    }
     if let Some(mask) = &opts.mask
         && (mask.dtype() != DType::F16 || mask.layout().stride()[2] != 1)
     {
@@ -423,7 +436,7 @@ fn args(
         dst: std::ptr::null_mut(),
         dst_type: q.ty,
         scale: opts.scale,
-        max_bias: 0.,
+        max_bias: opts.alibi.map_or(0., |alibi| alibi.max_bias),
         softcap: opts.softcap,
         device: stream.context().ordinal() as i32,
         stream: stream.cu_stream() as *mut _,
@@ -838,14 +851,21 @@ fn dense_layout(
         cu_q: std::ptr::null(),
         cu_kv: std::ptr::null(),
         implicit_mask: (opts.mask.is_none()
-            && (causal || opts.window_left.is_some() || opts.chunk.is_some()))
-            as i32,
+            && (causal
+                || opts.window_left.is_some()
+                || opts.chunk.is_some()
+                || opts.alibi.is_some())) as i32,
         causal: causal as i32,
         window_left: opts.window_left.map_or(-1, |w| w as i32),
         chunk: opts.chunk.map_or(0, |c| c as i32),
         full_lens: std::ptr::null(),
         keep_lens: std::ptr::null(),
         f32_values: opts.f32_values as i32,
+        alibi_scale: opts.alibi.map_or(0., |alibi| alibi.scale),
+        alibi_trained: opts
+            .alibi
+            .and_then(|alibi| alibi.trained)
+            .map_or(0, |trained| trained as i32),
     }
 }
 

@@ -155,10 +155,16 @@ fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
     assert_same(
         &[
             "nemochonk_tiny/native",
+            "published_tiny/baichuan",
+            "published_tiny/baichuan_13b",
+            "published_tiny/bloom",
             "published_tiny/flint",
             "published_tiny/gpt2",
             "published_tiny/gpt_neox",
             "published_tiny/gpt_neox_sequential",
+            "published_tiny/mpt",
+            "published_tiny/mpt_learned",
+            "published_tiny/refact",
             "published_tiny/rugpt3xl",
             "published_tiny/kolibri",
             "published_tiny/laguna",

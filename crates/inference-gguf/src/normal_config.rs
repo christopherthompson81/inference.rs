@@ -371,6 +371,22 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_gpt2,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Bloom,
+        build: build_bloom,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Mpt,
+        build: build_mpt,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Refact,
+        build: build_refact,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Baichuan,
+        build: build_baichuan,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::GptNeoX,
         build: build_gpt_neox,
     },
@@ -1870,6 +1886,70 @@ fn layer_norm_fields(
 fn build_gpt2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let (_, mut config) = layer_norm_fields(metadata)?;
     config.insert("hidden_act".into(), json!("gelu_new"));
+    Ok(JsonValue::Object(config))
+}
+
+fn build_bloom(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let (_, mut config) = layer_norm_fields(metadata)?;
+    // llama.cpp's converter writes the width where the config names no length, which none published does
+    if config["max_position_embeddings"] == config["hidden_size"] {
+        config.remove("max_position_embeddings");
+    }
+    Ok(JsonValue::Object(config))
+}
+
+fn build_mpt(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let max_bias = metadata.optional_f64("attention.max_alibi_bias")?;
+    let max_bias = max_bias.filter(|bias| *bias > 0.0);
+    let ratio = exact_div(
+        metadata,
+        "expansion_ratio",
+        fields.intermediate_size,
+        fields.hidden_size,
+    )?;
+    let mut attention = json!({
+        "alibi": max_bias.is_some(),
+        "clip_qkv": metadata.optional_f64("attention.clamp_kqv")?,
+        "qk_ln": metadata.has_tensor_marker("blk.0.attn_q_norm"),
+        "kv_n_heads": fields.num_key_value_heads,
+    });
+    if let Some(bias) = max_bias {
+        attention["alibi_bias_max"] = json!(bias);
+    }
+    Ok(json!({
+        "vocab_size": fields.vocab_size,
+        "d_model": fields.hidden_size,
+        "n_heads": fields.num_attention_heads,
+        "n_layers": fields.num_hidden_layers,
+        "max_seq_len": fields.max_position_embeddings,
+        "expansion_ratio": ratio,
+        "attn_config": attention,
+        "learned_pos_emb": metadata.has_tensor_marker("position_embd"),
+        "no_bias": !metadata.has_tensor_marker("blk.0.attn_qkv.bias"),
+        "tie_word_embeddings": fields.tie_word_embeddings,
+        "quantization_config": null,
+    }))
+}
+
+fn build_refact(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let (_, config) = layer_norm_fields(metadata)?;
+    Ok(JsonValue::Object(config))
+}
+
+// the layers by which llama.cpp tells the 13Bs, whose files say nothing of ALiBi
+const BAICHUAN_ALIBI_LAYERS: usize = 40;
+
+fn build_baichuan(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let mut config = fields.rms_json();
+    if fields.num_hidden_layers == BAICHUAN_ALIBI_LAYERS {
+        config.remove("max_position_embeddings");
+        config.insert(
+            "model_max_length".into(),
+            json!(fields.max_position_embeddings),
+        );
+    }
     Ok(JsonValue::Object(config))
 }
 
@@ -6389,10 +6469,11 @@ mod tests {
             apertus, arcee, chameleon, llada, llama, minicpm, mistral, mixtral, nanbeige, smollm3,
         };
         pub use inference_models_other::{
-            afmoe, bailing_moe, beam, bitnet, cohere, ernie4_5, exaone, exaone_moe, exaone4, flint,
-            gpt_neox, gpt_oss, gpt2, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2,
-            k2_horizon, maple, mellum, mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo, plamo,
-            plamo3, seed_oss, smallthinker, spark2_5, starcoder2, step3p5, t5,
+            afmoe, baichuan, bailing_moe, beam, bitnet, bloom, cohere, ernie4_5, exaone,
+            exaone_moe, exaone4, flint, gpt_neox, gpt_oss, gpt2, hunyuan_v1_dense, hunyuan_v1_moe,
+            hy3, jais, jais2, k2_horizon, maple, mellum, mimo_v2, minimax_01, minimax_m2,
+            minimax_m3, mpt, olmo, plamo, plamo3, refact, seed_oss, smallthinker, spark2_5,
+            starcoder2, step3p5, t5,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -7473,6 +7554,18 @@ mod tests {
             }
             NormalLoaderType::Gpt2 => {
                 assert_deserializes(loader, config, models::gpt2::Gpt2Config::from_json)
+            }
+            NormalLoaderType::Bloom => {
+                assert_deserializes(loader, config, models::bloom::BloomConfig::from_json)
+            }
+            NormalLoaderType::Mpt => {
+                assert_deserializes(loader, config, models::mpt::MptConfig::from_json)
+            }
+            NormalLoaderType::Refact => {
+                assert_deserializes(loader, config, models::refact::RefactConfig::from_json)
+            }
+            NormalLoaderType::Baichuan => {
+                assert_deserializes(loader, config, models::baichuan::BaichuanConfig::from_json)
             }
             NormalLoaderType::GptNeoX => {
                 assert_deserializes(loader, config, models::gpt_neox::GptNeoXConfig::from_json)

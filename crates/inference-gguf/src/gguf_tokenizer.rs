@@ -48,6 +48,8 @@ const EXAONE_MOE_REGEX: &str = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N
 const SEED_CODER_REGEX: &str = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1}| ?[^\\s\\p{L}\\p{N}\\r\\n]+|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 // LLaDA's
 const BAILING_MOE_REGEX: &str = "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?+\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]++[\\r\\n]*|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+";
+// Bloom's split: words between whitespace and the marks of several scripts
+const BLOOM_REGEX: &str = r" ?[^(\s|.,!?\x{2026}\x{3002}\x{ff0c}\x{3001}\x{964}\x{6d4}\x{60c})]+";
 // llama.cpp's falcon split: runs of punctuation, GPT-2's split, then digits in threes
 const FALCON_REGEXES: &[&str] = &[
     "[\\p{P}\\$\\+<=>\\^~\\|`]+",
@@ -702,6 +704,7 @@ enum BpePreTokenizerKind {
     Dbrx,
     Qwen2,
     Gpt2,
+    Bloom,
     Starcoder,
     Glm4,
     DeepSeekLlm,
@@ -797,6 +800,12 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
         | "exaone4" | "jais" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Gpt2,
             regexes: &[GPT2_REGEX],
+            ignore_merges: false,
+            normalize_nfc: false,
+        },
+        "bloom" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Bloom,
+            regexes: &[BLOOM_REGEX],
             ignore_merges: false,
             normalize_nfc: false,
         },
@@ -2083,6 +2092,7 @@ mod tests {
             ("gpt-2", BpePreTokenizerKind::Gpt2, false, false, 1),
             ("phi-2", BpePreTokenizerKind::Gpt2, false, false, 1),
             ("jais", BpePreTokenizerKind::Gpt2, false, false, 1),
+            ("bloom", BpePreTokenizerKind::Bloom, false, false, 1),
             ("jais-2", BpePreTokenizerKind::Llama3, false, false, 1),
             (
                 "granite-docling",

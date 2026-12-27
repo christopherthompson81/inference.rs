@@ -88,7 +88,12 @@ pub(super) fn reference(
         att = ((att / case.softcap as f64)?.tanh()? * case.softcap as f64)?;
     }
     if let Some(mask) = mask {
-        att = att.broadcast_add(&mask.to_dtype(DType::F32)?.unsqueeze(1)?)?;
+        // one of every head, or its own of each
+        let mask = match mask.rank() {
+            4 => mask.clone(),
+            _ => mask.unsqueeze(1)?,
+        };
+        att = att.broadcast_add(&mask.to_dtype(DType::F32)?)?;
     }
     let att = match sinks {
         Some(sinks) => {

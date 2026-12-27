@@ -206,3 +206,215 @@ The first 512 tokens alone, the README's HTML header, had been too easy to judge
 small and f32 would double gigabytes. f16 does better than bf16 at every size and costs nothing, but transformers' attention
 overflows in it on the 160M (Run 8), so it is not made a default from these four models. `tune` sized models without a family's own
 dtype; it takes the same rule now.
+
+# The second group: Bloom, MPT, Refact, Baichuan 1 and 2
+
+## Run 11 - 2026-12-26 21:54
+
+**Question:** do tiny checkpoints of the four families score the same in their reference and in llama.cpp, so that the goldens can
+be trusted?
+
+**Command:** `published_tiny_reference.py <llama.cpp> <build> --remote-code <dir> --only NAME`. Bloom runs in transformers 5.19; MPT
+(Replit's repository), Refact and Baichuan 2 (7B and 13B) in the code their repositories publish, read first.
+
+**Finding:** the largest logit difference between llama.cpp (CPU, f32) and the Python over the prompt and six greedy steps:
+
+| Fixture | What it covers | Difference | Same tokens |
+| --- | --- | --- | --- |
+| `bloom` | 6 heads, normed embeddings | 1.3e-03 | yes |
+| `mpt` | 3 K/V heads for 6, clip, a bias over 16, no biases | 2.0e-03 | yes |
+| `mpt_learned` | position table, biases, q and k norms | llama.cpp aborts | - |
+| `refact` | one K/V head, gated MLP | 5.32 | no |
+| `baichuan` | 32 layers, RoPE, unit head rows | 2.4e-06 | yes |
+| `baichuan_13b` | 40 layers, ALiBi, unit head rows | 1.7e-06 | yes |
+
+- Bloom and MPT: llama.cpp reads GELU from a half-precision table of the tanh form, which is Bloom's own form but not MPT's.
+- `mpt_learned`: llama.cpp asserts `ggml_is_contiguous` where it reshapes q and k out of the fused projection for their norms, so it
+  runs no MPT model with `qk_ln`. The golden stands on the published code alone.
+- Refact: llama.cpp gives it RMS norms; the published code builds LayerNorms without a bias.
+- Baichuan: llama.cpp's converter never ends (`modify_tensors` calls itself for every tensor but `W_pack`), so the script replaces that
+  call. It also leaves Baichuan 2's head as stored, where the published code scales each row to unit length: the comparison is with a
+  copy whose head was scaled first.
+- MPT: transformers' own `MptConfig` rejects `grouped_query_attention` and a float `attn_pdrop`, so llama.cpp's converter cannot
+  load the tokenizer beside Replit's config. The script converts a copy with those fields changed. transformers' own MPT model
+  is no reference here: it reads neither `alibi_bias_max` nor `kv_n_heads`.
+
+**Implication:** five goldens have the reference they need. Refact's two readings have to be settled on the real checkpoint.
+
+## Run 12 - 2026-12-26 22:54
+
+**Question:** does ALiBi over the paged cache answer as the eager attention does, on prompts that run whole, in chunks, side by side
+and from a kept prefix?
+
+**Command:** `local_ci.sh --cuda` and `--tests` with a filter on `alibi_tiny::*`, `published_tiny::jais`,
+`published_tiny::answers_the_same_in_a_batch`, `varlen::*` (inference-fattn) and the paged attention and ALiBi tests of inference-nn.
+
+**Finding:** all pass. `alibi_tiny` runs two Jais layers with random weights (six heads of 64) on prompts of 2,600, 1,300 and 37
+tokens, one after another and at once, whole and in chunks of 256, then three turns of up to 2,600 tokens that each read the
+prefix the one before left. Every logit is within 1e-3 of the CPU's eager attention on the CPU, 5e-2 on CUDA over f32 and f16
+caches, and 2e-1 over the q8 cache.
+
+How it runs: fattn's implicit mask holds each visible key's distance and the head's slope multiplies it, so prompts, chunks and
+decode steps over f16, bf16 and quantized caches take the paged kernel. fattn takes no f32 cache and no head width outside its list;
+those gather the sequence's K/V and score 128 rows at a time in f32. On the CPU, prompts gather and decode steps take the CPU's
+paged kernel, which had a slope already.
+
+Not done: Vulkan and Metal. Vulkan's paged kernels are seven shaders with a mask of their own, and each needs the slope; Metal's
+have one that never ran. The loader leaves paged attention off for ALiBi models on both, as before. Tensor parallelism still refuses
+ALiBi, because a rank would need its own heads' slopes.
+
+**Implication:** Jais pages now too, and the families below need nothing of their own.
+
+## Run 13 - 2026-12-26 22:54 and 23:11
+
+**Question:** do the four families match their goldens from safetensors, llama.cpp's GGUF alone, and the GGUF beside its config, and
+does our converter write what llama.cpp's writes?
+
+**Command:** `local_ci.sh --cuda`, then `--tests`, with a filter on `published_tiny::{bloom,mpt,mpt_learned,refact,baichuan,baichuan_13b}`,
+the batch test, inference-gguf, the sizing tests and the UQFF tests.
+
+**Finding:** the first run failed eight tests, and each was a mistake of ours or a gap:
+
+- Bloom was 7.8e-04 off on the CPU. Its published GELU (`bloom_gelu_forward`) is the tanh form; the exact form had been taken for it.
+  With the tanh form it is 2.4e-06 off.
+- Baichuan's GGUFs were 1.0 off, exactly as far as with `norm_head` false: a GGUF's BF16 head is also readable as a plain tensor, so
+  the scaled copy was built and then dropped for the stored one. The head's scales are kept beside it for a GGUF now.
+- The converter wrote Refact's fill-in-the-middle ids. llama.cpp's sets them too, but its writer has no key for them and skips them
+  with a warning, so its files have none.
+- A q/k norm over the whole projection was sized as one head's.
+- `mpt_learned` answered with a token the fixtures' tokenizer does not have, which a batch cannot give back; its vocabulary is
+  the tokenizer's now.
+
+After that: 541 tests pass on CUDA and 529 on the CPU, and all six GGUFs we convert are llama.cpp's byte for byte.
+
+**Implication:** the breaks below, then real checkpoints.
+
+## Run 14 - 2026-12-26 23:14
+
+**Question:** do the tests see each part?
+
+**Command:** the same tests with one part taken out at a time, chosen by an environment variable in a temporary build.
+
+**Finding:**
+
+| Taken out | Fails |
+| --- | --- |
+| fattn's slope | `alibi_tiny`, both tests (CUDA) |
+| the gathered attention's bias | `alibi_tiny` both, `bloom`, `mpt`, `refact`, `baichuan_13b` (CUDA and CPU) |
+| the norm of Bloom's embeddings | `bloom` |
+| Bloom's stored q/k/v layout | `bloom` |
+| the order of the parts in Refact's fused tensors | `refact` |
+| the unit rows of a safetensors head | `baichuan`, `baichuan_13b` |
+| the unit rows of a GGUF's head | `baichuan`, `baichuan_13b` |
+
+MPT's clip, bias, scale, position table, biases and q/k norms, and Baichuan's choice between RoPE and ALiBi, are config edits the tests
+make themselves (`wrong`). The CPU paged kernel's slope passed unseen on CUDA builds, whose CPU layers run eager; Run 15 has it.
+
+## Run 15 - 2026-12-26 22:21, 23:30 and 23:42
+
+**Question:** do real checkpoints score, answer and convert as their references do?
+
+**Command:** `causal_lm_parity.py` on the safetensors (f32, CPU; `--remote-code` for Refact and Replit's MPT); both converters and
+`hf_gguf_compare.py`; `llama-perplexity --kl-divergence-base` (CUDA, 4 chunks of 2,048 tokens of this repository's text) and the
+perplexity example against it. Baichuan from published q4_0 GGUFs, whose float checkpoints are 15 and 27 GB.
+
+**Finding:** against transformers or the published code:
+
+| Model | Tokens | Mean KL | Largest logit difference | Same 24 greedy tokens | GGUF against llama.cpp's |
+| --- | --- | --- | --- | --- | --- |
+| Bloom 560M | 182 | under 1e-7 | 0.0006 | yes | 0 differences, 293 tensors |
+| Refact 1.6B | 216 | under 1e-7 | 0.0010 | yes | 0 differences, 291 tensors |
+| Replit Code 1.5 3B (MPT) | 228 | under 1e-7 | 0.0002 | yes | 0 differences, 194 tensors |
+
+llama.cpp has no pre-tokenizer hash for Replit's tokenizer and was told `mpt`, as ours was with `--tokenizer-pre`.
+
+Against llama.cpp on CUDA, ours in the dtype `auto` picks:
+
+| GGUF | PPL llama.cpp | PPL ours | KLD | Same top token |
+| --- | --- | --- | --- | --- |
+| Bloom 560M | 27.87 | 28.48 | 0.194 | 72% |
+| Refact 1.6B | 8.60 | 8.76 | 0.0196 | 85% |
+| Replit Code 1.5 3B | 7.51 | 7.53 | 0.0037 | 94% |
+| Baichuan2 7B, head scaled for llama.cpp | 9.91 | 9.88 | 0.0029 | 97% |
+| Baichuan2 7B, as published | 82.13 | 9.88 | 0.990 | 63% |
+| Baichuan 13B | 8.37 | 8.35 | 0.0030 | 98% |
+
+- The published Baichuan 2 GGUF holds the head unscaled (rows 0.73 to 1.63 long), and llama.cpp runs it so: 82 for 9.9. Ours scales
+  it on loading.
+- Refact's published code scores 6.2344 with its LayerNorms and 6.2335 with RMS norms in their place (512 tokens), so llama.cpp's
+  reading costs nothing that shows on the real model.
+- The slope of the CPU's paged kernel, left from Run 14: taken out of a CPU build, all six ALiBi tests fail.
+
+**Implication:** everything matches but Bloom and Refact on CUDA, which bf16 may explain.
+
+## Run 16 - 2026-12-26 23:52
+
+**Question:** is Bloom's and Refact's distance from llama.cpp bf16 or our ALiBi kernels?
+
+**Command:** the same chunks against our own CPU f32 scores (`--kld-base-out`), in each dtype and in llama.cpp on both devices.
+
+**Finding:**
+
+| Run | Bloom PPL | Bloom KLD | Refact PPL | Refact KLD |
+| --- | --- | --- | --- | --- |
+| ours, CPU f32 | 25.36 | 0 | 8.586 | 0 |
+| llama.cpp, CPU | 25.38 | 0.000003 | 8.598 | 0.0020 |
+| llama.cpp, CUDA | 27.87 | 0.088 | 8.595 | 0.0020 |
+| ours, CUDA f32 (gathered) | 25.38 | 0.00002 | 8.586 | 0.0000 |
+| ours, CUDA f16 (fattn) | 25.42 | 0.0016 | 8.589 | 0.0003 |
+| ours, CUDA bf16 (`auto`) | 28.48 | 0.108 | 8.758 | 0.0175 |
+
+**Implication:** the kernels are right: f16 takes the same fattn path as bf16. Bf16 is what costs, as with Pythia, so `auto` is f32 for
+Bloom's 560M too (the 1.1B is wider and was not measured). Refact stays in bf16, at Pythia 2.8B's loss. Its 0.0020 from
+llama.cpp on both devices is the norms.
+
+Left open: the f32 path gathers and scores in blocks, so a 560M is slower than with fattn (Run 19 measures it). ALiBi has
+no paged path on Vulkan and Metal and none under tensor parallelism. MPT with `prefix_lm`, or with both `clip_qkv` and `qk_ln`, is refused.
+Baichuan's float checkpoints and its tokenizer from `tokenizer.model` beside safetensors were not run.
+
+## Run 17 - 2026-12-27 00:52
+
+**Question:** does the branch still pass on the current master, its commits folded so that each one was compiled?
+
+**Command:** a rebase onto 787e8e2f4; `scripts/local_ci.sh --lint`; `--cuda` with the filter of Run 13.
+
+**Finding:** no conflicts, lint clean, 541 tests pass.
+
+## Run 18 - 2026-12-27 00:56 and 01:01
+
+**Question:** does ALiBi work on Vulkan, which has no paged path for it?
+
+**Command:** a new test, `alibi_on_vulkan`, in the `--vulkan` mode: Bloom, MPT, Refact, Baichuan 13B and Jais from their f32 safetensors
+against the golden scores, with paged attention asked for and not. Then Bloom 560M's GGUF, 40 chunks of 512 tokens of this
+repository's text, on the 3090 through Vulkan against our own CPU f32 scores.
+
+**Finding:** the test passes in 0.9 s, each score within 2e-2. On the real model:
+
+| Run | PPL | KLD (mean) | Same top token |
+| --- | --- | --- | --- |
+| CPU f32 | 31.58 | 0 | 100% |
+| Vulkan f32 | 31.61 | under 0.00001 | 99.95% |
+| Vulkan f16 | 31.68 | 0.0017 | 95.8% |
+| Vulkan bf16 | 35.45 | 0.113 | 74.5% |
+
+**Implication:** nothing to fix, and nothing for the docs beyond the line that says these load without paged attention there. bf16 costs
+the 560M the same as on CUDA, so it is the model and not a backend.
+
+## Run 19 - 2026-12-27 01:06 and 01:10
+
+**Question:** what does Bloom 560M's f32 default cost on CUDA?
+
+**Command:** `inference bench -m bloom-560m --dtype <d> --prompt-len 512,1900 --gen-len 128 --depth 4,1500 --iterations 3` on the 3090, a
+dev build of the CLI; f32 and bf16 twice, alternating.
+
+**Finding:** tokens a second:
+
+| dtype | Prompt of 512 | Prompt of 1,900 | Decode at 4 | Decode at 1,500 |
+| --- | --- | --- | --- | --- |
+| f32 (gathered) | 12,320 and 12,360 | 8,210 and 8,190 | 115 and 108 | 94 and 94 |
+| bf16 (fattn, paged) | 34,390 and 34,760 | 41,740 and 41,600 | 444 and 444 | 378 and 377 |
+| f16 (fattn, paged), once | 34,910 | 40,440 | 441 | 375 |
+
+**Implication:** f32 costs a factor of four in decode and up to five in prompts, more than its bytes, since it leaves fattn for the
+gathered path. f16 runs at bf16's speed and at f32's accuracy here (Run 16: PPL 25.42 for 25.38, KLD 0.0016). The default stays f32, as
+Pythia's does; f16 as the default of both small models is a choice still to make.
