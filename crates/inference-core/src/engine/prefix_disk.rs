@@ -5,14 +5,28 @@ use super::{
     recurrent_slot::{hybrid_cache, longest_held_prefix},
 };
 use crate::{
-    get_mut_arcmutex, kv_cache::RecurrentSnapshotSlot,
-    paged_attention::block_hash::compute_block_hashes, pipeline::Pipeline,
-    prefix_store::LoadedPrefix, sequence::Sequence,
+    get_mut_arcmutex,
+    kv_cache::RecurrentSnapshotSlot,
+    paged_attention::block_hash::{
+        MultiModalFeature, clamp_prefix_cache_hit_len, compute_block_hashes,
+    },
+    pipeline::Pipeline,
+    prefix_store::LoadedPrefix,
+    sequence::{Sequence, clamp_prefix_cache_len_for_mm_features},
 };
 
 // a hit leaves the last token to compute, as the scheduler's match does
 fn usable_blocks(tokens: usize, block_size: usize, hashed: usize) -> usize {
     (tokens.saturating_sub(1) / block_size).min(hashed)
+}
+
+fn clamped_blocks(blocks: usize, block_size: usize, mm_features: &[MultiModalFeature]) -> usize {
+    if blocks == 0 || mm_features.is_empty() {
+        return blocks;
+    }
+    let tokens =
+        clamp_prefix_cache_len_for_mm_features(blocks * block_size, block_size, mm_features);
+    clamp_prefix_cache_hit_len(tokens, block_size, mm_features) / block_size
 }
 
 impl Engine {
@@ -43,8 +57,7 @@ impl Engine {
     }
 
     fn try_promote_stored_prefix(&self, seq: &Sequence) -> Result<()> {
-        // only plain text prompts are written through
-        if seq.return_raw_logits || !seq.mm_features().is_empty() || !seq.storable_states() {
+        if seq.return_raw_logits || !seq.storable_states() {
             return Ok(());
         }
         let Some(disk) = get_mut_arcmutex!(self.prefix_cacher).disk_tier().cloned() else {
@@ -54,8 +67,13 @@ impl Engine {
             return Ok(());
         };
         let tokens = seq.get_toks();
-        // keyed as a captured prefix is, with the control vectors the states ran under
-        let hashes = compute_block_hashes(tokens, block_size, &[], &seq.block_hash_keys());
+        // keyed as a captured prefix is, with the media and control vectors the states ran under
+        let hashes = compute_block_hashes(
+            tokens,
+            block_size,
+            seq.mm_features(),
+            &seq.block_hash_keys(),
+        );
         if hashes.is_empty() {
             return Ok(());
         }
@@ -76,8 +94,19 @@ impl Engine {
             .iter()
             .map(|hash| hash.value())
             .collect::<Vec<_>>();
-        let Some(n_blocks) = disk.store.longest_entry(&values, on_gpu) else {
-            return Ok(());
+        let mut limit = usable;
+        let n_blocks = loop {
+            let Some(found) = disk.store.longest_entry(&values[..limit], on_gpu) else {
+                return Ok(());
+            };
+            let clamped = clamped_blocks(found, block_size, seq.mm_features());
+            if clamped == found {
+                break found;
+            }
+            if clamped <= on_gpu {
+                return Ok(());
+            }
+            limit = clamped;
         };
         let started = std::time::Instant::now();
         let Some(loaded) = disk.store.load(

@@ -1012,9 +1012,8 @@ impl Engine {
     }
 
     fn checkpoint_hints(&self, seq: &Sequence, is_chat: bool) -> crate::pipeline::CheckpointHints {
-        // progressive checkpoints are worth their copies only where the store keeps them, which takes plain text only
-        let stored =
-            seq.mm_features().is_empty() && seq.storable_states() && !seq.return_raw_logits;
+        // progressive checkpoints are worth their copies only where the store keeps them
+        let stored = seq.storable_states() && !seq.return_raw_logits;
         let interval = get_mut_arcmutex!(self.prefix_cacher)
             .disk_tier()
             .map(|tier| tier.checkpoint_tokens)
