@@ -3322,3 +3322,14 @@ by 0.08 (V4.1 by 1.8), as it changes which keys are picked. The parity tests wit
 `INFERENCE_CPU_EXACT=1`. A real V4 was not measured; it does not fit this machine.
 
 **Left:** Metal's gather of a K-quant stack still expands all of it. CUDA's runs from the blocks already.
+
+## Run 123 - 2026-12-26 22:09
+
+**Question:** which of the 3090's MXFP4 gaps close now that the CPU rounds activations as the GPUs do (Run 122)?
+
+**Command:** `cuda_extras_matrix_matches_its_gap_list` and `vulkan_extras_matrix_matches_its_gap_list` on an RTX 3090.
+
+**Finding:** all three on CUDA (now 0.08 in f32 and f16, 0.14 in bf16). On Vulkan only the bf16 one (0.15); f32 (0.15) and f16
+(0.18) are still past their limits, which the 780M's are not. No new gap on either.
+
+**Implication:** the lists are rewritten. What stays on Vulkan is of the size of its NVFP4 gaps (0.17 and 0.19).
