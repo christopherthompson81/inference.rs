@@ -46,6 +46,11 @@ threads-required = 'num-test-threads'
 filter = 'test(=op_matrix::vulkan_quantized_op_matrix_matches_its_gap_list)'
 slow-timeout = { period = "60s", terminate-after = 4 }
 
+# The longest tests of the crates that run last: started in turn, each would run on alone after the rest.
+[[profile.default.overrides]]
+filter = 'test(/^op_matrix::.*_quantized_op_matrix_matches_its_gap_list$/) | test(=kernels::tests::every_prompt_attention_build_matches_its_reference)'
+priority = 50
+
 # A sweep over every tiny checkpoint: up to 20 s alone on a 3090, longer beside the CUDA suite
 [[profile.default.overrides]]
 filter = 'package(inference) & test(/^(batches|chunks|kept_prefix|measure)_tiny::.*_on_vulkan$/)'
@@ -99,6 +104,11 @@ not (
 [[profile.cuda.overrides]]
 filter = 'package(inference) & test(/^llama_tiny::(a_cuda_model_reports_its_memory|a_full_device_evicts_the_idle_model|a_removed_cuda_model_frees_its_memory_before_returning)$/)'
 threads-required = 'num-test-threads'
+
+# The longest tests of the crates that run last: started in turn, each would run on alone after the rest.
+[[profile.cuda.overrides]]
+filter = 'test(/^op_matrix::.*_quantized_op_matrix_matches_its_gap_list$/)'
+priority = 50
 
 [profile.deep]
 default-filter = """

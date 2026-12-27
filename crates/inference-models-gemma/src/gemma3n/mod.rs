@@ -96,7 +96,8 @@ fn scatter_soft_embeddings(
 
 pub struct Gemma3nModel {
     language_model: TextModel,
-    vision_tower: vision::VisionTower,
+    // a checkpoint may come without one
+    vision_tower: Option<vision::VisionTower>,
     audio_tower: audio::AudioModel,
     embed_vision: Gemma3nMultimodalEmbedder,
     embed_audio: Gemma3nMultimodalEmbedder,
@@ -123,12 +124,14 @@ impl Gemma3nModel {
         } else {
             vb.dtype()
         };
-        let vision_tower = vision::VisionTower::new(
-            normal_loading_metadata
-                .mapper
-                .set_nm_device(non_text_vb.pp("vision_tower").pp("timm_model"), false)
-                .set_dtype(vision_dtype),
-        )?;
+        let tower_vb = normal_loading_metadata
+            .mapper
+            .set_nm_device(non_text_vb.pp("vision_tower").pp("timm_model"), false)
+            .set_dtype(vision_dtype);
+        let has_tower = crate::layers::contains_tensor_or_uqff(&tower_vb, vision::FIRST_WEIGHT);
+        let vision_tower = has_tower
+            .then(|| vision::VisionTower::new(tower_vb))
+            .transpose()?;
 
         // Initialize audio tower and embedder
         let audio_cfg = &cfg.audio_config;
@@ -209,6 +212,11 @@ impl Gemma3nModel {
         image_hashes: &[u64],
         output_dtype: DType,
     ) -> Result<Vec<Tensor>> {
+        let Some(vision_tower) = &self.vision_tower else {
+            inference_tensor::bail!(
+                "this Gemma 3n checkpoint has no vision tower to read images with"
+            )
+        };
         let count = pixel_values.dim(0)?;
         if image_hashes.len() != count {
             inference_tensor::bail!(
@@ -236,8 +244,7 @@ impl Gemma3nModel {
             }
 
             let pixels = pixel_values.get(index)?.unsqueeze(0)?;
-            let features = self
-                .vision_tower
+            let features = vision_tower
                 .forward(&pixels.to_dtype(self.vision_dtype)?)?
                 .to_dtype(output_dtype)?;
             let (_, channels, height, width) = features.dims4()?;
@@ -476,8 +483,10 @@ impl IsqModel for Gemma3nModel {
 
         // Add vision tower residual tensors (conv layers, norms, etc.)
         // Vision tower uses Conv2d layers which are not quantized
-        let uvb_vision = uvb_model.pp("vision_tower").pp("timm_model");
-        uvb_vision.extend(self.vision_tower.residual_tensors());
+        if let Some(vision_tower) = &self.vision_tower {
+            let uvb_vision = uvb_model.pp("vision_tower").pp("timm_model");
+            uvb_vision.extend(vision_tower.residual_tensors());
+        }
 
         // Add audio tower residual tensors (norms, conv layers, etc.)
         let uvb_audio = uvb_model.pp("audio_tower");

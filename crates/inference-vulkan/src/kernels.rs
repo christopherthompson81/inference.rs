@@ -8503,7 +8503,7 @@ mod tests {
         q: &[f32],
         scale: f32,
         softcap: Option<f32>,
-        rows: &[(Vec<f32>, Vec<f32>)],
+        rows: &[(&[f32], &[f32])],
         got: &[f32],
     ) -> f64 {
         let cap = |s: f64| softcap.map_or(s, |c| f64::from(c) * (s / f64::from(c)).tanh());
@@ -8648,13 +8648,12 @@ mod tests {
                                 for h in 0..heads {
                                     let kvh = h / group;
                                     let qh = &qv[(seq * heads + h) * head..][..head];
-                                    let row = |cache: &[f32], p: usize| {
+                                    let at = |p: usize| {
                                         let bk = table[seq * max_blocks + p / BLOCK] as usize;
-                                        let at = ((bk * KV_HEADS + kvh) * BLOCK + p % BLOCK) * head;
-                                        cache[at..at + head].to_vec()
+                                        ((bk * KV_HEADS + kvh) * BLOCK + p % BLOCK) * head
                                     };
                                     let rows: Vec<_> = (first..len)
-                                        .map(|p| (row(&keys, p), row(&values, p)))
+                                        .map(|p| (&keys[at(p)..][..head], &values[at(p)..][..head]))
                                         .collect();
                                     let got = &got[(seq * heads + h) * head..][..head];
                                     worst =
@@ -8856,14 +8855,14 @@ mod tests {
                                     let first = window.map_or(0, |w| len.saturating_sub(w));
                                     for h in 0..heads {
                                         let kvh = h / group;
-                                        let row = |cache: &[f32], p: usize| {
+                                        let at = |p: usize| {
                                             let bk = table[p / BLOCK] as usize;
-                                            let at =
-                                                ((bk * KV_HEADS + kvh) * BLOCK + p % BLOCK) * head;
-                                            cache[at..at + head].to_vec()
+                                            ((bk * KV_HEADS + kvh) * BLOCK + p % BLOCK) * head
                                         };
                                         let rows: Vec<_> = (first..len)
-                                            .map(|p| (row(&keys, p), row(&values, p)))
+                                            .map(|p| {
+                                                (&keys[at(p)..][..head], &values[at(p)..][..head])
+                                            })
                                             .collect();
                                         let at = (r * heads + h) * head;
                                         worst = worst.max(attention_error(

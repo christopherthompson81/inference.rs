@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use half::slice::HalfFloatSliceExt;
 use half::{bf16, f16};
 use inference_tensor::{CpuStorage, DType, Device, InplaceOp1, Layout, Result, Storage, Tensor};
 use rayon::prelude::*;
@@ -15,12 +16,14 @@ const NO_SOFTCAP: f32 = 1.0;
 trait CacheElem: Copy + Send + Sync + 'static {
     fn to_f32(self) -> f32;
     fn from_f32(v: f32) -> Self;
+    /// `row` in f32, through `wide` where it is stored in less.
+    fn widen<'a>(row: &'a [Self], wide: &'a mut Vec<f32>) -> &'a [f32];
     fn slice(s: &CpuStorage) -> Option<&[Self]>;
     fn slice_mut(s: &mut CpuStorage) -> Option<&mut [Self]>;
 }
 
 macro_rules! cache_elem {
-    ($t:ty, $variant:ident, $to:expr, $from:expr) => {
+    ($t:ty, $variant:ident, $to:expr, $from:expr, $widen:expr) => {
         impl CacheElem for $t {
             #[inline(always)]
             fn to_f32(self) -> f32 {
@@ -29,6 +32,9 @@ macro_rules! cache_elem {
             #[inline(always)]
             fn from_f32(v: f32) -> Self {
                 $from(v)
+            }
+            fn widen<'a>(row: &'a [Self], wide: &'a mut Vec<f32>) -> &'a [f32] {
+                $widen(row, wide)
             }
             fn slice(s: &CpuStorage) -> Option<&[Self]> {
                 match s {
@@ -45,9 +51,67 @@ macro_rules! cache_elem {
         }
     };
 }
-cache_elem!(f32, F32, |v: f32| v, |v: f32| v);
-cache_elem!(f16, F16, f16::to_f32, f16::from_f32);
-cache_elem!(bf16, BF16, bf16::to_f32, bf16::from_f32);
+fn widen_half<'a, T: Copy>(row: &'a [T], wide: &'a mut Vec<f32>) -> &'a [f32]
+where
+    [T]: HalfFloatSliceExt,
+{
+    wide.resize(row.len(), 0.0);
+    row.convert_to_f32_slice(wide);
+    wide
+}
+
+cache_elem!(f32, F32, |v: f32| v, |v: f32| v, |row, _| row);
+cache_elem!(f16, F16, f16::to_f32, f16::from_f32, widen_half);
+cache_elem!(bf16, BF16, bf16::to_f32, bf16::from_f32, widen_half);
+
+// Sums kept side by side, which the compiler vectorizes where it may not reorder a single one's additions. Index loops:
+// a dev build leaves an iterator's calls in the innermost loop.
+const LANES: usize = 16;
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let (a, a_rest) = a.as_chunks::<LANES>();
+    let (b, b_rest) = b.as_chunks::<LANES>();
+    let mut sums = [0f32; LANES];
+    for i in 0..a.len().min(b.len()) {
+        let (a, b) = (&a[i], &b[i]);
+        for j in 0..LANES {
+            sums[j] += a[j] * b[j];
+        }
+    }
+    let mut sum = 0f32;
+    for lane in sums {
+        sum += lane;
+    }
+    for i in 0..a_rest.len().min(b_rest.len()) {
+        sum += a_rest[i] * b_rest[i];
+    }
+    sum
+}
+
+// one head's scores of the first `scores.len()` positions of a block: `keys` holds `x` dimensions of every position,
+// then the next `x`; `sums` is scratch
+#[inline(always)]
+fn score_block(q: &[f32], keys: &[f32], x: usize, sums: &mut Vec<f32>, scores: &mut [f32]) {
+    let positions = scores.len();
+    sums.clear();
+    sums.resize(positions * x, 0.0);
+    let stride = keys.len() / (q.len() / x);
+    for c in 0..q.len() / x {
+        let q = &q[c * x..][..x];
+        let keys = &keys[c * stride..][..positions * x];
+        for t in 0..positions {
+            let (k, sum) = (&keys[t * x..][..x], &mut sums[t * x..][..x]);
+            for j in 0..x {
+                sum[j] += q[j] * k[j];
+            }
+        }
+    }
+    for t in 0..positions {
+        for j in 0..x {
+            scores[t] += sums[t * x + j];
+        }
+    }
+}
 
 fn check_vulkan_cache(
     op: &str,
@@ -325,9 +389,10 @@ impl DecodeCall<'_> {
         let hs = g.head_size;
         let queries_per_kv = self.num_heads / g.kv_heads;
         let mut out = vec![0f32; self.q.len()];
-        out.par_chunks_mut(hs)
-            .enumerate()
-            .for_each_init(Vec::new, |logits, (row, out)| {
+        out.par_chunks_mut(hs).enumerate().for_each_init(
+            Default::default,
+            |scratch, (row, out)| {
+                let (logits, wide, sums): &mut (Vec<f32>, Vec<f32>, Vec<f32>) = scratch;
                 let (seq, head) = (row / self.num_heads, row % self.num_heads);
                 let kv_head = head / queries_per_kv;
                 let ctx = self.context_lens[seq] as usize;
@@ -336,31 +401,26 @@ impl DecodeCall<'_> {
                 logits.clear();
                 logits.resize(ctx, 0f32);
                 for (b, chunk) in logits.chunks_mut(g.block_size).enumerate() {
-                    let block = table[b] as usize;
-                    for c in 0..hs / g.x {
-                        let base = g.key_idx(block, kv_head, c * g.x, 0);
-                        let qc = &q[c * g.x..(c + 1) * g.x];
-                        for (t, acc) in chunk.iter_mut().enumerate() {
-                            let k = &kc[base + t * g.x..base + (t + 1) * g.x];
-                            *acc += qc.iter().zip(k).map(|(&a, &b)| a * b.to_f32()).sum::<f32>();
-                        }
+                    let at = g.key_idx(table[b] as usize, kv_head, 0, 0);
+                    let keys = T::widen(&kc[at..at + g.head_elems()], wide);
+                    // constant widths, so each compiles to its own vector loop
+                    match g.x {
+                        4 => score_block(q, keys, 4, sums, chunk),
+                        8 => score_block(q, keys, 8, sums, chunk),
+                        x => score_block(q, keys, x, sums, chunk),
                     }
                 }
                 let inv = self.scoring.weights(logits, head);
                 for (b, chunk) in logits.chunks(g.block_size).enumerate() {
-                    let block = table[b] as usize;
+                    let at = g.value_idx(table[b] as usize, kv_head, 0, 0);
+                    let values = T::widen(&vc[at..at + g.head_elems()], wide);
                     for (d, o) in out.iter_mut().enumerate() {
-                        let base = g.value_idx(block, kv_head, d, 0);
-                        let v = &vc[base..base + chunk.len()];
-                        *o += chunk
-                            .iter()
-                            .zip(v)
-                            .map(|(&p, &v)| p * v.to_f32())
-                            .sum::<f32>();
+                        *o += dot(chunk, &values[d * g.block_size..][..chunk.len()]);
                     }
                 }
                 out.iter_mut().for_each(|o| *o *= inv);
-            });
+            },
+        );
         out
     }
 

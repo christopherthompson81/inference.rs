@@ -3220,3 +3220,31 @@ against 0.021, OLMoE 0.26 against 0.12, IQ4_XS 0.17 against 0.065) and two no lo
 rows are off too, by a third to two thirds as much, so nothing points at decode itself.
 
 **Left:** the NVIDIA, CUDA and Metal lists under the repaired checks; real checkpoints of the models that jump.
+
+## Run 120 - 2026-12-26 20:22 to 20:34
+
+**Question:** under Run 119's repaired checks, the extras matrix on a 3090 has new decode entries, on Vulkan four of them
+F32 (IQ4_XS, IQ4_KT, MXFP4, NVFP4) whose prefill is close. Is decode wrong?
+
+**Commands:** the extras matrix on CUDA and on Vulkan with each row's error and scores printed (temporary); Vulkan again with
+residual activations forced on; `vulkan_quantized_op_matrix_matches_its_gap_list` both ways, and the CPU's.
+
+**Finding:** no, it is int8 activations' rounding, which a tiny random model magnifies.
+
+| F32, off the CPU | prefill | decode | decode, residuals on |
+| --- | --- | --- | --- |
+| IQ4_XS | 1.8e-2 | 8.2e-2 | 2.0e-3 |
+| IQ4_KT | 4.5e-3 | 4.4e-2 | 2.9e-3 |
+| MXFP4 | 3.0e-3 | 1.0e-1 | 2.0e-3 |
+| NVFP4 | 3.4e-3 | 1.7e-1 | 2.5e-1 |
+
+- Vulkan's prefill takes float activations for these types and its decode int8 ones. One product is 3.6e-3 to 3.9e-3 off in
+  every GGUF type, 2.1e-4 or less with residuals.
+- NVFP4 stays off because the reference is rounded too: the CPU's NVFP4 kernel takes int8 activations up to at least 8 rows
+  (3.6e-3 a product) and none at 70, so its decode is 0.26 off its own prefill. Vulkan with residuals is 5.6e-3 off its own.
+- Jamba and OLMoE in BF16 are off in decode by what AMD showed (0.060, 0.25), on CUDA as well, with prefill off too.
+
+Dead end: Vulkan's decode was expected to agree with CUDA's, both rounding. They are 4e-2 to 1.7e-1 apart, each rounding its own
+way.
+
+Both lists are rewritten. An F32 entry there for a GGUF type says "int8 activations", not "broken".

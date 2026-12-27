@@ -667,3 +667,40 @@ Finding:
 Implication: time a kernel at the sizes real models use before trusting a gain on tiny checkpoints. Still open: the
 sweeps over every tiny model (`image_sizes_tiny`, `chunks_tiny`, `kept_prefix_tiny`) load each model up to 12 times, and
 keep 2 to 3 cores busy on CUDA.
+
+## Run 25 - 2026-12-26 20:12
+
+Question: where does the rest of the suites' time go, does the tiny models' GPU memory limit them, and would processes
+shared between tests help Vulkan as they did CUDA?
+
+Command: `local_ci.sh`'s CUDA, CPU and Vulkan suites alone at 8 test threads, sampling each process's GPU memory; a
+SIGPROF sampler in the prefix sweep, the chunk sweep and the paged prefill test; the Vulkan suite again at 8 threads
+after the changes; then the full set of modes at 16.
+
+Finding:
+- Baselines at 8 threads: CUDA 250 s, CPU 118 s, Vulkan 163 s.
+- GPU memory is not the limit: a median process holds 386 MiB on CUDA and 234 MiB on Vulkan, and a suite 5 to 7 GB in
+  all. The one outlier of the model tests was Gemma 3n's audio test, 3.6 GB on CUDA and 3.9 GB on Vulkan, for a
+  full-size vision tower of zeros. The model now loads without a tower its checkpoint lacks: 2.5 and 2.4 GB.
+- 349 s of the CUDA suite's 1,849 s of test time went to tests that never reach the GPU and that the CPU suite runs too.
+  Beside `--tests`, the CUDA suite now leaves them out; alone, it still runs them.
+- The picture prefix sweeps computed each expected answer once a mode. They now load a reference once a paged setting
+  (12 loads a model to 9, 114 requests to 81) and compare as much.
+- Each `CudaDevice` loaded its own copy of the kernel modules and uploaded a kernel's shapes at every launch. Devices of
+  one GPU now share the modules, and a device keeps the shapes it has uploaded.
+- The CPU's paged attention summed each product in turn. With 16 sums side by side and halves widened a block at a time,
+  the matrix-core prefill test went from 24.1 s to 10.0 s in the suite.
+- 80 small Vulkan tests now run as cases of 3 processes. They, the two changes above and an earlier start for the longest
+  test took the Vulkan suite from 163 s to 120 s at 8 threads (1,085 s of test time to 821 s).
+- The full set of modes went from 508 s to 435 s without Vulkan, whose suite took 115 s at 16 threads. The CUDA suite was
+  not timed alone after the changes.
+
+Did not help:
+- Borrowing cache rows in `every_prompt_attention_build_matches_its_reference`: 27.5 s before, 36.5 s after. Starting it
+  first is what stopped it from running on alone at the end.
+- Starting the Vulkan pipeline cache over at 64 MiB instead of 128: the first process then took 69 s to build a full set
+  again, more than the smaller file saves. Put back.
+
+Implication: beside the CPU suite the sweeps over every tiny model still set the CUDA suite's wall (the chunk sweep takes
+155 s there and 18 s beside two others). Most of a sweep is launching many tiny ops; fused kernels, `sinkhorn_knopp`
+first (16% of the prefix sweep), are the next lever.
