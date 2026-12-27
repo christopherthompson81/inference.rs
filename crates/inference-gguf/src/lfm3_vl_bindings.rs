@@ -1,4 +1,5 @@
-//! LFM3-VL from llama.cpp's GGUF pair: an `lfm3` text GGUF beside an `lfm3vl` projector.
+//! LFM3-VL, LFM3-Audio and LFM3-Omni from llama.cpp's GGUF pair: an `lfm3` text GGUF beside a projector that sees
+//! (`lfm3vl`), hears (`lfm3a`) or does both.
 
 use anyhow::{Result, bail};
 use inference_nn::loaders::NormalLoaderType;
@@ -6,9 +7,10 @@ use inference_quant::{GgufArchive, GgufBindingMap, GgufTensorBinding};
 use serde_json::{Value as Json, json};
 
 use super::{
+    lfm3_audio_bindings::{self, bind_lfm3_audio, lfm3_audio_config},
     multimodal_binding_utils::{
         TensorInventory, bind_required, bind_required_linear, bind_required_linears, map_usize,
-        under_language_model, validate_architecture, validate_projector,
+        projector_type, under_language_model, validate_architecture,
     },
     nemotron_omni_bindings::map_f64,
     normal_bindings::build_normal_bindings,
@@ -35,15 +37,26 @@ const MERGER_EPS: f64 = 1e-6;
 
 pub fn build_lfm3_vl_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
     validate_architecture(archive, TEXT_ARCHITECTURE)?;
-    validate_projector(archive, PROJECTOR)?;
+    let sees = sees(archive)?;
     let text = build_normal_bindings(
         archive,
         &NormalLoaderType::Lfm3,
         CanonicalGgufArchitecture::Lfm3,
     )?;
     let mut bindings = under_language_model(&text);
-    bind_lfm3_vl_vision(archive, &mut bindings)?;
+    if sees {
+        bind_lfm3_vl_vision(archive, &mut bindings)?;
+    }
+    bind_lfm3_audio(archive, &mut bindings)?;
     Ok(bindings)
+}
+
+fn sees(archive: &GgufArchive) -> Result<bool> {
+    match projector_type(archive)? {
+        Some(PROJECTOR) => Ok(true),
+        Some(lfm3_audio_bindings::PROJECTOR) => Ok(false),
+        found => bail!("LFM3 has no {found:?} projector"),
+    }
 }
 
 /// The projector GGUF's vision tower and merger, added to `bindings`.
@@ -119,6 +132,17 @@ pub(super) fn lfm3_vl_config(archive: &GgufArchive) -> Result<Json> {
     let metadata = archive.metadata();
     let tensor_names = archive.tensors().keys().cloned().collect::<Vec<_>>();
     let text = synthesize_normal_config_value(&NormalLoaderType::Lfm3, metadata, &tensor_names)?;
+    let audio = lfm3_audio_config(archive)?;
+    if !sees(archive)? {
+        let mut config = json!({
+            "architectures": ["Lfm3AudioForConditionalGeneration"],
+            "model_type": "lfm3_audio",
+            "tie_word_embeddings": text["tie_word_embeddings"],
+            "text_config": text,
+        });
+        config.as_object_mut().expect("an object").extend(audio);
+        return Ok(config);
+    }
     let inventory = TensorInventory::from_archive(archive);
     let vision = |key: &str| map_usize(metadata, &format!("clip.vision.{key}"));
     let merge = vision("spatial_merge_size")?;
@@ -127,9 +151,13 @@ pub(super) fn lfm3_vl_config(archive: &GgufArchive) -> Result<Json> {
         true => "conv",
         false => "full_attention",
     });
-    Ok(json!({
-        "architectures": ["Lfm3VlForConditionalGeneration"],
-        "model_type": "lfm3_vl",
+    let (class, model_type) = match audio.is_empty() {
+        true => ("Lfm3VlForConditionalGeneration", "lfm3_vl"),
+        false => ("Lfm3OmniForConditionalGeneration", "lfm3_omni"),
+    };
+    let mut config = json!({
+        "architectures": [class],
+        "model_type": model_type,
         "image_token_id": token_id(metadata, IMAGE_TOKEN, FAMILY)?,
         "video_token_id": token_id(metadata, VIDEO_TOKEN, FAMILY)?,
         "tie_word_embeddings": text["tie_word_embeddings"],
@@ -156,5 +184,7 @@ pub(super) fn lfm3_vl_config(archive: &GgufArchive) -> Result<Json> {
             "norm_eps": map_f64(metadata, "clip.vision.attention.layer_norm_epsilon")?,
             "rope_parameters": { "rope_theta": ROPE_THETA, "rope_type": "axial" },
         },
-    }))
+    });
+    config.as_object_mut().expect("an object").extend(audio);
+    Ok(config)
 }

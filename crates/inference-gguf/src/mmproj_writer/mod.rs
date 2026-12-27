@@ -8,6 +8,7 @@ mod granite;
 mod idefics3;
 mod internvl;
 mod lfm2_vl;
+mod lfm3_audio;
 mod lfm3_vl;
 mod llama4;
 mod minimax_m3;
@@ -132,6 +133,12 @@ pub enum Source {
     Softplus(Box<Source>),
     /// Converts a 0D scalar tensor into a 1D `[1]` tensor, leaving higher-rank tensors unchanged.
     UnsqueezeScalar(Box<Source>),
+    /// Tensors of one shape as the rows of a new outermost dim.
+    Stack(Vec<Source>),
+    /// Values that are no checkpoint tensor's, and their shape.
+    Values(Vec<f32>, Vec<usize>),
+    /// A tensor of another safetensors file, by its path (LFM3's codec).
+    Beside(PathBuf, String),
 }
 
 impl Source {
@@ -228,12 +235,14 @@ impl Source {
         Self::UnsqueezeScalar(Box::new(self))
     }
 
-    fn root_tensor(&self) -> &str {
+    /// The checkpoint's tensors it is made of; the folded batch norms count as their weight's alone.
+    fn root_tensors(&self) -> Vec<&str> {
         match self {
             Self::Tensor(name)
             | Self::BatchNormScale { weight: name, .. }
-            | Self::BatchNormBias { weight: name, .. } => name,
-            Self::SinusoidPositions { .. } => "",
+            | Self::BatchNormBias { weight: name, .. } => vec![name],
+            Self::SinusoidPositions { .. } | Self::Values(..) | Self::Beside(..) => Vec::new(),
+            Self::Stack(inputs) => inputs.iter().flat_map(Self::root_tensors).collect(),
             Self::Reshape(input, _)
             | Self::Permute(input, _)
             | Self::Rows { input, .. }
@@ -247,7 +256,7 @@ impl Source {
             | Self::Select { input, .. }
             | Self::SumDim { input, .. }
             | Self::Softplus(input)
-            | Self::UnsqueezeScalar(input) => input.root_tensor(),
+            | Self::UnsqueezeScalar(input) => input.root_tensors(),
         }
     }
 
@@ -474,6 +483,18 @@ impl Source {
                     .collect();
                 Tensor::from_vec(values, shape.as_slice(), &Device::Cpu)?
             }
+            Self::Stack(inputs) => {
+                let inputs = inputs.iter().map(|input| input.materialize(weights));
+                Tensor::stack(&inputs.collect::<Result<Vec<_>>>()?, 0)?
+            }
+            Self::Values(values, dims) => {
+                Tensor::from_vec(values.clone(), dims.as_slice(), &Device::Cpu)?
+            }
+            Self::Beside(path, name) => {
+                // SAFETY: the file is only read, and not expected to change while it is mapped
+                let weights = unsafe { MmapedSafetensors::new(path)? };
+                Self::tensor(name.as_str()).materialize(&weights)?
+            }
             Self::UnsqueezeScalar(input) => {
                 let tensor = input.materialize(weights)?;
                 if tensor.rank() == 0 {
@@ -595,6 +616,12 @@ impl Checkpoint {
 
     pub fn contains(&self, name: &str) -> bool {
         self.weights.get(name).is_ok()
+    }
+
+    /// Whether two tensors hold the same bytes.
+    pub fn same(&self, a: &str, b: &str) -> Result<bool> {
+        let (a, b) = (self.weights.get(a)?, self.weights.get(b)?);
+        Ok(a.dtype() == b.dtype() && a.shape() == b.shape() && a.data() == b.data())
     }
 
     pub fn architecture(&self) -> Option<&str> {
@@ -759,6 +786,9 @@ pub(crate) fn bool_array(values: &[bool]) -> Value {
     Value::Array(values.iter().copied().map(Value::Bool).collect())
 }
 
+/// The keys `push_vision_header` writes.
+pub(crate) const VISION_HEADER_KEYS: usize = 10;
+
 pub(crate) struct VisionHeader {
     pub projection_dim: usize,
     pub image_size: usize,
@@ -881,21 +911,31 @@ pub(crate) fn push_linears(
     }
 }
 
+/// The tensors of the towers, by their prefixes, that the spec leaves out.
+pub(crate) fn unwritten<'a>(
+    checkpoint: &'a Checkpoint,
+    spec: &MmprojSpec,
+    towers: &[&str],
+) -> Vec<&'a str> {
+    let written = spec
+        .tensors
+        .iter()
+        .flat_map(|tensor| tensor.source.root_tensors())
+        .collect::<BTreeSet<_>>();
+    let names = checkpoint.tensor_names().iter().map(String::as_str);
+    names
+        .filter(|name| towers.iter().any(|tower| name.starts_with(tower)))
+        .filter(|name| !written.contains(name))
+        .collect()
+}
+
 /// Fails for a tensor of the towers, by their prefixes, that the spec leaves out.
 pub(crate) fn require_all_written(
     checkpoint: &Checkpoint,
     spec: &MmprojSpec,
     towers: &[&str],
 ) -> Result<()> {
-    let written = spec
-        .tensors
-        .iter()
-        .map(|tensor| tensor.source.root_tensor())
-        .collect::<BTreeSet<_>>();
-    let left = checkpoint.tensor_names().iter().find(|name| {
-        towers.iter().any(|tower| name.starts_with(tower)) && !written.contains(name.as_str())
-    });
-    match left {
+    match unwritten(checkpoint, spec, towers).first() {
         Some(name) => bail!("no projector tensor for the checkpoint's `{name}`"),
         None => Ok(()),
     }
@@ -957,7 +997,7 @@ pub(crate) fn push_siglip_encoder(
 
 // families by the checkpoint's `architectures[0]`
 type SpecBuilder = fn(&Checkpoint) -> Result<MmprojSpec>;
-const FAMILIES: [(&str, SpecBuilder); 62] = [
+const FAMILIES: [(&str, SpecBuilder); 64] = [
     (
         "AudioFlamingo3ForConditionalGeneration",
         whisper::audio_flamingo3_mmproj_spec,
@@ -1046,6 +1086,14 @@ const FAMILIES: [(&str, SpecBuilder); 62] = [
     (
         "Lfm2VlForConditionalGeneration",
         lfm2_vl::lfm2_vl_mmproj_spec,
+    ),
+    (
+        "Lfm3AudioForConditionalGeneration",
+        lfm3_audio::lfm3_audio_mmproj_spec,
+    ),
+    (
+        "Lfm3OmniForConditionalGeneration",
+        lfm3_audio::lfm3_omni_mmproj_spec,
     ),
     (
         "Lfm3VlForConditionalGeneration",
@@ -1184,19 +1232,15 @@ pub fn write_mmproj(dir: &Path, out: &Path, matrix_type: Option<&str>) -> Result
     let mut spec = build(&checkpoint)?;
     // Preserve llama.cpp tensor order: generated extra tensors first, then checkpoint safetensors reading order.
     spec.tensors.sort_by_key(|tensor| {
-        let root = tensor.source.root_tensor();
-        if root.is_empty() {
-            (0usize, 0usize)
-        } else {
-            (
-                1usize,
-                checkpoint
-                    .tensor_order
-                    .get(root)
-                    .copied()
-                    .unwrap_or(usize::MAX),
-            )
-        }
+        let roots = tensor.source.root_tensors();
+        // one made of several comes with the last of them
+        roots
+            .into_iter()
+            .map(|root| {
+                let place = checkpoint.tensor_order.get(root).copied();
+                place.unwrap_or(usize::MAX)
+            })
+            .max()
     });
     let matrix_type = matrix_type
         .map(inference_quant::requantize::writable_type)

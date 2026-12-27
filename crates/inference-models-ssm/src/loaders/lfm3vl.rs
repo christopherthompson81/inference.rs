@@ -6,9 +6,10 @@ use inference_nn::media_inputs::{
 
 use super::*;
 use crate::lfm2;
+use crate::lfm3_audio::AudioConfig;
 use crate::lfm3_vl::{
-    Config, Lfm3VlModel, TEXT,
-    inputs_processor::{Lfm3ImagePrompt, VIDEO_SAMPLING},
+    Config, Lfm3VlModel, MediaConfig,
+    inputs_processor::{Lfm3ImagePrompt, OMNI_VIDEO_SAMPLING, VIDEO_SAMPLING},
 };
 
 impl TextLayerShape for lfm2::Config {
@@ -54,35 +55,57 @@ impl TextLayerShape for lfm2::Config {
     }
 }
 
-/// `MultimodalLoader` for LFM3-VL (`Lfm3VlForConditionalGeneration`).
+// the longest clip the encoder's activations are budgeted for, in its frames of 10 ms
+const MAX_CLIP_FRAMES: usize = 30 * 100;
+
+/// `MultimodalLoader` for LFM3-VL, LFM3-Audio and LFM3-Omni (`Lfm3VlForConditionalGeneration` and so on).
 pub struct Lfm3VlLoader;
 
 impl ImageTextLoader for Lfm3VlLoader {
     fn layout(&self, config: &str) -> Result<ImageTextLayout> {
-        let cfg = Config::from_json(config)?;
-        let vision = &cfg.vision_config;
-        let patches = Lfm3ImagePrompt::new(&cfg).most_pixels(&PreProcessorConfig::default())
-            / vision.patch_size.pow(2);
+        let cfg = MediaConfig::from_json(config)?;
+        // the feed-forward's gate and values, of an image encoded alone
+        let sees = |vision: &Config| {
+            let pixels = Lfm3ImagePrompt::new(vision, cfg.model())
+                .most_pixels(&PreProcessorConfig::default());
+            let vision = &vision.vision_config;
+            2 * pixels / vision.patch_size.pow(2) * vision.intermediate_size
+        };
+        // the first convolution's output, at half the mel's rate and bins
+        let hears =
+            |audio: &AudioConfig| audio.encoder.channels * audio.encoder.mels * MAX_CLIP_FRAMES / 4;
+        let (vision, audio) = (cfg.vision.as_ref(), cfg.audio.as_ref());
+        let text = cfg.text().clone();
         Ok(ImageTextLayout {
-            text: TEXT,
+            text: cfg.text_name(),
             lm_head: "lm_head",
-            num_layers: cfg.text_config.num_hidden_layers,
-            vocab_size: cfg.text_config.vocab_size,
-            max_position_embeddings: cfg.text_config.max_position_embeddings,
-            tie_word_embeddings: cfg.text_config.tie_word_embeddings(),
-            tower_elems: cfg.tower_elems(),
-            // the feed-forward's gate and values, of an image encoded alone
-            tower_act_elems: 2 * patches * vision.intermediate_size,
-            layer: Box::new(cfg.text_config),
+            num_layers: text.num_hidden_layers,
+            vocab_size: text.vocab_size,
+            max_position_embeddings: text.max_position_embeddings,
+            tie_word_embeddings: text.tie_word_embeddings(),
+            tower_elems: vision.map_or(0, Config::tower_elems) + cfg.audio_elems()?,
+            tower_act_elems: vision.map_or(0, sees).max(audio.map_or(0, hears)),
+            layer: Box::new(text),
         })
     }
 
-    fn media(&self, _config: &str) -> Result<Vec<SupportedModality>> {
-        Ok(vec![SupportedModality::Vision, SupportedModality::Video])
+    fn media(&self, config: &str) -> Result<Vec<SupportedModality>> {
+        let cfg = MediaConfig::from_json(config)?;
+        let mut media = Vec::new();
+        if cfg.vision.is_some() {
+            media.extend([SupportedModality::Vision, SupportedModality::Video]);
+        }
+        if cfg.audio.is_some() {
+            media.push(SupportedModality::Audio);
+        }
+        Ok(media)
     }
 
-    fn frame_sampling(&self, _config: &str) -> VideoFrameSampling {
-        VIDEO_SAMPLING
+    fn frame_sampling(&self, config: &str) -> VideoFrameSampling {
+        match MediaConfig::from_json(config) {
+            Ok(cfg) if cfg.audio.is_some() => OMNI_VIDEO_SAMPLING,
+            _ => VIDEO_SAMPLING,
+        }
     }
 
     fn longest_image(
@@ -91,12 +114,13 @@ impl ImageTextLoader for Lfm3VlLoader {
         preprocessor: &PreProcessorConfig,
         _max_edge: Option<u32>,
     ) -> Result<Option<usize>> {
-        let prompt = Lfm3ImagePrompt::new(&Config::from_json(config)?);
-        Ok(Some(prompt.longest_image_tokens(preprocessor)))
+        let cfg = MediaConfig::from_json(config)?;
+        let prompt = (cfg.vision.as_ref()).map(|vision| Lfm3ImagePrompt::new(vision, cfg.model()));
+        Ok(prompt.map(|prompt| prompt.longest_image_tokens(preprocessor)))
     }
 
     fn config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
-        Ok(Box::new(Config::from_json(config)?))
+        Ok(Box::new(MediaConfig::from_json(config)?))
     }
 
     fn load_model(
@@ -108,7 +132,7 @@ impl ImageTextLoader for Lfm3VlLoader {
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn MultimodalModel + Send + Sync>> {
         Ok(Box::new(Lfm3VlModel::new(
-            &Config::from_json(config)?,
+            &MediaConfig::from_json(config)?,
             vb,
             is_gptx,
             normal_loading_metadata,

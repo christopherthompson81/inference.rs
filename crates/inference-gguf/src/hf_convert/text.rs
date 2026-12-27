@@ -1123,6 +1123,12 @@ pub(super) fn is_multimodal_tensor(source: &str) -> bool {
         "speech_encoder.",
         "ln_speech.",
         "speech_audio_adapter.",
+        "encoder.downsample.",
+        "encoder.lfm.",
+        "codebook_embedding.",
+        "depth_",
+        "depthformer.",
+        "mask_embedding",
     ];
     const SUBSTRINGS: &[&str] = &[
         "visual.",

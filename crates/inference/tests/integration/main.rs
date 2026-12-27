@@ -75,6 +75,7 @@ mod lfm2_audio_reply_tiny;
 mod lfm2_audio_tiny;
 mod lfm2_bidirectional_tiny;
 mod lfm2_published;
+mod lfm3_speech_tiny;
 mod llama_cpp_gguf_tiny;
 mod llama_head_dim_tiny;
 mod llama_tiny;

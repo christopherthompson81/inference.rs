@@ -41,6 +41,7 @@ const UQFF_MANAGED_METADATA_FILES: &[&str] = &[
     crate::pipeline::embedding::SENTENCE_BERT_CONFIG,
     inference_nn::embedding::late_interaction::LATE_INTERACTION_CONFIG,
     inference_nn::loaders::AUDIO_DETOKENIZER_KEY,
+    inference_nn::loaders::AUDIO_CODEC_KEY,
     inference_nn::loaders::MIMI_FILE,
     inference_quant::UQFF_REPORT_JSON,
 ];

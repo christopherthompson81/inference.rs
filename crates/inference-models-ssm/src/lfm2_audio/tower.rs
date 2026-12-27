@@ -8,11 +8,13 @@ use inference_models_speech::{
 };
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::nn::{LayerNorm, Linear, Module, VarBuilder};
-use inference_tensor::{DType, Result, Tensor};
+use inference_tensor::{DType, Device, Result, Tensor};
+
+use crate::utils::unvarbuilder::UnVarBuilder;
 
 const ADAPTER_NORM_EPS: f64 = 1e-5;
 // torch's Sequential(LayerNorm, Linear, GELU, Linear)
-const ADAPTER_LAYERS: [usize; 3] = [0, 1, 3];
+const ADAPTER_LAYERS: [&str; 3] = ["0", "1", "3"];
 
 /// A LayerNorm, then two layers with the exact GELU between them.
 pub struct NormedMlp {
@@ -22,11 +24,14 @@ pub struct NormedMlp {
 }
 
 impl NormedMlp {
-    /// From `vb`'s numbered modules `norm`, `up` and `down`, in f32.
-    pub fn new(vb: &ShardedVarBuilder, [norm, up, down]: [usize; 3]) -> Result<Self> {
-        let get = |i: usize, name: &str| vb.pp(i).get_unchecked_dtype(name, DType::F32);
-        let linear = |i: usize| -> Result<Linear> {
-            Ok(Linear::new(get(i, "weight")?, Some(get(i, "bias")?)))
+    /// From `vb`'s modules `norm`, `up` and `down`, in f32.
+    pub fn new(vb: &ShardedVarBuilder, [norm, up, down]: [&str; 3]) -> Result<Self> {
+        let get = |module: &str, name: &str| vb.pp(module).get_unchecked_dtype(name, DType::F32);
+        let linear = |module: &str| -> Result<Linear> {
+            Ok(Linear::new(
+                get(module, "weight")?,
+                Some(get(module, "bias")?),
+            ))
         };
         Ok(Self {
             norm: LayerNorm::new(get(norm, "weight")?, get(norm, "bias")?, ADAPTER_NORM_EPS),
@@ -38,6 +43,16 @@ impl NormedMlp {
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let xs = self.up.forward(&self.norm.forward(xs)?)?;
         self.down.forward(&xs.gelu_erf()?)
+    }
+
+    pub(crate) fn device(&self) -> &Device {
+        self.up.weight().device()
+    }
+
+    pub(crate) fn residual_tensors(&self, uvb: &UnVarBuilder, [norm, up, down]: [&str; 3]) {
+        uvb.pp(norm).add(&self.norm);
+        uvb.pp(up).add(&self.up);
+        uvb.pp(down).add(&self.down);
     }
 }
 
@@ -99,11 +114,8 @@ impl AudioTower {
 
     /// The adapter's tensors under its numbered modules.
     pub fn adapter_tensors(&self) -> Vec<(String, Tensor)> {
-        let uvb = crate::utils::unvarbuilder::UnVarBuilder::new();
-        let [norm, up, down] = ADAPTER_LAYERS;
-        uvb.pp(norm).add(&self.adapter.norm);
-        uvb.pp(up).add(&self.adapter.up);
-        uvb.pp(down).add(&self.adapter.down);
+        let uvb = UnVarBuilder::new();
+        self.adapter.residual_tensors(&uvb, ADAPTER_LAYERS);
         uvb.to_safetensors()
     }
 }

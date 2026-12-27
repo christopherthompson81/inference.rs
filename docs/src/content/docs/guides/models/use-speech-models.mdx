@@ -1555,9 +1555,21 @@ LFM2-Audio, the release before, takes the same requests: `-m LiquidAI/LFM2-Audio
 Kyutai's Mimi (CC BY 4.0), the `tokenizer-e351c8d8-checkpoint125.safetensors` of its repository, where LFM2.5-Audio uses its
 `audio_detokenizer` folder. A checkpoint with neither is refused as a speech model and chats in text only.
 
+### LFM3-Audio and LFM3-Omni: text to speech
+
+LFM3-Audio and LFM3-Omni take the same requests, from safetensors:
+
+```bash
+inference serve speech -m LiquidAI/LFM3-Audio-2B
+```
+
+`voice` is `male` or `female` (the default), and `language` the language to speak: a name such as `British English`, or a code
+such as `en-GB`. `generation` sets `temperature`, `top_k` and `max_tokens` (in 80 ms frames); what it leaves out is the model's
+own.
+
 ### Spoken chat replies
 
-Loaded as a chat model, LFM2.5-Audio or LFM2-Audio can speak its answers. `modalities` and `audio` are OpenAI's fields:
+Loaded as a chat model, LFM2.5-Audio, LFM2-Audio, LFM3-Audio or LFM3-Omni can speak its answers. `modalities` and `audio` are OpenAI's fields:
 
 ```bash
 inference serve -m LiquidAI/LFM2.5-Audio-1.5B

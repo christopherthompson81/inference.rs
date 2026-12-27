@@ -50,6 +50,7 @@ inference-quant.workspace = true
 inference-recon.workspace = true
 rand.workspace = true
 rand_distr.workspace = true
+rand_isaac.workspace = true
 regex.workspace = true
 safetensors.workspace = true
 tempfile.workspace = true

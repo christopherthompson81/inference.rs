@@ -7,6 +7,7 @@ use inference_tensor::{Device, Tensor};
 use inference_vision::{PilFilter, pil_resize};
 use tokenizers::Tokenizer;
 
+use super::audio_prompt::{active_clip_range, mono_clips};
 use super::media::MultimodalPromptLayout;
 use super::preprocessor_config::PreProcessorConfig;
 use super::processor::{
@@ -95,6 +96,29 @@ pub struct PreparedFrame {
     pub image: PreparedImage,
 }
 
+/// A clip as its model's encoder takes it, and how many placeholders stand for it.
+pub struct PreparedClip {
+    pub features: Tensor,
+    pub tokens: usize,
+}
+
+/// A clip a prompt step encodes.
+pub struct PromptClip {
+    pub features: Tensor,
+    /// the prompt token its embeddings take the place of
+    pub token: u32,
+}
+
+/// How an image model hears the clips of a prompt.
+pub trait ClipPrompt {
+    /// The token the chat template writes once per clip.
+    fn placeholder(&self) -> PromptToken;
+    /// The rate clips are resampled to.
+    fn sample_rate(&self) -> u32;
+    /// Mono samples as features on the CPU.
+    fn prepare(&self, samples: &[f32]) -> anyhow::Result<PreparedClip>;
+}
+
 /// A prompt's positions, one plane after another, and the position that follows it.
 pub struct PromptPositions {
     pub planes: Vec<Vec<u32>>,
@@ -114,6 +138,19 @@ pub trait ImagePrompt: Send + Sync {
     /// The token the chat template writes once per video, for a model that reads each frame as an image.
     fn video_placeholder(&self) -> Option<PromptToken> {
         None
+    }
+    /// How the prompt's clips are heard, for a model that hears any.
+    fn clips(&self) -> Option<&dyn ClipPrompt> {
+        None
+    }
+    /// What the step needs of the spoken replies among `seqs`, for a model that gives them.
+    fn replies(
+        &self,
+        _seqs: &[&mut dyn MediaSequence],
+        _tokenizer: Option<&Tokenizer>,
+        _is_prompt: bool,
+    ) -> anyhow::Result<Option<Box<dyn Any>>> {
+        Ok(None)
     }
     /// The positions of a whole prompt whose last images and frames have these `grids`, where they are not a running
     /// count.
@@ -158,7 +195,10 @@ pub trait ImagePrompt: Send + Sync {
 #[derive(Default)]
 pub struct ImagePromptArgs {
     pub images: Vec<PromptImage>,
+    pub clips: Vec<PromptClip>,
     pub positions: Option<PromptPlanes>,
+    /// what `ImagePrompt::replies` gave
+    pub replies: Option<Box<dyn Any>>,
 }
 
 /// How [`resized_rgb`] and [`rgb_tensor`] fill in what a preprocessor config leaves out.
@@ -252,6 +292,7 @@ pub fn unusable_image(model: &str, image: &DynamicImage) -> anyhow::Error {
 
 /// What takes the place of one kind of placeholder: the runs of each image, one, or of each video.
 struct Splice<'a> {
+    kind: MultimodalKind,
     placeholder: u32,
     items: Vec<&'a [Vec<u32>]>,
     /// put behind the token that follows an item
@@ -298,6 +339,7 @@ struct PreparedMedia {
     frame_hashes: Vec<u64>,
     /// How many of `frames` each video has.
     video_lens: Vec<usize>,
+    clips: Vec<PreparedClip>,
 }
 
 impl PreparedMedia {
@@ -308,6 +350,7 @@ impl PreparedMedia {
             captions: Vec::new(),
             frame_hashes: Vec::new(),
             video_lens: Vec::new(),
+            clips: Vec::new(),
         }
     }
 
@@ -372,6 +415,13 @@ impl ImagePromptProcessor {
             for video in videos {
                 media.push_video(video, self.0.prepare_video(video, config)?);
             }
+            if let Some(prompt) = self.0.clips() {
+                let clips = mono_clips(&*seq, prompt.sample_rate())?;
+                media.clips = clips
+                    .iter()
+                    .map(|clip| prompt.prepare(clip))
+                    .collect::<anyhow::Result<_>>()?;
+            }
             Ok(media)
         })
     }
@@ -410,6 +460,18 @@ impl ImagePromptProcessor {
             .transpose()
     }
 
+    fn clip_token(&self, tokenizer: Option<&Tokenizer>) -> anyhow::Result<Option<u32>> {
+        let token = self.0.clips().map(ClipPrompt::placeholder);
+        token
+            .map(|token| self.token_id(tokenizer, token))
+            .transpose()
+    }
+
+    fn has_media(&self, seq: &dyn MediaSequence) -> bool {
+        let hears = self.0.clips().is_some();
+        seq.has_images() || seq.has_videos() || (hears && seq.has_audios())
+    }
+
     fn expand_prompt(
         &self,
         tokenizer: Option<&Tokenizer>,
@@ -437,6 +499,7 @@ impl ImagePromptProcessor {
         let mut splices = Vec::new();
         if !images.is_empty() {
             splices.push(Splice {
+                kind: MultimodalKind::Image,
                 placeholder,
                 items: images.chunks(1).collect(),
                 after: &after,
@@ -463,8 +526,22 @@ impl ImagePromptProcessor {
                 own
             });
             splices.push(Splice {
+                kind: MultimodalKind::Video,
                 placeholder,
                 items: items.collect(),
+                after: &[],
+            });
+        }
+        let clip_token = self.clip_token(tokenizer)?;
+        let clips = media.clips.iter();
+        let clips = clips
+            .map(|clip| vec![clip_token.unwrap_or_default(); clip.tokens])
+            .collect::<Vec<_>>();
+        if let Some(placeholder) = clip_token.filter(|_| !clips.is_empty()) {
+            splices.push(Splice {
+                kind: MultimodalKind::Audio,
+                placeholder,
+                items: clips.chunks(1).collect(),
                 after: &[],
             });
         }
@@ -472,9 +549,10 @@ impl ImagePromptProcessor {
             let counts = splices.iter().map(|splice| {
                 let placeholders = seq.get_toks().iter();
                 let placeholders = placeholders.filter(|&&id| id == splice.placeholder);
-                let what = match Some(splice.placeholder) == video_token {
-                    true => "video",
-                    false => "image",
+                let what = match splice.kind {
+                    MultimodalKind::Image => "image",
+                    MultimodalKind::Video => "video",
+                    MultimodalKind::Audio => "clip",
                 };
                 let (count, items) = (placeholders.count(), splice.items.len());
                 format!("{count} {what} placeholders for {items} {what}s")
@@ -488,14 +566,12 @@ impl ImagePromptProcessor {
         };
         let mut layout = MultimodalPromptLayout::default();
         for (splice, ranges) in splices.iter().zip(&ranges) {
-            let (kind, hashes) = match Some(splice.placeholder) == video_token {
-                true => (MultimodalKind::Video, media.frame_hashes.as_slice()),
-                false => (
-                    MultimodalKind::Image,
-                    seq.image_hashes().unwrap_or_default(),
-                ),
+            let hashes = match splice.kind {
+                MultimodalKind::Image => seq.image_hashes().unwrap_or_default(),
+                MultimodalKind::Video => media.frame_hashes.as_slice(),
+                MultimodalKind::Audio => seq.audio_hashes().unwrap_or_default(),
             };
-            layout.extend_ranges(ranges, hashes, kind, self.0.attention());
+            layout.extend_ranges(ranges, hashes, splice.kind, self.0.attention());
         }
         seq.set_mm_features(layout.into_features());
         let has_prefill_toks = seq.has_prefill_toks();
@@ -596,8 +672,7 @@ impl MultimodalInputsProcessor for ImagePromptProcessor {
         mut paged_attn_metadata: Option<&mut PagedAttentionMeta>,
     ) -> anyhow::Result<()> {
         for seq in input_seqs {
-            let has_media = seq.has_images() || seq.has_videos();
-            if !has_media || seq.multimodal().has_changed_prompt {
+            if !self.has_media(&**seq) || seq.multimodal().has_changed_prompt {
                 continue;
             }
             self.expand_prompt(
@@ -631,7 +706,7 @@ impl MultimodalInputsProcessor for ImagePromptProcessor {
         let mut args = ImagePromptArgs::default();
         if is_prompt {
             for seq in input_seqs.iter_mut() {
-                if !seq.has_images() && !seq.has_videos() {
+                if !self.has_media(&**seq) {
                     continue;
                 }
                 let config = preprocessor_config(other_config.as_ref());
@@ -655,8 +730,24 @@ impl MultimodalInputsProcessor for ImagePromptProcessor {
                         self.active_images(&**seq, &media, MultimodalKind::Video, token)?;
                     args.images.extend(frames);
                 }
+                if let Some(token) = self.clip_token(tokenizer.as_deref())?
+                    && seq.has_audios()
+                {
+                    let range = active_clip_range(&**seq, media.clips.len(), self.0.model())?;
+                    let clips = media.clips[range].iter().map(|clip| PromptClip {
+                        features: clip.features.clone(),
+                        token,
+                    });
+                    args.clips.extend(clips);
+                }
             }
             args.positions = self.step_positions(input_seqs, other_config.as_ref(), device)?;
+        }
+        // whole prompts scored keep the model's own logits
+        if !return_raw_logits {
+            args.replies = self
+                .0
+                .replies(input_seqs, tokenizer.as_deref(), is_prompt)?;
         }
         let deltas = input_seqs
             .iter()
@@ -687,13 +778,14 @@ impl MultimodalInputsProcessor for ImagePromptProcessor {
 
 #[cfg(test)]
 mod tests {
-    use super::{Splice, splice_runs};
+    use super::{MultimodalKind, Splice, splice_runs};
 
     const PAD: u32 = 9;
     const FRAME: u32 = 8;
 
     fn splice<'a>(placeholder: u32, items: &[&'a [Vec<u32>]], after: &'a [u32]) -> Splice<'a> {
         Splice {
+            kind: MultimodalKind::Image,
             placeholder,
             items: items.to_vec(),
             after,

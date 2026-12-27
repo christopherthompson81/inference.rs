@@ -67,8 +67,8 @@ serde_default_fn!(f64, default_routed_scaling_factor, 1.0);
 
 const KV_SEQ_DIM: usize = 2;
 const LFM3_MODEL_TYPE: &str = "lfm3";
-const POST_OPERATOR_NORM: &str = "post_operator_norm";
-const POST_FFN_NORM: &str = "post_ffn_norm";
+pub(crate) const POST_OPERATOR_NORM: &str = "post_operator_norm";
+pub(crate) const POST_FFN_NORM: &str = "post_ffn_norm";
 const LFM3_CLASS: &str = "Lfm3ForCausalLM";
 // a GGUF's divisors of LFM3's full-attention frequencies, huge where the head does not rotate
 const ROPE_FREQS: &str = "rope_freqs.weight";
@@ -100,8 +100,9 @@ pub struct LayerRopeParameters {
 pub struct Config {
     #[serde(default)]
     pub model_type: Option<String>,
+    /// null in a config that sits in another one
     #[serde(default)]
-    pub architectures: Vec<String>,
+    pub architectures: Option<Vec<String>>,
     #[serde(default = "default_vocab_size")]
     pub vocab_size: usize,
     #[serde(default = "default_hidden_size")]
@@ -212,9 +213,15 @@ impl Config {
             .unwrap_or(self.hidden_size / self.num_attention_heads)
     }
 
+    fn is_class(&self, class: &str) -> bool {
+        self.architectures
+            .iter()
+            .flatten()
+            .any(|name| name == class)
+    }
+
     pub fn is_lfm3(&self) -> bool {
-        self.model_type.as_deref() == Some(LFM3_MODEL_TYPE)
-            || self.architectures.iter().any(|name| name == LFM3_CLASS)
+        self.model_type.as_deref() == Some(LFM3_MODEL_TYPE) || self.is_class(LFM3_CLASS)
     }
 
     fn attention_names(&self) -> &'static AttentionNames {
@@ -244,6 +251,20 @@ impl Config {
             .and_then(|rope| rope.rope_theta)
             .or(self.rope_theta)
             .unwrap_or_else(default_rope_theta) as f32
+    }
+
+    /// The RoPE base of the layers of this type.
+    pub(crate) fn layer_rope_theta(&self, layer_type: LayerType) -> f32 {
+        self.rope(layer_type)
+            .map_or_else(|_| self.rope_theta(), |rope| rope.rope_theta as f32)
+    }
+
+    /// The part of each head that RoPE turns in the layers of this type.
+    pub(crate) fn rotated(&self, layer_type: LayerType) -> f64 {
+        self.rope(layer_type)
+            .ok()
+            .and_then(|rope| rope.partial_rotary_factor)
+            .unwrap_or(1.0)
     }
 
     /// The RoPE of the layers of this type.
@@ -421,11 +442,7 @@ impl Config {
     }
 
     pub fn is_moe(&self) -> bool {
-        self.model_type.as_deref() == Some("lfm2_moe")
-            || self
-                .architectures
-                .iter()
-                .any(|architecture| architecture == "Lfm2MoeForCausalLM")
+        self.model_type.as_deref() == Some("lfm2_moe") || self.is_class("Lfm2MoeForCausalLM")
     }
 
     pub fn feed_forward_type(&self, layer_idx: usize) -> FeedForwardType {
@@ -1377,7 +1394,11 @@ impl StreamedLayer for LoneLayer {
 
 /// The first `partial_rotary_factor` of the frequencies over the whole head, and zeros, which rotate nothing;
 /// `factors` divides them.
-fn inv_freq(rope: &RopeParameters, head_dim: usize, factors: Option<&[f32]>) -> Vec<f32> {
+pub(crate) fn inv_freq(
+    rope: &RopeParameters,
+    head_dim: usize,
+    factors: Option<&[f32]>,
+) -> Vec<f32> {
     let rotated = (rope.partial_rotary_factor.unwrap_or(1.0) * head_dim as f64) as usize / 2;
     (0..head_dim / 2)
         .map(|pair| {

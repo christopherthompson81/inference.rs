@@ -81,7 +81,8 @@ pub enum SpeechLoaderType {
     Chatterbox,
     #[serde(rename = "outetts")]
     OuteTts,
-    #[serde(rename = "lfm2_audio")]
+    /// LFM2-Audio, and LFM3-Audio and LFM3-Omni
+    #[serde(rename = "lfm2_audio", alias = "lfm3_audio", alias = "lfm3_omni")]
     Lfm2Audio,
 }
 
@@ -96,7 +97,7 @@ impl FromStr for SpeechLoaderType {
             "omnivoice" => Ok(Self::OmniVoice),
             "chatterbox" => Ok(Self::Chatterbox),
             "outetts" => Ok(Self::OuteTts),
-            "lfm2_audio" => Ok(Self::Lfm2Audio),
+            "lfm2_audio" | "lfm3_audio" | "lfm3_omni" => Ok(Self::Lfm2Audio),
             a => Err(format!(
                 "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`, `outetts`, `lfm2_audio`."
             )),
@@ -321,14 +322,18 @@ fn detect_arch(config: &std::path::Path) -> Result<SpeechLoaderType> {
     }
     let json = std::fs::read_to_string(config)?;
     // not in `auto_detect_from_config`: loaded with no architecture given, this model chats
-    if serde_json::from_str::<serde_json::Value>(&json)?["architectures"][0]
-        == MultimodalLoaderType::Lfm2Audio.causal_lm_name()
-    {
+    let class = &serde_json::from_str::<serde_json::Value>(&json)?["architectures"][0];
+    let chats = [
+        MultimodalLoaderType::Lfm2Audio,
+        MultimodalLoaderType::Lfm3Audio,
+        MultimodalLoaderType::Lfm3Omni,
+    ];
+    if chats.iter().any(|kind| *class == kind.causal_lm_name()) {
         return Ok(SpeechLoaderType::Lfm2Audio);
     }
     SpeechLoaderType::auto_detect_from_config(&json).ok_or_else(|| {
         anyhow::anyhow!(
-            "`{}` is not the config of a Dia, Kokoro, Phonon, Qwen3-TTS, OmniVoice or LFM2-Audio model; pass the architecture explicitly",
+            "`{}` is not the config of a Dia, Kokoro, Phonon, Qwen3-TTS, OmniVoice, LFM2-Audio, LFM3-Audio or LFM3-Omni model; pass the architecture explicitly",
             config.display()
         )
     })
@@ -1480,7 +1485,21 @@ impl Pipeline for SpeechPipeline {
                     inference_tensor::bail!("OuteTTS was given another model's speech config")
                 }
                 #[cfg(feature = "models-ssm")]
-                (SpeechModel::Lfm2Audio(model), SpeechGenerationConfig::Lfm2Audio { sampling }) => {
+                (
+                    SpeechModel::Lfm2Audio(model),
+                    SpeechGenerationConfig::Lfm2Audio {
+                        temperature,
+                        top_k,
+                        max_frames,
+                    },
+                ) => {
+                    let own = model.sampling();
+                    let sampling = inference_models_speech::Lfm2AudioSampling {
+                        temperature: temperature.unwrap_or(own.temperature),
+                        top_k: top_k.unwrap_or(own.top_k),
+                        max_frames: max_frames.unwrap_or(own.max_frames),
+                        ..own
+                    };
                     model
                         .generate(
                             prompt,
@@ -1536,9 +1555,7 @@ impl Pipeline for SpeechPipeline {
             }
             SpeechModel::OuteTts(model) => model.validate(options).map_err(|err| err.to_string()),
             #[cfg(feature = "models-ssm")]
-            SpeechModel::Lfm2Audio(_) => {
-                Lfm2AudioSpeaker::validate(options).map_err(|err| err.to_string())
-            }
+            SpeechModel::Lfm2Audio(model) => model.validate(options).map_err(|err| err.to_string()),
         }
     }
 

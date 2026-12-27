@@ -1,22 +1,34 @@
-//! LFM3-VL (`Lfm3VlForConditionalGeneration`): a hybrid vision tower in front of LFM3, for images and video.
+//! LFM3-VL (`Lfm3VlForConditionalGeneration`): a hybrid vision tower in front of LFM3, for images and video. LFM3-Audio
+//! has the parts of `lfm3_audio` in its place, and LFM3-Omni both.
 
 pub mod inputs_processor;
 pub mod vision;
 
 use std::{
     any::Any,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
-use inference_quant::ShardedVarBuilder;
-use inference_tensor::{Device, Result, Tensor};
+use inference_nn::loaders::AUDIO_DETOKENIZER_KEY;
+use inference_quant::{PackFactor, ShardedVarBuilder};
+use inference_tensor::{DType, Device, Result, Tensor};
+use tokenizers::Tokenizer;
 
 use crate::{
     amoe::AnyMoeBaseModelMixin,
     kv_cache::EitherCache,
     layers::Activation,
     lfm2,
-    media_inputs::{image_prompt::ImagePromptArgs, media::place_token_features},
+    lfm2_audio::{
+        reply::{ReplySpeaker, ReplyStep, speak, without_tokens},
+        speech::CodecSource,
+    },
+    lfm3_audio::{self, AudioConfig, reply::speaker, tower::AudioTower},
+    media_inputs::{
+        audio_reply::{AudioReplyHandle, AudioReplyOptions},
+        image_prompt::ImagePromptArgs,
+        media::place_token_features,
+    },
     model::{
         BlockDiffusionMixin, IsqModel, ModelForwardContext, MultimodalModel, NormalLoadingMetadata,
         NormalModel,
@@ -32,7 +44,11 @@ use crate::{
 
 use vision::VisionTower;
 
-pub(crate) const MODEL: &str = "LFM3-VL";
+const VL: &str = "LFM3-VL";
+const AUDIO: &str = "LFM3-Audio";
+const OMNI: &str = "LFM3-Omni";
+const SPEECH_NEEDS: &str = "These weights lack LFM3's depth decoder or its codec. To hear replies, load the original \
+    safetensors repository or a UQFF written from it.";
 /// Where a checkpoint keeps the text model.
 pub(crate) const TEXT: &str = "model.language_model";
 const ENCODER_CACHE_IMAGES: usize = 32;
@@ -113,41 +129,184 @@ impl Config {
     }
 }
 
+/// The config of a model that sees, hears or does both.
+#[derive(Debug, Clone)]
+pub struct MediaConfig {
+    pub vision: Option<Config>,
+    pub audio: Option<AudioConfig>,
+    /// `inference_nn::loaders::AUDIO_DETOKENIZER_KEY`, where the model has a codec
+    pub codec: Option<serde_json::Value>,
+}
+
+impl MediaConfig {
+    pub fn from_json(json: &str) -> anyhow::Result<Self> {
+        let config: serde_json::Value = serde_json::from_str(json)?;
+        let has = |key: &str| config.get(key).is_some();
+        let vision = has("vision_config").then(|| Config::from_json(json));
+        let audio = lfm3_audio::config::hears(&config).then(|| AudioConfig::from_json(json));
+        let config = Self {
+            vision: vision.transpose()?,
+            audio: audio.transpose()?,
+            codec: config.get(AUDIO_DETOKENIZER_KEY).cloned(),
+        };
+        anyhow::ensure!(
+            config.vision.is_some() || config.audio.is_some(),
+            "an LFM3 media config has neither a vision nor an audio encoder"
+        );
+        Ok(config)
+    }
+
+    pub fn text(&self) -> &lfm2::Config {
+        let vision = self.vision.as_ref().map(|cfg| &cfg.text_config);
+        vision
+            .or(self.audio.as_ref().map(|cfg| &cfg.text))
+            .expect("one of the two")
+    }
+
+    /// Where the checkpoint keeps the text model.
+    pub fn text_name(&self) -> &'static str {
+        self.audio.as_ref().map_or(TEXT, |cfg| cfg.names.text)
+    }
+
+    /// The weights that hear and speak, counted as f32 where the model keeps them so.
+    pub fn audio_elems(&self) -> anyhow::Result<usize> {
+        let Some(audio) = &self.audio else {
+            return Ok(0);
+        };
+        let stack = |cfg: &lfm2::Config| -> usize {
+            let layers = cfg.layer_sizes_in_bytes(DType::U8, PackFactor::ONE);
+            layers.into_iter().sum()
+        };
+        let widened = DType::F32.size_in_bytes() / DType::BF16.size_in_bytes();
+        let encoder = widened * (stack(&audio.encoder.stack) + audio.encoder.front_elems());
+        let (Some(codec), Some(speech)) = (&self.codec, &audio.speech) else {
+            return Ok(encoder);
+        };
+        let (dim, width) = (speech.depth.hidden_size, audio.text.hidden_size);
+        let codes = speech.codebooks * speech.rows * (dim + width);
+        let depth = codes + speech.codebooks * dim * width + stack(&speech.depth);
+        let codec = CodecSource::new(codec.clone()).size_in_bytes(speech.codebooks)?;
+        Ok(encoder + depth + codec / DType::BF16.size_in_bytes())
+    }
+
+    pub fn model(&self) -> &'static str {
+        match (&self.vision, &self.audio) {
+            (_, None) => VL,
+            (None, Some(_)) => AUDIO,
+            (Some(_), Some(_)) => OMNI,
+        }
+    }
+}
+
+/// What a step knows of its replies: those spoken, and what the others may not say.
+pub struct ReplyArgs {
+    pub(crate) spoken: Option<ReplyStep>,
+    pub(crate) unspeakable: Vec<u32>,
+}
+
 pub struct Lfm3VlModel {
-    tower: VisionTower,
+    model: &'static str,
+    text_name: &'static str,
+    vision: Option<VisionTower>,
+    audio: Option<AudioTower>,
+    speaker: Option<ReplySpeaker>,
     text: lfm2::Model,
+    vocab: usize,
     encoder_cache: Mutex<EncoderCacheManager>,
+    /// what to add to the logits of a reply in text alone
+    text_only: OnceLock<Tensor>,
 }
 
 impl Lfm3VlModel {
     pub fn new(
-        cfg: &Config,
+        cfg: &MediaConfig,
         vb: ShardedVarBuilder,
         is_gptx: bool,
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
-    ) -> Result<Self> {
+    ) -> anyhow::Result<Self> {
         let vb_tower = vb.clone().without_lora_registry();
         let vb_tower = vb_tower.set_device(normal_loading_metadata.real_device.clone());
+        let vision = cfg.vision.as_ref();
+        let audio = cfg.audio.as_ref();
+        let tower = |audio: &AudioConfig| AudioTower::new(&audio.encoder, &audio.names, &vb_tower);
+        let speaker = audio.map(|audio| speaker(cfg.model(), audio, cfg.codec.clone(), &vb_tower));
         Ok(Self {
-            tower: VisionTower::new(cfg, &vb_tower)?,
+            model: cfg.model(),
+            text_name: cfg.text_name(),
+            vision: vision
+                .map(|vision| VisionTower::new(vision, &vb_tower))
+                .transpose()?,
+            audio: audio.map(tower).transpose()?,
+            speaker: speaker.transpose()?.flatten(),
             text: lfm2::Model::new_inner(
-                &cfg.text_config,
-                vb.pp(TEXT),
+                cfg.text(),
+                vb.pp(cfg.text_name()),
                 vb.pp("lm_head"),
                 is_gptx,
                 normal_loading_metadata,
                 attention_mechanism,
             )?,
+            vocab: cfg.text().vocab_size,
             encoder_cache: Mutex::new(EncoderCacheManager::new(ENCODER_CACHE_IMAGES)),
+            text_only: OnceLock::new(),
+        })
+    }
+
+    /// `logits` of replies in text alone, without the tokens that open speech or stand for media.
+    fn without_speech(&self, logits: &Tensor, tokens: &[u32]) -> Result<Tensor> {
+        if self.text_only.get().is_none() {
+            let mask = without_tokens(tokens, self.vocab, logits.device())?;
+            let _ = self.text_only.set(mask);
+        }
+        // not every step's logits have the same type
+        let mask = self.text_only.get().expect("set above");
+        logits.broadcast_add(&mask.to_dtype(logits.dtype())?)
+    }
+
+    fn logits(
+        &self,
+        input_ids: &Tensor,
+        mut embeds: Tensor,
+        ReplyArgs {
+            spoken,
+            unspeakable,
+        }: ReplyArgs,
+        ctx: &mut ModelForwardContext<'_>,
+    ) -> Result<Tensor> {
+        let (Some(speaker), Some(step)) = (&self.speaker, spoken) else {
+            let logits = self.text.forward_embeds(input_ids, embeds, ctx)?;
+            return self.without_speech(&logits, &unspeakable);
+        };
+        if !step.frames.is_empty() {
+            let token = Tensor::new(&[step.frame_token], embeds.device())?;
+            embeds = speaker.place_frames(embeds, input_ids, &step, &self.text.embed(&token)?)?;
+        }
+        let hidden = self.text.hidden_embeds(input_ids, embeds, ctx)?;
+        let logits = ctx.lm_head(self.text.head(), &hidden)?;
+        speak(&hidden, &logits, &step, |logits| {
+            self.without_speech(logits, &unspeakable)
         })
     }
 }
 
 impl IsqModel for Lfm3VlModel {
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
-        let mut tensors = self.tower.residual_tensors();
-        tensors.extend(self.text.residual_tensors_m(UnVarBuilder::new().pp(TEXT)));
+        let uvb = UnVarBuilder::new();
+        if let Some(vision) = &self.vision {
+            uvb.extend(vision.residual_tensors());
+        }
+        if let Some(audio) = &self.audio {
+            audio
+                .residual_tensors(&uvb)
+                .expect("views of weights already loaded");
+        }
+        if let Some(speaker) = &self.speaker {
+            speaker.residual_tensors(&uvb);
+        }
+        let mut tensors = uvb.to_safetensors();
+        let text = UnVarBuilder::new().pp(self.text_name);
+        tensors.extend(self.text.residual_tensors_m(text));
         tensors
     }
 }
@@ -168,16 +327,42 @@ impl MultimodalModel for Lfm3VlModel {
         model_specific_args: Box<dyn Any>,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        let ImagePromptArgs { mut images, .. } = *model_specific_args
+        let ImagePromptArgs {
+            mut images,
+            clips,
+            replies,
+            ..
+        } = *model_specific_args
             .downcast()
             .expect("an image model's arguments are `ImagePromptArgs`");
         let mut embeds = self.text.embed(input_ids)?;
         images.sort_by_key(|image| image.token);
         for images in images.chunk_by(|a, b| a.token == b.token) {
-            let features = encode_images(&self.tower, images, &self.encoder_cache)?;
-            embeds = place_token_features(&embeds, input_ids, images[0].token, &features, MODEL)?;
+            let Some(tower) = &self.vision else {
+                inference_tensor::bail!("{} sees no images", self.model)
+            };
+            let features = encode_images(tower, images, &self.encoder_cache)?;
+            let token = images[0].token;
+            embeds = place_token_features(&embeds, input_ids, token, &features, self.model)?;
         }
-        self.text.forward_embeds(input_ids, embeds, ctx)
+        if let (Some(tower), Some(clip)) = (&self.audio, clips.first()) {
+            let token = clip.token;
+            let heard = clips
+                .iter()
+                .map(|clip| tower.forward(&clip.features.to_device(tower.device())?))
+                .collect::<Result<Vec<_>>>()?;
+            let heard = Tensor::cat(&heard, 0)?;
+            embeds = place_token_features(&embeds, input_ids, token, &heard, self.model)?;
+        }
+        match replies {
+            Some(replies) => {
+                let replies = *replies
+                    .downcast()
+                    .expect("LFM3's prompt gives its replies as `ReplyArgs`");
+                self.logits(input_ids, embeds, replies, ctx)
+            }
+            None => self.text.forward_embeds(input_ids, embeds, ctx),
+        }
     }
 
     fn device(&self) -> &Device {
@@ -214,6 +399,25 @@ impl MultimodalModel for Lfm3VlModel {
 
     fn supports_mixed_media_batches(&self) -> bool {
         true
+    }
+
+    fn speaks_replies(&self) -> bool {
+        self.speaker.is_some()
+    }
+
+    fn speech_needs(&self) -> Option<&'static str> {
+        (self.audio.is_some() && self.speaker.is_none()).then_some(SPEECH_NEEDS)
+    }
+
+    fn start_audio_reply(
+        &self,
+        options: &AudioReplyOptions,
+        tokenizer: &Tokenizer,
+    ) -> Result<Option<AudioReplyHandle>> {
+        self.speaker
+            .as_ref()
+            .map(|speaker| speaker.start(options, tokenizer))
+            .transpose()
     }
 
     fn encoder_cache(&self) -> Option<&Mutex<EncoderCacheManager>> {

@@ -35,6 +35,7 @@ use super::{
     },
     lfm2_audio_bindings::{self, build_lfm2_audio_bindings, synthesize_lfm2_audio_config},
     lfm2_vl_bindings::build_lfm2_vl_bindings,
+    lfm3_audio_bindings,
     lfm3_vl_bindings::{self, build_lfm3_vl_bindings, synthesize_lfm3_vl_config},
     lighton_ocr_bindings::{self, build_lighton_ocr_bindings, synthesize_lighton_ocr_config},
     ling3_vl_bindings::{self, build_ling3_vl_bindings, synthesize_ling3_vl_config},
@@ -484,7 +485,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 67] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 68] = [
     (
         cohere2_vision_bindings::PROJECTOR,
         cohere2_vision_bindings::TEXT_ARCHITECTURE,
@@ -688,6 +689,11 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 67] = [
     ),
     (
         lfm3_vl_bindings::PROJECTOR,
+        lfm3_vl_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::Lfm3Vl,
+    ),
+    (
+        lfm3_audio_bindings::PROJECTOR,
         lfm3_vl_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::Lfm3Vl,
     ),

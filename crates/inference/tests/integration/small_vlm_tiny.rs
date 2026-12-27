@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::Context;
 use image::{DynamicImage, Rgb, RgbImage};
 use inference::{
-    AudioInput, GgufModelBuilder, MessageMedia, Model, ModelDType, MultimodalLoaderType,
+    AudioInput, GgufModelBuilder, IsqType, MessageMedia, Model, ModelDType, MultimodalLoaderType,
     MultimodalMessages, MultimodalModelBuilder, PagedAttentionMetaBuilder, RequestBuilder,
     TextMessageRole,
 };
@@ -40,7 +40,7 @@ use inference_models_qwen::{
     minicpm_v::{MiniCpmVConfig, inputs_processor::MiniCpmVImagePrompt},
     sensenova_u1::{SenseNovaU1Config, inputs_processor::SenseNovaImagePrompt},
 };
-use inference_models_ssm::lfm3_vl::{Config as Lfm3VlConfig, inputs_processor::Lfm3ImagePrompt};
+use inference_models_ssm::lfm3_vl::{MediaConfig, inputs_processor::Lfm3Prompt};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_nn::media_inputs::{
     image_prompt::{ImagePrompt, PromptToken},
@@ -58,6 +58,8 @@ mod traces;
 
 const COUNT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 const COUNT_POLLS: usize = 500;
+/// The fixtures without a vision tower.
+pub(crate) const HEARS_ONLY: [&str; 1] = ["lfm3_audio"];
 pub(crate) const FIXTURES: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/small_vlm_tiny");
 const GOLDEN: &str = "golden.json";
@@ -79,6 +81,8 @@ const WITH_CONFIG: &[&str] = &["lighton_ocr3"];
 const DEFAULT_SAMPLE_RATE: u32 = 16_000;
 const HISS_PERIOD: u64 = 1009;
 const VIDEO_FPS: f64 = 2.0;
+// a token the model rules out reads as the least f32 probability
+const LEAST_LOGPROB: f32 = -80.0;
 const CPU_TOL: f32 = 5e-3;
 const CUDA_TOL: f32 = 6e-2;
 // its first video chat moves by 0.17 on the CPU when only the K/V cache is f16; the least mistake moves it by 10
@@ -131,7 +135,7 @@ struct Pixels {
 
 #[derive(serde::Deserialize)]
 struct Golden {
-    image_token: u32,
+    image_token: Option<u32>,
     /// width and height
     images: Vec<(u32, u32)>,
     pixels: Vec<Pixels>,
@@ -292,7 +296,8 @@ async fn difference(model: &Model, golden: &Golden, chat: &Chat) -> anyhow::Resu
         );
         let expected = log_softmax(logits);
         for entry in &step.top_logprobs {
-            worst = worst.max((entry.logprob - expected[entry.token_id as usize]).abs());
+            let expected = expected[entry.token_id as usize].max(LEAST_LOGPROB);
+            worst = worst.max((entry.logprob.max(LEAST_LOGPROB) - expected).abs());
         }
         let ours = step.top_logprobs[0].token_id;
         anyhow::ensure!(ours == *token, "{ours} for {token}, off by {worst}");
@@ -387,7 +392,7 @@ fn check_images(prompt: &dyn ImagePrompt, fixture: &Path, golden: &Golden) -> an
         PromptToken::Id(id) => *id,
         PromptToken::Text(text) => names[*text],
     };
-    assert_eq!(id(&prompt.placeholder()), golden.image_token);
+    assert_eq!(Some(id(&prompt.placeholder())), golden.image_token);
     let mut runs = Vec::new();
     for (&size, expected) in golden.images.iter().zip(&golden.pixels) {
         let prepared = prompt.prepare(&picture(size), &config)?;
@@ -418,7 +423,10 @@ fn check_images(prompt: &dyn ImagePrompt, fixture: &Path, golden: &Golden) -> an
             let at = at.ok_or_else(|| anyhow::anyhow!("image {image}'s tokens are missing"))?;
             ids = &ids[at + run.len()..];
         }
-        assert!(!ids.contains(&golden.image_token), "image tokens left over");
+        assert!(
+            !ids.contains(&golden.image_token.expect("a model of images")),
+            "image tokens left over"
+        );
     }
     Ok(())
 }
@@ -468,13 +476,18 @@ async fn chats_as_published(fixture: &Path) -> anyhow::Result<()> {
                 }
                 let together = chats.iter().map(|chat| difference(&model, golden, chat));
                 let together = futures::future::join_all(together).await;
-                // the first has no image; a recurrent model has snapshots of some of the rest
-                let is_served =
-                    |result: &anyhow::Result<(f32, usize)>| !matches!(result, Ok((_, 0)));
-                if paged && cuda && !together.iter().skip(1).any(is_served) {
+                // one twice in a row: what a recurrent model still holds of chats sent at once depends on their order
+                let longest = chats.iter().max_by_key(|chat| chat.ids.len());
+                let longest = longest.expect("a fixture with chats");
+                let mut again = Vec::new();
+                for _ in 0..2 {
+                    again.push(difference(&model, golden, longest).await);
+                }
+                if paged && cuda && matches!(again[1], Ok((_, 0))) {
                     failures.push(format!("{label}: the prefix cache served nothing"));
                 }
-                for (round, results) in [("alone", alone), ("together", together)] {
+                for (round, results) in [("alone", alone), ("together", together), ("again", again)]
+                {
                     for (i, result) in results.into_iter().enumerate() {
                         eprintln!("{label} chat {i} {round}: {result:?}");
                         match result {
@@ -1318,8 +1331,45 @@ async fn ling3_vl_answers_as_published() -> anyhow::Result<()> {
 #[tokio::test]
 async fn lfm3_vl_answers_as_published() -> anyhow::Result<()> {
     let name = "lfm3_vl";
-    let config = Lfm3VlConfig::from_json(&config(name)?)?;
-    answers_as_published(name, &Lfm3ImagePrompt::new(&config)).await
+    let config = MediaConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &Lfm3Prompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn lfm3_omni_answers_as_published() -> anyhow::Result<()> {
+    let name = "lfm3_omni";
+    let config = MediaConfig::from_json(&config(name)?)?;
+    answers_as_published(name, &Lfm3Prompt::new(&config)).await
+}
+
+#[tokio::test]
+async fn lfm3_audio_answers_as_published() -> anyhow::Result<()> {
+    chats_as_published(&Path::new(FIXTURES).join("lfm3_audio")).await
+}
+
+// not every step's logits have the same type there, and all lose the tokens that open speech
+#[tokio::test]
+async fn lfm3_audio_answers_from_a_quantized_head() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let fixture = Path::new(FIXTURES).join("lfm3_audio");
+    let golden = golden(&fixture)?;
+    let checkpoint = copied(&fixture, false)?;
+    let model = MultimodalModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_dtype(ModelDType::BF16)
+        .with_isq(IsqType::Q8_0)
+        .with_device("cuda:0")
+        .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    for chat in &golden.chats {
+        let steps = chat.tokens.len();
+        let request = request(&golden, chat).set_sampler_max_len(steps);
+        let response = model.send_chat_request(request).await?;
+        assert_eq!(response.usage.completion_tokens, steps);
+    }
+    Ok(())
 }
 
 #[tokio::test]

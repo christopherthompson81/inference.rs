@@ -58,6 +58,8 @@ CLIP_STD = [0.26862954, 0.26130258, 0.27577711]
 # the largest value of FP8's E4M3
 FP8_MAX = 448
 IMAGENET_MEAN, IMAGENET_STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
+# the logit of a token the published code never samples
+SUPPRESSED = -1e30
 
 # width and height: one that grows a little, one that shrinks, a tall one
 IMAGES = [(150, 90), (260, 180), (70, 300)]
@@ -3858,6 +3860,261 @@ class Lfm3Vl(SmallVlm):
         }
 
 
+class Lfm3Omni(Lfm3Vl):
+    """Its projectors, and the part that spells speech, which no answer in text reads."""
+
+    SPECIALS = Lfm3Vl.SPECIALS | {"<|pad|>": "<|text_end|>"}
+    ADDED = ["<|video|>", "<|audio|>", "<|audio_out|>", "<|audio_start|>", "<|mixed_start|>"]
+    PAD, ENDS = "<|im_end|>", ["<|im_end|>", "<|text_end|>"]
+    UNSPEAKABLE = ["<|image|>", "<|video|>", "<|audio|>", "<|audio_out|>", "<|audio_start|>", "<|mixed_start|>"]
+    # one shorter than a window, and one an uneven number of frames long
+    CLIPS = [(300, 0), (11200, 1), (35410, 2)]
+    HISS = 0.02
+    # its clips are only its own: a video is seen without its sound
+    CHATS = Lfm3Vl.CHATS + [
+        [("user", [("audio", 0)], "What is said?")],
+        [("user", [("audio", 2)], "Say it again."), ("assistant", [], "Two lines"),
+         ("user", [("image", 1), ("audio", 1)], "And in this one?")],
+    ]
+    PACKAGE, KIND = "published_lfm3_omni", "Omni"
+    MELS, CHANNELS, HEARD, HEARD_FF, HEARD_WINDOW = 128, 4, 32, 64, 5
+    HEARD_LAYERS = ["conv", "full_attention", "conv", "full_attention"]
+    CODEBOOKS, LEVELS, DEPTH, DEPTH_FF = 12, [4, 4], 32, 48
+    HEARS = {
+        "encoder_stride": 8, "feature_size": MELS, "hop_length": 160, "log_floor": -12.0, "n_fft": 400,
+        "normalization_divisor": 4.0, "normalization_offset": 4.0, "padding_side": "right", "padding_value": 0.0,
+        "return_attention_mask": True, "sampling_rate": 16000, "win_length": 400,
+    }
+    PROCESSOR = Lfm3Vl.PROCESSOR | {
+        "video_processor": Lfm3Vl.PROCESSOR["video_processor"] | {"max_frames": 384},
+        "feature_extractor": HEARS | {"feature_extractor_type": "Lfm3OmniFeatureExtractor"},
+        "processor_class": "Lfm3OmniProcessor",
+    }
+
+    def config(self):
+        encoder = {
+            "architectures": None, "block_auto_adjust_ff_dim": True, "block_ffn_dim_multiplier": 1.0, "block_multiple_of": 8,
+            "bos_token_id": 1, "conv_L_cache": 3, "conv_bias": False,
+            "eos_token_id": None, "hidden_size": self.HEARD, "intermediate_size": self.HEARD_FF * 3 // 2,
+            "layer_types": self.HEARD_LAYERS, "max_position_embeddings": 512, "model_type": "lfm2", "norm_eps": 1e-05,
+            "num_attention_heads": 2, "num_hidden_layers": len(self.HEARD_LAYERS), "num_key_value_heads": 1,
+            "pad_token_id": 0, "rope_parameters": {"rope_theta": 1000000.0, "rope_type": "default"},
+            "tie_word_embeddings": True, "vocab_size": 2,
+        }
+        depth = {
+            "bos_token_id": None, "conv_L_cache": 7, "conv_bias": False, "eos_token_id": None, "head_dim": 8,
+            "hidden_size": self.DEPTH, "intermediate_size": self.DEPTH_FF, "layer_types": ["full_attention"] * 2,
+            "max_position_embeddings": self.CODEBOOKS, "model_type": "lfm3", "norm_eps": 1e-05,
+            "num_attention_heads": 4, "num_hidden_layers": 2, "num_key_value_heads": 2, "pad_token_id": None,
+            "rope_parameters": {"full_attention": {
+                "partial_rotary_factor": 1.0, "rope_theta": 1000000.0, "rope_type": "default"}},
+            "sliding_window": 256, "tie_word_embeddings": True, "use_cache": False, "use_sandwich_norm": False,
+            "vocab_size": 1,
+        }
+        codes = int(np.prod(self.LEVELS))
+        return super().config() | {
+            "architectures": ["Lfm3OmniForConditionalGeneration"], "model_type": "lfm3_omni",
+            "audio_encoder_config": {
+                "conv_channels": self.CHANNELS, "hidden_size": self.HEARD, "model_type": "lfm3_omni_encoder",
+                "num_mel_bins": self.MELS, "sliding_window": self.HEARD_WINDOW, "text_config": encoder},
+            "audio_eos_code": codes, "audio_out_token_id": self.token("<|audio_out|>"),
+            "audio_start_token_id": self.token("<|audio_start|>"), "audio_token_id": self.token("<|audio|>"),
+            "codebook_size": codes + 1, "depth_config": depth, "interleaved_n_audio": 12, "interleaved_n_text": 6,
+            "maskgit_schedule": [4, 4, 4], "mixed_start_token_id": self.token("<|mixed_start|>"),
+            "num_codebooks": self.CODEBOOKS, "text_end_token_id": self.token("<|text_end|>"),
+        }
+
+    def weights(self):
+        return super().weights() | self.audio_weights(self.config())
+
+    def audio_weights(self, c):
+        heard, spoken, tower = c["audio_encoder_config"], c["depth_config"], "model.audio_encoder"
+        channels, width, ff, hidden = self.CHANNELS, self.HEARD, self.HEARD_FF, c["text_config"]["hidden_size"]
+        convs = {"conv_in": (channels, 1, 3, 3), "conv_mid": (channels, 1, 3, 3), "conv_end": (channels, 1, 3, 3),
+                 "lin_mid": (channels, channels, 1, 1), "lin_end": (channels, channels, 1, 1),
+                 "lin_out": (width, channels * self.MELS // 8, 1)}
+        # uneven, or the projector's own norm would undo it
+        t = {f"{tower}.lfm.embedding_norm.weight": torch.exp(rand(width, std=0.8).float())}
+        for name, shape in convs.items():
+            t |= {f"{tower}.downsample.{name}.weight": rand(*shape, std=0.4),
+                  f"{tower}.downsample.{name}.bias": rand(shape[0], std=0.1)}
+        head, kv = width // 2, width // 2
+        for i, kind in enumerate(heard["text_config"]["layer_types"]):
+            p = f"{tower}.lfm.layers.{i}"
+            t |= {f"{p}.operator_norm.weight": norm(width), f"{p}.ffn_norm.weight": norm(width),
+                  f"{p}.feed_forward.w1.weight": rand(ff, width, std=0.3),
+                  f"{p}.feed_forward.w2.weight": rand(width, ff, std=0.3),
+                  f"{p}.feed_forward.w3.weight": rand(ff, width, std=0.3)}
+            if kind == "conv":
+                t |= {f"{p}.conv.conv.weight": rand(width, 1, 3, std=1.0),
+                      f"{p}.conv.in_proj.weight": rand(3 * width, width, std=0.3),
+                      f"{p}.conv.out_proj.weight": rand(width, width, std=0.3)}
+                continue
+            shapes = {"q_proj": (width, width), "k_proj": (kv, width), "v_proj": (kv, width), "out_proj": (width, width)}
+            t |= {f"{p}.self_attn.{name}.weight": rand(*shape, std=0.8) for name, shape in shapes.items()}
+            t |= {f"{p}.self_attn.{name}_layernorm.weight": 1.5 * norm(head) for name in "qk"}
+        t |= layer_norm("model.audio_projector.layer_norm", width) \
+            | linear_weights("model.audio_projector.linear_1", hidden, width, std=0.8) \
+            | linear_weights("model.audio_projector.linear_2", hidden, hidden, std=0.8)
+        decoder, dim, rows = "model.depth_decoder", self.DEPTH, c["codebook_size"]
+        t |= linear_weights(f"{decoder}.depth_linear", self.CODEBOOKS * dim, hidden, std=0.08)
+        t |= {f"{decoder}.mask_embedding": rand(dim),
+              "model.codebook_embedding.weight": rand(self.CODEBOOKS * rows, hidden, std=0.3)}
+        for i in range(self.CODEBOOKS):
+            p = f"{decoder}.depth_embeddings.{i}"
+            # large, so that the codes a frame already has weigh on the rest
+            t |= {f"{p}.embedding.weight": rand(rows, dim, std=1.0), f"{p}.embedding_norm.weight": norm(dim)}
+        stack = published_tiny.lfm3_weights(spoken)
+        t |= {f"{decoder}.{name}": value for name, value in stack.items() if "embed_tokens" not in name}
+        return t
+
+    def modules(self):
+        names = {"Omni": ("modeling_lfm3_omni", "configuration_lfm3_omni", "feature_extraction_lfm3_omni",
+                          "processing_lfm3_omni"),
+                 "Audio": ("modeling_lfm3_audio", "configuration_lfm3_audio", "feature_extraction_lfm3_audio",
+                           "processing_lfm3_audio")}[self.KIND]
+        return [published(self.PACKAGE, self.remote, module) for module in names]
+
+    def load(self, dtype=torch.float32, device="cpu", **kwargs):
+        from transformers import AutoTokenizer
+
+        self.modeling, configuration, features, processing = self.modules()
+        config = getattr(configuration, f"Lfm3{self.KIND}Config").from_pretrained(self.out)
+        self.load_model(getattr(self.modeling, f"Lfm3{self.KIND}ForConditionalGeneration"), dtype, device,
+                        config=config, **kwargs)
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        extractor = getattr(features, f"Lfm3{self.KIND}FeatureExtractor")(**self.HEARS)
+        template = (self.out / "chat_template.jinja").read_text()
+        self.image_token = getattr(config, "image_token_id", None)
+        # what `generate` keeps from a reply asked for in text
+        never = [token for token in range(len(self.tokenizer))
+                 if self.tokenizer.convert_ids_to_tokens(token) in self.UNSPEAKABLE]
+        assert len(never) == len(self.UNSPEAKABLE), never
+
+        def kept_from(_module, _inputs, logits):
+            logits[..., never] = SUPPRESSED
+            return logits
+
+        self.keeping = self.model.lm_head.register_forward_hook(kept_from)
+        kind = getattr(processing, f"Lfm3{self.KIND}Processor")
+        self.processor = kind(**self.sees(), feature_extractor=extractor, tokenizer=self.tokenizer,
+                              chat_template=template)
+
+    @torch.no_grad()
+    def generate(self, inputs, steps, top):
+        # the published `generate` gives no logits
+        inputs, answer = {name: value.to(self.device) for name, value in inputs.items()}, []
+        length, cache = inputs["input_ids"].shape[1], None
+        while True:
+            out = self.model(**inputs, past_key_values=cache, use_cache=True)
+            values = out.logits[0, -1].float().log_softmax(-1).topk(top)
+            token, cache = values.indices[0].item(), out.past_key_values
+            answer.append((token, list(zip(values.indices.tolist(), values.values.tolist()))))
+            if token in self.stops() or len(answer) == steps:
+                return answer
+            seen = length + len(answer)
+            inputs = {"input_ids": torch.tensor([[token]], device=self.device),
+                      "attention_mask": torch.ones((1, seen), dtype=torch.long, device=self.device),
+                      "position_ids": torch.tensor([[seen - 1]], device=self.device)}
+
+    def clip(self, i):
+        return sound(*self.CLIPS[i], self.SAMPLE_RATE, self.HISS)
+
+    def sees(self):
+        self.towers, images, films = (
+            published(self.PACKAGE, self.remote, module)
+            for module in ("modeling_lfm3_vl", "image_processing_lfm3_vl", "video_processing_lfm3_vl"))
+        settings = lambda section: {k: v for k, v in self.PROCESSOR[section].items() if not k.endswith("_type")}
+        transformers.image_processing_backends.TorchvisionBackend.resize = with_pillow
+        return {"image_processor": images.Lfm3VlImageProcessor(**settings("image_processor")),
+                "video_processor": films.Lfm3VlVideoProcessor(**settings("video_processor"))}
+
+    def inputs(self, turns, images):
+        text = self.processor.apply_chat_template(self.messages(turns, images), tokenize=False, add_generation_prompt=True)
+        media = [item if isinstance(item, tuple) else ("image", item) for _, shown, _ in turns for item in shown]
+        of = lambda wanted: [i for kind, i in media if kind == wanted]
+        films = [self.film(i) for i in of("video")]
+        given = {"images": [images[i] for i in of("image")],
+                 "audio": [self.clip(i) for i in of("audio")],
+                 "videos": [frames for frames, _ in films]}
+        given = {name: value for name, value in given.items() if value}
+        if films:
+            given |= {"video_metadata": [about for _, about in films], "do_sample_frames": False}
+        seen = dict(self.processor(text=[text], return_tensors="pt", **given))
+        return {name: value for name, value in seen.items() if torch.is_tensor(value)}
+
+    def heard_mistakes(self):
+        encoder, extractor = self.model.model.audio_encoder, self.processor.feature_extractor
+        return {
+            "attention over the whole clip": lambda: patched(encoder.config, "sliding_window", lambda _: 1 << 20),
+            "no norm before the audio projector": lambda: patched(
+                self.model.model.audio_projector, "layer_norm", lambda _: torch.nn.Identity()),
+            "no norm after the audio encoder": lambda: patched(
+                encoder.lfm, "embedding_norm", lambda _: torch.nn.Identity()),
+            "a floor of -8": lambda: patched(extractor, "log_floor", lambda _: -2.0),
+        }
+
+    def mistakes(self):
+        # LFM3-VL's fixture has those of the images
+        return self.heard_mistakes()
+
+
+class Lfm3Audio(Lfm3Omni):
+    """LFM3-Omni's parts without eyes, under names of their own."""
+
+    CLIPS = [(300, 0), (11200, 1), (35410, 2)]
+    CHATS = [
+        [("user", [], "Hello there")],
+        [("user", [("audio", 0)], "What is said?")],
+        [("user", [("audio", 1), ("audio", 2)], LONG)],
+        [("user", [("audio", 2)], "Say it again."), ("assistant", [], "Two lines"),
+         ("user", [("audio", 1)], "And in this one?")],
+    ]
+    VIDEOS, PIXELS = [], False
+    PACKAGE, KIND = "published_lfm3_audio", "Audio"
+    PROCESSOR = {"feature_extractor": Lfm3Omni.HEARS | {"feature_extractor_type": "Lfm3AudioFeatureExtractor"},
+                 "processor_class": "Lfm3AudioProcessor"}
+    NAMES = {
+        "model.language_model.": "lfm.model.", "model.audio_encoder.downsample.": "encoder.downsample.",
+        "model.audio_encoder.lfm.": "encoder.lfm.lfm.", "model.audio_projector.layer_norm.": "mlp.model.0.",
+        "model.audio_projector.linear_1.": "mlp.model.1.", "model.audio_projector.linear_2.": "mlp.model.3.",
+        "model.codebook_embedding.": "codebook_embedding.", "model.depth_decoder.model.": "depthformer.model.",
+        "model.depth_decoder.": "",
+    }
+
+    def config(self):
+        c = Lfm3Omni(self.out).config()
+        heard = c["audio_encoder_config"]
+        return {
+            "architectures": ["Lfm3AudioForConditionalGeneration"], "model_type": "lfm3_audio", "format_version": 1,
+            "codebooks": self.CODEBOOKS, "audio_vocab_size": c["codebook_size"], "maskgit_steps": 3,
+            "interleaved_n_text": 6, "interleaved_n_audio": 12,
+            "lfm": c["text_config"] | {"architectures": ["Lfm3ForCausalLM"]}, "depthformer": c["depth_config"],
+            "encoder": {"dim_in": self.MELS, "dim_conv": self.CHANNELS, "dim_out": self.HEARD,
+                        "sliding_window": self.HEARD_WINDOW, "lfm": heard["text_config"]},
+            "preprocessor": {"feature_type": "log_mel", "sample_rate": 16000, "n_mels": self.MELS, "n_fft": 400,
+                             "win_length": 400, "hop_length": 160, "logmel_floor": -12.0},
+        } | {name: c[name] for name in ("audio_token_id", "audio_out_token_id", "audio_start_token_id",
+                                        "text_end_token_id", "mixed_start_token_id")}
+
+    def weights(self):
+        kept = {name: value for name, value in Lfm3Omni(self.out).weights().items()
+                if "vision_tower" not in name and "multi_modal_projector" not in name}
+
+        def renamed(name):
+            old = next(old for old in self.NAMES if name.startswith(old))
+            return self.NAMES[old] + name[len(old):]
+
+        t = {renamed(name): value for name, value in kept.items()}
+        # the heads are tied to the tables, and stored all the same
+        heads = {name.replace(".embedding.", ".to_logits."): value.clone() for name, value in t.items()
+                 if name.startswith("depth_embeddings.") and name.endswith(".embedding.weight")}
+        return t | heads
+
+    def sees(self):
+        return {}
+
+
 class KimiK3(SmallVlm):
     """Its published code needs a GPU package for KDA, for which `published_tiny_reference` has a stand-in, and encodes
     chats without a template."""
@@ -5445,7 +5702,7 @@ REMOTE_MODELS = {"sarashina2_vision": Sarashina2Vision, "youtu_vl": YoutuVl, "se
                  "cogvlm": CogVlm, "cogvlm2": CogVlm2, "internvl": InternVl, "phi4_vision": Phi4Vision,
                  "internvl_internlm2": InternVlInternLm2, "dots_ocr": DotsOcr, "step3_vl": Step3Vl,
                  "step3p7": Step3p7, "ling3_vl": Ling3Vl, "mimo_v2_mm": MimoV2Omni, "kimi_k3": KimiK3,
-                 "glm5v": Glm5v, "lfm3_vl": Lfm3Vl}
+                 "glm5v": Glm5v, "lfm3_vl": Lfm3Vl, "lfm3_omni": Lfm3Omni, "lfm3_audio": Lfm3Audio}
 
 
 def answered(vlm, images):

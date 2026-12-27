@@ -727,6 +727,8 @@ macro_rules! multimodal_loader_table {
             },
             Lfm2Vl { cli: "lfm2vl" | "lfm2_vl", hf: "Lfm2VlForConditionalGeneration", loader: Lfm2VlLoader, feature: "models-ssm" },
             Lfm3Vl { cli: "lfm3_vl", hf: "Lfm3VlForConditionalGeneration", loader: Lfm3VlLoader, feature: "models-ssm" },
+            Lfm3Audio { cli: "lfm3_audio", hf: "Lfm3AudioForConditionalGeneration", loader: Lfm3VlLoader, feature: "models-ssm" },
+            Lfm3Omni { cli: "lfm3_omni", hf: "Lfm3OmniForConditionalGeneration", loader: Lfm3VlLoader, feature: "models-ssm" },
             Lfm2Audio { cli: "lfm2_audio", hf: "Lfm2AudioForConditionalGeneration", loader: Lfm2AudioLoader, feature: "models-ssm" },
             DeepSeekV4Vl { cli: "deepseek_v4_vl", hf: "DeepseekV4ForCausalLM" | "DeepseekV41ForCausalLM", loader: DeepSeekV4VlLoader, feature: "models-deepseek" },
             KimiK3Vl { cli: "kimi_k3_vl", hf: "KimiK3ForConditionalGeneration", loader: KimiK3VlLoader, feature: "models-deepseek" },

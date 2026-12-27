@@ -14,7 +14,7 @@ use inference::{
 use tokio::task::JoinSet;
 
 use crate::kept_prefix_tiny::{self, Keeps, PROMPT_LEN, TOLERANCE};
-use crate::small_vlm_tiny::{FIXTURES, copied, picture};
+use crate::small_vlm_tiny::{FIXTURES, HEARS_ONLY, copied, picture};
 use crate::tiny_harness::{image_request, video_request};
 
 #[path = "../support/deepseek_ocr_tiny.rs"]
@@ -77,7 +77,7 @@ const KEPT_TOLERANCE: f32 = if cfg!(feature = "cuda") { 5e-2 } else { 1e-3 };
 // shorter than the prompts, whose pictures it splits or not
 const CHUNK: usize = 32;
 
-const VIDEO_MODELS: [&str; 21] = [
+const VIDEO_MODELS: [&str; 22] = [
     "qwen2_vl",
     "qwen2_5_vl",
     "qwen3_vl",
@@ -99,6 +99,7 @@ const VIDEO_MODELS: [&str; 21] = [
     "mimo_v2_mm",
     "ling3_vl",
     "lfm3_vl",
+    "lfm3_omni",
 ];
 
 // the model reads video, but this checkpoint's chat template gives it no place
@@ -109,8 +110,10 @@ fn refused(name: &str, video: bool) -> Vec<Size> {
     match name {
         "qwen2_vl" | "qwen2_5_vl" | "qwen3_vl" | "qwen3_vl_moe" | "qwen3_5_moe" | "exaone4_5"
         | "paddleocr_vl" | "glm4v" | "glm_ocr" | "minimax_m3_vl" | "sensenova_u1"
-        | "qwen3_omni" | "qwen2_5_omni" | "mimo_v2_mm" | "ling3_vl" | "lfm3_vl" | "hunyuan_vl"
-        | "lighton_ocr3" | "dots_ocr" | "dots3_note" | "sarashina2_vision" => THIN.to_vec(),
+        | "qwen3_omni" | "qwen2_5_omni" | "mimo_v2_mm" | "ling3_vl" | "lfm3_vl" | "lfm3_omni"
+        | "hunyuan_vl" | "lighton_ocr3" | "dots_ocr" | "dots3_note" | "sarashina2_vision" => {
+            THIN.to_vec()
+        }
         "nemotron_omni" if !video => THIN.to_vec(),
         "deepseek_ocr" | "deepseek_v4_vl" => TALL.to_vec(),
         "lighton_ocr" => [&THIN[..], &SMALL[..]].concat(),
@@ -217,6 +220,17 @@ async fn load_reading(dir: &Path, context: usize, reading: Reading) -> anyhow::R
         None => builder,
     };
     Ok(builder.build().await?)
+}
+
+fn clip_request() -> RequestBuilder {
+    let sound = AudioInput {
+        samples: vec![0.1; SAMPLE_RATE as usize],
+        sample_rate: SAMPLE_RATE,
+        channels: 1,
+    };
+    let heard =
+        MultimodalMessages::new().add_audio_message(TextMessageRole::User, "Hear.", vec![sound]);
+    RequestBuilder::from(heard).set_sampler_max_len(1)
 }
 
 async fn ask(model: &Model, size: Size, video: bool) -> Result<(), Error> {
@@ -367,9 +381,12 @@ async fn prefix_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<V
     Ok(faults)
 }
 
-// A prompt that its picture takes one token past the context is refused, one that fits is not.
+// A prompt that its picture or clip takes one token past the context is refused, one that fits is not.
 async fn context_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Vec<String>> {
-    let request = || image_request("Describe.", vec![picture(PLAIN)], 1);
+    let request = || match HEARS_ONLY.contains(&name.as_str()) {
+        true => clip_request(),
+        false => image_request("Describe.", vec![picture(PLAIN)], 1),
+    };
     let model = load(dir.path()).await?;
     let tokens = model
         .send_chat_request(request())
@@ -405,29 +422,27 @@ async fn media_faults(name: String, dir: tempfile::TempDir) -> anyhow::Result<Ve
     let read = card["data"][0]["modalities"]["input"].clone();
     let reads = |medium: &str| read.as_array().unwrap().iter().any(|m| m == medium);
     let clip = VideoInput::from_frames(vec![picture(PLAIN); FRAMES], FPS, None);
-    let sound = AudioInput {
-        samples: vec![0.1; SAMPLE_RATE as usize],
-        sample_rate: SAMPLE_RATE,
-        channels: 1,
-    };
-    let heard =
-        MultimodalMessages::new().add_audio_message(TextMessageRole::User, "Hear.", vec![sound]);
     let mut faults = Vec::new();
     let unplaced = UNPLACED_VIDEO.contains(&name.as_str());
     if reads("video") != (unplaced || VIDEO_MODELS.contains(&name.as_str())) {
         faults.push(format!("{name} lists {read}"));
     }
-    for (medium, request) in [
-        ("video", video_request("Watch.", vec![clip], 1)),
-        ("audio", RequestBuilder::from(heard).set_sampler_max_len(1)),
+    for (medium, listed, request) in [
+        (
+            "image",
+            "vision",
+            image_request("Describe.", vec![picture(PLAIN)], 1),
+        ),
+        ("video", "video", video_request("Watch.", vec![clip], 1)),
+        ("audio", "audio", clip_request()),
     ] {
         let answer = model.send_chat_request(request).await;
         let right = match &answer {
-            Ok(_) => reads(medium) && !(medium == "video" && unplaced),
+            Ok(_) => reads(listed) && !(medium == "video" && unplaced),
             Err(Error::Api(e)) => {
                 let named = e.message.contains(&format!("takes no {medium} input"));
                 e.kind == ApiErrorKind::InvalidRequest
-                    && named != reads(medium)
+                    && named != reads(listed)
                     && (named || (medium == "video" && unplaced))
             }
             Err(_) => false,
@@ -486,7 +501,9 @@ async fn built_models_answer_or_refuse_every_picture() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn fixture_models_answer_or_refuse_every_picture() -> anyhow::Result<()> {
-    assert_faultless(fixture_checkpoints()?, faults).await
+    let mut checkpoints = fixture_checkpoints()?;
+    checkpoints.retain(|(name, _)| !HEARS_ONLY.contains(&name.as_str()));
+    assert_faultless(checkpoints, faults).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

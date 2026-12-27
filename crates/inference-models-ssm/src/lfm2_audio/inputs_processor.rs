@@ -16,7 +16,7 @@ use crate::media_inputs::{
 };
 use crate::paged_attention::PagedAttentionMeta;
 
-use super::{Lfm2AudioConfig, Lfm2AudioSpecificArgs, MODEL};
+use super::{Lfm2AudioConfig, Lfm2AudioSpecificArgs, MODEL, reply};
 
 /// The reference splices clips in as embeddings and names no token for them, so a reserved one stands in.
 pub const AUDIO_TOKEN: &str = "<|reserved_117|>";
@@ -152,7 +152,9 @@ impl MultimodalInputsProcessor for Lfm2AudioInputsProcessor {
             _ => None,
         };
         let replies = match &tokenizer {
-            Some(tokenizer) => super::ReplyStep::of(input_seqs, tokenizer, is_prompt)?,
+            Some(tokenizer) => {
+                super::ReplyStep::of(input_seqs, reply::FRAME_TOKEN, tokenizer, is_prompt)?
+            }
             None => None,
         };
         let text = TextInputs {

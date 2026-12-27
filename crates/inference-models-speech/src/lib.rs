@@ -67,17 +67,24 @@ pub enum SpeechGenerationConfig {
     OuteTts {
         sampling: outetts::OuteTtsSampling,
     },
+    /// the model's own sampling stands for what is `None`
     Lfm2Audio {
-        sampling: Lfm2AudioSampling,
+        temperature: Option<f32>,
+        top_k: Option<usize>,
+        max_frames: Option<usize>,
     },
 }
 
-/// LFM2-Audio's sampling of the codes it speaks; a temperature of 0 takes the likeliest.
+/// How LFM2-Audio and LFM3 sample the codes they speak; a temperature of 0 takes the likeliest.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Lfm2AudioSampling {
     pub temperature: f32,
+    /// 0 keeps every code
     pub top_k: usize,
     pub max_frames: usize,
+    /// what a code of the last `repetition_window` frames is made less likely by; LFM3 alone reads the two
+    pub repetition_penalty: f32,
+    pub repetition_window: usize,
 }
 
 impl Default for Lfm2AudioSampling {
@@ -87,6 +94,8 @@ impl Default for Lfm2AudioSampling {
             temperature: 0.8,
             top_k: 64,
             max_frames: 4096,
+            repetition_penalty: 1.0,
+            repetition_window: 0,
         }
     }
 }
@@ -132,7 +141,9 @@ impl SpeechGenerationConfig {
 
     pub fn lfm2_audio_default() -> Self {
         Self::Lfm2Audio {
-            sampling: Lfm2AudioSampling::default(),
+            temperature: None,
+            top_k: None,
+            max_frames: None,
         }
     }
 

@@ -320,6 +320,8 @@ LiquidAI LFM3 (`LiquidAI/LFM3-1.7B`) mixes LFM2's short convolutions with full-a
 
 LFM3-VL (`LiquidAI/LFM3-VL-2B`) reads images and video, from safetensors or from LiquidAI's GGUF and its `mmproj` file; `inference quantize mmproj` writes that file. A video is seen at two frames a second, 768 frames at most, each pair of frames captioned with its time.
 
+LFM3-Audio (`LiquidAI/LFM3-Audio-2B`) hears clips and speaks; LFM3-Omni (`LiquidAI/LFM3-Omni-2B`) sees as well, a video at 384 frames at most. Both do what the system prompt says: `Perform ASR in English.` transcribes a clip. They can [speak their answers](/guides/models/use-speech-models/#spoken-chat-replies) and [read text aloud](/guides/models/use-speech-models/#lfm3-audio-and-lfm3-omni-text-to-speech) in a male or a female voice. They load from safetensors or from LiquidAI's GGUF and its `mmproj` file, which holds what they hear and speak with. The sound of a video is not read.
+
 The LFM Open License v1.0 covers every LFM3 checkpoint. It allows use and redistribution with the license and notices kept and changes marked, but licenses commercial use only to legal entities with less than 10 million US dollars of annual revenue. Read it before you deploy one.
 
 ## Gemma

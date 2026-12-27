@@ -120,6 +120,20 @@ impl WhisperLogMel {
         frames
     }
 
+    /// The first `count` frames of [`Self::uncentered_frame_count`], log10 floored at `floor` itself, and scaled.
+    pub fn uncentered_frames_above(
+        &self,
+        samples: &[f32],
+        count: usize,
+        floor: f32,
+    ) -> Vec<Vec<f32>> {
+        let mut frames = self.powers_from(samples, 0..count, self.n_fft / 2);
+        for value in frames.iter_mut().flatten() {
+            *value = (value.log10().max(floor) + LOG_OFFSET) / LOG_SCALE;
+        }
+        frames
+    }
+
     // frame 0 starts `first` into the padded signal
     fn powers_from(
         &self,

@@ -298,8 +298,11 @@ pub(crate) fn tiny_models() -> anyhow::Result<Vec<TinyModel>> {
     for name in directories(small_vlm_tiny::FIXTURES)? {
         let fixture = Path::new(small_vlm_tiny::FIXTURES).join(&name);
         models.push(TinyModel {
+            medium: match small_vlm_tiny::HEARS_ONLY.contains(&name.as_str()) {
+                true => Medium::Clip,
+                false => Medium::Picture,
+            },
             name: format!("small_vlm/{name}"),
-            medium: Medium::Picture,
             build: Box::new(move || small_vlm_tiny::copied(&fixture, false)),
         });
     }
@@ -524,6 +527,7 @@ pub(crate) fn layers(dir: &Path) -> anyhow::Result<usize> {
         "llm_config",
         "language_config",
         "thinker_config",
+        "lfm",
     ];
     let text = text.iter().filter_map(|key| match &config[*key] {
         Value::Null => None,

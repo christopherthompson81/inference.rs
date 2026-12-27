@@ -638,8 +638,9 @@ pub fn ling3_vl_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
     ));
     push_qwen3_vision_tensors(checkpoint, &mut spec.tensors, LING3_TOWER, depth, &[])?;
     let merger = format!("{LING3_TOWER}.merger.norm");
-    spec.tensors
-        .retain(|tensor| !tensor.source.root_tensor().starts_with(LING3_MERGER));
+    spec.tensors.retain(|tensor| {
+        !(tensor.source.root_tensors().iter()).any(|root| root.starts_with(LING3_MERGER))
+    });
     push_linear(
         checkpoint,
         &mut spec.tensors,

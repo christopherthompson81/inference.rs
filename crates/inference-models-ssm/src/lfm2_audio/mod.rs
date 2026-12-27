@@ -118,7 +118,7 @@ impl Lfm2AudioModel {
         let logits = ctx.lm_head(self.text.head(), &hidden)?;
         match step.rows.is_empty() {
             true => Ok(logits),
-            false => reply::speak(&hidden, &logits, &step),
+            false => reply::speak(&hidden, &logits, &step, |logits| Ok(logits.clone())),
         }
     }
 }

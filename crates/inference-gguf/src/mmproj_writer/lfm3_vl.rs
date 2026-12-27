@@ -17,6 +17,7 @@ const TOWER: &str = "model.vision_tower";
 const MERGER: &str = "model.multi_modal_projector";
 const CHANNELS: usize = 3;
 const FRAMES: usize = 2;
+const VIDEO_FRAMES: usize = 768;
 
 /// Fails for a setting the layout has no key for, unless it is the one llama.cpp builds in.
 fn require_built_in(config: &Json, pointer: &str, built_in: &Json) -> Result<()> {
@@ -32,14 +33,23 @@ fn require_built_in(config: &Json, pointer: &str, built_in: &Json) -> Result<()>
 }
 
 pub fn lfm3_vl_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
+    spec(checkpoint, VIDEO_FRAMES)
+}
+
+/// The projector's half that sees, for a model that takes `video_frames` of a video at most.
+pub(super) fn spec(checkpoint: &Checkpoint, video_frames: usize) -> Result<MmprojSpec> {
     let mut spec = MmprojSpec::default();
-    push_lfm3_vl_metadata(checkpoint, &mut spec)?;
+    push_lfm3_vl_metadata(checkpoint, &mut spec, video_frames)?;
     push_lfm3_vl_tensors(checkpoint, &mut spec)?;
     require_all_written(checkpoint, &spec, &[TOWER, MERGER])?;
     Ok(spec)
 }
 
-fn push_lfm3_vl_metadata(checkpoint: &Checkpoint, spec: &mut MmprojSpec) -> Result<()> {
+fn push_lfm3_vl_metadata(
+    checkpoint: &Checkpoint,
+    spec: &mut MmprojSpec,
+    video_frames: usize,
+) -> Result<()> {
     let config = &checkpoint.config;
     for (pointer, built_in) in [
         ("/projector_hidden_act", json!("gelu")),
@@ -58,7 +68,7 @@ fn push_lfm3_vl_metadata(checkpoint: &Checkpoint, spec: &mut MmprojSpec) -> Resu
         for (pointer, built_in) in [
             ("/video_processor/fps", json!(2.0)),
             ("/video_processor/min_frames", json!(4)),
-            ("/video_processor/max_frames", json!(768)),
+            ("/video_processor/max_frames", json!(video_frames)),
             ("/video_processor/temporal_patch_size", json!(FRAMES)),
             ("/video_processor/size/shortest_edge", json!(4096)),
             ("/video_processor/size/longest_edge", json!(25_165_824)),

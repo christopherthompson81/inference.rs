@@ -34,6 +34,14 @@ pub trait AudioReply: Send {
     fn sample_rate(&self) -> usize;
     /// The mono samples made since the last call; `last` ends the audio.
     fn take_samples(&mut self, last: bool) -> Result<Vec<f32>>;
+    /// Whether the reply goes on after `token`, one that ends the turn of a reply in text alone.
+    fn goes_on_after(&self, _token: u32) -> bool {
+        false
+    }
+    /// Whether `token` orders the reply rather than being part of its transcript.
+    fn is_marker(&self, _token: u32) -> bool {
+        false
+    }
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 

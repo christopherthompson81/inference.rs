@@ -23,6 +23,7 @@ pub mod lfm2_audio;
 pub mod lfm2_bidirectional;
 pub mod lfm2_decision;
 pub mod lfm2_vl;
+pub mod lfm3_audio;
 pub mod lfm3_vl;
 pub mod loaders;
 pub mod mamba;

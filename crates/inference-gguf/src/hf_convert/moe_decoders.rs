@@ -36,6 +36,26 @@ const LFM2_DEFAULTS: &[(&str, DefaultValue)] = &[("conv_L_cache", DefaultValue::
 const ERNIE_MOE_DEFAULTS: &[(&str, DefaultValue)] =
     &[("moe_layer_interval", DefaultValue::Count(1))];
 
+// the prompts llama.cpp's converter stores with a model that speaks, for its own command line tools
+const LFM3_ASR_TEMPLATE: &str = concat!(
+    r"{{- bos_token -}}",
+    r"{{- '<|im_start|>system\nPerform live ASR.<|im_end|>\n' -}}",
+    r"{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}",
+);
+const LFM3_TTS_TEMPLATE: &str = concat!(
+    r#"{%- set names = {"ar": "Arabic", "da": "Danish", "de": "German", "el": "Greek", "en": "American English", "#,
+    r#""en-us": "American English", "en-gb": "British English", "fi": "Finnish", "fr": "French", "he": "Hebrew", "#,
+    r#""it": "Italian", "ja": "Japanese", "ko": "Korean", "nl": "Dutch", "pl": "Polish", "pt": "Portuguese", "#,
+    r#""es": "Spanish", "sv": "Swedish", "tr": "Turkish", "zh": "Chinese"} -%}"#,
+    r"{%- set code = (language | lower) if language is defined and language else 'en' -%}",
+    r"{%- set lang = names[code] if code in names else language -%}",
+    r"{%- set v = (voice | lower) if voice is defined and voice and (voice | lower) in ['female', 'male'] else 'female' -%}",
+    r"{{- bos_token -}}",
+    r"{{- '<|im_start|>system\nPerform TTS in ' + lang + ' using a ' + v + ' voice.<|im_end|>\n' -}}",
+    r"{{- '<|im_start|>user\n' + messages[0]['content'] + '<|im_end|>\n' -}}",
+    r"{{- '<|im_start|>assistant\n<|audio_start|>' -}}",
+);
+
 const NO_DEFAULTS: &[(&str, DefaultValue)] = &[];
 
 const ROOT_TENSORS: [(&str, &str); 6] = [
@@ -225,6 +245,11 @@ impl DecoderFamily {
     }
 }
 
+/// The width of an LFM2 feed-forward by its config.
+pub(crate) fn lfm2_feed_forward_width(config: &Json) -> Result<usize> {
+    lfm2_feed_forward_length(&Hparams::new(config.clone(), LFM2_DEFAULTS))
+}
+
 fn lfm2_feed_forward_length(hp: &Hparams) -> Result<usize> {
     let mut ff = hp
         .find_count(&["block_ff_dim", "intermediate_size"])?
@@ -249,6 +274,27 @@ fn lfm2_feed_forward_length(hp: &Hparams) -> Result<usize> {
         ff = ff.div_ceil(mult_of) * mult_of;
     }
     Ok(ff)
+}
+
+fn write_lfm3_speech_templates(model_type: Option<&str>, w: &mut MetadataWriter) {
+    let mut names = Vec::new();
+    let mut write = |name: &str, template: String| {
+        w.string(format!("tokenizer.chat_template.{name}"), template);
+        names.push(name.to_string());
+    };
+    match model_type {
+        Some("lfm3_audio") => {
+            write("asr", LFM3_ASR_TEMPLATE.into());
+            write("tts", LFM3_TTS_TEMPLATE.into());
+        }
+        // it opens every turn with an empty think block
+        Some("lfm3_omni") => {
+            let speaks = "<think></think><|audio_start|>";
+            write("tts", LFM3_TTS_TEMPLATE.replace("<|audio_start|>", speaks));
+        }
+        _ => return,
+    }
+    w.string_array("tokenizer.chat_templates", &names);
 }
 
 fn lfm3_rope_freqs(hp: &Hparams) -> Result<Emitted> {
@@ -805,6 +851,9 @@ pub(super) fn convert(
             )?;
         }
     }
+    if matches!(family, DecoderFamily::Lfm3) {
+        write_lfm3_speech_templates(checkpoint.config["model_type"].as_str(), &mut w);
+    }
 
     let tensors = tensors(checkpoint, &hp, family, orig_blocks, block_count, n_nextn)?;
     Ok(Converted {
@@ -902,7 +951,9 @@ fn tensors(
             name = name.replace("ernie.", "model.");
         }
         if matches!(family, DecoderFamily::Lfm2 | DecoderFamily::Lfm3) {
-            name = name.replace("lfm.", "model.");
+            name = name
+                .replace("lfm.model.", "model.")
+                .replace("lfm.", "model.");
         }
         if matches!(family, DecoderFamily::Ernie45Moe) && is_ernie_mtp_skip(&name) {
             continue;

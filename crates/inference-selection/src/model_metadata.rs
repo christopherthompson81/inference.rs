@@ -858,6 +858,16 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision, Video],
                 examples: &[ex!("LiquidAI/LFM3-VL-2B")],
             },
+            Self::Lfm3Audio => ArchMetadata {
+                families: &["LFM3-Audio"],
+                modalities: &[Text, Audio],
+                examples: &[ex!("LiquidAI/LFM3-Audio-2B")],
+            },
+            Self::Lfm3Omni => ArchMetadata {
+                families: &["LFM3-Omni"],
+                modalities: &[Text, Vision, Video, Audio],
+                examples: &[ex!("LiquidAI/LFM3-Omni-2B")],
+            },
             Self::Lfm2Audio => ArchMetadata {
                 families: &["LFM2-Audio", "LFM2.5-Audio"],
                 modalities: &[Text, Audio],
@@ -1467,11 +1477,13 @@ impl SupportedArch for SpeechLoaderType {
                 examples: &[ex!("OuteAI/OuteTTS-0.3-500M")],
             },
             Self::Lfm2Audio => ArchMetadata {
-                families: &["LFM2-Audio", "LFM2.5-Audio"],
+                families: &["LFM2-Audio", "LFM2.5-Audio", "LFM3-Audio", "LFM3-Omni"],
                 modalities: &[Text, Audio],
                 examples: &[
                     ex!("LiquidAI/LFM2.5-Audio-1.5B"),
                     ex!("LiquidAI/LFM2-Audio-1.5B"),
+                    ex!("LiquidAI/LFM3-Audio-2B"),
+                    ex!("LiquidAI/LFM3-Omni-2B"),
                 ],
             },
         }
