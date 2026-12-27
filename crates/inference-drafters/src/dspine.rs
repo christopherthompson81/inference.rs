@@ -10,6 +10,8 @@ use inference_tensor::{D, DType, Device, IndexOp, Result, Tensor};
 
 use inference_nn::layers::RmsNorm;
 
+use crate::walk::{Lattice, chain};
+
 // `torch.finfo(torch.float32).tiny`, the floor of the bridge's read RMS
 const F32_TINY: f64 = 1.175_494_350_822_287_5e-38;
 const INDEPENDENT_WRITES: &str = "independent";
@@ -478,14 +480,13 @@ impl DSpineHead {
     ) -> Result<(Tensor, Tensor, Tensor)> {
         let (cand, greedy_idx) = self.greedy_table(tail)?;
         let TailInputs {
-            rows,
+            rows: _,
             stash,
             anchors,
             norm,
             lm_head,
         } = *tail;
         let greedy = chain(&greedy_idx, &cand)?;
-        let (b, n, k) = cand.dims3()?;
         let rank = self.spec.bridge.rank;
         let (heads, senders) = self.candidate_rows(&cand, anchors, lm_head)?;
         let codes = self.exact_codes(&senders, DType::F32)?;
@@ -513,53 +514,11 @@ impl DSpineHead {
         // [b, n, sender, candidate]
         let table = normalized.matmul(&heads.transpose(2, 3)?)?;
 
-        let inv_t = inverse_temperatures.to_dtype(DType::F32)?.reshape((b, 1))?;
-        let uniforms = uniforms.to_dtype(DType::F32)?.reshape((b, n))?;
-        let mut sender = Tensor::zeros((b, 1), DType::U32, rows.device())?;
-        let (mut tokens, mut probs) = (Vec::with_capacity(n), Vec::with_capacity(n));
-        for row in 0..n {
-            let scores = table
-                .i((.., row))?
-                .contiguous()?
-                .gather(
-                    &sender.unsqueeze(2)?.broadcast_as((b, 1, k))?.contiguous()?,
-                    1,
-                )?
-                .squeeze(1)?
-                .broadcast_mul(&inv_t)?;
-            let p = inference_tensor::nn::ops::softmax_last_dim(&scores)?;
-            let cdf = p.matmul(&self.triu)?;
-            let threshold =
-                uniforms
-                    .narrow(1, row, 1)?
-                    .broadcast_mul(&cdf.narrow(1, k - 1, 1)?)?;
-            #[allow(clippy::cast_precision_loss)]
-            let choice = threshold
-                .broadcast_ge(&cdf)?
-                .to_dtype(DType::F32)?
-                .sum_keepdim(1)?
-                .minimum((k - 1) as f64)?
-                .to_dtype(DType::U32)?;
-            tokens.push(cand.i((.., row))?.contiguous()?.gather(&choice, 1)?);
-            probs.push(p);
-            sender = choice;
+        let (tokens, probs) = Lattice {
+            candidates: &cand,
+            scores: &table,
         }
-        let sampled = Tensor::cat(&tokens, 1)?;
-        let probs = Tensor::stack(&probs, 1)?;
-        let greedy_rows = inverse_temperatures
-            .to_dtype(DType::F32)?
-            .reshape((b, 1))?
-            .le(0.0)?;
-        let tokens = greedy_rows
-            .broadcast_as((b, n))?
-            .where_cond(&greedy, &sampled)?;
-        let one_hot = cand
-            .broadcast_eq(&greedy.unsqueeze(2)?)?
-            .to_dtype(DType::F32)?;
-        let probs = greedy_rows
-            .unsqueeze(2)?
-            .broadcast_as((b, n, k))?
-            .where_cond(&one_hot, &probs)?;
+        .sample(&greedy, inverse_temperatures, uniforms, &self.triu)?;
         Ok((tokens, cand, probs))
     }
 }
@@ -570,23 +529,6 @@ fn top_ids_host(rows: &Tensor, k: usize) -> Result<Tensor> {
         .arg_sort_last_dim(false)?
         .narrow(1, 0, k)?
         .to_dtype(DType::F32)
-}
-
-// walk the serial table: row 0's sender is the anchor (every column alike), each later row's the previous pick
-fn chain(idx: &Tensor, cand: &Tensor) -> Result<Tensor> {
-    let (b, n, _) = cand.dims3()?;
-    let mut j = Tensor::zeros((b, 1), DType::U32, cand.device())?;
-    let mut picks = Vec::with_capacity(n);
-    for row in 0..n {
-        let next = idx
-            .i((.., row))?
-            .to_dtype(DType::U32)?
-            .contiguous()?
-            .gather(&j, 1)?;
-        picks.push(cand.i((.., row))?.contiguous()?.gather(&next, 1)?);
-        j = next;
-    }
-    Tensor::cat(&picks, 1)
 }
 
 #[cfg(test)]

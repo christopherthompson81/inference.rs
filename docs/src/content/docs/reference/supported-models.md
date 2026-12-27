@@ -302,3 +302,4 @@ Text, multimodal, speech, and embedding models support ISQ at load time. Diffusi
 | DSpark | `DeepseekV4ForCausalLM` | Built-in `mtp.*` drafter (`--mtp`), PagedAttention required | [Speculative decoding (DSpark)](/guides/perf/speculative-decoding/) |
 | DFlash | `HunYuanVLForConditionalGeneration` | The checkpoint's `dflash/` directory (`--mtp-model`), PagedAttention required | [Speculative decoding (DFlash)](/guides/perf/speculative-decoding/) |
 | DFlash / DSpark / DSpine | `Qwen3_5`, `Qwen3_5Moe`, `Qwen3.8` | DFlash, DFlash 2, DSpark and DSpine drafters (`--mtp-model`), PagedAttention required | [Speculative decoding (DFlash)](/guides/perf/speculative-decoding/) |
+| LiLiCorr | `NemotronHForCausalLM` (Bolt) | LiLiCorr drafters (`--mtp-model`), PagedAttention required | [Speculative decoding (LiLiCorr)](/guides/perf/speculative-decoding/) |

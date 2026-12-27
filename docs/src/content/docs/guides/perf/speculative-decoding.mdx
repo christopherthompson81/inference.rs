@@ -72,6 +72,7 @@ let model = inference::ModelBuilder::new("google/gemma-4-E4B-it")
 | DSpark | DeepSeek V4 and V4.1 | Built into the checkpoint (`--mtp`), or beside it (`--mtp-checkpoint`) | Supported with paged attention |
 | DFlash | HunyuanOCR | The checkpoint's `dflash/` directory (`--mtp-model`) | Supported with paged attention |
 | DFlash / DFlash 2 / DSpark / DSpine | Qwen3.5, Qwen3.8, Qwen3.8-Flash-Next, Inkling 2 (DFlash 2) | DFlash, DSpark and DSpine draft checkpoints (`--mtp-model`) | Supported with paged attention |
+| LiLiCorr | Nemotron 3.5 Bolt | LiLiCorr draft checkpoints and GGUFs (`--mtp-model`) | Supported with paged attention |
 | EAGLE-3 | Llama, Qwen3 (dense and MoE) and the other models on the shared decoder, Qwen3.5 / Qwen3.6, gpt-oss, Gemma 4 | EAGLE-3 draft checkpoints (`--mtp-model`) | Supported with paged attention on CUDA |
 
 Legacy target/draft speculative decoding has been removed. New speculative decoding features use the MTP proposer/target path.
@@ -278,6 +279,27 @@ RTX 3090 with a 4-bit GGUF target, 7 drafts accept about as DFlash 2's do; 15 ac
 word problem) for a step about 20% longer, which pays where drafts are accepted deep (a word problem 269 against 228
 tok/s) and not on code or review text, where 7 stays faster. Not supported: the terminal token residual, reduced draft vocabularies,
 and the reference's confidence-based dynamic verification.
+
+## LiLiCorr (Nemotron 3.5 Bolt)
+
+[LiLiCorr](https://arxiv.org/abs/2608.20530) drafters are DFlash drafters whose drafts are a walk through the lattice of
+each row's top candidates, scored together by a small transformer. Pass NVIDIA's drafter for Nemotron 3.5 Bolt as
+`--mtp-model`, as its safetensors repository or as the `.gguf` file itself; inference.rs detects it from `architectures`
+(`LiLiCorrDraftModel`) or the GGUF's metadata, and keeps its NVFP4 weights as stored:
+
+```bash
+inference serve --format gguf -m nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF \
+  -f NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf \
+  --mtp-model nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr
+```
+
+Drafting is probabilistic at a sampling temperature (each draft drawn from the walk's distribution) and greedy otherwise
+or with `--mtp-draft-sampling greedy`. A drafter weight type (`--mtp-draft-isq`) leaves the scorer as stored. Not
+supported: a drafter with its own `lm_head`, and tree drafting.
+
+`--mtp-n-predict 3` is the best fixed depth on an RTX 3090: with every expert on the GPU it decodes code at 117 tok/s
+and a word problem at 131, against 87 plain, and prose at 85. The model fills a 24 GB card, so beside the drafter some of
+its experts move to host memory unless the layers are mapped by hand (`-n 0:88`, with a short `--pa-context-len`).
 
 ## EAGLE-3 (Llama, Qwen3, Qwen3.5 / Qwen3.6, gpt-oss, Gemma 4)
 

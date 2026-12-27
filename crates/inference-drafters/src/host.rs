@@ -626,6 +626,7 @@ impl ExternalDrafter {
                 &hidden,
                 ctx.sampled_tokens,
                 sampling,
+                target.token_embedding(),
                 &lm_head,
             )?)
             .map(Some)

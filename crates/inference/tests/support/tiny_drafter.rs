@@ -24,6 +24,13 @@ const DFLASH2_CONV_GROUP: usize = 16;
 const DFLASH2_SELECTOR_RANK: usize = 8;
 const DFLASH2_SELECTOR_TOP_K: usize = 4;
 
+// LiLiCorr's scorer: its width, heads, factor width, candidates per position and features per candidate
+const LILICORR_HIDDEN: usize = 32;
+const LILICORR_HEADS: usize = 2;
+const LILICORR_FACTOR: usize = 16;
+const LILICORR_TOP_K: usize = 4;
+const LILICORR_FEATURES: usize = 5;
+
 /// What a drafter needs of its target: the hidden size, the vocabulary and the layers it taps.
 pub struct DrafterTarget {
     pub hidden: usize,
@@ -250,6 +257,92 @@ pub fn tiny_dflash2(
         tensors.insert(
             format!("{selector}.{name}"),
             ramp(&[target.vocab, DFLASH2_SELECTOR_RANK], salt)?,
+        );
+    }
+    inference_tensor::safetensors::save(&tensors, &path)?;
+    Ok(dir)
+}
+
+/// A tiny LiLiCorr drafter: the DFlash backbone and the scorer over the head's top-k candidates; `overrides` as for
+/// [`tiny_drafter`].
+pub fn tiny_lilicorr(
+    target: &DrafterTarget,
+    block_size: usize,
+    overrides: serde_json::Value,
+) -> anyhow::Result<tempfile::TempDir> {
+    let mut config = serde_json::json!({
+        "architectures": ["LiLiCorrDraftModel"],
+        "block_size": block_size,
+        "dflash_config": {
+            "target_layer_ids": target.taps,
+            "causal": false,
+            "lilicorr_enabled": true,
+            "lilicorr_candidate_topk": LILICORR_TOP_K,
+            "lilicorr_hidden_size": LILICORR_HIDDEN,
+            "lilicorr_num_layers": 1,
+            "lilicorr_num_heads": LILICORR_HEADS,
+            "lilicorr_mlp_ratio": 2.0,
+            "lilicorr_factor_dim": LILICORR_FACTOR,
+            "lilicorr_vector_eps": 1e-4,
+            "lilicorr_logit_scale": 8.0
+        }
+    });
+    for (key, value) in overrides
+        .as_object()
+        .expect("drafter overrides are an object")
+    {
+        config[key] = value.clone();
+    }
+    let dir = tiny_drafter(target, config, None)?;
+    let path = dir.path().join("model.safetensors");
+    let device = inference_tensor::Device::Cpu;
+    let mut tensors = inference_tensor::safetensors::load(&path, &device)?;
+    let (hidden, mlp, model) = (LILICORR_HIDDEN, 2 * LILICORR_HIDDEN, target.hidden);
+    let mut salt = 0f32;
+    let mut insert = |name: &str, shape: &[usize]| -> anyhow::Result<()> {
+        salt += 1.3;
+        let data = (0..shape.iter().product::<usize>())
+            .map(|i| ((i as f32) * WEIGHT_STEP + salt).sin() * WEIGHT_SCALE)
+            .collect::<Vec<_>>();
+        let tensor = inference_tensor::Tensor::from_vec(data, shape, &device)?;
+        tensors.insert(format!("lilicorr.{name}"), tensor);
+        Ok(())
+    };
+    for (name, rows, cols) in [
+        ("token_proj", hidden, model),
+        ("pass_hidden_proj", hidden, model),
+        ("context_proj", hidden, model),
+        ("feature_mlp.up_proj", hidden, LILICORR_FEATURES),
+        ("feature_mlp.down_proj", hidden, hidden),
+        ("layers.0.attn.out_proj", hidden, hidden),
+        ("layers.0.mlp.up_proj", mlp, hidden),
+        ("layers.0.mlp.down_proj", hidden, mlp),
+        ("factor_input_proj", hidden, 3 * hidden),
+        ("out_head", LILICORR_FACTOR, hidden),
+        ("in_head", LILICORR_FACTOR, hidden),
+        ("anchor_out_head", LILICORR_FACTOR, hidden),
+    ] {
+        insert(&format!("{name}.weight"), &[rows, cols])?;
+        insert(&format!("{name}.bias"), &[rows])?;
+    }
+    let slots = block_size - 1;
+    insert("layers.0.attn.in_proj_weight", &[3 * hidden, hidden])?;
+    insert("layers.0.attn.in_proj_bias", &[3 * hidden])?;
+    insert("slot_embedding", &[1, 1, slots, 1, hidden])?;
+    insert("rank_embedding", &[1, 1, 1, LILICORR_TOP_K, hidden])?;
+    insert("relative_slot_bias", &[LILICORR_HEADS, 2 * slots + 1])?;
+    insert("same_slot_bias", &[LILICORR_HEADS])?;
+    insert("feature_norm.weight", &[LILICORR_FEATURES])?;
+    insert("feature_norm.bias", &[LILICORR_FEATURES])?;
+    for name in [
+        "layers.0.attn_norm",
+        "layers.0.mlp_norm",
+        "output_norm",
+        "anchor_norm",
+    ] {
+        tensors.insert(
+            format!("lilicorr.{name}.weight"),
+            inference_tensor::Tensor::ones(hidden, inference_tensor::DType::F32, &device)?,
         );
     }
     inference_tensor::safetensors::save(&tensors, &path)?;

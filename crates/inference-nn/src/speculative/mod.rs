@@ -10,8 +10,9 @@ pub mod target;
 pub mod tree;
 
 pub use config::{
-    CHECKPOINT_DRAFTER_WEIGHTS, DSPINE_ARCHITECTURE, MtpConfig, MtpDraftSamplingMethod,
-    MtpRuntimeConfig, SpeculativeConfig, config_carries_drafter, is_drafter_architecture,
+    CHECKPOINT_DRAFTER_WEIGHTS, DSPINE_ARCHITECTURE, LILICORR_ARCHITECTURE, MtpConfig,
+    MtpDraftSamplingMethod, MtpRuntimeConfig, SpeculativeConfig, config_carries_drafter,
+    is_drafter_architecture,
 };
 pub use logging::{SpeculativeAttachInfo, SpeculativeAttachKind};
 pub use policy::{
