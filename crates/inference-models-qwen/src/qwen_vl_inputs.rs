@@ -787,12 +787,12 @@ impl QwenVlInputs<'_> {
         if seq.mm_features().is_empty() && !seq.has_images() && !seq.has_videos() {
             return Ok(seq.get_toks().to_vec());
         }
-        let keep = seq.multimodal().keep_prompt_tokens;
-        if keep && seq.multimodal().has_changed_prompt {
+        // encoded again, a placeholder that the text only spells would become a token
+        if seq.multimodal().has_changed_prompt {
             return Ok(seq.get_toks().to_vec());
         }
         let mut ids = encode_prompt(tokenizer, &detok, false)?;
-        if keep {
+        if seq.multimodal().keep_prompt_tokens {
             if seq.has_videos() {
                 anyhow::bail!("a prompt given as tokens takes images, not videos");
             }
@@ -802,9 +802,6 @@ impl QwenVlInputs<'_> {
                 &ids,
                 pad,
             )?;
-        }
-        if seq.multimodal().has_changed_prompt {
-            return Ok(ids);
         }
         seq.set_initial_prompt(detok);
         if seq.mm_features().is_empty() {
