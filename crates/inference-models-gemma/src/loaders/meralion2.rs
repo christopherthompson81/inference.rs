@@ -5,7 +5,7 @@ use inference_nn::utils::varbuilder_utils::DeviceForLoadTensor;
 
 use crate::meralion2::{
     MERaLiON2Config, MERaLiON2Model,
-    inputs_processor::{CHUNK_TOKENS, MAX_CLIP_TOKENS, instruction},
+    inputs_processor::{CHUNK_TOKENS, MAX_CLIP_TOKENS, around_instruction},
 };
 
 const TEXT_LAYER_INDEX_PATTERN: &str = r"text_decoder\.model\.layers\.(\d+)\.";
@@ -18,8 +18,8 @@ pub struct MERaLiON2Prefixer;
 
 // the repo's template renders text only; a turn with audio takes the model card's instruction template around its text
 impl MultimodalPromptPrefixer for MERaLiON2Prefixer {
-    fn prefix_audio(&self, audio_indexes: Vec<usize>, prompt: &str) -> String {
-        instruction(prompt, audio_indexes.len())
+    fn around_text(&self, audios: usize) -> Option<(String, String)> {
+        Some(around_instruction(audios))
     }
 }
 

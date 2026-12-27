@@ -417,7 +417,8 @@ impl MultimodalData {
 
     /// Set per-item multimodal feature positions. Should be called once during the
     /// first `process_inputs()` call when all images/audios are available.
-    pub fn set_mm_features(&mut self, features: Vec<MultiModalFeature>) {
+    pub fn set_mm_features(&mut self, mut features: Vec<MultiModalFeature>) {
+        features.sort_by_key(|feature| feature.offset);
         self.mm_features = features;
     }
 }

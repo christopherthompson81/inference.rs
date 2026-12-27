@@ -19,10 +19,8 @@ pub struct VoxtralChatLoader;
 pub struct VoxtralChatPrefixer;
 
 impl MultimodalPromptPrefixer for VoxtralChatPrefixer {
-    // the chat template renders text only; each clip opens the user turn, as mistral_common places it
-    fn prefix_audio(&self, audio_indexes: Vec<usize>, prompt: &str) -> String {
-        let clips = format!("{BEGIN_AUDIO}{AUDIO_TOKEN}").repeat(audio_indexes.len());
-        format!("{clips}{prompt}")
+    fn audio(&self, _index: usize) -> String {
+        format!("{BEGIN_AUDIO}{AUDIO_TOKEN}")
     }
 }
 

@@ -169,7 +169,7 @@ pub mod search;
 mod block_diffusion;
 pub mod distributed;
 use inference_gguf as gguf;
-pub use inference_nn::loaders::{MessageMedia, prefix_media};
+pub use inference_nn::loaders::{MessagePart, place_media};
 pub use inference_protocol::chat_template::{ChatTemplate, is_chat_template_request_error};
 pub use inference_protocol::files;
 pub use inference_protocol::images;

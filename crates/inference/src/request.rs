@@ -183,6 +183,15 @@ impl MultimodalMessages {
         Self(self.0.add_multimodal_message(role, text, media))
     }
 
+    /// A message of texts and media in the order given.
+    pub fn add_message_parts(
+        self,
+        role: TextMessageRole,
+        parts: impl IntoIterator<Item = MessagePart>,
+    ) -> Self {
+        Self(self.0.add_message_parts(role, parts))
+    }
+
     /// A message whose media the engine fetches from URLs (http, https, data or file).
     pub fn add_media_url_message(
         self,
@@ -225,6 +234,14 @@ impl From<MultimodalMessages> for ChatRequest {
     fn from(messages: MultimodalMessages) -> Self {
         messages.0.into()
     }
+}
+
+/// One part of a message, already decoded.
+pub enum MessagePart {
+    Text(String),
+    Image(DynamicImage),
+    Audio(AudioInput),
+    Video(VideoInput),
 }
 
 /// The media of one multimodal message, in the order the model sees them: images, then audio, then video.
@@ -366,29 +383,52 @@ impl RequestBuilder {
         self.add_multimodal_message(role, text, media)
     }
 
-    /// A message whose media go with the request already decoded, named by `media://N` sources.
+    /// A message of `media`, then `text`.
     pub fn add_multimodal_message(
-        mut self,
+        self,
         role: TextMessageRole,
         text: impl ToString,
         media: MessageMedia,
     ) -> Self {
-        let mut parts = Vec::new();
-        let decoded = (media.images.into_iter().map(Media::Image))
-            .chain(media.audios.into_iter().map(Media::Audio))
-            .chain(media.videos.into_iter().map(Media::Video));
-        for item in decoded {
+        let parts = (media.images.into_iter().map(MessagePart::Image))
+            .chain(media.audios.into_iter().map(MessagePart::Audio))
+            .chain(media.videos.into_iter().map(MessagePart::Video))
+            .chain([MessagePart::Text(text.to_string())]);
+        self.add_message_parts(role, parts)
+    }
+
+    /// A message of texts and media in the order given. The media go with the request, named by `media://N` sources.
+    pub fn add_message_parts(
+        mut self,
+        role: TextMessageRole,
+        parts: impl IntoIterator<Item = MessagePart>,
+    ) -> Self {
+        let mut content = Vec::new();
+        for part in parts {
             let source = format!("{ATTACHMENT_PREFIX}{}", self.media.len());
-            parts.push(match &item {
-                Media::Audio(_) => json!({"type": "audio_url", "audio_url": {"url": source}}),
-                Media::Video(_) => json!({"type": "video_url", "video_url": {"url": source}}),
-                _ => json!({"type": "image_url", "image_url": {"url": source}}),
-            });
+            let (part, item) = match part {
+                MessagePart::Text(text) => {
+                    content.push(json!({"type": "text", "text": text}));
+                    continue;
+                }
+                MessagePart::Image(image) => (
+                    json!({"type": "image_url", "image_url": {"url": source}}),
+                    Media::Image(image),
+                ),
+                MessagePart::Audio(audio) => (
+                    json!({"type": "audio_url", "audio_url": {"url": source}}),
+                    Media::Audio(audio),
+                ),
+                MessagePart::Video(video) => (
+                    json!({"type": "video_url", "video_url": {"url": source}}),
+                    Media::Video(video),
+                ),
+            };
+            content.push(part);
             self.media.push(item);
         }
-        parts.push(json!({"type": "text", "text": text.to_string()}));
         self.messages
-            .push(json!({"role": role.to_string(), "content": parts}));
+            .push(json!({"role": role.to_string(), "content": content}));
         self
     }
 

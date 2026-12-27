@@ -9,8 +9,8 @@ pub struct LLaVANextLoader;
 pub struct LLaVAPrefixer;
 
 impl MultimodalPromptPrefixer for LLaVAPrefixer {
-    fn prefix_image(&self, image_indexes: Vec<usize>, prompt: &str) -> String {
-        format!("{}{prompt}", "<image>".repeat(image_indexes.len()))
+    fn image(&self, _index: usize) -> String {
+        "<image>".to_string()
     }
 }
 

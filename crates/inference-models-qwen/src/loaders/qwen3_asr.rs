@@ -17,10 +17,8 @@ pub struct Qwen3AsrLoader;
 pub struct Qwen3AsrPrefixer;
 
 impl MultimodalPromptPrefixer for Qwen3AsrPrefixer {
-    // the chat template renders text only; each clip opens the user turn, as the processor's template places it
-    fn prefix_audio(&self, audio_indexes: Vec<usize>, prompt: &str) -> String {
-        let clips = format!("{AUDIO_START}{AUDIO_TOKEN}{AUDIO_END}").repeat(audio_indexes.len());
-        format!("{clips}{prompt}")
+    fn audio(&self, _index: usize) -> String {
+        format!("{AUDIO_START}{AUDIO_TOKEN}{AUDIO_END}")
     }
 }
 

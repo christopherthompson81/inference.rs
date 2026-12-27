@@ -100,18 +100,11 @@ fn extract_token_string(token: &BeginEndUnkPadTok) -> String {
 fn flatten_content(content: MessageContent) -> MessageContent {
     match content {
         Either::Left(_) => content,
-        Either::Right(content_rows) => {
-            // Find the first "text" field in the content rows
-            content_rows
-                .into_iter()
-                .find_map(|content_row| {
-                    content_row
-                        .get("text")
-                        .and_then(|v| v.as_str())
-                        .map(|s| Either::Left(s.to_string()))
-                })
-                .unwrap_or(Either::Right(Vec::new()))
-        }
+        Either::Right(rows) => Either::Left(
+            rows.iter()
+                .filter_map(|row| row.get("text")?.as_str())
+                .collect(),
+        ),
     }
 }
 

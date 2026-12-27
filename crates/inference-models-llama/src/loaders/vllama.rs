@@ -6,8 +6,8 @@ pub struct VLlamaLoader;
 pub struct VLlamaPrefixer;
 
 impl MultimodalPromptPrefixer for VLlamaPrefixer {
-    fn prefix_image(&self, image_indexes: Vec<usize>, prompt: &str) -> String {
-        format!("{}{prompt}", "<|image|>".repeat(image_indexes.len()))
+    fn image(&self, _index: usize) -> String {
+        "<|image|>".to_string()
     }
 }
 

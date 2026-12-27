@@ -89,7 +89,7 @@ pub(crate) fn unmark(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// Notes in `message` which bytes of its text the engine wrote.
+/// Notes in `message` which bytes of its text, that of all its parts together, the engine wrote.
 pub fn set_engine_text(message: &mut IndexMap<String, MessageContent>, ranges: &[Range<usize>]) {
     let rows = ranges
         .iter()
@@ -369,12 +369,21 @@ pub(crate) fn marked_message(
             Either::Left(text) if key == "content" => marked_text(text, engine),
             Either::Left(text) => Value::from(mark(text)),
             Either::Right(rows) => {
-                let mut engine = if key == "content" { engine } else { &[] };
+                let engine = if key == "content" { engine } else { &[] };
+                let mut start = 0;
                 Value::from_iter(rows.iter().map(|row| {
                     let entries = row.iter().map(|(key, value)| {
                         let value = match value.as_str().filter(|_| key == "text") {
-                            // the engine writes into the first text only
-                            Some(text) => marked_text(text, std::mem::take(&mut engine)),
+                            Some(text) => {
+                                let end = start + text.len();
+                                let engine = engine
+                                    .iter()
+                                    .filter(|range| start <= range.start && range.end <= end)
+                                    .map(|range| range.start - start..range.end - start)
+                                    .collect::<Vec<_>>();
+                                start = end;
+                                marked_text(text, &engine)
+                            }
                             None => json_value(value, mark),
                         };
                         (key.clone(), value)

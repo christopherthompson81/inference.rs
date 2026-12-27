@@ -9,10 +9,7 @@ pub struct Idefics2Loader;
 pub struct Idefics2Prefixer;
 
 impl MultimodalPromptPrefixer for Idefics2Prefixer {
-    fn prefix_image(&self, _image_indexes: Vec<usize>, prompt: &str) -> String {
-        // Chat template does it
-        prompt.to_string()
-    }
+    // the chat template writes the image tokens
 }
 
 impl MultimodalModelLoader for Idefics2Loader {

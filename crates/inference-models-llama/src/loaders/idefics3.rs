@@ -6,10 +6,7 @@ pub struct Idefics3Loader;
 pub struct Idefics3Prefixer;
 
 impl MultimodalPromptPrefixer for Idefics3Prefixer {
-    fn prefix_image(&self, _image_indexes: Vec<usize>, prompt: &str) -> String {
-        // Chat template does it
-        prompt.to_string()
-    }
+    // the chat template writes the image tokens
 }
 
 impl MultimodalModelLoader for Idefics3Loader {

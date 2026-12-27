@@ -8,9 +8,9 @@ use std::path::Path;
 use anyhow::Context;
 use image::{DynamicImage, Rgb, RgbImage};
 use inference::{
-    AudioInput, GgufModelBuilder, IsqType, MessageMedia, Model, ModelDType, MultimodalLoaderType,
-    MultimodalMessages, MultimodalModelBuilder, PagedAttentionMetaBuilder, RequestBuilder,
-    TextMessageRole,
+    AudioInput, GgufModelBuilder, IsqType, MessageMedia, MessagePart, Model, ModelDType,
+    MultimodalLoaderType, MultimodalMessages, MultimodalModelBuilder, PagedAttentionMetaBuilder,
+    RequestBuilder, TextMessageRole,
 };
 use inference_models_deepseek::{
     bailing_moe_v3_vl::{BailingMoeV3VlConfig, inputs_processor::LingImagePrompt},
@@ -107,7 +107,15 @@ struct Turn {
     /// an omni model's: each one's kind and which of its kind, images first, videos last
     #[serde(default)]
     media: Vec<(String, usize)>,
-    text: String,
+    text: TurnText,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum TurnText {
+    Last(String),
+    /// the turn's next medium goes at each `None`
+    Around(Vec<Option<String>>),
 }
 
 #[derive(serde::Deserialize)]
@@ -228,31 +236,27 @@ fn request(golden: &Golden, chat: &Chat) -> RequestBuilder {
                 "assistant" => TextMessageRole::Assistant,
                 _ => TextMessageRole::User,
             };
-            let images = turn.images.iter().map(|&i| picture(golden.images[i]));
-            if !turn.media.is_empty() {
-                let of = |kind: &str| {
-                    let mine = turn.media.iter().filter(move |(other, _)| other == kind);
-                    mine.map(|&(_, i)| i).collect::<Vec<_>>()
-                };
-                let media = MessageMedia {
-                    images: of("image")
-                        .iter()
-                        .map(|&i| picture(golden.images[i]))
-                        .collect(),
-                    audios: of("audio")
-                        .iter()
-                        .map(|&i| sound(golden.clips[i], golden))
-                        .collect(),
-                    videos: of("video")
-                        .iter()
-                        .map(|&i| footage(golden, &golden.videos[i]))
-                        .collect(),
-                };
-                return messages.add_multimodal_message(role, &turn.text, media);
-            }
-            match turn.images.is_empty() {
-                true => messages.add_message(role, &turn.text),
-                false => messages.add_image_message(role, &turn.text, images.collect()),
+            let medium = |(kind, i): (&str, usize)| match kind {
+                "audio" => MessagePart::Audio(sound(golden.clips[i], golden)),
+                "video" => MessagePart::Video(footage(golden, &golden.videos[i])),
+                _ => MessagePart::Image(picture(golden.images[i])),
+            };
+            let images = turn.images.iter().map(|&i| ("image", i));
+            let media = turn.media.iter().map(|(kind, i)| (kind.as_str(), *i));
+            let mut media = images.chain(media).map(medium).peekable();
+            match &turn.text {
+                TurnText::Last(text) if media.peek().is_none() => messages.add_message(role, text),
+                TurnText::Last(text) => {
+                    let text = MessagePart::Text(text.clone());
+                    messages.add_message_parts(role, media.chain([text]))
+                }
+                TurnText::Around(pieces) => {
+                    let parts = pieces.iter().map(|piece| match piece {
+                        Some(text) => MessagePart::Text(text.clone()),
+                        None => media.next().expect("a medium for each place"),
+                    });
+                    messages.add_message_parts(role, parts)
+                }
             }
         })
         .into()

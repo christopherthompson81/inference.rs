@@ -10,19 +10,11 @@ pub struct Exaone4_5Loader;
 pub struct Exaone4_5Prefixer;
 
 impl MultimodalPromptPrefixer for Exaone4_5Prefixer {
-    fn prefix_image(&self, image_indexes: Vec<usize>, prompt: &str) -> String {
-        format!(
-            "{}{prompt}",
-            format!("{EXAONE_VISION_START}{IMAGE_PAD}{EXAONE_VISION_END}\n")
-                .repeat(image_indexes.len())
-        )
+    fn image(&self, _index: usize) -> String {
+        format!("{EXAONE_VISION_START}{IMAGE_PAD}{EXAONE_VISION_END}\n")
     }
-    fn prefix_video(&self, video_indexes: Vec<usize>, prompt: &str) -> String {
-        format!(
-            "{}{prompt}",
-            format!("{EXAONE_VISION_START}{VIDEO_PAD}{EXAONE_VISION_END}\n")
-                .repeat(video_indexes.len())
-        )
+    fn video(&self, _index: usize) -> String {
+        format!("{EXAONE_VISION_START}{VIDEO_PAD}{EXAONE_VISION_END}\n")
     }
 }
 

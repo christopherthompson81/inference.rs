@@ -47,9 +47,8 @@ fn speech_bytes(config: &str, hidden: usize, dtype: DType) -> Result<usize> {
 pub struct Lfm2AudioPrefixer;
 
 impl MultimodalPromptPrefixer for Lfm2AudioPrefixer {
-    // the chat template renders a message's text only
-    fn prefix_audio(&self, audio_indexes: Vec<usize>, prompt: &str) -> String {
-        format!("{}{prompt}", AUDIO_TOKEN.repeat(audio_indexes.len()))
+    fn audio(&self, _index: usize) -> String {
+        AUDIO_TOKEN.to_string()
     }
 }
 

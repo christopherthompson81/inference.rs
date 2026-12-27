@@ -7,17 +7,11 @@ pub struct Qwen2VLLoader;
 pub struct Qwen2VLPrefixer;
 
 impl MultimodalPromptPrefixer for Qwen2VLPrefixer {
-    fn prefix_image(&self, image_indexes: Vec<usize>, prompt: &str) -> String {
-        format!(
-            "{}{prompt}",
-            format!("{VISION_START}{IMAGE_PAD}{VISION_END}").repeat(image_indexes.len())
-        )
+    fn image(&self, _index: usize) -> String {
+        format!("{VISION_START}{IMAGE_PAD}{VISION_END}")
     }
-    fn prefix_video(&self, video_indexes: Vec<usize>, prompt: &str) -> String {
-        format!(
-            "{}{prompt}",
-            format!("{VISION_START}{VIDEO_PAD}{VISION_END}").repeat(video_indexes.len())
-        )
+    fn video(&self, _index: usize) -> String {
+        format!("{VISION_START}{VIDEO_PAD}{VISION_END}")
     }
 }
 

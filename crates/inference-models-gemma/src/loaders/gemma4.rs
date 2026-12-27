@@ -536,11 +536,4 @@ impl DeviceMappedModelLoader for Gemma4Loader {
 
 pub struct Gemma4Prefixer;
 
-impl MultimodalPromptPrefixer for Gemma4Prefixer {
-    fn prefix_image(&self, _image_indexes: Vec<usize>, prompt: &str) -> String {
-        prompt.to_string()
-    }
-    fn prefix_video(&self, _video_indexes: Vec<usize>, prompt: &str) -> String {
-        prompt.to_string()
-    }
-}
+impl MultimodalPromptPrefixer for Gemma4Prefixer {}

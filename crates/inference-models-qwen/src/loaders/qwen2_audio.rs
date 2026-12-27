@@ -19,13 +19,8 @@ pub struct AudioFlamingo3Loader;
 pub struct Qwen2AudioPrefixer;
 
 impl MultimodalPromptPrefixer for Qwen2AudioPrefixer {
-    // the repo's template renders text only; the processor's numbers each clip on its own line before the text
-    fn prefix_audio(&self, audio_indexes: Vec<usize>, prompt: &str) -> String {
-        let clips = audio_indexes
-            .iter()
-            .map(|index| format!("Audio {}: {AUDIO_BOS}{AUDIO_TOKEN}{AUDIO_EOS}\n", index + 1))
-            .collect::<String>();
-        format!("{clips}{prompt}")
+    fn audio(&self, index: usize) -> String {
+        format!("Audio {}: {AUDIO_BOS}{AUDIO_TOKEN}{AUDIO_EOS}\n", index + 1)
     }
 }
 

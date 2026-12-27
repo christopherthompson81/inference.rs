@@ -5,11 +5,7 @@ pub struct VoxtralLoader;
 
 pub struct VoxtralPrefixer;
 
-impl MultimodalPromptPrefixer for VoxtralPrefixer {
-    fn prefix_image(&self, _image_indexes: Vec<usize>, prompt: &str) -> String {
-        prompt.to_string()
-    }
-}
+impl MultimodalPromptPrefixer for VoxtralPrefixer {}
 
 impl MultimodalModelLoader for VoxtralLoader {
     fn load(
