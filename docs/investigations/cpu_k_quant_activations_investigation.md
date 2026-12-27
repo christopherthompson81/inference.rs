@@ -154,3 +154,55 @@ so the simulation is fair.
 
 Implication: not worth new kernels for about a dozen types, each with one-token, four-token and tiled forms. Most of the
 cost is in rounding to int8 at all, and why experts are more sensitive to that is not known. One model and one type.
+
+## Run 6 - 2026-12-26
+
+Question: can the ARM kernels take a scale per 32 for all five K-quants, without slowing prompts or decode?
+
+Change: Q4_K, Q5_K and Q6_K keep their packed tiles of 8 output rows, with new kernels for i8mm and for dotprod alone,
+now at any row count. Q2_K, Q3_K and output counts 8 does not divide read the weight's own blocks.
+
+Command: KLD as Run 2, on an Apple M5 (4 performance and 6 efficiency cores; dotprod and i8mm) with unsloth's
+Qwen3-0.6B Q4_K_M and a base written on the same machine. Model speed from `inference bench --cpu` (512-token prompt,
+128 tokens decoded), four runs a side, alternating. Matmuls: medians of 2 to 4 runs a side, alternating, on 10 threads
+unless noted. A scratch build hid i8mm for the dotprod rows.
+
+```
+                            before           after            INFERENCE_CPU_EXACT=1
+Q4_K_M prompt KLD           0.07019          0.06372          0.06209
+Q4_K_M decode KLD           0.06934          0.06311
+Q4_K_M prompt same top      85.55 %          86.92 %          87.04 %
+Q4_K_M decode same top      86.12 %          86.82 %
+Q4_K_M prompt               212-227 T/s      394-408 T/s
+Q4_K_M decode               109-112 T/s      107-117 T/s
+
+2048x8192 matmul
+Q4_K x512, i8mm             61.4 ms          29.6 ms
+Q4_K x512, dotprod          48.2 ms          35.9 ms
+Q5_K x512, i8mm             71.2 ms          37.8 ms
+Q5_K x512, dotprod          45.9 ms          42.4 ms
+Q6_K x512, i8mm             40.5 ms          35.8 ms
+Q6_K x512, dotprod          44.8 ms          42.4 ms
+Q3_K x64                    21.6 ms          13.8 ms
+Q2_K x64                    11.8 ms          10.7 ms
+Q4_K x1                     107 us           107 us
+Q5_K x1                     168 us           154 us
+Q6_K x1                     228 us           173 us
+Q3_K x1                     347 us           230 us
+Q2_K x1                     184 us           174 us
+
+1024x1024 matmul, one row, one thread
+Q4_K                        14.1 us          14.0 us
+Q5_K                        26.1 us          23.0 us
+Q6_K                        32.7 us          23.3 us
+Q3_K                        56.0 us          37.5 us
+Q2_K                        32.3 us          28.1 us
+```
+
+Finding: four fifths of the prompt's rounding cost is gone (0.0081 to 0.0016 over the exact path), better in all 20
+chunks at the prompt and in decode. One-row Q4_K is level and every other shape is faster. Its first version was 5 %
+slower on one thread: correcting for the mins in floats took too many operations a superblock. The activations' sums now
+come scaled to 22-bit integers, prepared once a row; 16 bits missed the test's 1e-5 bound.
+
+Not covered: KLD of the other four types, which only `cpu_matmul_tests` checks here. The f16 matmul path and, as Run 5
+decided, the expert kernels still take Q8_K.

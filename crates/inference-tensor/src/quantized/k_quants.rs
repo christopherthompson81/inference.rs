@@ -10,9 +10,6 @@ use crate::quantized::utils::{
 use byteorder::{ByteOrder, LittleEndian};
 use half::{bf16, f16, slice::HalfFloatSliceExt};
 
-#[cfg(target_arch = "aarch64")]
-use super::repack::BlockQ4Kx8;
-
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn has_avx2_fma() -> bool {
     let features = crate::cpu::features::get();
@@ -1826,23 +1823,6 @@ impl GgmlType for BlockQ4K {
         Self::vec_dot_unopt(n, xs, ys)
     }
 
-    #[allow(unreachable_code)]
-    fn vec_dot_4(
-        n: usize,
-        xs0: &[Self],
-        xs1: &[Self],
-        xs2: &[Self],
-        xs3: &[Self],
-        ys: &[Self::VecDotType],
-    ) -> (f32, f32, f32, f32) {
-        #[cfg(target_feature = "neon")]
-        return super::neon::vec_dot_4_q4k_q8k(n, xs0, xs1, xs2, xs3, ys);
-
-        let (d0, d1) = Self::vec_dot_2(n, xs0, xs1, ys);
-        let (d2, d3) = Self::vec_dot_2(n, xs2, xs3, ys);
-        (d0, d1, d2, d3)
-    }
-
     fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
         debug_assert!(
             n.is_multiple_of(QK_K),
@@ -2483,7 +2463,6 @@ impl GgmlType for BlockQ6K {
         Self::vec_dot_unopt(n, xs, ys)
     }
 
-    #[allow(unreachable_code)]
     fn vec_dot_4(
         n: usize,
         xs0: &[Self],
@@ -2504,9 +2483,6 @@ impl GgmlType for BlockQ6K {
                 )
             };
         }
-
-        #[cfg(target_feature = "neon")]
-        return super::neon::vec_dot_4_q6k_q8k(n, xs0, xs1, xs2, xs3, ys);
 
         let (d0, d1) = Self::vec_dot_2(n, xs0, xs1, ys);
         let (d2, d3) = Self::vec_dot_2(n, xs2, xs3, ys);
@@ -2887,99 +2863,6 @@ pub fn matmul<T: GgmlType>(
                 );
             }
         }
-        Ok(())
-    })
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "dotprod")]
-pub(crate) fn matmul_q4k_x8(
-    (m, k, n): (usize, usize, usize),
-    lhs: &[f32],
-    repacked: &[BlockQ4Kx8],
-    dst: &mut [f32],
-) -> crate::Result<()> {
-    use crate::quantized::neon::vec_dot_8_q4k_q8k;
-    debug_assert!(n.is_multiple_of(8));
-    let k_in_blocks = k / QK_K;
-    let n_groups = n / 8;
-
-    thread_local! {
-        static LHS_SCRATCH: std::cell::RefCell<Vec<u64>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    let elem_size = std::mem::size_of::<BlockQ8K>();
-    let required_len = (m * k_in_blocks * elem_size).div_ceil(8);
-
-    LHS_SCRATCH.with(|cell| -> crate::Result<()> {
-        let mut scratch = cell.borrow_mut();
-        if scratch.len() < required_len {
-            scratch.resize(required_len, 0);
-        }
-        let lhs_b: &mut [BlockQ8K] = unsafe {
-            std::slice::from_raw_parts_mut(scratch.as_mut_ptr() as *mut BlockQ8K, m * k_in_blocks)
-        };
-        for row_idx in 0..m {
-            let lhs_row = &lhs[row_idx * k..(row_idx + 1) * k];
-            let lhs_b_mut = &mut lhs_b[row_idx * k_in_blocks..(row_idx + 1) * k_in_blocks];
-            BlockQ8K::from_float(lhs_row, lhs_b_mut);
-        }
-
-        let pool = crate::utils::barrier_pool();
-        let lhs_b: &[BlockQ8K] = lhs_b;
-        let repacked_ptr = repacked.as_ptr() as usize;
-        let x8_block_bytes = std::mem::size_of::<BlockQ4Kx8>();
-
-        if m == 1 {
-            let lhs_row_ptr = lhs_b.as_ptr() as usize;
-            let dst_row_ptr = dst.as_mut_ptr() as usize;
-            pool.execute_chunked(n_groups, |range| {
-                let lhs_row: &[BlockQ8K] = unsafe {
-                    std::slice::from_raw_parts(lhs_row_ptr as *const BlockQ8K, k_in_blocks)
-                };
-                let dst_ptr = dst_row_ptr as *mut f32;
-                for g in range {
-                    let xs = unsafe {
-                        std::slice::from_raw_parts(
-                            (repacked_ptr + g * k_in_blocks * x8_block_bytes) as *const BlockQ4Kx8,
-                            k_in_blocks,
-                        )
-                    };
-                    let results = vec_dot_8_q4k_q8k(k, xs, lhs_row);
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(results.as_ptr(), dst_ptr.add(g * 8), 8);
-                    }
-                }
-            });
-            return Ok(());
-        }
-
-        for row_idx in 0..m {
-            let lhs_row = &lhs_b[row_idx * k_in_blocks..(row_idx + 1) * k_in_blocks];
-            let lhs_row_ptr = lhs_row.as_ptr() as usize;
-            let dst_row_ptr = dst[row_idx * n..(row_idx + 1) * n].as_mut_ptr() as usize;
-
-            pool.execute_chunked(n_groups, |range| {
-                let lhs_row: &[BlockQ8K] = unsafe {
-                    std::slice::from_raw_parts(lhs_row_ptr as *const BlockQ8K, k_in_blocks)
-                };
-                let dst_ptr = dst_row_ptr as *mut f32;
-                for g in range {
-                    let xs = unsafe {
-                        std::slice::from_raw_parts(
-                            (repacked_ptr + g * k_in_blocks * x8_block_bytes) as *const BlockQ4Kx8,
-                            k_in_blocks,
-                        )
-                    };
-                    let results = vec_dot_8_q4k_q8k(k, xs, lhs_row);
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(results.as_ptr(), dst_ptr.add(g * 8), 8);
-                    }
-                }
-            });
-        }
-
         Ok(())
     })
 }
