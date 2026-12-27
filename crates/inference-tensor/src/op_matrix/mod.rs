@@ -313,8 +313,9 @@ fn rms(values: &[f32]) -> f32 {
 }
 
 // the largest RMS error of a row (along the last dim) over that row's RMS, floored at a share of the whole output's so
-// a near-zero row doesn't divide by nothing; infinite for a differing shape, a NaN or a wrong index. RMS, not the worst
-// value: int8 activation blocks put a long row's worst value several times its RMS error out
+// a near-zero row doesn't divide by nothing; infinite for a differing shape, a wrong index or a NaN, the reference's
+// included: a row that is NaN on both sides compares nothing. RMS, not the worst value: int8 activation blocks put a
+// long row's worst value several times its RMS error out
 fn error(got: &Tensor, want: &Tensor) -> Result<f32> {
     if got.dims() != want.dims() {
         return Ok(f32::INFINITY);
@@ -327,7 +328,7 @@ fn error(got: &Tensor, want: &Tensor) -> Result<f32> {
     let width = want.dims().last().copied().unwrap_or(1).max(1);
     let mut worst = 0f32;
     for (g, w) in g.chunks(width).zip(w.chunks(width)) {
-        if g.iter().zip(w).any(|(g, w)| g.is_nan() != w.is_nan()) {
+        if g.iter().chain(w).any(|v| v.is_nan()) {
             return Ok(f32::INFINITY);
         }
         let diff: Vec<f32> = g.iter().zip(w).map(|(g, w)| g - w).collect();

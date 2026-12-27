@@ -3188,3 +3188,35 @@ over the input as it lies, and a one-row transposed convolution as a matmul and 
 
 **Left:** 16-bit transposed convolutions, dilated ones, 2D ones, and unfolded f32 inputs past 512 MiB stay on the direct
 kernels. The frame loop is single-row products now. Measured on this GPU alone.
+
+## Run 119 - 2026-12-26 19:10 to 20:15
+
+**Question:** which other models does the matrix cores' f16 rounding of f32 products tip over a cutoff, as it did
+PP-DocLayoutV3 (Run 118)?
+
+**Commands:** the `vulkan_*matrix_matches_its_gap_list` tests, F32 alone, under 21 draws of the tiny models' weights, with and
+without every f32 product exact (temporary switches); 122 cases, on the Radeon 780M. Not every checkpoint takes its weights
+from the seed switched (Inkling 2's does not).
+
+**Finding:** one more, PP-DocLayoutV4. Its queries are the top scores, and in one draw of 21 rounding swapped the 31st for a
+near-equal one, a box elsewhere on the page (0.43 off; ~6e-4 in most other draws). It now runs its products exact: within
+2e-6 in every draw. At 800 x 800 with 300 queries (random weights) a page takes ~425 ms, from ~345 ms.
+
+The others that jump, left as they are:
+
+- MoE models (Qwen3-VL-MoE, ERNIE 4.5 MoE, OLMoE): 0.02-0.05 in a draw or two, with exact products as well. Probably an
+  expert swapped by the rounding upstream of the exact router; not confirmed. Qwen3-VL's vision tower runs in bf16 on Vulkan by design.
+- Nemotron-3's diarizer, 0.04: f16 weights on Vulkan and bf16 inputs on the CPU, both measured on real audio before.
+- Qwen3.5, Flash-Next, Fish Realtime, Silero VAD, Inkling 2: up to 0.05; 2e-4 or less with exact products
+  and an f32 CPU KV cache. No swapped choice was looked for in them.
+
+**The matrices compared less than they said.** Decode scoring leaves the prompt's positions without a score; the tests read
+those as NaN, the mean over them made the whole decode row NaN, and a row NaN on both sides passed. So no decode row has been
+compared since #1268. And `flux_autoencoder` drew its posterior's noise on each device, ~1.3 off against a limit from the
+CPU's own ~1.3. A NaN now fails its case, decode rows hold their scores, and the noise is too small to show (8e-4 off).
+
+On AMD the decode rows add no F32 or F16 gap. In BF16 three entries are newly past twice the CPU's error (Jamba 0.060
+against 0.021, OLMoE 0.26 against 0.12, IQ4_XS 0.17 against 0.065) and two no longer are (Inkling 2, NVFP4). Their prefill
+rows are off too, by a third to two thirds as much, so nothing points at decode itself.
+
+**Left:** the NVIDIA, CUDA and Metal lists under the repaired checks; real checkpoints of the models that jump.

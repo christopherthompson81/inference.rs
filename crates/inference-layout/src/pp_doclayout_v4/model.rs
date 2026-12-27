@@ -1,4 +1,5 @@
 use inference_tensor::nn::{Conv2d, Conv2dConfig, LayerNorm, VarBuilder};
+use inference_tensor::vulkan::exact_f32_products;
 use inference_tensor::{D, DType, Device, Module, Result, Tensor};
 
 use super::config::{PPDocLayoutV4Config, QUAD_COORDS};
@@ -379,7 +380,7 @@ impl PPDocLayoutV4 {
     }
 
     pub fn forward(&self, pixel_values: &Tensor) -> Result<RawOutputs> {
-        self.forward_inner(pixel_values, None)
+        exact_f32_products(|| self.forward_inner(pixel_values, None))
     }
 
     pub fn forward_with_intermediates(
@@ -387,7 +388,7 @@ impl PPDocLayoutV4 {
         pixel_values: &Tensor,
     ) -> Result<(RawOutputs, Intermediates)> {
         let mut inter = None;
-        let out = self.forward_inner(pixel_values, Some(&mut inter))?;
+        let out = exact_f32_products(|| self.forward_inner(pixel_values, Some(&mut inter)))?;
         Ok((out, inter.expect("intermediates recorded")))
     }
 
@@ -408,6 +409,7 @@ impl PPDocLayoutV4 {
         (antisym * self.closure_weight)? + relative
     }
 
+    // run under `exact_f32_products`: its queries are the top scores, and f16 inputs swap one for a near-equal other
     fn forward_inner(
         &self,
         pixel_values: &Tensor,

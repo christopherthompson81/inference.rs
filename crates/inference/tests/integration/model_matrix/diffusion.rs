@@ -29,6 +29,8 @@ use super::{
 
 const PROMPT: &str = "a small red cube on a table";
 const SEED: u64 = 7;
+// a standard deviation of e^-30
+const NARROW_LOG_VARIANCE: f32 = -60.0;
 // HiDream returns 8-bit RGB images (1/255 ~= 3.9e-3 per pixel); tolerate 1-LSB rounding in F32/F16
 const HIDREAM_MIN_F32_TOL: f32 = 8e-3;
 const HIDREAM_MIN_F16_TOL: f32 = 1.5e-2;
@@ -107,6 +109,41 @@ fn run_hidream(
     .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
 }
 
+// `SeededWeights` with a posterior too narrow for `encode`'s noise, which each device draws differently, to show
+struct NarrowPosterior(usize);
+
+impl inference_tensor::nn::var_builder::SimpleBackend for NarrowPosterior {
+    fn get(
+        &self,
+        shape: inference_tensor::Shape,
+        name: &str,
+        _: inference_tensor::nn::Init,
+        dtype: DType,
+        dev: &Device,
+    ) -> inference_tensor::Result<Tensor> {
+        if name != "encoder.conv_out.bias" {
+            return SeededWeights::tensor(&shape, name, dtype, dev);
+        }
+        let mut bias = vec![0f32; shape.elem_count()];
+        bias[self.0..].fill(NARROW_LOG_VARIANCE);
+        Tensor::from_vec(bias, shape, dev)?.to_dtype(dtype)
+    }
+
+    fn get_unchecked(&self, name: &str, _: DType, _: &Device) -> inference_tensor::Result<Tensor> {
+        inference_tensor::bail!("no unchecked shape registered for {name}")
+    }
+
+    fn contains_tensor(&self, _: &str) -> bool {
+        true
+    }
+}
+
+impl inference_quant::TensorShapes for NarrowPosterior {
+    fn tensor_shapes(&self) -> std::collections::HashMap<String, Vec<usize>> {
+        Default::default()
+    }
+}
+
 fn run_flux_autoencoder(i: &Inputs) -> inference_tensor::Result<Tensor> {
     let (dev, dtype) = if i.is_reference() {
         (Device::Cpu, DType::F32)
@@ -123,7 +160,7 @@ fn run_flux_autoencoder(i: &Inputs) -> inference_tensor::Result<Tensor> {
         shift_factor: 0.1159,
         norm_num_groups: 4,
     };
-    let vb = ShardedSafeTensors::wrap(SeededWeights::default(), dtype, dev.clone());
+    let vb = ShardedSafeTensors::wrap(NarrowPosterior(cfg.latent_channels), dtype, dev.clone());
     let ae = AutoEncoder::new(&cfg, vb)?;
     let x = seeded_input(&[1, 3, 16, 16], 0xF101, dtype, &dev)?;
     ae.forward(&x)?
