@@ -98,6 +98,7 @@ pub const PHI_ROPE_FACTORS: (&str, &str) =
     ("rope_factors_short.weight", "rope_factors_long.weight");
 // Llama 3 checkpoints may carry per-frequency rope factors under this name
 const ROPE_FREQS: &str = "rope_freqs.weight";
+const HEAD_NORMS: &str = "norms";
 
 const AMOE_LORA_TARGETS: &[AnyMoeLoraTarget] = &[
     AnyMoeLoraTarget::up("gate_proj"),
@@ -2014,7 +2015,17 @@ impl Norm {
         eps: f64,
         vb: ShardedVarBuilder,
     ) -> Result<Self> {
-        let stored = |name| vb.get((heads, head_dim), name)?.unsqueeze(1);
+        // StableLM stores a norm for each head
+        let first = format!("{HEAD_NORMS}.0.weight");
+        let stored = |name: &str| {
+            let table = if vb.contains_tensor(&first) {
+                let norm = |head| vb.pp(HEAD_NORMS).pp(head).get(head_dim, name);
+                Tensor::stack(&(0..heads).map(norm).collect::<Result<Vec<_>>>()?, 0)?
+            } else {
+                vb.get((heads, head_dim), name)?
+            };
+            table.unsqueeze(1)
+        };
         Ok(Self::PerHead {
             weight: stored("weight")?,
             bias: match kind {

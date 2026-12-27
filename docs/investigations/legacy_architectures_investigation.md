@@ -4,6 +4,28 @@ Flint, Mellum 2, GPT-2 and GPT-NeoX, and the shared decoder options the rest of 
 from `scripts/published_tiny_reference.py`; the tests are `published_tiny::*`, `gguf_sweep_tiny::*` and
 `hf_convert::reference_tests::*`.
 
+## Checkpoints
+
+The runs on real weights read these, each from `hf download <repository> <files> --local-dir <directory>`. They are deleted once a family is done.
+
+| For | Repository | Files |
+| --- | --- | --- |
+| Bloom | `bigscience/bloom-560m` | `--include "*.safetensors" --include "*.json"`, and llama.cpp's conversion of it |
+| Refact | `refactai/Refact-1_6B-fim` | `--include` of `"*.safetensors"`, `"*.json"`, `"*.txt"` and `"*.py"` |
+| MPT | `replit/replit-code-v1_5-3b` | the weights, config, tokenizer and Python files |
+| Baichuan | `apepkuss79/Baichuan2-7B-Chat-GGUF` | `Baichuan2-7B-Chat-ggml-model-q4_0.gguf` |
+| Baichuan | `apepkuss79/Baichuan-13B-Chat-GGUF` | `Baichuan-13B-Chat-f16-q4_0.gguf` |
+| StarCoder 1 | `bigcode/tiny_starcoder_py` | `--exclude "*.bin"` |
+| Falcon-RW | `tiiuae/falcon-rw-1b` | all |
+| Falcon 7B | `mradermacher/h2ogpt-gm-oasst1-en-2048-falcon-7b-v3-GGUF` | `h2ogpt-gm-oasst1-en-2048-falcon-7b-v3.Q4_K_S.gguf` |
+| CodeShell | `mradermacher/CodeShell-7B-GGUF` | `CodeShell-7B.Q4_K_S.gguf` |
+| StableLM | `stabilityai/stablelm-2-1_6b` | `--exclude "*.gguf"` |
+| XVERSE | `xverse/XVERSE-7B-Chat-GGUF` | `xverse-7b-chat-q4_0.gguf` |
+| Orion | `mradermacher/Orion-14B-Base-i1-GGUF` | `Orion-14B-Base.i1-IQ4_XS.gguf` |
+| ChatGLM 3 | `mradermacher/chatglm3-6b-GGUF` | `chatglm3-6b.Q4_K_S.gguf` |
+| GLM-4 9B | `bartowski/glm-4-9b-chat-GGUF` | `glm-4-9b-chat-Q4_K_S.gguf` |
+| Maincoder | `Maincode/Maincoder-1B` | all |
+
 ## Run 1 - 2026-12-26 01:40
 
 **Question:** which options of the shared decoder (`crates/inference-nn/src/decoder/`) does each architecture need, and which
@@ -47,7 +69,7 @@ The rest of the list over them:
 | OpenELM, DeciLM, Nemotron NAS | - | heads, K/V heads and MLP widths for each layer, and layers without attention |
 | Snowflake Arctic | - | experts beside a dense MLP in one layer |
 | PLM | - | MLA, so the DeepSeek family's stack with no experts |
-| Maion-coder | `latent_experts`, layer windows | - |
+| Maion-coder | `latent_experts`, layer windows | left out: no weights, converter or published code. On 2026-12-27 llama.cpp had only its graph (`src/models/maion-coder.cpp`), Hugging Face's model search found nothing under the name, and `IQuestLab/Maion-coder` answered 401 and is not in that organization's list |
 | Talkie | - | learned gains on attention and MLP outputs |
 | HRM-text | - | two stacks in turns, so a model of its own |
 
@@ -514,3 +536,64 @@ norms swapped in the GGUF bindings, StarCoder's position table left out.
 as it should: with one K/V head the stored order is ours. CodeShell passes, being in order as well; its config edits cover its RoPE.
 
 **Implication:** Falcon, StarCoder and CodeShell are done. Falcon-RW is in `alibi_on_vulkan` too, which passes.
+
+## Run 24 - 2026-12-27 02:09
+
+**Question:** do Orion, XVERSE and StableLM (the 12B's shape too) score as their references, from safetensors and GGUF?
+
+**Command:** as Run 21, with `published_tiny::(orion|xverse|stablelm.*|falcon.*)` and the shared decoder's tests, on CUDA and the CPU.
+
+**Finding:** from safetensors and in StableLM's and Orion's GGUFs, yes. Three of 288 failed:
+
+- XVERSE's GGUF did not load: its converter writes neither merges nor scores (Run 20), and we required the scores.
+- Our converter wrote `use_parallel_residual` as true where StableLM's config leaves it out. llama.cpp's own default is true, but it reads the
+  config through transformers, which fills in false.
+- The sizing counted StableLM 12B's q/k norms as one head wide.
+
+After those, all 289 pass in both (02:21).
+
+**Implication:** XVERSE's merges have to come from somewhere. In its `tokenizer.json` the 3709 merges are in the order of the tokens they make, and
+no other token is longer than a character, so a token's id ranks its merge. Its Metaspace also adds no space before the text.
+
+## Run 25 - 2026-12-27 02:23 to 02:40
+
+**Question:** do real checkpoints of the three score as in transformers and llama.cpp, and does the order of the vocabulary give XVERSE's tokens?
+
+**Command:** `scripts/causal_lm_parity.py` and both converters on StableLM 2 1.6B; the comparison of Run 22 on XVERSE 7B Chat Q4_0 and Orion 14B
+IQ4_XS; the XVERSE file's tokens of the same text against `tokenizer.json`'s, read by the tokenizers library.
+
+**Finding:** StableLM 2 1.6B, with the same 24 greedy tokens as transformers:
+
+| Run | KL (mean) | Largest difference | Same top token |
+| --- | --- | --- | --- |
+| CPU f32 | under 1e-8 | 0.0004 | 100% |
+| CUDA f32 | 1.9e-6 | 0.074 | 100% |
+| CUDA bf16 | 0.0007 | 1.09 | 97.8% |
+
+Its GGUF has llama.cpp's 340 tensors byte for byte, and its metadata but for the model card's fields.
+
+| File | PPL, ours | PPL, llama.cpp | KLD (mean) | KLD (median) |
+| --- | --- | --- | --- | --- |
+| Orion 14B IQ4_XS | 8.251 | 8.252 | 0.0003 | 0.0002 |
+| XVERSE 7B Q4_0 | 6.818 | 6.822 | 0.0011 | 0.0004 |
+
+XVERSE first read 0.024. `llama-perplexity` puts a BOS over each chunk's first token when the vocabulary adds one, as llama.cpp supposes of every
+SentencePiece file that does not say, while XVERSE's `tokenizer.json` adds none. With `--override-kv tokenizer.ggml.add_bos_token=bool:false` it reads
+the 0.0011 above.
+
+All 20480 of our XVERSE tokens are `tokenizer.json`'s. 19800 are not llama.cpp's: besides the BOS and the leading space, it takes missing scores as
+equal and so merges from the left.
+
+**Implication:** the three are done, in bf16 by default. llama.cpp's XVERSE tokens are a fault of its own, recorded here only.
+
+## Run 26 - 2026-12-27 02:28
+
+**Question:** do the tests see mistakes, those of Falcon 7B and CodeShell included, which Run 23's breaks did not reach?
+
+**Command:** `published_tiny::(falcon|codeshell|orion|xverse|stablelm.*)` with five breaks at once: Falcon 7B's feed-forward run after its attention
+through the norm they share, CodeShell's fused projection read by K/V head, the 12B's norms stacked last head first, Orion's norms without their
+biases, and XVERSE's GGUF rotated in halves.
+
+**Finding:** falcon, codeshell, orion, xverse and stablelm_12b fail. stablelm passes, no break reaching it.
+
+**Implication:** StableLM's own break goes with the next batch's.

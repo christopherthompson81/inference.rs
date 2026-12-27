@@ -596,6 +596,10 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "falcon_rw",
         "starcoder",
         "codeshell",
+        "orion",
+        "xverse",
+        "stablelm",
+        "stablelm_12b",
         "baichuan",
         "baichuan_13b",
         "flint",
@@ -1280,6 +1284,65 @@ async fn codeshell() -> anyhow::Result<()> {
         wrong: vec![
             adjacent_rope(),
             json!({"rope_scaling": {"type": "linear", "factor": 4.0}}),
+        ],
+    })
+    .await
+}
+
+/// Llama's decoder with LayerNorms.
+#[tokio::test]
+async fn orion() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "orion",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rms_norm_eps": 0.1}),
+            json!({"rope_theta": 500.0}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn xverse() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "xverse",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"rope_theta": 500.0})],
+    })
+    .await
+}
+
+/// A quarter of each head rotated, and biases on q, k and v.
+#[tokio::test]
+async fn stablelm() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "stablelm",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"partial_rotary_factor": 1.0}),
+            json!({"use_qkv_bias": false}),
+        ],
+    })
+    .await
+}
+
+/// Norms of each head's queries and keys, and a feed-forward beside the attention.
+#[tokio::test]
+async fn stablelm_12b() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "stablelm_12b",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"partial_rotary_factor": 1.0}),
+            json!({"qk_layernorm": false}),
         ],
     })
     .await

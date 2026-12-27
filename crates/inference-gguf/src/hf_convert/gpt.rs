@@ -1,5 +1,5 @@
-//! GPT-2, ruGPT-3 XL, GPT-NeoX, Bloom, MPT, Refact, Baichuan, Falcon, StarCoder and CodeShell HF-to-GGUF converters
-//! matching llama.cpp's `conversion/{gpt2,gptneox,bloom,mpt,refact,baichuan,falcon,starcoder,codeshell}.py`.
+//! HF-to-GGUF converters of the older decoders, matching llama.cpp's
+//! `conversion/{gpt2,gptneox,bloom,mpt,refact,baichuan,falcon,starcoder,codeshell,orion,xverse,stablelm}.py`.
 
 use anyhow::{Context, Result};
 use serde_json::Value as Json;
@@ -12,6 +12,7 @@ use super::{
 
 const QUANTIZATION_VERSION: usize = 2;
 const FFN_FACTOR: usize = 4;
+const META_LAYOUT: &str = "Meta AI original pth";
 const DEFAULT_ROTARY_PCT: f64 = 0.25;
 
 const GPT2_ROOT: [(&str, &str); 4] = [
@@ -102,6 +103,23 @@ const BAICHUAN_ROOT: [(&str, &str); 3] = [
     ("norm", "output_norm"),
     ("lm_head", "output"),
 ];
+const STABLELM_BLOCK: [(&str, &str); 9] = [
+    ("input_layernorm", "attn_norm"),
+    ("post_attention_layernorm", "ffn_norm"),
+    ("self_attn.q_proj", ATTN_Q),
+    ("self_attn.k_proj", ATTN_K),
+    ("self_attn.v_proj", "attn_v"),
+    ("self_attn.o_proj", "attn_output"),
+    ("mlp.gate_proj", "ffn_gate"),
+    ("mlp.up_proj", "ffn_up"),
+    ("mlp.down_proj", "ffn_down"),
+];
+// the module of a head's own norm, and the GGUF's name for all of them
+const HEAD_NORMS: [(&str, &str); 2] = [
+    ("self_attn.q_layernorm.norms", "attn_q_norm"),
+    ("self_attn.k_layernorm.norms", "attn_k_norm"),
+];
+const DEFAULT_PARTIAL_ROTARY: f64 = 0.25;
 const BAICHUAN_BLOCK: [(&str, &str); 6] = [
     ("input_layernorm", "attn_norm"),
     ("post_attention_layernorm", "ffn_norm"),
@@ -124,6 +142,8 @@ const FALCON_CONTEXT: usize = 2048;
 const DEFAULT_ROPE_THETA: f64 = 10_000.0;
 const REFACT_FFN_MULTIPLE: usize = 256;
 const MPT_NORM_EPS: f64 = 1e-5;
+const ATTN_Q: &str = "attn_q";
+const ATTN_K: &str = "attn_k";
 const QKV: &str = "attn_qkv";
 const SEPARATE_QUERY: &str = "q_proj";
 const SEPARATE_KEY_VALUE: [&str; 2] = ["k_proj", "v_proj"];
@@ -150,6 +170,9 @@ pub(super) enum GptFamily {
     Falcon,
     StarCoder,
     CodeShell,
+    Orion,
+    Xverse,
+    StableLm,
 }
 
 struct Names {
@@ -172,6 +195,9 @@ impl GptFamily {
             Self::Falcon => "falcon",
             Self::StarCoder => "starcoder",
             Self::CodeShell => "codeshell",
+            Self::Orion => "orion",
+            Self::Xverse => "xverse",
+            Self::StableLm => "stablelm",
         }
     }
 
@@ -219,6 +245,12 @@ impl GptFamily {
                 root: &REFACT_ROOT,
                 block: &REFACT_BLOCK,
             },
+            Self::Orion | Self::Xverse | Self::StableLm => Names {
+                model: "model.",
+                layers: "layers.",
+                root: &BAICHUAN_ROOT,
+                block: &STABLELM_BLOCK,
+            },
             Self::Baichuan => Names {
                 model: "model.",
                 layers: "layers.",
@@ -239,7 +271,7 @@ pub(super) fn convert(
     let mut w = MetadataWriter::default();
     match family {
         GptFamily::Gpt2 => gpt2_metadata(&hp, outtype, &mut w)?,
-        GptFamily::RuGpt3Xl | GptFamily::Baichuan => {
+        GptFamily::RuGpt3Xl | GptFamily::Baichuan | GptFamily::Xverse => {
             let blocks = hp.count("num_hidden_layers")?;
             write_text_metadata(
                 family.gguf_arch(),
@@ -250,6 +282,8 @@ pub(super) fn convert(
                 &mut w,
             )?;
         }
+        GptFamily::Orion => orion_metadata(&hp, outtype, &mut w)?,
+        GptFamily::StableLm => stablelm_metadata(&hp, outtype, &mut w)?,
         GptFamily::NeoX => neox_metadata(&hp, &mut w)?,
         GptFamily::Bloom => bloom_metadata(&hp, outtype, &mut w)?,
         GptFamily::Falcon => falcon_metadata(&hp, outtype, &mut w)?,
@@ -259,15 +293,20 @@ pub(super) fn convert(
         GptFamily::Mpt => mpt_metadata(&hp, &mut w)?,
         GptFamily::Refact => refact_metadata(&hp, outtype, &mut w)?,
     }
-    if family == GptFamily::Baichuan {
-        w.string("baichuan.tensor_data_layout", "Meta AI original pth");
+    if let GptFamily::Baichuan | GptFamily::Xverse = family {
+        let arch = family.gguf_arch();
+        w.string(format!("{arch}.tensor_data_layout"), META_LAYOUT);
         let head_dim = hp.count("hidden_size")? / hp.count("num_attention_heads")?;
-        w.u32("baichuan.rope.dimension_count", head_dim)?;
+        w.u32(format!("{arch}.rope.dimension_count"), head_dim)?;
     }
     w.u32("general.quantization_version", QUANTIZATION_VERSION)?;
     let vocab_size = hp.find_count(&["vocab_size"])?;
     let pre = options.tokenizer_pre.as_deref();
-    vocab::write_auto_vocab(&checkpoint.dir, vocab_size, pre, &mut w)?;
+    if family == GptFamily::Xverse {
+        vocab::write_xverse_vocab(&checkpoint.dir, vocab_size, &mut w)?;
+    } else {
+        vocab::write_auto_vocab(&checkpoint.dir, vocab_size, pre, &mut w)?;
+    }
     Ok(Converted {
         tensors: tensors(checkpoint, family, &hp)?,
         metadata: w.into_entries(),
@@ -450,6 +489,68 @@ fn bigcode_metadata(
     Ok(())
 }
 
+fn kv_heads(hp: &Hparams) -> Result<usize> {
+    let heads = hp.find_count(&["num_key_value_heads", "num_attention_heads"])?;
+    heads.context("the config has no `num_attention_heads`")
+}
+
+fn orion_metadata(hp: &Hparams, outtype: FloatType, w: &mut MetadataWriter) -> Result<()> {
+    w.string("general.architecture", "orion");
+    w.string("general.type", "model");
+    w.u32("general.file_type", outtype.file_type() as usize)?;
+    w.string("orion.tensor_data_layout", META_LAYOUT);
+    let context = hp.find_count(&["max_sequence_length", "max_position_embeddings"])?;
+    let context = context.context("the config has no `max_sequence_length`")?;
+    w.u32("orion.context_length", context)?;
+    w.u32("orion.embedding_length", hp.count("hidden_size")?)?;
+    w.u32("orion.block_count", hp.count("num_hidden_layers")?)?;
+    w.u32("orion.feed_forward_length", hp.count("intermediate_size")?)?;
+    w.u32(
+        "orion.attention.head_count",
+        hp.count("num_attention_heads")?,
+    )?;
+    w.u32("orion.attention.head_count_kv", kv_heads(hp)?)?;
+    w.f32(
+        "orion.attention.layer_norm_epsilon",
+        float(hp, "rms_norm_eps")?,
+    );
+    Ok(())
+}
+
+fn stablelm_metadata(hp: &Hparams, outtype: FloatType, w: &mut MetadataWriter) -> Result<()> {
+    let (hidden, heads) = (hp.count("hidden_size")?, hp.count("num_attention_heads")?);
+    w.string("general.architecture", "stablelm");
+    w.string("general.type", "model");
+    w.u32(
+        "stablelm.context_length",
+        hp.count("max_position_embeddings")?,
+    )?;
+    w.u32("stablelm.embedding_length", hidden)?;
+    w.u32("stablelm.block_count", hp.count("num_hidden_layers")?)?;
+    w.u32(
+        "stablelm.feed_forward_length",
+        hp.count("intermediate_size")?,
+    )?;
+    let factor = hp.float(&["partial_rotary_factor"]);
+    let factor = factor.unwrap_or(DEFAULT_PARTIAL_ROTARY);
+    w.u32(
+        "stablelm.rope.dimension_count",
+        rotated(factor, hidden / heads),
+    )?;
+    w.u32("stablelm.attention.head_count", heads)?;
+    w.u32("stablelm.attention.head_count_kv", kv_heads(hp)?)?;
+    let parallel = hp.get("use_parallel_residual") == Some(Json::Bool(true));
+    w.bool("stablelm.use_parallel_residual", parallel);
+    w.f32(
+        "stablelm.attention.layer_norm_epsilon",
+        float(hp, "layer_norm_eps")?,
+    );
+    w.u32("general.file_type", outtype.file_type() as usize)?;
+    let theta = hp.float(&["rope_theta"]).unwrap_or(DEFAULT_ROPE_THETA);
+    w.f32("stablelm.rope.freq_base", theta);
+    Ok(())
+}
+
 fn bloom_width(hp: &Hparams) -> Result<usize> {
     let width = hp.find_count(&["hidden_size", "n_embed"])?;
     width.context("the config has no `hidden_size`")
@@ -531,7 +632,7 @@ fn fused_parts(family: GptFamily, module: &str, hp: &Hparams) -> Result<Vec<Fuse
         (GptFamily::Refact, "mlp.gate_up_proj") => vec![plain("ffn_gate"), plain("ffn_up")],
         (GptFamily::Baichuan, "self_attn.W_pack") => {
             let heads = Some(hp.count("num_attention_heads")?);
-            vec![("attn_q", heads), ("attn_k", heads), plain("attn_v")]
+            vec![(ATTN_Q, heads), (ATTN_K, heads), plain("attn_v")]
         }
         _ => Vec::new(),
     })
@@ -574,6 +675,27 @@ fn tensors(checkpoint: &Checkpoint, family: GptFamily, hp: &Hparams) -> Result<V
         {
             continue;
         }
+        if let Some((norms, head)) = module.rsplit_once('.')
+            && let Some((_, gguf)) = HEAD_NORMS.iter().find(|(from, _)| *from == norms)
+        {
+            // the first stands for them all
+            if head != "0" {
+                continue;
+            }
+            let heads = match *gguf {
+                "attn_q_norm" => hp.count("num_attention_heads")?,
+                _ => kv_heads(hp)?,
+            };
+            let mut tensor = emitted(checkpoint, source, format!("blk.{layer}.{gguf}.{kind}"))?;
+            let stored = source.strip_suffix(&format!(".0.{kind}"));
+            let stored = stored.context("a norm with no head")?;
+            tensor.shape.insert(0, heads);
+            tensor.parts = (0..heads)
+                .map(|head| Part::plain(format!("{stored}.{head}.{kind}")))
+                .collect();
+            out.push(tensor);
+            continue;
+        }
         let parts = fused_parts(family, module, hp)?;
         if !parts.is_empty() {
             let shape = checkpoint.shape(source)?.to_vec();
@@ -602,6 +724,13 @@ fn tensors(checkpoint: &Checkpoint, family: GptFamily, hp: &Hparams) -> Result<V
             GptFamily::Gpt2 if module.contains(".c_") && kind == "weight" => {
                 tensor.shape.reverse();
                 tensor.parts = vec![Part::with_op(source, PartOp::TransposeLast2)];
+            }
+            GptFamily::Xverse if gguf == ATTN_Q || gguf == ATTN_K => {
+                let heads = match gguf {
+                    ATTN_Q => hp.count("num_attention_heads")?,
+                    _ => kv_heads(hp)?,
+                };
+                tensor.parts = vec![Part::with_op(source, PartOp::RotaryPermute { heads })];
             }
             GptFamily::RuGpt3Xl if gguf == QKV => {
                 for other in SEPARATE_KEY_VALUE {

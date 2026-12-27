@@ -356,6 +356,17 @@ pub fn convert_gguf_metadata_to_hf_tokenizer(
     {
         props.pre = Some("llama-bpe".to_string());
     }
+    if props.scores.is_none()
+        && architecture
+            .and_then(|value| value.to_string().ok())
+            .is_some_and(|name| name == "xverse")
+    {
+        // the converter drops the merges, whose results the vocabulary holds in order, and the missing space prefix
+        #[allow(clippy::cast_precision_loss)]
+        let by_id = (0..props.tokens.len()).map(|id| -(id as f32));
+        props.scores = Some(by_id.collect());
+        props.add_space_prefix.get_or_insert(false);
+    }
     if props.pre.as_deref() == Some(SARVAM_PRE_TOKENIZER) {
         restore_escaped_spaces(&mut props.tokens);
     }
@@ -755,7 +766,7 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             ignore_merges: false,
             normalize_nfc: false,
         },
-        "qwen2" | "deepseek-r1-qwen" => BpePreTokenizerSpec {
+        "qwen2" | "deepseek-r1-qwen" | "stablelm2" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Qwen2,
             regexes: &[QWEN2_REGEX],
             ignore_merges: false,
@@ -2107,6 +2118,7 @@ mod tests {
             ("smollm", BpePreTokenizerKind::Starcoder, false, false, 2),
             ("refact", BpePreTokenizerKind::Starcoder, false, false, 2),
             ("codeshell", BpePreTokenizerKind::Starcoder, false, false, 2),
+            ("stablelm2", BpePreTokenizerKind::Qwen2, false, false, 1),
             ("command-r", BpePreTokenizerKind::Starcoder, false, true, 2),
             (
                 "cohere2moe",
@@ -2386,6 +2398,29 @@ mod tests {
             added_token_kind("gemma4", GGML_TOKEN_TYPE_USER_DEFINED),
             Some(AddedTokenKind::Special)
         );
+    }
+
+    // no scores and no merges: "bc" merges before "ab", which llama.cpp takes for being first in the text
+    #[test]
+    fn xverse_vocabularies_merge_in_their_order() -> Result<()> {
+        let tokens = [
+            "<sep>", "<s>", "</s>", "\u{2581}", "a", "b", "c", "bc", "ab",
+        ];
+        let string = |text: &str| Value::String(text.to_string());
+        let values = HashMap::from([
+            ("general.architecture".to_string(), string("xverse")),
+            ("tokenizer.ggml.model".to_string(), string("llama")),
+            (
+                "tokenizer.ggml.tokens".to_string(),
+                Value::Array(tokens.map(string).to_vec()),
+            ),
+            ("tokenizer.ggml.bos_token_id".to_string(), Value::U32(1)),
+            ("tokenizer.ggml.eos_token_id".to_string(), Value::U32(2)),
+        ]);
+        let tokenizer = convert_gguf_metadata_to_hf_tokenizer(&values)?.tokenizer;
+        let encoding = tokenizer.encode("abc", true).map_err(anyhow::Error::msg)?;
+        assert_eq!(encoding.get_tokens(), ["a", "bc"]);
+        Ok(())
     }
 
     // llama.cpp merges the best-scoring pair first: "bc" (-5) before "ab" (-6), where Unigram's best path is "ab" "c"

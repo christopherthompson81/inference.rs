@@ -1818,6 +1818,35 @@ fn write_bpe_vocab_with_extra_specials(
     special_vocab.write(out)
 }
 
+/// XVERSE's vocabulary: SentencePiece's kind, with neither its scores nor the merges of `tokenizer.json`.
+pub(super) fn write_xverse_vocab(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    use inference_tensor::quantized::gguf_file::Value;
+
+    let base = collect_hf_vocab_base(dir, vocab_size, 1, Some("default"))?;
+    let named = base.tokens.into_iter().zip(base.types);
+    let (tokens, types): (Vec<_>, Vec<_>) = named
+        .map(|(token, kind)| match &*token {
+            // as Python writes the byte
+            "\0" => (r"<b'\x00'>".to_string(), TOKEN_BYTE),
+            byte if byte.len() == 6 && byte.starts_with("<0x") && byte.ends_with('>') => {
+                (token, TOKEN_BYTE)
+            }
+            _ => (token, kind),
+        })
+        .unzip();
+    let count = tokens.len();
+    out.string("tokenizer.ggml.model", "llama");
+    out.string("tokenizer.ggml.pre", base.pre);
+    out.string_array("tokenizer.ggml.tokens", &tokens);
+    let types = types.into_iter().map(Value::I32).collect();
+    out.set("tokenizer.ggml.token_type", Value::Array(types));
+    SpecialVocab::load(dir, base.json.as_ref(), false, Some(count))?.write(out)
+}
+
 /// WordPiece (`bert`) vocabulary as `BertModel.set_vocab` writes it: `token_type_count`, phantom-space
 /// transformation on non-control tokens, `model = "bert"`, and `SpecialVocab` without merges.
 pub(super) fn write_wordpiece_vocab(

@@ -387,6 +387,18 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_bigcode,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::StableLm,
+        build: build_stablelm,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Xverse,
+        build: build_xverse,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Orion,
+        build: build_orion,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Refact,
         build: build_refact,
     },
@@ -1976,6 +1988,35 @@ fn build_bigcode(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         let scaling = linear_or_yarn_scaling(metadata, "CodeShell")?;
         config.insert("rope_scaling".into(), scaling);
     }
+    Ok(JsonValue::Object(config))
+}
+
+fn build_stablelm(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let (head_dim, mut config) = layer_norm_fields(metadata)?;
+    let rotated = metadata.required_usize("rope.dimension_count")?;
+    let factor = ratio_f64(metadata, "partial_rotary_factor", rotated, head_dim)?;
+    let has = |marker| json!(metadata.has_tensor_marker(marker));
+    config.insert("partial_rotary_factor".into(), json!(factor));
+    config.insert("use_qkv_bias".into(), has("blk.0.attn_q.bias"));
+    config.insert("qk_layernorm".into(), has("blk.0.attn_q_norm"));
+    // `use_parallel_residual` is true in some sequential models' files
+    let parallel = !metadata.has_tensor_marker("blk.0.ffn_norm");
+    config.insert("use_parallel_residual".into(), json!(parallel));
+    let scaling = linear_or_yarn_scaling(metadata, "StableLM")?;
+    config.insert("rope_scaling".into(), scaling);
+    Ok(JsonValue::Object(config))
+}
+
+fn build_xverse(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    Ok(JsonValue::Object(fields.rms_json()))
+}
+
+fn build_orion(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let (_, mut config) = layer_norm_fields(metadata)?;
+    let eps = config.remove("layer_norm_eps");
+    config.insert("rms_norm_eps".into(), json!(eps));
     Ok(JsonValue::Object(config))
 }
 
@@ -6515,7 +6556,7 @@ mod tests {
             exaone_moe, exaone4, falcon, flint, gpt_neox, gpt_oss, gpt2, hunyuan_v1_dense,
             hunyuan_v1_moe, hy3, jais, jais2, k2_horizon, maple, mellum, mimo_v2, minimax_01,
             minimax_m2, minimax_m3, mpt, olmo, plamo, plamo3, refact, seed_oss, smallthinker,
-            spark2_5, starcoder2, step3p5, t5,
+            spark2_5, stablelm, starcoder2, step3p5, t5, xverse,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -7608,6 +7649,15 @@ mod tests {
             }
             NormalLoaderType::BigCode => {
                 assert_deserializes(loader, config, models::bigcode::BigCodeConfig::from_json)
+            }
+            NormalLoaderType::StableLm => {
+                assert_deserializes(loader, config, models::stablelm::StableLmConfig::from_json)
+            }
+            NormalLoaderType::Xverse => {
+                assert_deserializes(loader, config, models::xverse::XverseConfig::from_json)
+            }
+            NormalLoaderType::Orion => {
+                assert_deserializes(loader, config, models::stablelm::OrionConfig::from_json)
             }
             NormalLoaderType::Refact => {
                 assert_deserializes(loader, config, models::refact::RefactConfig::from_json)

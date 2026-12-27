@@ -83,9 +83,9 @@ pub use inference_models_other::loaders::{
     Exaone4Loader, ExaoneLoader, ExaoneMoeLoader, FalconLoader, FlintLoader, Gpt2Loader,
     GptNeoXLoader, GptOssLoader, HunYuanDenseV1Loader, HunYuanMoEV1Loader, Hy3Loader, Jais2Loader,
     JaisLoader, K2HorizonLoader, MapleLoader, MellumLoader, MimoV2Loader, Minimax01Loader,
-    MinimaxM2Loader, MinimaxM3Loader, MptLoader, Olmo2Loader, OlmoLoader, OlmoeLoader,
+    MinimaxM2Loader, MinimaxM3Loader, MptLoader, Olmo2Loader, OlmoLoader, OlmoeLoader, OrionLoader,
     Plamo3Loader, PlamoLoader, RefactLoader, SarvamMoeLoader, SeedOssLoader, SmallThinkerLoader,
-    Spark2_5Loader, Starcoder2Loader, Step3p5Loader, T5Loader,
+    Spark2_5Loader, StableLmLoader, Starcoder2Loader, Step3p5Loader, T5Loader, XverseLoader,
 };
 #[cfg(feature = "models-phi")]
 pub use inference_models_phi::loaders::{Phi2Loader, Phi3_5MoELoader, Phi3Loader};

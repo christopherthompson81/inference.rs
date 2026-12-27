@@ -514,6 +514,27 @@ macro_rules! normal_loader_table {
                 loader: BigCodeLoader,
                 feature: "models-other",
             },
+            StableLm {
+                cli: "stablelm",
+                hf: "StableLmForCausalLM",
+                model_type: "stablelm",
+                loader: StableLmLoader,
+                feature: "models-other",
+            },
+            Xverse {
+                cli: "xverse",
+                hf: "XverseForCausalLM",
+                model_type: "xverse",
+                loader: XverseLoader,
+                feature: "models-other",
+            },
+            Orion {
+                cli: "orion",
+                hf: "OrionForCausalLM",
+                model_type: "orion",
+                loader: OrionLoader,
+                feature: "models-other",
+            },
             Baichuan {
                 cli: "baichuan",
                 hf: "BaichuanForCausalLM" | "BaiChuanForCausalLM",

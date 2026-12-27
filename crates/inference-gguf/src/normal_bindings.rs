@@ -2551,9 +2551,10 @@ fn shared_expert_target(
 fn q_norm_name(loader: &NormalLoaderType) -> &'static str {
     match loader {
         NormalLoaderType::HunYuanDenseV1 | NormalLoaderType::HunYuanMoEV1 => "query_layernorm",
-        NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe | NormalLoaderType::Phi2 => {
-            "q_layernorm"
-        }
+        NormalLoaderType::Lfm2
+        | NormalLoaderType::Lfm2Moe
+        | NormalLoaderType::Phi2
+        | NormalLoaderType::StableLm => "q_layernorm",
         _ => "q_norm",
     }
 }
@@ -2561,9 +2562,10 @@ fn q_norm_name(loader: &NormalLoaderType) -> &'static str {
 fn k_norm_name(loader: &NormalLoaderType) -> &'static str {
     match loader {
         NormalLoaderType::HunYuanDenseV1 | NormalLoaderType::HunYuanMoEV1 => "key_layernorm",
-        NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe | NormalLoaderType::Phi2 => {
-            "k_layernorm"
-        }
+        NormalLoaderType::Lfm2
+        | NormalLoaderType::Lfm2Moe
+        | NormalLoaderType::Phi2
+        | NormalLoaderType::StableLm => "k_layernorm",
         NormalLoaderType::Dots3Note => "k_rope_only_layernorm",
         _ => "k_norm",
     }

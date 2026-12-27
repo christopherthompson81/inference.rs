@@ -106,7 +106,7 @@ const REFACT_FUSED: [(&str, &str); 3] = [
 /// projection quantized but the routers and the embeddings.
 #[test]
 fn decoder_specs_account_for_their_checkpoints() {
-    let loaders: [(&str, &dyn NormalModelLoader); 24] = [
+    let loaders: [(&str, &dyn NormalModelLoader); 28] = [
         ("hy3", &Hy3Loader),
         ("step3p5", &Step3p5Loader),
         ("kolibri", &AfmoeLoader),
@@ -125,6 +125,10 @@ fn decoder_specs_account_for_their_checkpoints() {
         ("falcon_rw", &FalconLoader),
         ("starcoder", &BigCodeLoader),
         ("codeshell", &BigCodeLoader),
+        ("orion", &OrionLoader),
+        ("xverse", &XverseLoader),
+        ("stablelm", &StableLmLoader),
+        ("stablelm_12b", &StableLmLoader),
         ("baichuan", &BaichuanLoader),
         ("baichuan_13b", &BaichuanLoader),
         ("laguna", &AfmoeLoader),

@@ -60,6 +60,7 @@ mod mpt;
 mod neo_bert;
 mod nomic_bert;
 mod olmo;
+mod orion;
 mod paddleocr_vl;
 mod plamo;
 mod plamo3;
@@ -67,10 +68,12 @@ mod refact;
 mod seed_oss;
 mod smallthinker;
 mod spark2_5;
+mod stablelm;
 mod starcoder2;
 mod step3p5;
 mod step3p7;
 mod t5;
+mod xverse;
 
 #[cfg(test)]
 mod sizing_tests;
@@ -115,6 +118,7 @@ pub use mpt::*;
 pub use neo_bert::*;
 pub use nomic_bert::*;
 pub use olmo::*;
+pub use orion::*;
 pub use paddleocr_vl::*;
 pub use plamo::*;
 pub use plamo3::*;
@@ -122,10 +126,12 @@ pub use refact::*;
 pub use seed_oss::*;
 pub use smallthinker::*;
 pub use spark2_5::*;
+pub use stablelm::*;
 pub use starcoder2::*;
 pub use step3p5::*;
 pub use step3p7::*;
 pub use t5::*;
+pub use xverse::*;
 
 inference_nn::boxed_loaders!(
     NormalModelLoader:
@@ -148,6 +154,9 @@ inference_nn::boxed_loaders!(
     GptNeoXLoader,
     MptLoader,
     RefactLoader,
+    OrionLoader,
+    XverseLoader,
+    StableLmLoader,
     BigCodeLoader,
     FalconLoader,
     GptOssLoader,

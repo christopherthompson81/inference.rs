@@ -649,6 +649,24 @@ impl SupportedArch for NormalLoaderType {
                     ex!("WisdomShell/CodeShell-7B"),
                 ],
             },
+            Self::StableLm => ArchMetadata {
+                families: &["StableLM"],
+                modalities: m,
+                examples: &[
+                    ex!("stabilityai/stablelm-2-1_6b"),
+                    ex!("stabilityai/stablelm-2-12b"),
+                ],
+            },
+            Self::Xverse => ArchMetadata {
+                families: &["XVERSE"],
+                modalities: m,
+                examples: &[ex!("xverse/XVERSE-7B-Chat"), ex!("xverse/XVERSE-13B-Chat")],
+            },
+            Self::Orion => ArchMetadata {
+                families: &["Orion"],
+                modalities: m,
+                examples: &[ex!("OrionStarAI/Orion-14B-Chat")],
+            },
             Self::Refact => ArchMetadata {
                 families: &["Refact"],
                 modalities: m,

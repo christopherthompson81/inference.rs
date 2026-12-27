@@ -379,9 +379,15 @@ fn block_bytes(
         elems -= hidden * heads * spec.head_dim / pack - hidden * heads * spec.value_width() / pack;
     }
     elems += spec.sinks.map_or(0, |_| heads);
-    if let Some(QkNorm::FullWidth { .. }) = spec.qk_norm {
+    let qk_kind = spec.qk_norm_kind.unwrap_or(spec.norm);
+    let per_head = matches!(
+        qk_kind,
+        NormKind::LayerPerHead | NormKind::LayerPerHeadNoBias
+    );
+    let full_width = matches!(spec.qk_norm, Some(QkNorm::FullWidth { .. }));
+    if full_width || (per_head && spec.qk_norm.is_some()) {
         // the shape's norms are one head wide
-        let bias = spec.qk_norm_kind.unwrap_or(spec.norm) == NormKind::Layer;
+        let bias = matches!(qk_kind, NormKind::Layer | NormKind::LayerPerHead);
         elems += (heads + kv_heads) * spec.head_dim * (1 + usize::from(bias)) - 2 * spec.head_dim;
     }
     let mut f32_elems = 0;

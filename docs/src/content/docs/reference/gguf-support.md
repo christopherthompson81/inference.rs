@@ -75,6 +75,9 @@ Fine-tunes and model sizes within a family use the same entry.
 | Falcon 1 and 2 | `falcon` |
 | StarCoder 1 | `starcoder` |
 | CodeShell | `codeshell` |
+| Orion | `orion` |
+| XVERSE | `xverse` |
+| StableLM 3B and StableLM 2 | `stablelm` |
 | Flint | `flint` |
 | Mellum 2 | `mellum` |
 | InternLM 2 and 2.5 | `internlm2` |
