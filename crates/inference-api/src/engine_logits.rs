@@ -146,7 +146,11 @@ pub(crate) async fn prompt_logits(
             tokens.len()
         )));
     }
-
+    if let Some(reference) = &request.reference {
+        reference
+            .check_finite()
+            .map_err(|error| ApiError::invalid_request(error.to_string()))?;
+    }
     if let Some(from) = request.decode_from {
         if request.output != LogitsOutput::Logprobs || !request.audio.is_empty() {
             return Err(ApiError::invalid_request(
@@ -538,7 +542,7 @@ fn records(
     for start in (from..rows - 1).step_by(SCORE_ROWS) {
         let len = SCORE_ROWS.min(rows - 1 - start);
         let logits = slice(start, len)?.flatten_all()?.to_vec1::<f32>()?;
-        out.extend(base_records(&logits, vocab_size));
+        out.extend(base_records(&logits, vocab_size)?);
     }
     Ok(out)
 }

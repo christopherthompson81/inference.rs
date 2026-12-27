@@ -31,6 +31,22 @@ pub struct LogitsReference {
     pub codes: Vec<u8>,
 }
 
+impl LogitsReference {
+    /// Fails on a row whose scale or floor is not finite: no comparison holds against its NaN log-probs, so it would
+    /// score as a perfect match.
+    pub fn check_finite(&self) -> Result<()> {
+        let mut rows = self.scales.iter().zip(&self.floors);
+        if let Some(row) = rows.position(|(scale, floor)| !(scale.is_finite() && floor.is_finite()))
+        {
+            inference_tensor::bail!(
+                "the KL divergence base has log-probabilities that are not finite (row {}); write it again",
+                self.first_row + row
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Per reference row: `KL(reference || model)`, whether both put the same token on top, and the reference log-prob of
 /// the prompt's next token.
 #[derive(Debug, Clone, Default)]
@@ -362,7 +378,7 @@ impl RowScorer for ReferenceScorer {
                 .to_dtype(DType::F32)?;
             state
                 .records
-                .extend(base_records(&host.flatten_all()?.to_vec1::<f32>()?, vocab));
+                .extend(base_records(&host.flatten_all()?.to_vec1::<f32>()?, vocab)?);
         }
         let Some(reference) = &self.reference else {
             return Ok(());
@@ -519,6 +535,7 @@ pub struct KldBase {
     pub n_vocab: usize,
     pub n_chunk: usize,
     pub tokens: Vec<u32>,
+    path: PathBuf,
     reader: BufReader<File>,
 }
 
@@ -553,6 +570,7 @@ impl KldBase {
             n_vocab,
             n_chunk,
             tokens,
+            path: path.to_path_buf(),
             reader,
         })
     }
@@ -583,24 +601,28 @@ impl KldBase {
             reference.floors.push(float(4));
             reference.codes.extend_from_slice(&row[8..]);
         }
+        if let Err(error) = reference.check_finite() {
+            inference_tensor::bail!("{}: {error}", self.path.display());
+        }
         Ok(reference)
     }
 }
 
 /// [`base_record`] of each row of `logits` (row-major, `n_vocab` a row), rows in parallel, concatenated.
-pub fn base_records(logits: &[f32], n_vocab: usize) -> Vec<u8> {
-    logits
+pub fn base_records(logits: &[f32], n_vocab: usize) -> Result<Vec<u8>> {
+    let records = logits
         .par_chunks(n_vocab)
         .map(|row| base_record(row, n_vocab))
-        .collect::<Vec<_>>()
-        .concat()
+        .collect::<Result<Vec<_>>>()?;
+    Ok(records.concat())
 }
 
 /// `logits` (one row) as a base record of `n_vocab` codes, as llama-perplexity writes one: scale and floor as two f32,
-/// then a u16 per token (the ones past the logits and those over the range below the top at 0).
+/// then a u16 per token (the ones past the logits and those over the range below the top at 0). Fails on logits with a
+/// NaN or no finite maximum, which have no log-probabilities.
 // a code is at most the step count, and the log-sum-exp narrows to the record's f32
 #[allow(clippy::cast_possible_truncation)]
-pub fn base_record(logits: &[f32], n_vocab: usize) -> Vec<u8> {
+pub fn base_record(logits: &[f32], n_vocab: usize) -> Result<Vec<u8>> {
     let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let min_logit = logits
         .iter()
@@ -613,9 +635,15 @@ pub fn base_record(logits: &[f32], n_vocab: usize) -> Vec<u8> {
         .sum::<f64>()
         .ln() as f32;
     let scale = (max_logit - min_logit) / KLD_BASE_STEPS;
+    let floor = min_logit - max_logit - log_sum_exp;
+    if !(scale.is_finite() && floor.is_finite()) {
+        inference_tensor::bail!(
+            "the model's logits are not finite, so they cannot be a KL divergence base"
+        );
+    }
     let mut record = Vec::with_capacity(2 * n_vocab.div_ceil(2) * 2 + 8);
     record.extend_from_slice(&scale.to_le_bytes());
-    record.extend_from_slice(&(min_logit - max_logit - log_sum_exp).to_le_bytes());
+    record.extend_from_slice(&floor.to_le_bytes());
     for i in 0..2 * n_vocab.div_ceil(2) {
         let code = match logits.get(i) {
             Some(&v) if scale > 0.0 && v > min_logit => ((v - min_logit) / scale).round() as u16,
@@ -623,7 +651,7 @@ pub fn base_record(logits: &[f32], n_vocab: usize) -> Vec<u8> {
         };
         record.extend_from_slice(&code.to_le_bytes());
     }
-    record
+    Ok(record)
 }
 
 /// A new KL-divergence base written chunk by chunk: the header and every chunk's tokens first, then each chunk's
@@ -657,14 +685,7 @@ impl KldBaseWriter {
 
     /// One chunk's scored rows of logits (`rows x n_vocab`, row-major), encoded side by side.
     pub fn write_chunk(&mut self, logits: &[f32]) -> Result<()> {
-        let records = logits
-            .par_chunks(self.n_vocab)
-            .map(|row| base_record(row, self.n_vocab))
-            .collect::<Vec<_>>();
-        for record in records {
-            self.writer.write_all(&record)?;
-        }
-        Ok(())
+        self.write_records(&base_records(logits, self.n_vocab)?)
     }
 
     /// One chunk's records, already encoded (a prompt scoring's `records`).
@@ -1002,6 +1023,44 @@ mod tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    // llama-perplexity's own bases can hold such rows, and so can those written before the writer refused them
+    #[test]
+    fn a_base_that_is_not_finite_is_neither_written_nor_read() -> Result<()> {
+        let vocab = 4;
+        for row in [
+            [f32::NAN; 4],
+            [1.0, f32::NAN, 0.0, 0.0],
+            [f32::INFINITY, 1.0, 0.0, 0.0],
+            [f32::NEG_INFINITY; 4],
+        ] {
+            assert!(base_record(&row, vocab).is_err(), "{row:?}");
+        }
+        // a masked token is a finite record
+        base_record(&[f32::NEG_INFINITY, 1.0, 0.0, 0.0], vocab)?;
+
+        let dir = tempfile::tempdir().map_err(inference_tensor::Error::wrap)?;
+        let path = dir.path().join("base.kld");
+        let good = base_record(&[0.5, 1.0, 0.0, -2.0], vocab)?;
+        for at in [0, 4] {
+            let mut bad = good.clone();
+            bad[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+            // chunks of 6 tokens record rows 3 and 4
+            let mut writer = KldBaseWriter::create(&path, 6, vocab, &[0; 12])?;
+            for record in [&good, &good, &good, &bad] {
+                writer.write_records(record)?;
+            }
+            writer.finish()?;
+            let mut base = KldBase::open(&path)?;
+            base.next_chunk()?;
+            let error = base.next_chunk().expect_err("a NaN row").to_string();
+            assert!(
+                error.contains("base.kld") && error.contains("row 4"),
+                "{error}"
+            );
         }
         Ok(())
     }

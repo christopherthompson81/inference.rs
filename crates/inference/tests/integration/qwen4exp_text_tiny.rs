@@ -1877,7 +1877,7 @@ async fn flash_next_scores_a_reference_where_the_head_computes_it() -> anyhow::R
         ..Default::default()
     };
     for row in first..prompt.len() - 1 {
-        let record = inference::base_record(&logits[row * vocab..][..vocab], vocab);
+        let record = inference::base_record(&logits[row * vocab..][..vocab], vocab)?;
         reference
             .scales
             .push(f32::from_le_bytes(record[..4].try_into()?));

@@ -546,7 +546,7 @@ async fn kl_divergence(model: &Model, path: &Path, out: Option<&Path>) -> Result
                 inference::base_record(&logits[row * vocab..][..vocab], n_vocab)
             });
             for out in out {
-                writer.write_all(&out)?;
+                writer.write_all(&out?)?;
             }
         }
         let divergence = scored
