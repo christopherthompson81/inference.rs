@@ -220,6 +220,13 @@ pub fn token_runs(ids: &[u32], token: u32) -> Vec<std::ops::Range<usize>> {
         .collect()
 }
 
+fn distinct_tokens(images: &[PromptImage]) -> Vec<u32> {
+    let mut tokens = images.iter().map(|image| image.token).collect::<Vec<_>>();
+    tokens.sort_unstable();
+    tokens.dedup();
+    tokens
+}
+
 /// The features of `images`, one after another, from `cache` where it has them.
 pub fn encode_images(
     tower: &dyn ImageTower,
@@ -278,10 +285,15 @@ impl<A: LayerAttention, F: LayerFfn> MultimodalModel for ImageTextModel<A, F> {
             .expect("an image model's arguments are `ImagePromptArgs`");
         let mut embeds = self.text.embed(input_ids)?;
         let image_token = images.first().map(|image| image.token);
-        if let Some(image_token) = image_token {
-            let features = encode_images(&*self.tower, &images, &self.encoder_cache)?;
-            embeds =
-                place_token_features(&embeds, input_ids, image_token, &features, self.names.model)?;
+        if image_token.is_some() {
+            // a video's frames have a token of their own
+            for token in distinct_tokens(&images) {
+                let own = images.iter().filter(|image| image.token == token);
+                let own = own.cloned().collect::<Vec<_>>();
+                let features = encode_images(&*self.tower, &own, &self.encoder_cache)?;
+                embeds =
+                    place_token_features(&embeds, input_ids, token, &features, self.names.model)?;
+            }
         }
         if self.position_planes > 0 {
             let prompt = positions
@@ -420,6 +432,7 @@ mod tests {
                     slices: None,
                 },
                 hash: u64::from(hash),
+                frame: 0,
                 token: 0,
             })
         };

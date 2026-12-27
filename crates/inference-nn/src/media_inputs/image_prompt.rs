@@ -25,6 +25,7 @@ use crate::paged_attention::{
     PagedAttentionMeta,
     block_hash::{MultiModalFeature, MultimodalAttentionPolicy, MultimodalKind},
 };
+use crate::prompt_text::{encode_prompt, sequence_prompt};
 use crate::vision::mrope::PromptPlanes;
 
 const RGB: usize = 3;
@@ -79,6 +80,8 @@ pub struct PromptImage {
     pub pixels: Tensor,
     pub grid: ImageGrid,
     pub hash: u64,
+    /// which of its video's frames it is, for a model that [`ImagePrompt::places_frames`]; else 0
+    pub frame: usize,
     /// the prompt token its features take the place of
     pub token: u32,
 }
@@ -152,6 +155,14 @@ pub trait ImagePrompt: Send + Sync {
         _is_prompt: bool,
     ) -> anyhow::Result<Option<Box<dyn Any>>> {
         Ok(None)
+    }
+    /// The tokens the chat template writes around a video's placeholder, where the frames' own replace them too.
+    fn video_markers(&self) -> Option<[&'static str; 2]> {
+        None
+    }
+    /// Whether the tower reads where in its video a frame is, so that equal frames have features of their own.
+    fn places_frames(&self) -> bool {
+        false
     }
     /// The positions of a whole prompt whose last images and frames have these `grids`, where they are not a running
     /// count.
@@ -338,6 +349,7 @@ struct PreparedMedia {
     frames: Vec<PreparedImage>,
     captions: Vec<String>,
     frame_hashes: Vec<u64>,
+    frame_indices: Vec<usize>,
     /// How many of `frames` each video has.
     video_lens: Vec<usize>,
     clips: Vec<PreparedClip>,
@@ -350,19 +362,30 @@ impl PreparedMedia {
             frames: Vec::new(),
             captions: Vec::new(),
             frame_hashes: Vec::new(),
+            frame_indices: Vec::new(),
             video_lens: Vec::new(),
             clips: Vec::new(),
         }
     }
 
-    fn push_video(&mut self, video: &VideoInput, runs: Vec<PreparedFrame>) {
+    fn push_video(&mut self, video: &VideoInput, runs: Vec<PreparedFrame>, placed: bool) {
         let hashes = video.frame_hashes();
         let frames_per_run = hashes.len().div_ceil(runs.len().max(1)).max(1);
         self.video_lens.push(runs.len());
-        for (run, hashes) in runs.into_iter().zip(hashes.chunks(frames_per_run)) {
+        for (i, (run, hashes)) in (runs.into_iter().zip(hashes.chunks(frames_per_run))).enumerate()
+        {
             let (rows, columns) = run.image.grid.whole;
             // a video's length may choose its frames' size
-            let seen = [hashes, &[rows as u64, columns as u64]].concat();
+            let mut seen = [hashes, &[rows as u64, columns as u64]].concat();
+            let first = i * frames_per_run;
+            let index = match placed {
+                true => video.sampled_indices.get(first).copied().unwrap_or(first),
+                false => 0,
+            };
+            if placed {
+                seen.push(index as u64);
+            }
+            self.frame_indices.push(index);
             self.frame_hashes
                 .push(video_clip_hash(FRAME_HASH_TAG, &seen));
             self.captions.push(run.caption);
@@ -414,7 +437,8 @@ impl ImagePromptProcessor {
             let mut media =
                 PreparedMedia::new(images.iter().map(prepare).collect::<anyhow::Result<_>>()?);
             for video in videos {
-                media.push_video(video, self.0.prepare_video(video, config)?);
+                let runs = self.0.prepare_video(video, config)?;
+                media.push_video(video, runs, self.0.places_frames());
             }
             if let Some(prompt) = self.0.clips() {
                 let clips = mono_clips(&*seq, prompt.sample_rate())?;
@@ -473,6 +497,38 @@ impl ImagePromptProcessor {
         seq.has_images() || seq.has_videos() || (hears && seq.has_audios())
     }
 
+    /// The prompt's tokens with each video's markers gone and its first caption in front of its placeholder, encoded
+    /// with the text before it as a processor that works on the text does.
+    fn ids_with_first_captions(
+        &self,
+        tokenizer: Option<&Tokenizer>,
+        seq: &dyn MediaSequence,
+        [open, close]: [&'static str; 2],
+        media: &PreparedMedia,
+    ) -> anyhow::Result<Vec<u32>> {
+        if seq.multimodal().keep_prompt_tokens {
+            return Err(InputsProcessorValidationError(
+                "a prompt given as tokens takes images, not videos".to_string(),
+            )
+            .into());
+        }
+        let tokenizer =
+            tokenizer.ok_or_else(|| anyhow::anyhow!("{} needs its tokenizer", self.0.model()))?;
+        let placeholder = self
+            .video_token(Some(tokenizer))?
+            .and_then(|id| tokenizer.id_to_token(id))
+            .ok_or_else(|| anyhow::anyhow!("{} has no video token", self.0.model()))?;
+        let text = sequence_prompt(tokenizer, seq)?;
+        let mut first = 0;
+        let firsts = media.video_lens.iter().map(|len| {
+            let caption = media.captions.get(first).map_or("", String::as_str);
+            first += len;
+            caption
+        });
+        let read = with_first_captions(&text, &placeholder, [open, close], firsts);
+        encode_prompt(tokenizer, &read, false)
+    }
+
     fn expand_prompt(
         &self,
         tokenizer: Option<&Tokenizer>,
@@ -497,6 +553,20 @@ impl ImagePromptProcessor {
         let after = after
             .map(|token| self.token_id(tokenizer, token))
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let captioned = match self.0.video_markers() {
+            Some(markers) if !media.frames.is_empty() => {
+                Some(self.ids_with_first_captions(tokenizer, &*seq, markers, &media)?)
+            }
+            _ => None,
+        };
+        let mut starts = vec![false; media.frames.len()];
+        if captioned.is_some() {
+            let mut first = 0;
+            for &len in &media.video_lens {
+                starts[first] = true;
+                first += len;
+            }
+        }
         let mut splices = Vec::new();
         if !images.is_empty() {
             splices.push(Splice {
@@ -507,9 +577,12 @@ impl ImagePromptProcessor {
             });
         }
         let video_token = self.video_token(tokenizer)?;
-        let frames = media.frames.iter().zip(&media.captions);
-        let frames = frames.map(|(frame, caption)| {
-            let mut ids = self.caption_ids(tokenizer, caption)?;
+        let frames = media.frames.iter().zip(&media.captions).zip(starts);
+        let frames = frames.map(|((frame, caption), is_in_text)| {
+            let mut ids = match is_in_text {
+                true => Vec::new(),
+                false => self.caption_ids(tokenizer, caption)?,
+            };
             for &token in &frame.tokens {
                 ids.push(match video_token {
                     Some(video) if token == self.0.placeholder() => video,
@@ -546,7 +619,9 @@ impl ImagePromptProcessor {
                 after: &[],
             });
         }
-        let Some((ids, ranges)) = splice_runs(seq.get_toks(), &splices) else {
+        let Some((ids, ranges)) =
+            splice_runs(captioned.as_deref().unwrap_or(seq.get_toks()), &splices)
+        else {
             let counts = splices.iter().map(|splice| {
                 let placeholders = seq.get_toks().iter();
                 let placeholders = placeholders.filter(|&&id| id == splice.placeholder);
@@ -647,13 +722,19 @@ impl ImagePromptProcessor {
         images
             .iter()
             .zip(&hashes[dropped..])
+            .enumerate()
             .skip(range.start)
             .take(range.len())
-            .map(|(image, &hash)| {
+            .map(|(i, (image, &hash))| {
+                let frame = match kind {
+                    MultimodalKind::Video => media.frame_indices[i],
+                    _ => 0,
+                };
                 Ok(PromptImage {
                     pixels: image.pixels.clone(),
                     grid: image.grid,
                     hash,
+                    frame,
                     token,
                 })
             })
@@ -785,9 +866,35 @@ impl MultimodalInputsProcessor for ImagePromptProcessor {
     }
 }
 
+/// `text` with the `markers` around each `placeholder` replaced by the next caption in front of it.
+fn with_first_captions<'a>(
+    text: &str,
+    placeholder: &str,
+    [open, close]: [&str; 2],
+    mut captions: impl Iterator<Item = &'a str>,
+) -> String {
+    let mut parts = text.split(placeholder);
+    let mut read = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let before = read.trim_end().strip_suffix(open).map(str::len);
+        let after = part.trim_start().strip_prefix(close);
+        let rest = match (before, after) {
+            (Some(before), Some(after)) => {
+                read.truncate(before);
+                after
+            }
+            _ => part,
+        };
+        read.push_str(captions.next().unwrap_or_default());
+        read.push_str(placeholder);
+        read.push_str(rest);
+    }
+    read
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MultimodalKind, Splice, splice_runs};
+    use super::{MultimodalKind, Splice, splice_runs, with_first_captions};
 
     const PAD: u32 = 9;
     const FRAME: u32 = 8;
@@ -799,6 +906,19 @@ mod tests {
             items: items.to_vec(),
             after,
         }
+    }
+
+    #[test]
+    fn a_video_opens_with_its_first_caption_in_place_of_its_markers() {
+        let read =
+            |text| with_first_captions(text, "<v>", ["<s>", "</s>"], ["[0]", "[1]"].into_iter());
+        assert_eq!(
+            read("See this?<s><v></s>\nAnd <s> \n<v> </s>?"),
+            "See this?[0]<v>\nAnd [1]<v>?"
+        );
+        // without both markers, what is there stays
+        assert_eq!(read("<v></s> <s><v>"), "[0]<v></s> <s>[1]<v>");
+        assert_eq!(read("<s>nothing</s>"), "<s>nothing</s>");
     }
 
     #[test]

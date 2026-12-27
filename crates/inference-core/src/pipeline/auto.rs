@@ -801,6 +801,9 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
     {
         return Ok(Detected::Normal(tp));
     }
+    if let Some(tp) = inference_nn::loaders::loader_named_by_text_config(config) {
+        return Ok(Detected::Multimodal(tp));
+    }
     if cfg.architectures.len() != 1 {
         anyhow::bail!("Expected exactly one architecture in config");
     }
@@ -1225,6 +1228,34 @@ mod tests {
             detected,
             Detected::Normal(NormalLoaderType::Mamba2)
         ));
+    }
+
+    // Mage-VL-Cowork's config; one whose text class is no multimodal one is still refused
+    #[test]
+    fn a_config_whose_text_section_names_the_class_is_detected() {
+        let detected = |class: &str| {
+            let config = format!(
+                r#"{{"model_type":"llava_onevision2","text_config":{{"architectures":["{class}"]}},"vision_config":{{}}}}"#
+            );
+            detect(
+                "local/cowork",
+                &ConfigArtifacts {
+                    native_config: None,
+                    contents: Some(config),
+                    sentence_transformers_present: false,
+                    repo_files: Vec::new(),
+                    remote_access_issue: None,
+                    weight_index: None,
+                    added_tokens: None,
+                    audiocpp_family: None,
+                },
+            )
+        };
+        assert!(matches!(
+            detected("LlavaOnevision2ForConditionalGeneration").unwrap(),
+            Detected::Multimodal(MultimodalLoaderType::MageVl)
+        ));
+        assert!(detected("Qwen3ForCausalLM").is_err());
     }
 
     #[test]

@@ -42,6 +42,7 @@ pub mod lfm3_vl_bindings;
 mod lighton_ocr_bindings;
 pub mod ling3_vl_bindings;
 mod llama4_bindings;
+mod mage_vl_bindings;
 #[cfg(any(test, feature = "models-gemma"))]
 pub mod meralion2_bindings;
 pub mod metadata;

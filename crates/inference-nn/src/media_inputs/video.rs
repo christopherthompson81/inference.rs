@@ -48,6 +48,12 @@ pub enum VideoFrameSampling {
         max_frames: usize,
         bytes: u64,
     },
+    /// Evenly from the first frame to the last, rounded to even: as many as the first of the ascending
+    /// `(seconds, frames)` that the video is shorter than gives, or `max_frames` (Mage-VL's processor).
+    Counted {
+        counts: &'static [(f64, usize)],
+        max_frames: usize,
+    },
     /// Evenly from the first frame to the last, rounded down, a multiple of `step` of them (HF
     /// `MuseGlimmerVideoProcessor`).
     Stepped {
@@ -185,6 +191,13 @@ impl VideoFrameSampling {
                     .map(|i| i.round_ties_even() as usize)
                     .collect()
             }
+            Self::Counted { counts, max_frames } => {
+                let shorter = counts.iter().find(|(limit, _)| seconds < *limit);
+                let count = shorter.map_or(max_frames, |(_, count)| *count);
+                spaced_f32(total_frames, count.min(total_frames))
+                    .map(|i| i.round_ties_even() as usize)
+                    .collect()
+            }
             Self::Stepped {
                 fps,
                 step,
@@ -302,20 +315,23 @@ pub fn sample_frame_indices(total_frames: usize, num_frames: usize) -> Vec<usize
         .collect()
 }
 
-/// `torch.linspace(0, total_frames - 1, count).long()`, rounded as its single precision is.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-pub fn evenly_spaced_frames(total_frames: usize, count: usize) -> Vec<usize> {
+/// `torch.linspace(0, total_frames - 1, count)` in its single precision.
+#[allow(clippy::cast_precision_loss)]
+fn spaced_f32(total_frames: usize, count: usize) -> impl Iterator<Item = f32> {
     let last = total_frames.saturating_sub(1) as f32;
     let step = last / count.saturating_sub(1).max(1) as f32;
-    let at = |i: usize| match i < count / 2 || count == 1 {
+    (0..count).map(move |i| match i < count / 2 || count == 1 {
         true => step * i as f32,
         false => last - step * (count - 1 - i) as f32,
-    };
-    (0..count).map(|i| at(i) as usize).collect()
+    })
+}
+
+/// `torch.linspace(0, total_frames - 1, count).long()`, rounded as its single precision is.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn evenly_spaced_frames(total_frames: usize, count: usize) -> Vec<usize> {
+    spaced_f32(total_frames, count)
+        .map(|i| i as usize)
+        .collect()
 }
 
 #[cfg(test)]
@@ -334,6 +350,29 @@ mod tests {
         assert_eq!(stepped.frame_indices(1, 24.0), [0]);
         assert_eq!(stepped.frame_indices(36_000, 30.0).len(), 600);
         assert_eq!(evenly_spaced_frames(6, 6), [0, 1, 2, 3, 4, 5]);
+    }
+
+    // the number of frames and their sum, from Mage-VL's published processor
+    #[test]
+    fn counted_sampling_goes_by_length_and_rounds_in_single_precision() {
+        let counted = VideoFrameSampling::Counted {
+            counts: &[(10.0, 8), (30.0, 16)],
+            max_frames: 32,
+        };
+        assert_eq!(counted.frame_indices(12, 2.0), [0, 2, 3, 5, 6, 8, 9, 11]);
+        for (frames, fps, len, sum) in [
+            (5, 2.0, 5, 10),
+            (239, 24.0, 8, 952),
+            (240, 24.0, 16, 1912),
+            (719, 24.0, 16, 5744),
+            (720, 24.0, 32, 11_504),
+            (899, 29.97, 16, 7184),
+            (900, 29.97, 32, 14_384),
+            (100_003, 30.0, 32, 1_600_032),
+        ] {
+            let sampled = counted.frame_indices(frames, fps);
+            assert_eq!((sampled.len(), sampled.iter().sum()), (len, sum));
+        }
     }
 
     #[test]

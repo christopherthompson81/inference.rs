@@ -88,6 +88,8 @@ pub(crate) mod lighton_ocr;
 pub(crate) mod llama4;
 #[cfg(feature = "models-llama")]
 pub(crate) mod llava;
+#[cfg(feature = "models-qwen")]
+pub(crate) mod mage_vl;
 #[cfg(feature = "models-gemma")]
 pub(crate) mod meralion2;
 #[cfg(feature = "models-other")]

@@ -240,6 +240,7 @@ class MultimodalLoaderType(str, Enum):
     MINICPMO = "minicpmo"
     MINICPM_V = "minicpm_v"
     LIGHTON_OCR = "lighton_ocr"
+    MAGE_VL = "mage_vl"
     JANUS_PRO = "janus_pro"
     SARASHINA2_VISION = "sarashina2_vision"
     YOUTU_VL = "youtu_vl"

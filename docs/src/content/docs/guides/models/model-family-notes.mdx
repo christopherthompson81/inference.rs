@@ -418,6 +418,15 @@ Baidu's Unlimited-OCR (`UnlimitedOCRForCausalLM`, `baidu/Unlimited-OCR`) is the 
 
 Per-request video frame-sampling overrides are not exposed. In multi-turn conversations reusing prefix cache entries, pixel inputs are narrowed per turn by grid count, not image count.
 
+## Mage-VL
+
+`microsoft/Mage-VL`, `microsoft/Mage-VL-Cowork` and the LLaVA-OneVision-2 models read images and videos into a Qwen3 text model. They load from safetensors and, as a `qwen3` GGUF with a `magevl` projector, from GGUF.
+
+- A video is read as frames, each with its time in front of it (`<1.5 seconds>`) and its index in the file. llama.cpp's projector places every frame at index 0, so its answers about a video differ.
+- An image or a frame has at most 4,000,000 pixels, which is 3,906 tokens (5,102 with LLaVA-OneVision-2's smaller patches). Scale long videos down first: 32 frames of 1080p are 65,280 tokens in Mage-VL.
+- The codec inputs (HEVC and DCVC canvases) and the StreamMind gate of the published code are not supported.
+- Mage-VL-Cowork thinks before it answers; turn it off with `enable_thinking: false`.
+
 ## Qwen3-ASR
 
 Qwen3-ASR (`Qwen3ASRForConditionalGeneration`, e.g. `Qwen/Qwen3-ASR-1.7B`) transcribes audio clips, resampled to 16 kHz mono, through the AuT encoder in front of a Qwen3 decoder; each second of audio takes 13 tokens, and the encoder attends within 8 s windows. It serves `/v1/audio/transcriptions` (see the [speech models guide](/guides/models/use-speech-models/)) and chat requests, where the model answers `language <name><asr_text><transcript>`. Both the original repos (`thinker.*` weights) and the transformers `-hf` conversions load.

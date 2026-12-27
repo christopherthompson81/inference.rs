@@ -979,6 +979,14 @@ impl SupportedArch for MultimodalLoaderType {
                 modalities: &[Text, Vision],
                 examples: &[ex!("lightonai/LightOnOCR-2-1B")],
             },
+            Self::MageVl => ArchMetadata {
+                families: &["Mage-VL", "Mage-VL-Cowork", "LLaVA-OneVision-2"],
+                modalities: &[Text, Vision, Video],
+                examples: &[
+                    ex!("microsoft/Mage-VL", "Mage-VL"),
+                    ex!("microsoft/Mage-VL-Cowork", "Mage-VL-Cowork"),
+                ],
+            },
             Self::Sarashina2Vision => ArchMetadata {
                 families: &["Sarashina2-Vision"],
                 modalities: &[Text, Vision],

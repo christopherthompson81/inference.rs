@@ -1,0 +1,63 @@
+{
+ "dtype": "bfloat16",
+ "model_type": "llava_onevision2",
+ "text_config": {
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "dtype": "bfloat16",
+  "head_dim": 16,
+  "hidden_act": "silu",
+  "hidden_size": 64,
+  "initializer_range": 0.02,
+  "intermediate_size": 96,
+  "layer_types": [
+   "full_attention",
+   "full_attention"
+  ],
+  "max_position_embeddings": 2048,
+  "max_window_layers": 2,
+  "model_type": "qwen3",
+  "num_attention_heads": 4,
+  "num_hidden_layers": 2,
+  "num_key_value_heads": 2,
+  "rms_norm_eps": 1e-06,
+  "sliding_window": null,
+  "use_cache": true,
+  "use_sliding_window": false,
+  "vocab_size": 272,
+  "architectures": [
+   "LlavaOnevision2ForConditionalGeneration"
+  ],
+  "bos_token_id": 2,
+  "eos_token_id": 1,
+  "rope_scaling": null,
+  "rope_theta": 5000000
+ },
+ "vision_config": {
+  "attention_dropout": 0.0,
+  "frame_windows_size": 4,
+  "hidden_act": "gelu",
+  "hidden_size": 64,
+  "image_size": 448,
+  "initializer_range": 0.02,
+  "intermediate_size": 48,
+  "layer_norm_eps": 1e-06,
+  "layer_norm_type": "layer_norm",
+  "model_type": "llava_onevision2",
+  "num_attention_heads": 2,
+  "num_channels": 3,
+  "num_hidden_layers": 3,
+  "out_hidden_size": 64,
+  "patch_size": 16,
+  "rope_theta": 10000.0,
+  "spatial_merge_size": 2,
+  "temporal_patch_size": 1,
+  "text_hidden_size": 64,
+  "tokens_per_second": 1,
+  "use_head": false
+ },
+ "image_token_id": 6,
+ "video_token_id": 5,
+ "vision_end_token_id": 4,
+ "vision_start_token_id": 3
+}

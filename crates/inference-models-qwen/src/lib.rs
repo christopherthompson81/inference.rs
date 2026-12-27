@@ -18,6 +18,7 @@ pub mod internvl;
 pub mod lighton_ocr;
 pub mod llada_moe;
 pub mod loaders;
+pub mod mage_vl;
 pub mod minicpm_v;
 pub mod minicpmo;
 pub mod muse_glimmer;
@@ -68,6 +69,7 @@ inference_nn::json_config!(
     internvl::InternVlConfig,
     lighton_ocr::LightOnOcrConfig,
     llada_moe::LladaMoeConfig,
+    mage_vl::MageVlConfig,
     minicpmo::config::MiniCpmOConfig,
     minicpm_v::config::MiniCpmVConfig,
     muse_glimmer::config::Config,

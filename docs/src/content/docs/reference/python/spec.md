@@ -742,6 +742,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `MultimodalLoaderType.MINICPMO` | `'minicpmo'` |
 | `MultimodalLoaderType.MINICPM_V` | `'minicpm_v'` |
 | `MultimodalLoaderType.LIGHTON_OCR` | `'lighton_ocr'` |
+| `MultimodalLoaderType.MAGE_VL` | `'mage_vl'` |
 | `MultimodalLoaderType.JANUS_PRO` | `'janus_pro'` |
 | `MultimodalLoaderType.SARASHINA2_VISION` | `'sarashina2_vision'` |
 | `MultimodalLoaderType.YOUTU_VL` | `'youtu_vl'` |

@@ -1,0 +1,1 @@
+{"tokenizer_class": "Qwen2Tokenizer", "bos_token": null, "eos_token": "<|im_end|>", "pad_token": "<|endoftext|>", "add_bos_token": false, "add_eos_token": false, "clean_up_tokenization_spaces": false}

@@ -370,6 +370,14 @@ class SmallVlm:
             ids = torch.cat([ids, torch.tensor([[tokens[-1]]])], 1)
         return tokens, torch.stack(logits)
 
+    def shown_ids(self, inputs):
+        """The prompt's tokens as the engine has them."""
+        return inputs["input_ids"][0].tolist()
+
+    def more_goldens(self, images):
+        """What else a model's own test compares."""
+        return {}
+
     def stops(self):
         ends = self.model.generation_config.eos_token_id
         return ends if isinstance(ends, list) else [ends]
@@ -5702,6 +5710,302 @@ class MuseSpark(Omni):
         }
 
 
+class FakeVideos(types.ModuleType):
+    """`decord` over a model's synthetic videos, whose paths are their numbers."""
+
+    def __init__(self, videos, fps):
+        super().__init__("decord")
+        self.VideoReader = partial(self.Reader, videos, fps)
+
+    class Reader:
+        def __init__(self, videos, fps, path):
+            video = videos[int(path)]
+            self.fps, self.frames = fps, footage(video["size"], video["frames"])
+
+        def __len__(self):
+            return len(self.frames)
+
+        def get_avg_fps(self):
+            return self.fps
+
+        def get_batch(self, indices):
+            return types.SimpleNamespace(asnumpy=lambda: self.frames[indices])
+
+
+class MageVl(SmallVlm):
+    """Its published code runs with Transformers 5, and its processor with any video decoder."""
+
+    # replaced in this order
+    SPECIALS = {"<|begin|>": "<|im_start|>", "<|end|>": "<|im_end|>", "<|endoftext|>": "<|video_pad|>",
+                "<|pad|>": "<|endoftext|>", "[gMASK]": "<|vision_start|>", "<|user|>": "<|vision_end|>",
+                "<|observation|>": "<|image_pad|>"}
+    GGUF_PRE = "qwen2"
+    CODE, CLASS = "mage_vl", "MageVL"
+    TEXT, TOWER = "model.language_model", "model.visual"
+    # a head's half splits 4:6:6
+    WIDTH, TOWER_HEADS, TOWER_LAYERS, TOWER_FF, PATCH = 64, 2, 3, 48, 16
+    MIN_PIXELS, MAX_PIXELS = 3136, 40000
+    FPS = 2.0
+    # one that is sampled, one whose frames grow a little
+    VIDEOS = [{"size": (64, 64), "frames": 12, "sampled": [0, 2, 3, 5, 6, 8, 9, 11]}, {"size": (120, 90), "frames": 5}]
+    CHATS = [
+        [("user", [], "Hello there")],
+        [("user", [("image", 0)], "Read this.")],
+        [("user", [("image", 1)], "What is here?"), ("assistant", [], "Two lines"),
+         ("user", [("image", 0)], "And in this one?")],
+        [("user", [("image", 2), ("image", 0)], LONG)],
+        [("user", [("video", 0)], LONG)],
+        [("user", [("video", 1)], "What is here?"), ("assistant", [], "Two lines"),
+         ("user", [("image", 1)], "And in this one?")],
+        [("user", [("image", 2), ("video", 1), ("video", 0)], LONG)],
+        [("user", [("image", 2), ("image", 0)], ["First ", None, "and then", " this:", None, "What changed?"])],
+        [("user", [("video", 1), ("image", 0), ("video", 0)],
+          ["First ", None, "then this:", None, None, "What is new?"])],
+    ]
+
+    def text_config(self):
+        return {
+            "attention_bias": False, "attention_dropout": 0.0, "dtype": "bfloat16", "head_dim": HEAD_DIM,
+            "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": FF,
+            "layer_types": ["full_attention"] * LAYERS, "max_position_embeddings": 2048, "max_window_layers": LAYERS,
+            "model_type": "qwen3", "num_attention_heads": HEADS, "num_hidden_layers": LAYERS,
+            "num_key_value_heads": KV_HEADS, "rms_norm_eps": 1e-06, "sliding_window": None, "use_cache": True,
+            "use_sliding_window": False, "vocab_size": VOCAB}
+
+    def vision_config(self):
+        return {
+            "attention_dropout": 0.0, "frame_windows_size": 4, "hidden_act": "gelu", "hidden_size": self.WIDTH,
+            "image_size": 448, "initializer_range": 0.02, "intermediate_size": self.TOWER_FF, "layer_norm_eps": 1e-06,
+            "layer_norm_type": "layer_norm", "model_type": self.CODE, "num_attention_heads": self.TOWER_HEADS,
+            "num_channels": 3, "num_hidden_layers": self.TOWER_LAYERS, "out_hidden_size": HIDDEN,
+            "patch_size": self.PATCH, "rope_theta": 10000.0, "spatial_merge_size": 2, "temporal_patch_size": 1,
+            "text_hidden_size": HIDDEN, "tokens_per_second": 1, "use_head": False}
+
+    def token_ids(self):
+        return {f"{name}_id": self.token(f"<|{piece}|>") for name, piece in {
+            "image_token": "image_pad", "video_token": "video_pad", "vision_end_token": "vision_end",
+            "vision_start_token": "vision_start"}.items()}
+
+    def config(self):
+        rope = {"rope_parameters": {"rope_theta": 5000000, "rope_type": "default"}}
+        return {
+            "architectures": ["MageVLForConditionalGeneration"], "bos_token_id": self.token("<|endoftext|>"),
+            "dtype": "bfloat16", "eos_token_id": self.token("<|im_end|>"), "model_type": self.CODE,
+            "text_config": self.text_config() | rope, "tie_word_embeddings": False,
+            "vision_config": self.vision_config()} | self.token_ids()
+
+    def weights(self):
+        width, tower = self.WIDTH, self.TOWER
+        t = decoder_weights(self.TEXT, qk_norm=True) | {"lm_head.weight": rand(VOCAB, HIDDEN, std=0.3)}
+        # an image token in an answer would have no image
+        for name in ["<|image_pad|>", "<|video_pad|>"]:
+            t["lm_head.weight"][self.token(name)] = 0
+        t |= {f"{tower}.embeddings.patch_embedding.weight": rand(width, 3, self.PATCH, self.PATCH, std=0.1),
+              **layer_norm(f"{tower}.layernorm_pre", width)}
+        for layer in range(self.TOWER_LAYERS):
+            p = f"{tower}.encoder.layers.{layer}"
+            t |= layer_norm(f"{p}.layer_norm1", width) | layer_norm(f"{p}.layer_norm2", width)
+            t |= linear_weights(f"{p}.self_attn.qkv", 3 * width, width, std=0.3)
+            t |= linear_weights(f"{p}.self_attn.proj", width, width, std=0.4)
+            t |= linear_weights(f"{p}.mlp.fc1", self.TOWER_FF, width, std=0.3)
+            t |= linear_weights(f"{p}.mlp.fc2", width, self.TOWER_FF, std=0.3)
+        merged = 4 * width
+        return t | layer_norm(f"{tower}.merger.ln_q", width) \
+            | linear_weights(f"{tower}.merger.mlp.0", merged, merged, std=0.1) \
+            | linear_weights(f"{tower}.merger.mlp.2", HIDDEN, merged, std=0.1)
+
+    def write_processor(self):
+        (self.out / "preprocessor_config.json").write_text(json.dumps({
+            "data_format": "channels_first", "do_convert_rgb": True, "do_normalize": True, "do_rescale": True,
+            "do_resize": True, "image_mean": CLIP_MEAN, "image_processor_type": "Qwen2VLImageProcessor",
+            "image_std": CLIP_STD, "max_pixels": self.MAX_PIXELS, "merge_size": 2, "min_pixels": self.MIN_PIXELS,
+            "patch_size": self.PATCH, "processor_class": "MageVLProcessor", "resample": 3,
+            "rescale_factor": 0.00392156862745098,
+            "size": {"longest_edge": self.MAX_PIXELS, "shortest_edge": self.MIN_PIXELS}, "temporal_patch_size": 1},
+            indent=1) + "\n")
+        shutil.copyfile(self.remote / "chat_template.jinja", self.out / "chat_template.jinja")
+        (self.out / "generation_config.json").write_text(json.dumps(
+            {"bos_token_id": self.token("<|endoftext|>"), "eos_token_id": self.token("<|im_end|>")}) + "\n")
+        self.edit_tokenizer_config(add_bos_token=False, bos_token=None, eos_token="<|im_end|>",
+                                   pad_token="<|endoftext|>", tokenizer_class="Qwen2Tokenizer")
+
+    def load(self, dtype=torch.float32, device="cpu", **kwargs):
+        from transformers import AutoTokenizer
+        from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil
+
+        sys.modules["decord"] = FakeVideos(self.VIDEOS, self.FPS)
+        module = partial(published, f"published_{self.CODE}", self.remote)
+        self.modeling = module(f"modeling_{self.CODE}")
+        configuration = module(f"configuration_{self.CODE}")
+        self.videos = module("video_processing_mage_vl")
+        fields = {k: v for k, v in self.read("config.json").items() if k != "model_type"}
+        # Mage-VL's own `from_pretrained` cannot return the loading report
+        kind = getattr(self.modeling, f"{self.CLASS}ForConditionalGeneration")
+        read = types.SimpleNamespace(from_pretrained=partial(transformers.PreTrainedModel.from_pretrained.__func__, kind))
+        # which Transformers 5 no longer takes from the class
+        names = {"key_mapping": kind._checkpoint_conversion_mapping} if self.TEXT == "model" else {}
+        self.load_model(read, dtype, device, **names,
+                        config=getattr(configuration, f"{self.CLASS}Config")(**fields), **kwargs)
+        # Transformers 5 leaves the frequencies of a class written for 4 as the memory had them
+        tower = self.model.model.visual
+        tower.video_rope = self.modeling.VisionRotaryEmbedding(self.model.config.vision_config).to(device)
+        self.image_token = self.token("<|image_pad|>")
+        settings = self.read("preprocessor_config.json")
+        names = ["image_mean", "image_std", "max_pixels", "merge_size", "min_pixels", "patch_size", "temporal_patch_size"]
+        images = Qwen2VLImageProcessorPil(**{name: settings[name] for name in names})
+        # the published processor scales a file's frames with torchvision, whose coarser weights leave a pixel off
+        torchvision = importlib.import_module("torchvision.transforms.functional")
+        torchvision.resize = lambda frames, size, **_: resized_frames(
+            None, frames[None], types.SimpleNamespace(height=size[0], width=size[1]))[0]
+        self.tokenizer = AutoTokenizer.from_pretrained(self.out)
+        self.processor = module("processing_mage_vl").MageVLProcessor(
+            images, self.tokenizer, self.videos.MageVLVideoProcessor(
+                images, patch_size=self.PATCH, min_pixels=self.MIN_PIXELS, max_pixels=self.MAX_PIXELS),
+            chat_template=(self.out / "chat_template.jinja").read_text())
+
+    def described(self, turns):
+        return [{"role": role, "media": shown, "text": text} for role, shown, text in turns]
+
+    def messages(self, turns, images):
+        parts = lambda shown, text: laid_out([kind for kind, _ in shown], text)
+        return [{"role": role, "content": parts(shown, text) if shown else text} for role, shown, text in turns]
+
+    def inputs(self, turns, images):
+        text = self.processor.apply_chat_template(self.messages(turns, images), tokenize=False,
+                                                  add_generation_prompt=True)
+        media = [item for _, shown, _ in turns for item in shown]
+        return dict(self.processor(text=[text], images=[images[i] for kind, i in media if kind == "image"] or None,
+                                   videos=[str(i) for kind, i in media if kind == "video"] or None))
+
+    def shown_ids(self, inputs):
+        """A frame's tokens are the video's in the engine, which has an image's features and a frame's apart."""
+        ids, start, end = (inputs["input_ids"][0].tolist(), self.token("<|vision_start|>"), self.token("<|vision_end|>"))
+        said = self.tokenizer.encode(" seconds>")
+        is_frame = False
+        for at, token in enumerate(ids):
+            if token == start:
+                is_frame = ids[at - len(said):at] == said
+            elif token == end:
+                is_frame = False
+            elif token == self.image_token and is_frame:
+                ids[at] = self.token("<|video_pad|>")
+        return ids
+
+    def pixels(self, image):
+        return self.processor.image_processor([image], return_tensors="pt")["pixel_values"]
+
+    @torch.no_grad()
+    def more_goldens(self, images):
+        """The tower's features of every image and every sampled frame."""
+        features = []
+        for turns in [[("user", [("image", i)], "")] for i in range(len(images))] + [
+                [("user", [("video", i)], "")] for i in range(len(self.VIDEOS))]:
+            inputs = self.inputs(turns, images)
+            whole = self.model.model.get_image_features(inputs["pixel_values"], inputs["image_grid_thw"],
+                                                        inputs["patch_positions"])
+            features.append([[round(x, SHOWN_DIGITS) for x in one.flatten()[::7].tolist()] for one in whole])
+        return {"tower": features}
+
+    def model_mistakes(self):
+        from transformers.models.qwen3 import modeling_qwen3
+
+        modeling, images = self.modeling, self.processor.image_processor
+        tower = self.model.model.visual
+        angles = lambda change: lambda: patched(
+            modeling.VisionRotaryEmbedding, "forward_from_positions", lambda kept: lambda rotary, at: change(rotary, at, kept))
+        of_grid = lambda change: lambda: patched(
+            type(self.model.model), "get_image_features",
+            lambda kept: lambda model, pixels, grid, patch_positions=None: kept(
+                model, pixels, *change(grid, patch_positions)))
+        paired = lambda _: lambda q, k, angles: interleaved_rotary(
+            q, k, *(f(angles[..., ::2].repeat(1, 1, 2)) for f in (torch.cos, torch.sin)))
+
+        def even_split(rotary, at, _):
+            split = [6, 5, 5]
+            inverse = [1 / 10000 ** (torch.arange(n) / n) for n in split]
+            return torch.cat([at[:, i:i + 1].float() * inverse[i] for i in range(3)], -1)
+
+        return {
+            "adjacent rotary pairs in the text": lambda: patched(modeling_qwen3, "apply_rotary_pos_emb",
+                                                                 lambda _: interleaved_rotary),
+            "one angle for both values of a pair": lambda: patched(modeling, "apply_rotary_pos_emb", paired),
+            "half-split pairs in the tower": lambda: patched(
+                modeling, "rotate_half",
+                lambda _: lambda x: torch.cat((-x[..., x.shape[-1] // 2:], x[..., :x.shape[-1] // 2]), -1)),
+            "no rotary in the tower": angles(lambda rotary, at, kept: 0 * kept(rotary, at)),
+            "an even split of a head": angles(even_split),
+            "rows read as columns": angles(lambda rotary, at, kept: kept(rotary, at[:, [0, 2, 1]])),
+            "every frame the first": angles(lambda rotary, at, kept: kept(rotary, at * torch.tensor([0, 1, 1]))),
+            "sampled frames counted": of_grid(lambda grid, at: (grid, self.counted(at))),
+            "positions in the other order": of_grid(lambda grid, at: (grid, self.reordered(grid, at))),
+            "frames attending to one another": lambda: patched(
+                type(tower), "_build_cu_seqlens",
+                lambda _: lambda tower, total_patches, **_: (torch.tensor([0, total_patches]), total_patches)),
+            "causal attention in the tower": self.causal,
+            "no norm on the patches": lambda: patched(tower, "layernorm_pre", lambda _: torch.nn.Identity()),
+            "SigLIP's normalization": lambda: patched(images, "image_std", lambda _: [0.5] * 3),
+            "a bilinear resize": lambda: patched(images, "resample", lambda _: Image.Resampling.BILINEAR),
+            "the video's own markers kept": self.markers_kept,
+        }
+
+    def causal(self):
+        run = lambda _: lambda module, q, k, v, **kwargs: (
+            torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2), None)
+        return patched(self.modeling, "eager_attention_forward", run)
+
+    @staticmethod
+    def reordered(grid, positions):
+        """Positions by merged token as row by row."""
+        rows = []
+        for whole, (_, height, width) in zip(positions.split(grid.prod(-1).tolist()), grid.tolist()):
+            blocks = whole.view(height // 2, width // 2, 2, 2, 3)
+            rows.append(blocks.transpose(1, 2).flatten(0, 3))
+        return torch.cat(rows)
+
+    @staticmethod
+    def counted(at):
+        """The positions with each distinct frame index replaced by its rank."""
+        return torch.cat([torch.unique(at[:, 0], return_inverse=True)[1][:, None], at[:, 1:]], -1)
+
+    def markers_kept(self):
+        return patched(sys.modules[type(self.processor).__module__], "_expand_video_block_for_frames",
+                       lambda kept: lambda *args: f"<|vision_start|>{kept(*args)}<|vision_end|>")
+
+
+class MageVlCowork(MageVl):
+    """LLaVA-OneVision-2's class under the names Qwen2-VL's first checkpoints had, and a config that names it only in its
+    text section. `--remote` has its code and template beside Mage-VL's processor: the one it names knows no positions."""
+
+    CODE, CLASS = "llava_onevision2", "LlavaOnevision2"
+    TEXT, TOWER = "model", "visual"
+
+    def config(self):
+        text = {"architectures": ["LlavaOnevision2ForConditionalGeneration"],
+                "bos_token_id": self.token("<|endoftext|>"), "eos_token_id": self.token("<|im_end|>"),
+                "rope_scaling": None, "rope_theta": 5000000}
+        return {"dtype": "bfloat16", "model_type": self.CODE, "text_config": self.text_config() | text,
+                "vision_config": self.vision_config()} | self.token_ids()
+
+    def inputs(self, turns, images):
+        """Its tower takes the positions row by row and puts them in the order of the merged tokens itself."""
+        inputs = super().inputs(turns, images)
+        if "patch_positions" in inputs:
+            inputs["patch_positions"] = MageVl.reordered(inputs["image_grid_thw"], inputs["patch_positions"])
+        return inputs
+
+    @staticmethod
+    def reordered(grid, positions):
+        """Positions row by row as by merged token."""
+        blocks = []
+        for whole, (_, height, width) in zip(positions.split(grid.prod(-1).tolist()), grid.tolist()):
+            blocks.append(whole.view(height // 2, 2, width // 2, 2, 3).transpose(1, 2).flatten(0, 3))
+        return torch.cat(blocks)
+
+    def causal(self):
+        return patched(self.modeling, "flash_attn_varlen_func",
+                       lambda kept: lambda *args, **kwargs: kept(*args, **kwargs | {"causal": True}))
+
+
 MODELS = {"lighton_ocr": LightOnOcr, "lighton_ocr3": LightOnOcr3, "mistral_small4": MistralSmall4,
           "command_a_plus": CommandAPlus, "janus_pro": JanusPro, "internvl_hf": InternVlHf, "minicpmv4_6": MiniCpmV46, "minicpmv4_7": MiniCpmV47,
           "minicpmv4_7_moe": MiniCpmV47Moe,
@@ -5713,7 +6017,8 @@ REMOTE_MODELS = {"sarashina2_vision": Sarashina2Vision, "youtu_vl": YoutuVl, "se
                  "cogvlm": CogVlm, "cogvlm2": CogVlm2, "internvl": InternVl, "phi4_vision": Phi4Vision,
                  "internvl_internlm2": InternVlInternLm2, "dots_ocr": DotsOcr, "step3_vl": Step3Vl,
                  "step3p7": Step3p7, "ling3_vl": Ling3Vl, "mimo_v2_mm": MimoV2Omni, "kimi_k3": KimiK3,
-                 "glm5v": Glm5v, "lfm3_vl": Lfm3Vl, "lfm3_omni": Lfm3Omni, "lfm3_audio": Lfm3Audio}
+                 "glm5v": Glm5v, "lfm3_vl": Lfm3Vl, "lfm3_omni": Lfm3Omni, "lfm3_audio": Lfm3Audio,
+                 "mage_vl": MageVl, "mage_vl_cowork": MageVlCowork}
 
 
 def answered(vlm, images):
@@ -5724,7 +6029,7 @@ def answered(vlm, images):
         answers.append((inputs, tokens, logits))
         chats.append({
             "turns": vlm.described(turns),
-            "ids": inputs["input_ids"][0].tolist(), "tokens": tokens,
+            "ids": vlm.shown_ids(inputs), "tokens": tokens,
             "logits": [[round(x, SHOWN_DIGITS) for x in row] for row in logits.tolist()],
         })
     return chats, answers
@@ -5758,6 +6063,7 @@ def record(vlm, llama):
             wrong[name] = max(wrong[name], (moved - logits).abs().max().item())
     golden = {"image_token": vlm.image_token, "images": vlm.IMAGES, "pixels": pixels, "chats": chats, "wrong": wrong,
               "clips": vlm.CLIPS, "sample_rate": vlm.SAMPLE_RATE, "hiss": vlm.HISS, "videos": vlm.VIDEOS}
+    golden |= vlm.more_goldens(images)
     vlm.fit_drafts(answers)
     if vlm.as_gguf:
         with vlm.as_gguf():

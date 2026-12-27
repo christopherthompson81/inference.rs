@@ -134,6 +134,47 @@ fn qwen3vl_sizing() {
 }
 
 #[test]
+fn mage_vl_sizes_and_quantizes_under_both_of_its_names() {
+    let config = json!({
+        "text_config": qwen3_text(),
+        "vision_config": {
+            "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 2, "num_attention_heads": 2,
+            "patch_size": 16, "out_hidden_size": HIDDEN, "hidden_act": "gelu", "layer_norm_eps": 1e-6,
+        },
+        "image_token_id": 100,
+        "video_token_id": 101,
+    });
+    let (sizes, kv, planning) = sizing(&MageVlLoader, &config);
+    // the text model's own sizes, with the tower beside its embeddings, head and norm
+    let (text_sizes, text_kv, text_planning) = sizing(&Qwen3Loader, &qwen3_text());
+    assert_eq!((kv, planning), (text_kv, text_planning));
+    assert_eq!(sizes, text_sizes);
+
+    let config = config.to_string();
+    let regexes = MageVlLoader.isq_layer_regexes(&config).unwrap();
+    let quantized = |name: &str| regexes.iter().any(|regex| regex.is_match(name));
+    for text in ["model.language_model", "model"] {
+        assert!(quantized(&format!(
+            "{text}.layers.1.self_attn.q_proj.weight"
+        )));
+        assert!(quantized(&format!("{text}.layers.1.mlp.down_proj.weight")));
+    }
+    assert!(quantized("lm_head.weight"));
+    for tower in ["model.visual", "visual"] {
+        assert!(!quantized(&format!(
+            "{tower}.encoder.layers.1.mlp.fc1.weight"
+        )));
+    }
+
+    // 4,000,000 pixels in tokens of 32 x 32
+    let processor =
+        r#"{"min_pixels": 3136, "max_pixels": 4000000, "patch_size": 16, "merge_size": 2}"#;
+    let processor = PreProcessorConfig::from_processor_config_json(processor).unwrap();
+    let longest = MageVlLoader.longest_media_tokens(&config, &processor, None);
+    assert_eq!(longest.unwrap(), Some(3906));
+}
+
+#[test]
 fn minicpm_o_sizing() {
     let mut config = qwen2_text();
     config["vision_config"] = json!({ "hidden_size": 32, "num_hidden_layers": 2 });
