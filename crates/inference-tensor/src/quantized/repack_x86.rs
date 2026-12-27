@@ -7,8 +7,7 @@
 //! integer scales, so they are the size of the blocks and serve one-row matmuls too.
 
 use super::act32::{
-    ActQ8_0, Q8_0_PER_SUPERBLOCK, compact_rows, get_scales_mins_k4, q3k_scales, quantize_lhs,
-    superblocks,
+    ActQ8_0, Q8_0_PER_SUPERBLOCK, compact_rows, q3k_scales, quantize_lhs, superblocks,
 };
 use super::k_quants::{
     BlockQ2K, BlockQ3K, BlockQ4K, BlockQ5_0, BlockQ5K, BlockQ6K, BlockQ8_0, QK_K, QK8_0,
