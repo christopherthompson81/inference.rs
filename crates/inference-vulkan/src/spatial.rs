@@ -3,11 +3,15 @@
 
 use std::sync::Arc;
 
-use crate::ops::{At, grid_x, words};
+use crate::ops::{
+    At, MAX_GROUPS_Z, MatMul, MatOperand, TILED_MIN, UNFOLD_MAX_BYTES, grid_x, words,
+};
 use crate::{Buffer, Half, Recorder, Result};
 
 pub(crate) const CONV_TRANSPOSE_BINDINGS: usize = 3;
 pub(crate) const CONV_TRANSPOSE_PUSH_BYTES: u32 = 23 * 4;
+pub(crate) const CONV_FOLD_BINDINGS: usize = 2;
+pub(crate) const CONV_FOLD_PUSH_BYTES: u32 = 7 * 4;
 pub(crate) const POOL_BINDINGS: usize = 2;
 pub(crate) const POOL_PUSH_BYTES: u32 = 14 * 4;
 pub(crate) const UPSAMPLE_BINDINGS: usize = 2;
@@ -89,6 +93,9 @@ pub struct Upsample2d<'a> {
 
 impl Recorder<'_> {
     pub fn conv_transpose2d(&self, op: &ConvTranspose2d<'_>, half: Option<Half>) -> Result<()> {
+        if half.is_none() && self.conv_transpose1d_folded(op)? {
+            return Ok(());
+        }
         let [sb, sc, sh, sw] = op.x_strides;
         let [wi, wo, wh, ww] = op.w_strides;
         let bytes = words(&[
@@ -125,6 +132,61 @@ impl Recorder<'_> {
         let count = op.batch * op.c_out * op.o_h * op.o_w;
         self.spatial(pipeline, &[op.x.0, op.w.0, op.out], &bytes, count);
         Ok(())
+    }
+
+    // a dense f32 transposed convolution of one row as a matmul and an overlap-add; whether it took it (a thread an
+    // output, the direct kernel reads each channel from a cache line of its own)
+    fn conv_transpose1d_folded(&self, op: &ConvTranspose2d<'_>) -> Result<bool> {
+        let [sb, sc, _, sw] = op.x_strides;
+        let [wi, wo, _, ww] = op.w_strides;
+        let m = op.c_out * op.k_w;
+        let bytes = op.batch * m * op.i_w * 4;
+        if (op.i_h, op.k_h, op.o_h, op.padding.0) != (1, 1, 1, 0)
+            || (wo, ww) != (op.k_w, 1)
+            || op.dilation != 1
+            || op.c_in < TILED_MIN
+            || op.i_w < TILED_MIN
+            || m < TILED_MIN
+            || op.batch > MAX_GROUPS_Z
+            || bytes > UNFOLD_MAX_BYTES
+        {
+            return Ok(false);
+        }
+        let products = Arc::new(Buffer::new(op.out.device(), bytes)?);
+        self.matmul_f32_exact(&MatMul {
+            batch: op.batch,
+            m,
+            n: op.i_w,
+            k: op.c_in,
+            a: MatOperand {
+                buffer: op.w.0,
+                offset: op.w.1,
+                batch_stride: 0,
+                row_stride: 1,
+                col_stride: wi,
+            },
+            b: MatOperand {
+                buffer: op.x.0,
+                offset: op.x.1,
+                batch_stride: sb,
+                row_stride: sc,
+                col_stride: sw,
+            },
+            out: &products,
+        })?;
+        let bytes = words(&[
+            op.batch,
+            op.c_out,
+            op.i_w,
+            op.k_w,
+            op.o_w,
+            op.stride,
+            op.padding.1,
+        ])?;
+        let count = op.batch * op.c_out * op.o_w;
+        let fold = &self.context.kernels.conv_fold;
+        self.spatial(fold, &[&products, op.out], &bytes, count);
+        Ok(true)
     }
 
     pub fn pool2d(&self, op: &Pool2d<'_>, half: Option<Half>) -> Result<()> {

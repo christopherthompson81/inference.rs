@@ -3155,3 +3155,30 @@ the CPU too: the fixture's `audio_seq_length` cut the clip's placeholders to 20 
 cuts to that count, Gemma 4 does not, and its published 750 is what the longest clip the extractor takes gives.
 
 **Left:** a real checkpoint, and Metal and AMD devices.
+
+## Run 118 - 2026-12-26 18:20 to 18:45
+
+**Question:** why does Phonon speak no faster on a Radeon 780M than on the CPU beside it?
+
+**Commands:** `inference serve --vulkan -m phonon-31m-en`, a 14.2 s speech request at one seed, three times a build, with
+the frame loop and the codec timed apart; the same under `VULKAN_KIT_PROFILE=1`. Platform profile `balanced`.
+
+**Finding:** the codec took three quarters of it, and in it the direct convolution kernels: a thread an output, each
+channel read from a cache line of its own. `conv_transpose_f32` took 150-240 ms a call, `conv2d_f32` ran at 1-2% of its
+compute bound. Bf16 convolutions already ran as matmuls over an unfolded input; f32 ones now do too, a one-step kernel
+over the input as it lies, and a one-row transposed convolution as a matmul and an overlap-add (`conv_fold`).
+
+| | request | codec | frame loop |
+| --- | --- | --- | --- |
+| CPU | 2.07-2.20 s | 1.47-1.54 s | 0.68-0.71 s |
+| before | 2.31-2.39 s | 1.74-1.80 s | 0.52-0.57 s |
+| as matmuls | 1.03-1.08 s | 0.44-0.47 s | 0.55-0.61 s |
+| the fold's input in reading order, one-step kernels from 16 channels | 0.78-0.86 s | 0.28-0.33 s | 0.49-0.51 s |
+
+- The products run off the matrix cores (`matmul_f32_exact`), which would round the audio's inputs to f16. After the first
+  step the audio was within 5e-5 of its peak of the old kernels'.
+- The fold first read its products a row a step (62 ms a call at 12.3M outputs); the product transposed puts them in order.
+- The flow head's time embedding, the same every frame, is now computed once a chunk of text.
+
+**Left:** 16-bit transposed convolutions, dilated ones, 2D ones, and unfolded f32 inputs past 512 MiB stay on the direct
+kernels. The frame loop is single-row products now. Measured on this GPU alone.

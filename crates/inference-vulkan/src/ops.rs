@@ -62,6 +62,8 @@ pub(crate) const CONV2D_PUSH_BYTES: u32 = 20 * 4;
 pub(crate) const IM2COL_BINDINGS: usize = 2;
 // a dense convolution's window (c_in * k_h * k_w) from which it runs as a matmul over its unfolded input
 const UNFOLD_MIN_K: usize = 64;
+// the most scratch an f32 convolution run as a matmul takes: a large image's unfolded input runs to gigabytes
+pub(crate) const UNFOLD_MAX_BYTES: usize = 512 << 20;
 // conv2d_f32's outputs a workgroup
 const CONV2D_THREADS: usize = 256;
 pub(crate) const MAX_GROUPS_X: usize = 65_535;
@@ -82,7 +84,7 @@ const DOT_ROWS: usize = 8;
 // the tiled kernel's output tile, its smallest worthwhile rows and columns, and the batches its grid's z takes
 const TILE_M: usize = 64;
 const TILE_N: usize = 64;
-const TILED_MIN: usize = 16;
+pub(crate) const TILED_MIN: usize = 16;
 // matmul_f32_tiled32's tile, taken below this many 64 x 64 tiles
 const SMALL_TILE: usize = 32;
 // matmul_f32_split's tile, its rows and columns
@@ -99,7 +101,7 @@ const CM_SMALL_TILE: usize = 64;
 // Sortformer's 684 x 512 x 2048 in 24 workgroups, 10 TFLOPS)
 const CM_SMALL_BELOW: usize = 160;
 const SMALL_TILE_BELOW: usize = 256;
-const MAX_GROUPS_Z: usize = 65_535;
+pub(crate) const MAX_GROUPS_Z: usize = 65_535;
 const MAX_GROUPS: usize = 4096;
 
 /// A per-row op, numbered as `rows_f32.comp`'s constants.
@@ -1711,9 +1713,7 @@ impl Recorder<'_> {
         if count == 0 {
             return Ok(());
         }
-        if let Some(half) = half
-            && self.conv2d_unfolded(op, half)?
-        {
+        if self.conv2d_unfolded(op, half)? {
             return Ok(());
         }
         let bytes = conv2d_words(op)?;
@@ -1757,32 +1757,27 @@ impl Recorder<'_> {
         Ok(())
     }
 
-    // a dense 16-bit convolution as a matmul over its unfolded input, on matrix cores; whether it took it (a thread an
-    // output, the direct kernel ran Sortformer's 192 -> 1536 conv1d at 0.2 TFLOPS)
-    fn conv2d_unfolded(&self, op: &Conv2d<'_>, half: Half) -> Result<bool> {
+    // a dense convolution as a matmul over its unfolded input, 16-bit ones on matrix cores; whether it took it (a thread
+    // an output, the direct kernel ran Sortformer's 192 -> 1536 conv1d at 0.2 TFLOPS)
+    fn conv2d_unfolded(&self, op: &Conv2d<'_>, half: Option<Half>) -> Result<bool> {
         let k = op.c_in * op.k_h * op.k_w;
         let n = op.o_h * op.o_w;
+        let [sb, sc, sh, sw] = op.x_strides;
+        // an f32 kernel of one step reads the input as it lies
+        let pointwise = half.is_none()
+            && k == op.c_in
+            && op.stride == 1
+            && op.padding == (0, 0)
+            && (op.i_h == 1 || sh == op.i_w * sw);
         if op.groups != 1
-            || k < UNFOLD_MIN_K
+            || k < if pointwise { TILED_MIN } else { UNFOLD_MIN_K }
             || op.c_out < TILED_MIN
             || n < TILED_MIN
             || op.batch > MAX_GROUPS_Z
-            || self.context.matmul_coop().is_none()
+            || half.is_some() && self.context.matmul_coop().is_none()
         {
             return Ok(false);
         }
-        let count = op.batch * k * n;
-        let cols = Arc::new(Buffer::new(op.out.device(), count * 2)?);
-        let groups = count.div_ceil(CONV2D_THREADS);
-        let groups_x = grid_x(groups);
-        self.context.kernels.im2col_bf16.dispatch(
-            self,
-            &[op.x.0.buffer, cols.buffer],
-            &conv2d_words(op)?,
-            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
-        );
-        self.retain(op.x.0.clone());
-        self.retain(cols.clone());
         let weight = MatOperand {
             buffer: op.w.0,
             offset: op.w.1,
@@ -1790,6 +1785,46 @@ impl Recorder<'_> {
             row_stride: k,
             col_stride: 1,
         };
+        let product = |b| MatMul {
+            batch: op.batch,
+            m: op.c_out,
+            n,
+            k,
+            a: weight,
+            b,
+            out: op.out,
+        };
+        if pointwise {
+            self.matmul_f32_exact(&product(MatOperand {
+                buffer: op.x.0,
+                offset: op.x.1,
+                batch_stride: sb,
+                row_stride: sc,
+                col_stride: sw,
+            }))?;
+            return Ok(true);
+        }
+        let count = op.batch * k * n;
+        let bytes = count * if half.is_some() { 2 } else { 4 };
+        if half.is_none() && bytes > UNFOLD_MAX_BYTES {
+            return Ok(false);
+        }
+        let cols = Arc::new(Buffer::new(op.out.device(), bytes)?);
+        let groups = count.div_ceil(CONV2D_THREADS);
+        let groups_x = grid_x(groups);
+        let kernels = &self.context.kernels;
+        let unfold = match half {
+            Some(_) => &kernels.im2col_bf16,
+            None => &kernels.im2col_b32,
+        };
+        unfold.dispatch(
+            self,
+            &[op.x.0.buffer, cols.buffer],
+            &conv2d_words(op)?,
+            [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+        );
+        self.retain(op.x.0.clone());
+        self.retain(cols.clone());
         let unfolded = MatOperand {
             buffer: &cols,
             offset: 0,
@@ -1797,18 +1832,10 @@ impl Recorder<'_> {
             row_stride: n,
             col_stride: 1,
         };
-        self.matmul_half(
-            &MatMul {
-                batch: op.batch,
-                m: op.c_out,
-                n,
-                k,
-                a: weight,
-                b: unfolded,
-                out: op.out,
-            },
-            half,
-        )
+        match half {
+            Some(half) => self.matmul_half(&product(unfolded), half),
+            None => self.matmul_f32_exact(&product(unfolded)).map(|()| true),
+        }
     }
 
     /// [`Self::matmul_f32`] with `op.b` stored as f16 (a weight kept in f16), on matrix cores; `false` (nothing recorded)
