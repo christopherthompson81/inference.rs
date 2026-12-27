@@ -649,3 +649,51 @@ normed before the rotation, Grok's attention scores uncapped, and all of StableL
 **Finding:** all five fail.
 
 **Implication:** the group is done, but for Maion-coder, left out as the table says.
+
+# The final group: Nemotron 4 / Minitron, DBRX, Snowflake Arctic, Talkie, OpenELM, DeciLM / Nemotron NAS, PLM, HRM-Text
+
+## Run 30 - 2026-12-27
+
+**Question:** do tiny checkpoints of the remaining eight implementable architectures from issue #595 match both their Python reference and llama.cpp (safetensors, standalone GGUF, GGUF beside config.json, and HF-to-GGUF byte-for-byte conversion)?
+
+**Command:** `scripts/published_tiny_reference.py` for all eight, then `scripts/local_ci.sh --tests --cuda` on `published_tiny::(nemotron|dbrx|arctic|talkie|openelm|deci|plm|hrm_text)`, `hf_convert::reference_tests::a_tiny_checkpoint_converts_as_llama_cpp_converts_it`, `inference-gguf`, and `decoder_specs_account_for_their_checkpoints`.
+
+**Finding:** all eight fixtures match Python and llama.cpp (CPU f32) with identical greedy tokens:
+
+| Fixture | Difference vs Python | Same tokens | Paged |
+| --- | --- | --- | --- |
+| `nemotron` | 1.61e-06 | yes | yes |
+| `dbrx` | 1.27e-05 | yes | yes |
+| `arctic` | 2.21e-06 | yes | yes |
+| `talkie` | 9.57e-07 | yes | yes |
+| `openelm` | 3.76e-06 | yes | no (per-layer head counts) |
+| `deci` | 2.68e-06 | yes | no (per-layer head counts / linear / no-op) |
+| `plm` | 2.15e-06 | yes | yes |
+| `hrm_text` | 1.37e-06 | yes | yes |
+
+All eight pass `published_tiny` on CPU and CUDA (safetensors, GGUF alone, GGUF beside `config.json`, negative controls) and pass `hf_convert` byte-for-byte against llama.cpp's GGUF output.
+
+Shared additions:
+- `NormKind::Layer1p`, `ResidualMlpSpec` (Arctic parallel dense residual MLP), `LayerGainsSpec`, `DecoderSpec::{inverse_rope, q_head_gain, layer_gains, residual_mlp, lm_head_gain, layer_heads, layer_kv_heads, layer_intermediate_sizes, linear_attn_name}`, `AttentionBlock::{Full, Linear, NoOp}`, `Ffn::NoOp`, `PerLayerKvConfig`, and `ExpertSourceLayout::FlatStacked` (DBRX).
+- `MoeOrMlp::Plain` in `inference-models-deepseek` for PLM's ReLU^2 ungated MLP over MLA.
+- `HrmTextModel` in `inference-models-other` for HRM-Text's two-stack (`L_module`/`H_module`) cyclic loop with weightless RMSNorm, sigmoid-gated attention, `z_L_init`, and `layers_per_stack * H_cycles * (L_cycles + 1)` KV cache slots.
+
+## Run 31 - 2026-12-27
+
+**Question:** do real published checkpoints match transformers on CPU f32?
+
+**Command:** `scripts/causal_lm_parity.py` (and direct `JsonEngine` parity for OpenELM-270M, DeciLM-7B, and Nemotron-Mini-4B-Instruct Q4_K_M GGUF).
+
+**Finding:**
+
+| Checkpoint | Format | Mean KL vs transformers | Top-1 agreement | Greedy tokens |
+| --- | --- | --- | --- | --- |
+| `apple/OpenELM-270M` | safetensors (f32 CPU) | 2.17e-06 | 1.000 | 12/12 exact |
+| `PLM-Team/PLM-1.8B-Instruct` | safetensors (f32 CPU) | 4.50e-07 | 1.000 | 12/12 exact |
+| `danish-foundation-models/DFM-Mimir` | safetensors (f32 CPU) | 1.35e-06 | 1.000 | 12/12 exact |
+| `Deci/DeciLM-7B` | safetensors (f32 CPU) | 1.38e-07 | 1.000 | 8/8 exact |
+| `bartowski/Nemotron-Mini-4B-Instruct-GGUF` (`Q4_K_M`) | GGUF (f32 CPU) | - | - | fluent 24-token continuation |
+
+Testing `Deci/DeciLM-7B` caught that older DeciLM configs serialize `"rope_scaling": {"type": "dynamic", "factor": 2.0}` with `"type"` instead of `"rope_type"`; `DeciRopeScaling` now handles both `"type"` and `"rope_type"`. DBRX (132B) and Arctic (480B) remain marked `is_unproven_on_published_weights`.
+
+**Implication:** all 8 remaining implementable architectures from issue #595 are implemented and verified.

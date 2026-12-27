@@ -677,6 +677,46 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("keyfan/grok-1-hf")],
             },
+            Self::Nemotron => ArchMetadata {
+                families: &["Nemotron 4", "Minitron"],
+                modalities: m,
+                examples: &[ex!("nvidia/Minitron-4B-Base")],
+            },
+            Self::Dbrx => ArchMetadata {
+                families: &["DBRX"],
+                modalities: m,
+                examples: &[ex!("databricks/dbrx-instruct")],
+            },
+            Self::Arctic => ArchMetadata {
+                families: &["Snowflake Arctic"],
+                modalities: m,
+                examples: &[ex!("Snowflake/snowflake-arctic-instruct")],
+            },
+            Self::Talkie => ArchMetadata {
+                families: &["Talkie"],
+                modalities: m,
+                examples: &[ex!("lewtun/talkie-1930-13b-it-hf")],
+            },
+            Self::OpenElm => ArchMetadata {
+                families: &["OpenELM"],
+                modalities: m,
+                examples: &[ex!("apple/OpenELM-270M")],
+            },
+            Self::Deci => ArchMetadata {
+                families: &["DeciLM", "Nemotron NAS"],
+                modalities: m,
+                examples: &[ex!("Deci/DeciLM-7B")],
+            },
+            Self::Plm => ArchMetadata {
+                families: &["PLM"],
+                modalities: m,
+                examples: &[ex!("PLM-Team/PLM-1.8B-Instruct")],
+            },
+            Self::HrmText => ArchMetadata {
+                families: &["HRM-Text"],
+                modalities: m,
+                examples: &[ex!("danish-foundation-models/DFM-Mimir")],
+            },
             Self::Maincoder => ArchMetadata {
                 families: &["Maincoder"],
                 modalities: m,

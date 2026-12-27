@@ -693,18 +693,21 @@ impl Eagle3Drafter {
         let mut attention =
             AttentionBlock::new(&spec, &load, vb_layer.pp("self_attn"), rope, Some(paged))?;
         let isq = |layer| at_isq(layer, target.isq, target.device);
-        attention.qkv = match attention.qkv {
-            QkvProj::Split { q, k, v } => QkvProj::Split {
-                q: isq(q)?,
-                k: isq(k)?,
-                v: match v {
-                    ValueProj::Proj(v) => ValueProj::Proj(isq(v)?),
-                    experts => experts,
+        if let AttentionBlock::Full(attn) = &mut attention {
+            let qkv = std::mem::replace(&mut attn.qkv, QkvProj::Fused(attn.o_proj.clone()));
+            attn.qkv = match qkv {
+                QkvProj::Split { q, k, v } => QkvProj::Split {
+                    q: isq(q)?,
+                    k: isq(k)?,
+                    v: match v {
+                        ValueProj::Proj(v) => ValueProj::Proj(isq(v)?),
+                        experts => experts,
+                    },
                 },
-            },
-            QkvProj::Fused(qkv) => QkvProj::Fused(isq(qkv)?),
-        };
-        attention.o_proj = isq(attention.o_proj)?;
+                QkvProj::Fused(qkv) => QkvProj::Fused(isq(qkv)?),
+            };
+            attn.o_proj = isq(attn.o_proj.clone())?;
+        }
         let vb_mlp = vb_layer.pp("mlp");
         let (hidden, inter) = (cfg.hidden_size, cfg.intermediate_size);
         let linear = |i, o, name| isq(spec.replicated_linear(i, o, false, vb_mlp.pp(name))?);

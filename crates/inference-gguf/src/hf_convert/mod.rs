@@ -5,6 +5,7 @@
 mod bert;
 mod deepseek;
 mod deepseek_v4;
+mod extra;
 mod fp8;
 mod gated_decoders;
 mod gemma;
@@ -541,6 +542,8 @@ pub(crate) enum ValueOp {
     Scale(f32),
     // Per-row-slice scalar multipliers `(row_count, scale)` in order along axis 0 (Falcon-H1 `mamba.in_proj`)
     ScaleRows(Vec<(usize, f32)>),
+    // Negates the second half of each head along axis 0 (Talkie inverse RoPE)
+    NegateSecondHalf { heads: usize },
 }
 
 /// One GGUF tensor: its checkpoint parts (stacked or concatenated along axis 0 or axis 1), what is done to
@@ -610,6 +613,7 @@ enum Architecture {
     Deepseek(deepseek::DeepseekFamily),
     Gated(gated_decoders::GatedFamily),
     Gpt(gpt::GptFamily),
+    Extra(extra::ExtraFamily),
     DeepseekV4,
     Ssm(ssm::SsmFamily),
     Rwkv(rwkv::RwkvFamily),
@@ -832,6 +836,14 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         }
         "MaincoderForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Maincoder)),
         "GrokForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Grok)),
+        "NemotronForCausalLM" => Some(Architecture::Extra(extra::ExtraFamily::Nemotron)),
+        "DbrxForCausalLM" => Some(Architecture::Extra(extra::ExtraFamily::Dbrx)),
+        "ArcticForCausalLM" => Some(Architecture::Extra(extra::ExtraFamily::Arctic)),
+        "TalkieForCausalLM" => Some(Architecture::Extra(extra::ExtraFamily::Talkie)),
+        "OpenELMForCausalLM" => Some(Architecture::Extra(extra::ExtraFamily::OpenElm)),
+        "DeciLMForCausalLM" => Some(Architecture::Extra(extra::ExtraFamily::Deci)),
+        "PLMForCausalLM" => Some(Architecture::Extra(extra::ExtraFamily::Plm)),
+        "HrmTextForCausalLM" => Some(Architecture::Extra(extra::ExtraFamily::HrmText)),
         "OrionForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Orion)),
         "XverseForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Xverse)),
         "StableLmForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::StableLm)),
@@ -1048,6 +1060,7 @@ impl HfGgufSource {
                 gated_decoders::convert(&checkpoint, family, outtype, options)?
             }
             Architecture::Gpt(family) => gpt::convert(&checkpoint, family, outtype, options)?,
+            Architecture::Extra(family) => extra::convert(&checkpoint, family, outtype, options)?,
             Architecture::DeepseekV4 => deepseek_v4::convert(&checkpoint, outtype, options)?,
             Architecture::Ssm(family) => ssm::convert(&checkpoint, family, outtype, options)?,
             Architecture::Rwkv(family) => rwkv::convert(&checkpoint, family, outtype, options)?,
@@ -1309,6 +1322,7 @@ impl HfGgufSource {
                 | ValueOp::Retention { .. }
                 | ValueOp::Scale(_)
                 | ValueOp::ScaleRows(_)
+                | ValueOp::NegateSecondHalf { .. }
         ) && dtype != SourceDType::I64
             && dtype.ggml() == plan.ggml
         {
@@ -1363,6 +1377,19 @@ impl HfGgufSource {
                         *v *= factor;
                     }
                     row_start += row_count;
+                }
+            }
+            ValueOp::NegateSecondHalf { heads } => {
+                let cols = plan.shape[1];
+                let head_dim = plan.shape[0] / heads;
+                let half = head_dim / 2;
+                for h in 0..*heads {
+                    for r in half..head_dim {
+                        let row = (h * head_dim + r) * cols;
+                        for v in &mut values[row..row + cols] {
+                            *v = -*v;
+                        }
+                    }
                 }
             }
             ValueOp::None | ValueOp::Mxfp4 | ValueOp::Generated(_) | ValueOp::GeneratedI32(_) => {}

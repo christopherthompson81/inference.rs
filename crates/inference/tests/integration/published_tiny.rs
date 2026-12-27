@@ -1208,6 +1208,117 @@ async fn kolibri() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn nemotron() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "nemotron",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"partial_rotary_factor": 1.0}),
+            json!({"norm_1p": false}),
+            json!({"hidden_act": "silu"}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn dbrx() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "dbrx",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"attn_config": {"clip_qkv": 0.5, "kv_n_heads": 2, "rope_theta": 500000.0}}),
+            json!({"attn_config": {"clip_qkv": 8.0, "kv_n_heads": 2, "rope_theta": 10000.0}}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn arctic() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "arctic",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"parallel_attn_mlp_res": false}),
+            json!({"rope_theta": 500000.0}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn talkie() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "talkie",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"inverse_rope": false}),
+            json!({"rope_theta": 10000.0}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn openelm() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "openelm",
+        paged: false,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"rope_freq_constant": 1_000.0}),
+            json!({"normalize_qk_projections": false}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn deci() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "deci",
+        paged: false,
+        gguf_alone: true,
+        wrong: vec![json!({"rope_theta": 1_000.0})],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn plm() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "plm",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"hidden_act": "silu"}),
+            json!({"rope_theta": 10_000.0}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn hrm_text() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "hrm_text",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"embedding_scale": 1.0})],
+    })
+    .await
+}
+
+#[tokio::test]
 async fn gpt2() -> anyhow::Result<()> {
     check_published(Published {
         name: "gpt2",

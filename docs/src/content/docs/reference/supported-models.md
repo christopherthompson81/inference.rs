@@ -129,6 +129,14 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `XverseForCausalLM` | XVERSE | <details><summary><code>xverse/XVERSE-7B-Chat</code>, <code>xverse/XVERSE-13B-Chat</code></summary><code>inference run -m xverse/XVERSE-7B-Chat</code><br><code>inference run -m xverse/XVERSE-13B-Chat</code></details> |
 | `OrionForCausalLM` | Orion | <details><summary><code>OrionStarAI/Orion-14B-Chat</code></summary><code>inference run -m OrionStarAI/Orion-14B-Chat</code></details> |
 | `GrokForCausalLM` | Grok 1 | <details><summary><code>keyfan/grok-1-hf</code></summary><code>inference run -m keyfan/grok-1-hf</code></details> |
+| `NemotronForCausalLM` | Nemotron 4, Minitron | <details><summary><code>nvidia/Minitron-4B-Base</code></summary><code>inference run -m nvidia/Minitron-4B-Base</code></details> |
+| `DbrxForCausalLM` | DBRX | <details><summary><code>databricks/dbrx-instruct</code></summary><code>inference run -m databricks/dbrx-instruct</code></details> |
+| `ArcticForCausalLM` | Snowflake Arctic | <details><summary><code>Snowflake/snowflake-arctic-instruct</code></summary><code>inference run -m Snowflake/snowflake-arctic-instruct</code></details> |
+| `TalkieForCausalLM` | Talkie | <details><summary><code>lewtun/talkie-1930-13b-it-hf</code></summary><code>inference run -m lewtun/talkie-1930-13b-it-hf</code></details> |
+| `OpenELMForCausalLM` | OpenELM | <details><summary><code>apple/OpenELM-270M</code></summary><code>inference run -m apple/OpenELM-270M</code></details> |
+| `DeciLMForCausalLM` | DeciLM, Nemotron NAS | <details><summary><code>Deci/DeciLM-7B</code></summary><code>inference run -m Deci/DeciLM-7B</code></details> |
+| `PLMForCausalLM` | PLM | <details><summary><code>PLM-Team/PLM-1.8B-Instruct</code></summary><code>inference run -m PLM-Team/PLM-1.8B-Instruct</code></details> |
+| `HrmTextForCausalLM` | HRM-Text | <details><summary><code>danish-foundation-models/DFM-Mimir</code></summary><code>inference run -m danish-foundation-models/DFM-Mimir</code></details> |
 | `MaincoderForCausalLM` | Maincoder | <details><summary><code>Maincode/Maincoder-1B</code></summary><code>inference run -m Maincode/Maincoder-1B</code></details> |
 | `ChatGLMModel` | ChatGLM 2 and 3, GLM-4 9B (`THUDM/glm-4-9b-chat`) | <details><summary><code>THUDM/chatglm3-6b</code>, <code>THUDM/glm-4-9b-chat</code></summary><code>inference run -m THUDM/chatglm3-6b</code><br><code>inference run -m THUDM/glm-4-9b-chat</code></details> |
 | `BaichuanForCausalLM` | Baichuan 1, Baichuan 2 | <details><summary><code>baichuan-inc/Baichuan2-7B-Chat</code></summary><code>inference run -m baichuan-inc/Baichuan2-7B-Chat</code></details> |

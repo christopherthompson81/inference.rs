@@ -538,9 +538,65 @@ macro_rules! normal_loader_table {
             },
             Grok {
                 cli: "grok",
-                hf: "GrokForCausalLM",
+                hf: "GrokForCausalLM" | "Grok1ForCausalLM",
                 model_type: "grok",
                 loader: GrokLoader,
+                feature: "models-other",
+            },
+            Nemotron {
+                cli: "nemotron",
+                hf: "NemotronForCausalLM",
+                model_type: "nemotron",
+                loader: NemotronLoader,
+                feature: "models-other",
+            },
+            Dbrx {
+                cli: "dbrx",
+                hf: "DbrxForCausalLM",
+                model_type: "dbrx",
+                loader: DbrxLoader,
+                feature: "models-other",
+            },
+            Arctic {
+                cli: "arctic",
+                hf: "ArcticForCausalLM",
+                model_type: "arctic",
+                loader: ArcticLoader,
+                feature: "models-other",
+            },
+            Talkie {
+                cli: "talkie",
+                hf: "TalkieForCausalLM",
+                model_type: "talkie",
+                loader: TalkieLoader,
+                feature: "models-other",
+            },
+            OpenElm {
+                cli: "openelm",
+                hf: "OpenELMForCausalLM",
+                model_type: "openelm",
+                loader: OpenElmLoader,
+                feature: "models-other",
+            },
+            Deci {
+                cli: "deci",
+                hf: "DeciLMForCausalLM",
+                model_type: "deci",
+                loader: DeciLoader,
+                feature: "models-other",
+            },
+            Plm {
+                cli: "plm",
+                hf: "PLMForCausalLM",
+                model_type: "plm",
+                loader: PlmLoader,
+                feature: "models-deepseek",
+            },
+            HrmText {
+                cli: "hrm-text",
+                hf: "HrmTextForCausalLM",
+                model_type: "hrm_text",
+                loader: HrmTextLoader,
                 feature: "models-other",
             },
             Maincoder {
@@ -979,6 +1035,8 @@ impl NormalLoaderType {
                 | Self::Step3p5
                 | Self::SarvamMla
                 | Self::MimoV2
+                | Self::Dbrx
+                | Self::Arctic
         )
     }
 }

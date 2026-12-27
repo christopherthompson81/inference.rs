@@ -36,8 +36,8 @@ pub use cache_layers::{
 };
 pub use config::{
     AuxiliaryPagedKvCacheConfig, AuxiliaryPagedLayers, HybridPagedKvCacheConfig, KvCacheLayout,
-    KvCacheTopology, ModelConfigLike, ModelConfigMetadata, PrefixPrefillAttentionFeatures,
-    SlidingKvGroup, WindowedModelConfig, sliding_kv_group,
+    KvCacheTopology, ModelConfigLike, ModelConfigMetadata, PerLayerKvConfig,
+    PrefixPrefillAttentionFeatures, SlidingKvGroup, WindowedModelConfig, sliding_kv_group,
 };
 pub use inference_paged_attn::kv_quant::is_quant_cache;
 use inference_tensor::{DType, Device};

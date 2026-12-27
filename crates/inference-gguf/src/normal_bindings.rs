@@ -130,6 +130,12 @@ fn named_bindings(
     if matches!(loader, NormalLoaderType::T5) {
         return Ok(t5_bindings(archive));
     }
+    if matches!(loader, NormalLoaderType::Talkie) {
+        return talkie_bindings(archive, architecture);
+    }
+    if matches!(loader, NormalLoaderType::HrmText) {
+        return hrm_text_bindings(archive, architecture);
+    }
     let mut bindings = GgufBindingMap::new();
     let block_count = native_block_count(archive, architecture)?;
     bind_root_tensors(archive, loader, architecture, &mut bindings);
@@ -207,6 +213,8 @@ fn named_bindings(
         NormalLoaderType::Mpt => Some(MPT_RENAMES),
         NormalLoaderType::ChatGlm => Some(CHATGLM_RENAMES),
         NormalLoaderType::Grok => Some(GROK_RENAMES),
+        NormalLoaderType::Dbrx => Some(DBRX_RENAMES),
+        NormalLoaderType::OpenElm => Some(OPENELM_RENAMES),
         NormalLoaderType::Maincoder => Some(MAINCODER_RENAMES),
         NormalLoaderType::Refact => Some(REFACT_RENAMES),
         _ => None,
@@ -1510,6 +1518,115 @@ const GROK_RENAMES: &[(&str, &str)] = &[
     (".self_attn.", ".multi_head_attention."),
 ];
 
+const DBRX_RENAMES: &[(&str, &str)] = &[
+    ("model.embed_tokens.", "transformer.wte."),
+    ("model.norm.", "transformer.norm_f."),
+    ("model.layers.", "transformer.blocks."),
+    (".input_layernorm.", ".norm_attn_norm.norm_1."),
+    (".post_attention_layernorm.", ".norm_attn_norm.norm_2."),
+    (".self_attn.qkv_proj.", ".norm_attn_norm.attn.Wqkv."),
+    (".self_attn.o_proj.", ".norm_attn_norm.attn.out_proj."),
+    (".mlp.gate.", ".ffn.router.layer."),
+    (".mlp.experts.", ".ffn.experts.mlp."),
+];
+
+const OPENELM_RENAMES: &[(&str, &str)] = &[
+    ("model.embed_tokens.", "transformer.token_embeddings."),
+    ("model.norm.", "transformer.norm."),
+    ("model.layers.", "transformer.layers."),
+    (".input_layernorm.", ".attn_norm."),
+    (".post_attention_layernorm.", ".ffn_norm."),
+    (".self_attn.o_proj.", ".attn.out_proj."),
+    (".self_attn.", ".attn."),
+    (".mlp.", ".ffn."),
+];
+
+fn hrm_text_bindings(
+    archive: &GgufArchive,
+    architecture: CanonicalGgufArchitecture,
+) -> Result<GgufBindingMap> {
+    let key = format!("{}.hrm.layers_per_stack", architecture.as_str());
+    let lps = metadata_usize(archive, &key)?;
+    let mut bindings = GgufBindingMap::new();
+    for (target, source) in [
+        ("model.embed_tokens.weight", "token_embd.weight"),
+        ("lm_head.weight", "output.weight"),
+        ("model.z_L_init", "hrm.z_l_init"),
+    ] {
+        if archive.contains_tensor(source) {
+            bindings.insert(target.to_string(), GgufTensorBinding::tensor(source));
+        }
+    }
+    for bid in 0..(2 * lps) {
+        let (stack, layer) = if bid < lps {
+            ("L_module", bid)
+        } else {
+            ("H_module", bid - lps)
+        };
+        let p = format!("model.{stack}.layers.{layer}");
+        for (target_rel, source_rel) in [
+            ("attn.gate_proj.weight", "attn_gate.weight"),
+            ("attn.q_proj.weight", "attn_q.weight"),
+            ("attn.k_proj.weight", "attn_k.weight"),
+            ("attn.v_proj.weight", "attn_v.weight"),
+            ("attn.o_proj.weight", "attn_output.weight"),
+            ("mlp.gate_proj.weight", "ffn_gate.weight"),
+            ("mlp.up_proj.weight", "ffn_up.weight"),
+            ("mlp.down_proj.weight", "ffn_down.weight"),
+        ] {
+            let source = format!("blk.{bid}.{source_rel}");
+            if archive.contains_tensor(&source) {
+                bindings.insert(
+                    format!("{p}.{target_rel}"),
+                    GgufTensorBinding::tensor(source),
+                );
+            }
+        }
+    }
+    Ok(bindings)
+}
+
+fn talkie_bindings(
+    archive: &GgufArchive,
+    architecture: CanonicalGgufArchitecture,
+) -> Result<GgufBindingMap> {
+    let block_count = native_block_count(archive, architecture)?;
+    let mut bindings = GgufBindingMap::new();
+    for (target, source) in [
+        ("model.embed.weight", "token_embd.weight"),
+        ("lm_head.weight", "output.weight"),
+    ] {
+        if archive.contains_tensor(source) {
+            bindings.insert(target.to_string(), GgufTensorBinding::tensor(source));
+        }
+    }
+    for name in archive.tensors().keys() {
+        let Some((layer, role, suffix)) = parse_block_tensor(name) else {
+            continue;
+        };
+        if layer >= block_count {
+            continue;
+        }
+        let p = format!("model.blocks.{layer}");
+        let target = match (role, suffix) {
+            ("attn_q", "weight") => format!("{p}.attn.attn_query.weight"),
+            ("attn_k", "weight") => format!("{p}.attn.attn_key.weight"),
+            ("attn_v", "weight") => format!("{p}.attn.attn_value.weight"),
+            ("attn_output", "weight") => format!("{p}.attn.attn_resid.weight"),
+            ("attn_output.scale", "") => format!("{p}.attn_gain.a_g"),
+            ("attn_q_norm", "weight") => format!("{p}.attn.head_gain.head_g"),
+            ("ffn_gate", "weight") => format!("{p}.mlp.mlp_gate.weight"),
+            ("ffn_up", "weight") => format!("{p}.mlp.mlp_linear.weight"),
+            ("ffn_down", "weight") => format!("{p}.mlp.mlp_resid.weight"),
+            ("ffn_down.scale", "") => format!("{p}.mlp_gain.a_g"),
+            ("layer_output_scale", "weight") => format!("{p}.embed_skip.a_g"),
+            _ => continue,
+        };
+        bindings.insert(target, GgufTensorBinding::tensor(name.clone()));
+    }
+    Ok(bindings)
+}
+
 const MAINCODER_RENAMES: &[(&str, &str)] = &[(".mlp.", ".feed_forward.")];
 
 const REFACT_RENAMES: &[(&str, &str)] = &[
@@ -1759,9 +1876,13 @@ fn bind_block_tensor(
             NormalLoaderType::Lfm2 | NormalLoaderType::Lfm3 | NormalLoaderType::Lfm2Moe => {
                 format!("{p}.ffn_norm.{suffix}")
             }
+            NormalLoaderType::Arctic => format!("{p}.residual_layernorm.{suffix}"),
             _ => format!("{p}.post_attention_layernorm.{suffix}"),
         }),
-        "attn_output_norm" if matches!(loader, NormalLoaderType::Grok) => {
+        "ffn_norm_exps" if matches!(loader, NormalLoaderType::Arctic) => {
+            Some(format!("{p}.post_attention_layernorm.{suffix}"))
+        }
+        "attn_output_norm" if matches!(loader, NormalLoaderType::Grok | NormalLoaderType::Dbrx) => {
             Some(format!("{p}.post_attention_layernorm.{suffix}"))
         }
         "layer_output_norm" if matches!(loader, NormalLoaderType::Grok) => {
@@ -1809,6 +1930,8 @@ fn bind_block_tensor(
                     | NormalLoaderType::BigCode
                     | NormalLoaderType::ChatGlm
                     | NormalLoaderType::Mpt
+                    | NormalLoaderType::Dbrx
+                    | NormalLoaderType::OpenElm
                     | NormalLoaderType::Plamo3
                     | NormalLoaderType::MimoV2
             ) =>
@@ -2520,6 +2643,15 @@ fn dense_mlp_target(
             "down" => "down_proj",
             _ => return None,
         },
+        NormalLoaderType::Arctic => {
+            let w = match projection {
+                "gate" => "w1",
+                "up" => "w3",
+                "down" => "w2",
+                _ => return None,
+            };
+            return Some(format!("{p}.residual_mlp.{w}.{suffix}"));
+        }
         NormalLoaderType::Lfm2 | NormalLoaderType::Lfm3 | NormalLoaderType::Lfm2Moe => {
             match projection {
                 "gate" => "w1",
@@ -2550,6 +2682,7 @@ fn router_target(loader: &NormalLoaderType, p: &str, suffix: &str) -> String {
     match loader {
         NormalLoaderType::Phi3_5MoE
         | NormalLoaderType::Mixtral
+        | NormalLoaderType::Arctic
         | NormalLoaderType::Minimax01
         | NormalLoaderType::MinimaxM2
         | NormalLoaderType::MinimaxM3 => {
@@ -2575,6 +2708,7 @@ fn expert_target(loader: &NormalLoaderType, p: &str, projection: &str, suffix: &
     let module = match loader {
         NormalLoaderType::Phi3_5MoE
         | NormalLoaderType::Mixtral
+        | NormalLoaderType::Arctic
         | NormalLoaderType::Minimax01
         | NormalLoaderType::MinimaxM2
         | NormalLoaderType::MinimaxM3 => "block_sparse_moe",

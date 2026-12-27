@@ -615,6 +615,8 @@ fn stack_shape<'a>(cfg: &'a CogVlmConfig, layer_windows: &'a [Option<usize>]) ->
         embed_scale: None,
         embed_norm: None,
         gated_residuals: None,
+        layer_gains: None,
+        residual_mlp: None,
         final_logit_softcap: None,
         mlp: MlpKind::Gated,
         lm_head_bias: false,

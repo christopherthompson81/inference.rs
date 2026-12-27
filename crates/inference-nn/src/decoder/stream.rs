@@ -80,7 +80,15 @@ impl<A: LayerAttention, F: LayerFfn> StreamedLayer for Unit<A, F> {
                     run.ctx.set_rope_tables(cos, sin);
                 }
                 let mut cache = attn.needs_cache().then(|| run.cache());
-                xs = layer.forward(&xs, &mask, cache.as_mut(), &mut run.ctx, *layer_idx, None)?;
+                xs = layer.forward(
+                    &xs,
+                    None,
+                    &mask,
+                    cache.as_mut(),
+                    &mut run.ctx,
+                    *layer_idx,
+                    None,
+                )?;
             }
             Ok(xs)
         })

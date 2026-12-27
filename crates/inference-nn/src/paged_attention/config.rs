@@ -467,6 +467,59 @@ impl ModelConfigLike for WindowedModelConfig {
     }
 }
 
+/// Base config plus per-layer KV head counts (including `0` for no-op / linear-attention layers).
+#[derive(Clone)]
+pub struct PerLayerKvConfig {
+    pub base: ModelConfigMetadata,
+    pub layer_kv_heads: Vec<usize>,
+}
+
+impl ModelConfigLike for PerLayerKvConfig {
+    fn max_seq_len(&self) -> usize {
+        self.base.max_seq_len()
+    }
+    fn hidden_size(&self) -> usize {
+        self.base.hidden_size()
+    }
+    fn num_attn_heads(&self) -> usize {
+        self.base.num_attn_heads()
+    }
+    fn num_kv_heads(&self) -> usize {
+        self.base.num_kv_heads()
+    }
+    fn num_layers(&self) -> usize {
+        self.base.num_layers()
+    }
+    fn k_head_dim(&self) -> usize {
+        self.base.k_head_dim()
+    }
+    fn v_head_dim(&self) -> usize {
+        self.base.v_head_dim()
+    }
+    fn num_kv_heads_for_layer(&self, layer_idx: usize) -> usize {
+        self.layer_kv_heads
+            .get(layer_idx)
+            .copied()
+            .unwrap_or_else(|| self.base.num_kv_heads())
+    }
+    fn uses_own_kv_cache_for_layer(&self, layer_idx: usize) -> bool {
+        self.num_kv_heads_for_layer(layer_idx) > 0
+    }
+    fn layer_kv_cache_elements_per_token(&self, layer_idx: usize) -> Option<usize> {
+        let kv = self.num_kv_heads_for_layer(layer_idx);
+        Some(kv * (self.base.k_head_dim() + self.base.v_head_dim()))
+    }
+    fn attention_backend_kind(&self) -> AttentionBackendKind {
+        self.base.attention_backend_kind()
+    }
+    fn kv_cache_layout(&self) -> KvCacheLayout {
+        self.base.kv_cache_layout()
+    }
+    fn kv_cache_elements_per_token(&self) -> usize {
+        self.base.kv_cache_elements_per_token()
+    }
+}
+
 /// Base config plus a per-layer mask of which layers keep a paged KV cache.
 ///
 /// Hybrid models interleave attention layers with linear/recurrent ones that hold no paged cache.
