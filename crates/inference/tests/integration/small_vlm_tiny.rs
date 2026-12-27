@@ -452,6 +452,7 @@ async fn chats_as_published(fixture: &Path) -> anyhow::Result<()> {
     }
 
     let golden = &golden;
+    let cuda_only = std::env::var_os("INFERENCE_TEST_CUDA_ONLY").is_some();
     let has_cuda = cfg!(feature = "cuda") && Device::new_cuda(0).is_ok();
     let has_gguf = fixture.join(GGUF).exists();
     let mut failures = Vec::new();
@@ -461,7 +462,10 @@ async fn chats_as_published(fixture: &Path) -> anyhow::Result<()> {
             Some(chats) if gguf => chats,
             _ => &golden.chats,
         };
-        for cuda in [false, true].into_iter().filter(|cuda| !cuda || has_cuda) {
+        for cuda in [false, true]
+            .into_iter()
+            .filter(|&cuda| if cuda { has_cuda } else { !cuda_only })
+        {
             let tol = match cuda {
                 true if fixture.ends_with(LING3_VL) => LING3_VL_CUDA_TOL,
                 true => CUDA_TOL,
@@ -502,6 +506,9 @@ async fn chats_as_published(fixture: &Path) -> anyhow::Result<()> {
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
 
+    if cuda_only {
+        return Ok(());
+    }
     // the UQFF an ISQ load writes reloads, its residual tensors under the names the model reads, and decodes alike
     let checkpoint = copied(fixture, false)?;
     let builder = |dir: &Path| {
@@ -526,8 +533,12 @@ async fn chunked_chats_as_published(fixture: &Path) -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     let golden = golden(fixture)?;
     let checkpoint = copied(fixture, false)?;
+    let cuda_only = std::env::var_os("INFERENCE_TEST_CUDA_ONLY").is_some();
     let has_cuda = cfg!(feature = "cuda") && Device::new_cuda(0).is_ok();
-    for cuda in [false, true].into_iter().filter(|cuda| !cuda || has_cuda) {
+    for cuda in [false, true]
+        .into_iter()
+        .filter(|&cuda| if cuda { has_cuda } else { !cuda_only })
+    {
         let tol = if cuda { CUDA_TOL } else { CPU_TOL };
         // longest first, or the prefix cache would serve what the chunks should read
         let model = load_chunked(
