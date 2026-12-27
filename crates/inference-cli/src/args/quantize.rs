@@ -89,8 +89,9 @@ pub struct HessiansOptions {
     #[arg(long)]
     pub per_expert: bool,
 
-    /// A GGUF quantization of the model to run beside it: Hessians of its inputs, with their cross moment with the
-    /// drift from the model's, for GPTAQ (`-m` a GGUF, streamed)
+    /// A quantized GGUF of the model run beside it, routed as the model: writes GPTAQ's statistics, each dense linear's
+    /// Hessian over the quantized model's inputs and their cross moment with the drift from the model's (`-m` a GGUF,
+    /// streamed). For measuring a finished file; to make one with GPTAQ, use `quantize gguf --calibration-file`
     #[arg(long, conflicts_with = "resident")]
     pub twin: Option<PathBuf>,
 
