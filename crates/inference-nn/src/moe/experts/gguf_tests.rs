@@ -8,6 +8,7 @@ use inference_quant::{
     GgufArchive, GgufBindingMap, GgufTensorBinding, GgufType, GgufWeightSource, ShardedSafeTensors,
 };
 use inference_tensor::{DType, Device, IndexOp, Result, Tensor, nn::ops::silu};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use super::{ExpertProjNames, MoEExperts, MoEExpertsConfig};
 use crate::layers::Activation;
@@ -21,6 +22,7 @@ const SLOTS: usize = 3;
 const TOKENS: [usize; 3] = [1, 5, 80];
 // int8 activations, and BF16 outputs
 const MAX_ERROR: f32 = 0.02;
+const SEED: u64 = 7;
 const ALIGNMENT: usize = 32;
 const NVFP4_KS: u32 = 168;
 // a small UE4M3 block scale
@@ -198,8 +200,13 @@ fn dense_output(dense: &[Tensor], xs: &Tensor, ids: &[u32], weights: &[f32]) -> 
 fn check(fixture: &Fixture, device: &Device, slots: Option<usize>) -> Result<()> {
     let experts = load(fixture, device, slots)?;
     assert_eq!(experts.is_offloaded(), slots.is_some() && !device.is_cpu());
+    let mut rng = StdRng::seed_from_u64(SEED);
     for tokens in TOKENS.into_iter().chain([1; 4]) {
-        let xs = Tensor::randn(0f32, 1f32, (tokens, HIDDEN), &Device::Cpu)?;
+        // flat rather than normal: an outlier in a token coarsens its int8 steps past `MAX_ERROR`
+        let xs = (0..tokens * HIDDEN)
+            .map(|_| rng.random_range(-1f32..1.))
+            .collect::<Vec<_>>();
+        let xs = Tensor::from_vec(xs, (tokens, HIDDEN), &Device::Cpu)?;
         let ids = (0..tokens)
             .flat_map(|t| [t % EXPERTS, (t * 5 + 3) % EXPERTS])
             .map(|e| e as u32)
