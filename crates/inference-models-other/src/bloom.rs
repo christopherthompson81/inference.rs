@@ -14,6 +14,8 @@ use crate::{
 };
 
 const QUERY_KEY_VALUE: &str = "query_key_value";
+// the 560M loses a tenth of its perplexity to bf16
+const F32_HIDDEN_SIZE: usize = 1024;
 const FFN_FACTOR: usize = 4;
 const MAX_ALIBI_BIAS: f64 = 8.0;
 const PROJECTIONS: &[AnyMoeLoraTarget; 2] = &[
@@ -95,6 +97,7 @@ impl BloomConfig {
             layer_windows: vec![None; self.num_hidden_layers],
             tie_word_embeddings: self.tie_word_embeddings,
             quantization_config: self.quantization_config.clone(),
+            f32_by_default: self.hidden_size <= F32_HIDDEN_SIZE,
             ..Default::default()
         })
     }

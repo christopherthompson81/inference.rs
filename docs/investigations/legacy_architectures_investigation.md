@@ -309,3 +309,65 @@ After that: 541 tests pass on CUDA and 529 on the CPU, and all six GGUFs we conv
 
 MPT's clip, bias, scale, position table, biases and q/k norms, and Baichuan's choice between RoPE and ALiBi, are config edits the tests
 make themselves (`wrong`). The CPU paged kernel's slope passed unseen on CUDA builds, whose CPU layers run eager; Run 15 has it.
+
+## Run 15 - 2026-12-26 22:21, 23:30 and 23:43
+
+**Question:** do real checkpoints score, answer and convert as their references do?
+
+**Command:** `causal_lm_parity.py` on the safetensors (f32, CPU; `--remote-code` for Refact and Replit's MPT); both converters and
+`hf_gguf_compare.py`; `llama-perplexity --kl-divergence-base` (CUDA, 4 chunks of 2,048 tokens of this repository's text) and the
+perplexity example against it. Baichuan from published q4_0 GGUFs, whose float checkpoints are 15 and 27 GB.
+
+**Finding:** against transformers or the published code:
+
+| Model | Tokens | Mean KL | Largest logit difference | Same 24 greedy tokens | GGUF against llama.cpp's |
+| --- | --- | --- | --- | --- | --- |
+| Bloom 560M | 182 | under 1e-7 | 0.0006 | yes | 0 differences, 293 tensors |
+| Refact 1.6B | 216 | under 1e-7 | 0.0010 | yes | 0 differences, 291 tensors |
+| Replit Code 1.5 3B (MPT) | 228 | under 1e-7 | 0.0002 | yes | 0 differences, 194 tensors |
+
+llama.cpp has no pre-tokenizer hash for Replit's tokenizer and was told `mpt`, as ours was with `--tokenizer-pre`.
+
+Against llama.cpp on CUDA, ours in the dtype `auto` picks:
+
+| GGUF | PPL llama.cpp | PPL ours | KLD | Same top token |
+| --- | --- | --- | --- | --- |
+| Bloom 560M | 27.87 | 28.48 | 0.194 | 72% |
+| Refact 1.6B | 8.60 | 8.76 | 0.0196 | 85% |
+| Replit Code 1.5 3B | 7.51 | 7.53 | 0.0037 | 94% |
+| Baichuan2 7B, head scaled for llama.cpp | 9.91 | 9.88 | 0.0029 | 97% |
+| Baichuan2 7B, as published | 82.13 | 9.88 | 0.990 | 63% |
+| Baichuan 13B | 8.37 | 8.35 | 0.0030 | 98% |
+
+- The published Baichuan 2 GGUF holds the head unscaled (rows 0.73 to 1.63 long), and llama.cpp runs it so: 82 for 9.9. Ours scales
+  it on loading.
+- Refact's published code scores 6.2344 with its LayerNorms and 6.2335 with RMS norms in their place (512 tokens), so llama.cpp's
+  reading costs nothing that shows on the real model.
+- The slope of the CPU's paged kernel, left from Run 14: taken out of a CPU build, all six ALiBi tests fail.
+
+**Implication:** everything matches but Bloom and Refact on CUDA, which bf16 may explain.
+
+## Run 16 - 2026-12-26 23:52
+
+**Question:** is Bloom's and Refact's distance from llama.cpp bf16 or our ALiBi kernels?
+
+**Command:** the same chunks against our own CPU f32 scores (`--kld-base-out`), in each dtype and in llama.cpp on both devices.
+
+**Finding:**
+
+| Run | Bloom PPL | Bloom KLD | Refact PPL | Refact KLD |
+| --- | --- | --- | --- | --- |
+| ours, CPU f32 | 25.36 | 0 | 8.586 | 0 |
+| llama.cpp, CPU | 25.38 | 0.000003 | 8.598 | 0.0020 |
+| llama.cpp, CUDA | 27.87 | 0.088 | 8.595 | 0.0020 |
+| ours, CUDA f32 (gathered) | 25.38 | 0.00002 | 8.586 | 0.0000 |
+| ours, CUDA f16 (fattn) | 25.42 | 0.0016 | 8.589 | 0.0003 |
+| ours, CUDA bf16 (`auto`) | 28.48 | 0.108 | 8.758 | 0.0175 |
+
+**Implication:** the kernels are right: f16 takes the same fattn path as bf16. Bf16 is what costs, as with Pythia, so `auto` is f32 for
+Bloom's 560M too (the 1.1B is wider and was not measured). Refact stays in bf16, at Pythia 2.8B's loss. Its 0.0020 from
+llama.cpp on both devices is the norms.
+
+Left open: the f32 path gathers and scores in blocks, so a 560M prompt is slower than fattn would be; no speed was measured. ALiBi has
+no paged path on Vulkan and Metal and none under tensor parallelism. MPT with `prefix_lm`, or with both `clip_qkv` and `qk_ln`, is refused.
+Baichuan's float checkpoints and its tokenizer from `tokenizer.model` beside safetensors were not run.
