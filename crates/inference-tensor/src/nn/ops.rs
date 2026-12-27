@@ -1528,6 +1528,16 @@ impl crate::CustomOp3 for Sdpa {
     }
 }
 
+// Metal's one-query kernels take any stride between heads (a K/V cache with room to grow) but none between rows
+fn dense_rows(t: &Tensor) -> Result<Tensor> {
+    let (batch, heads, seq, dim) = t.dims4()?;
+    let stride = t.stride();
+    let reads = stride[3] == 1
+        && (seq == 1 || stride[2] == dim)
+        && (batch == 1 || stride[0] == heads * stride[1]);
+    if reads { Ok(t.clone()) } else { t.contiguous() }
+}
+
 /// Scaled dot product attention with a fused kernel.
 ///
 /// Computes softmax(qk^T*scale)v.
@@ -1565,6 +1575,11 @@ pub fn sdpa(
     scale: f32,
     softcapping: f32,
 ) -> Result<Tensor> {
+    let (q, k, v) = if q.device().is_metal() && q.dim(2)? == 1 {
+        (&q.contiguous()?, &dense_rows(k)?, &dense_rows(v)?)
+    } else {
+        (q, k, v)
+    };
     q.apply_op3_no_bwd(
         k,
         v,
@@ -1580,6 +1595,48 @@ pub fn sdpa(
 #[cfg(test)]
 mod tests {
     use crate::{D, DType, Device, Result, Tensor};
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn one_query_attention_reads_any_key_layout() -> Result<()> {
+        const HEADS: (usize, usize) = (4, 2);
+        const DIM: usize = 32;
+        const CAPACITY: usize = 24;
+        let metal = Device::new_metal(0)?;
+        for (batch, seq) in [(1, 7), (3, 7), (1, 1)] {
+            let q = Tensor::randn(0f32, 1., (batch, HEADS.0, 1, DIM), &metal)?;
+            let kv = (batch, HEADS.1, seq, DIM);
+            let k = Tensor::randn(0f32, 1., kv, &metal)?;
+            let v = Tensor::randn(0f32, 1., kv, &metal)?;
+            let scale = (DIM as f64).powf(-0.5);
+            let repeated = |t: &Tensor| {
+                t.unsqueeze(2)?
+                    .repeat((1, 1, HEADS.0 / HEADS.1, 1, 1))?
+                    .flatten(1, 2)
+            };
+            let scores = (q.matmul(&repeated(&k)?.t()?.contiguous()?)? * scale)?;
+            let want = super::softmax_last_dim(&scores)?.matmul(&repeated(&v)?)?;
+            let cached = |t: &Tensor| {
+                let grown = Tensor::zeros((batch, HEADS.1, CAPACITY, DIM), DType::F32, &metal)?;
+                grown.slice_set(t, 2, 0)?;
+                grown.narrow(2, 0, seq)
+            };
+            let token_major = |t: &Tensor| t.transpose(1, 2)?.contiguous()?.transpose(1, 2);
+            for (layout, k, v) in [
+                ("dense", k.clone(), v.clone()),
+                ("cached", cached(&k)?, cached(&v)?),
+                ("token-major", token_major(&k)?, token_major(&v)?),
+            ] {
+                let got = super::sdpa(&q, &k, &v, None, false, scale as f32, 1.)?;
+                let error = (got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(
+                    error < 1e-5,
+                    "{layout}, batch {batch}, {seq} keys: off by {error}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     // A half-precision running sum of a long row's exponentials stalls once it dwarfs each term
     #[test]
