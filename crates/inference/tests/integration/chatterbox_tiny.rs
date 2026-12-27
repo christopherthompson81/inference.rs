@@ -54,11 +54,13 @@ const SAMPLE_RATE: u32 = 24_000;
 // of the largest value
 const CPU_TOL: f32 = 2e-3;
 const CUDA_TOL: f32 = 5e-3;
+// NVIDIA's matrix cores round an f32 product's inputs to f16
+const VULKAN_TOL: f32 = 1e-2;
 // the harmonics' phase sums the pitch's rounding, which the reference's own thread count moves by 1e-3
 // for each token said
 const SAMPLES_TOL: f32 = 5e-4;
 // a mistake the script tried must move a value by this part of the largest
-const VISIBLE: f32 = 10.0 * CUDA_TOL;
+const VISIBLE: f32 = 5.0 * VULKAN_TOL;
 // every so many of the logits are kept
 const KEPT_LOGITS: usize = 211;
 // the ends of the weights' names that are drawn as sizes, not signed
@@ -318,7 +320,11 @@ fn matches(root: &Path, golden: &Golden, t3s: &[(&str, &str)]) -> anyhow::Result
     let mut failures = Vec::new();
     let mut on_cpu = HashMap::<u64, Tensor>::new();
     for device in devices() {
-        let tol = if device.is_cpu() { CPU_TOL } else { CUDA_TOL };
+        let tol = match (device.is_cpu(), device.is_vulkan()) {
+            (true, _) => CPU_TOL,
+            (_, true) => VULKAN_TOL,
+            _ => CUDA_TOL,
+        };
         let mut check = |tol, what: String, ours: &[f32], stride: usize, expected: &[f32]| {
             let off = samples_off_by(ours, stride, expected)?;
             eprintln!("{device:?}: {what} off by {off}");

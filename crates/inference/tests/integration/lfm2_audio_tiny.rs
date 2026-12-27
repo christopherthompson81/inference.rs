@@ -39,8 +39,10 @@ const MMPROJ: &str = "mmproj.gguf";
 // rounding the clip's samples once more moves the reference by 3e-3
 pub const CPU_TOL: f32 = 5e-3;
 pub const CUDA_TOL: f32 = 2e-2;
+// NVIDIA's matrix cores round an f32 product's inputs to f16
+pub const VULKAN_TOL: f32 = 3e-2;
 // a mistake the script tried must move some logit by this much
-const VISIBLE: f32 = 5.0 * CUDA_TOL;
+const VISIBLE: f32 = 5.0 * VULKAN_TOL;
 // a reload computes as the load that wrote it, so only rounding parts them
 const UQFF_TOL: f32 = 1e-3;
 // of the largest sample
