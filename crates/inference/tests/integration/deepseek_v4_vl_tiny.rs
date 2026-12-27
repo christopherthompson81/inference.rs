@@ -541,6 +541,7 @@ async fn deepseek_v4_vl_tiny_hf_gguf_and_sensitivity() -> anyhow::Result<()> {
 /// The vision files store the text model as the text files do, and the vision tower in BF16.
 #[tokio::test]
 async fn deepseek_v4_vl_published_layout_matches_its_decoded_weights() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(inference_tensor::quantized::CPU_EXACT_ENV, "1") };
     let (dir, weights, mut config) = build_tiny_dsv4_vl(0xD504_7003, 0.0)?;
     let (stored, decoded) = publish(&weights, ExpertDtype::Fp4)?;
     let img = synthetic_image(20, 28, 1);

@@ -1682,6 +1682,7 @@ async fn mimo_v2() -> anyhow::Result<()> {
 /// MiMo V2.6's files: an FP8 projection for q, k and v as four ranks saved it, and MXFP4 experts.
 #[tokio::test]
 async fn mimo_v2_fp8() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(inference_tensor::quantized::CPU_EXACT_ENV, "1") };
     check_published(Published {
         name: "mimo_v2_fp8",
         paged: true,

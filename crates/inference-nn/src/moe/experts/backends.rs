@@ -2868,14 +2868,42 @@ mod cpu_block_tests {
         })?))
     }
 
+    fn mxfp4(rows: usize, cols: usize, salt: usize) -> Result<Arc<dyn QuantMethod>> {
+        let dense = patterned(&[EXPERTS, rows, cols], salt, 0.1)?;
+        let ty = inference_quant::GgufType::Mxfp4;
+        let bytes = inference_quant::requantize::quantize_matrix(
+            ty,
+            cols,
+            &dense.flatten_all()?.to_vec1::<f32>()?,
+            None,
+            EXPERTS * rows,
+            inference_quant::requantize::Quantizer::default(),
+        )?;
+        inference_quant::gguf_linear(ty, &[EXPERTS, rows, cols], bytes, &Device::Cpu, false)
+    }
+
     #[test]
     fn block_forward_matches_gather_routing() -> Result<()> {
-        let experts = FastExpertsWeights {
+        blocks_match_gather(&FastExpertsWeights {
             fused_gate_proj: projection(INTER, HIDDEN, GgmlDType::Q4K, 1)?,
             fused_up_proj: projection(INTER, HIDDEN, GgmlDType::Q4K, 2)?,
             fused_down_proj: projection(HIDDEN, INTER, GgmlDType::Q6K, 3)?,
             sharded: false,
-        };
+        })
+    }
+
+    // the mix of MXFP4_MOE files; one type off the block kernels takes the whole layer off them
+    #[test]
+    fn mxfp4_experts_with_a_k_quant_down_run_from_their_blocks() -> Result<()> {
+        blocks_match_gather(&FastExpertsWeights {
+            fused_gate_proj: mxfp4(INTER, HIDDEN, 1)?,
+            fused_up_proj: mxfp4(INTER, HIDDEN, 2)?,
+            fused_down_proj: projection(HIDDEN, INTER, GgmlDType::Q5K, 3)?,
+            sharded: false,
+        })
+    }
+
+    fn blocks_match_gather(experts: &FastExpertsWeights) -> Result<()> {
         let xs = patterned(&[1, TOKENS, HIDDEN], 4, 1.0)?;
         let xs_flat = xs.reshape((TOKENS, HIDDEN))?;
         let ids = Tensor::new(&[[3u32, 0], [1, 3], [2, 1]], &Device::Cpu)?;
@@ -2897,7 +2925,7 @@ mod cpu_block_tests {
         };
         let blocks = experts
             .forward_cpu_blocks(&forward, config)?
-            .expect("k-quant experts run from their blocks");
+            .expect("the experts run from their blocks");
         let gathered = experts.forward_gather(&forward, config)?;
         let err = (&blocks - &gathered)?
             .sqr()?

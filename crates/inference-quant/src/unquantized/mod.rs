@@ -91,8 +91,7 @@ impl UnquantLinear {
     // `a` (tokens, 1 or k, in) through the experts `indices` (tokens, k) names, the rows grouped by expert: one matmul
     // each. Reads the indices on the host, so not inside a capture; None for shapes or batches it leaves alone.
     fn grouped_gather(&self, a: &Tensor, indices: &Tensor) -> Result<Option<Tensor>> {
-        let (Ok((tokens, rows_per, in_dim)), Ok((itokens, k))) = (a.dims3(), indices.dims2())
-        else {
+        let (Ok((tokens, rows_per, _)), Ok((itokens, k))) = (a.dims3(), indices.dims2()) else {
             return Ok(None);
         };
         if self.w.rank() != 3 || itokens != tokens || (rows_per != 1 && rows_per != k) {
@@ -104,40 +103,73 @@ impl UnquantLinear {
         if few || capturing(a.device())? {
             return Ok(None);
         }
-        let ids = indices
-            .to_dtype(DType::U32)?
-            .flatten_all()?
-            .to_vec1::<u32>()?;
-        let mut groups = std::collections::BTreeMap::<u32, Vec<u32>>::new();
-        for (j, &e) in ids.iter().enumerate() {
-            groups.entry(e).or_default().push(j as u32);
-        }
-        let x = a.reshape((tokens * rows_per, in_dim))?;
-        let (mut outputs, mut order) = (
-            Vec::with_capacity(groups.len()),
-            Vec::<u32>::with_capacity(slots),
-        );
-        for (&e, members) in &groups {
-            let rows = members
-                .iter()
-                .map(|&j| if rows_per == 1 { j / k as u32 } else { j })
-                .collect::<Vec<_>>();
-            let count = rows.len();
-            let xe = x.index_select(&Tensor::from_vec(rows, count, a.device())?, 0)?;
-            outputs.push(xe.matmul(&self.w.get(e as usize)?.t()?)?);
-            order.extend(members);
-        }
-        let mut place = vec![0u32; slots];
-        for (i, &j) in order.iter().enumerate() {
-            place[j as usize] = i as u32;
-        }
-        let out_dim = self.w.dim(1)?;
-        Ok(Some(
-            Tensor::cat(&outputs, 0)?
-                .index_select(&Tensor::from_vec(place, slots, a.device())?, 0)?
-                .reshape((tokens, k, out_dim))?,
-        ))
+        rows_by_expert(a, indices, &|e| self.w.get(e)).map(Some)
     }
+
+    // [`Self::grouped_gather`], also of the shapes that keep the batch apart: `(b, s, 1, 1, in)` or `(b, s, k, in)`
+    // through `(b, s, k)` indices. Metal's are left to its batched matmul.
+    fn grouped_batch_gather(&self, a: &Tensor, indices: &Tensor) -> Result<Option<Tensor>> {
+        let Ok((b, s, k)) = indices.dims3() else {
+            return self.grouped_gather(a, indices);
+        };
+        let (rows_per, in_dim) = match *a.dims() {
+            [ab, a_s, 1, 1, in_dim] if (ab, a_s) == (b, s) => (1, in_dim),
+            [ab, a_s, ak, in_dim] if (ab, a_s, ak) == (b, s, k) => (k, in_dim),
+            _ => return Ok(None),
+        };
+        if a.device().is_metal() {
+            return Ok(None);
+        }
+        let (a, indices) = (
+            a.reshape((b * s, rows_per, in_dim))?,
+            indices.reshape((b * s, k))?,
+        );
+        // a group has the rows for Vulkan's matrix cores, whose f16 inputs a route's own row would not round to
+        let y = inference_tensor::vulkan::exact_f32_products(|| self.grouped_gather(&a, &indices))?;
+        y.map(|y| y.reshape((b, s, k, ()))).transpose()
+    }
+}
+
+// `a` (tokens, 1 or k, in) through the experts `indices` (tokens, k) names, each expert's `(out, in)` weight asked for
+// once and multiplying its rows at once: `(tokens, k, out)`. Reads the indices on the host.
+pub(crate) fn rows_by_expert(
+    a: &Tensor,
+    indices: &Tensor,
+    weight: &dyn Fn(usize) -> Result<Tensor>,
+) -> Result<Tensor> {
+    let (tokens, rows_per, in_dim) = a.dims3()?;
+    let k = indices.dim(1)?;
+    let slots = tokens * k;
+    let ids = indices
+        .to_dtype(DType::U32)?
+        .flatten_all()?
+        .to_vec1::<u32>()?;
+    let mut groups = std::collections::BTreeMap::<u32, Vec<u32>>::new();
+    for (j, &e) in ids.iter().enumerate() {
+        groups.entry(e).or_default().push(j as u32);
+    }
+    let x = a.reshape((tokens * rows_per, in_dim))?;
+    let (mut outputs, mut order) = (
+        Vec::with_capacity(groups.len()),
+        Vec::<u32>::with_capacity(slots),
+    );
+    for (&e, members) in &groups {
+        let rows = members
+            .iter()
+            .map(|&j| if rows_per == 1 { j / k as u32 } else { j })
+            .collect::<Vec<_>>();
+        let count = rows.len();
+        let xe = x.index_select(&Tensor::from_vec(rows, count, a.device())?, 0)?;
+        outputs.push(xe.matmul(&weight(e as usize)?.t()?)?);
+        order.extend(members);
+    }
+    let mut place = vec![0u32; slots];
+    for (i, &j) in order.iter().enumerate() {
+        place[j as usize] = i as u32;
+    }
+    Tensor::cat(&outputs, 0)?
+        .index_select(&Tensor::from_vec(place, slots, a.device())?, 0)?
+        .reshape((tokens, k, ()))
 }
 
 // whether `device`'s stream is capturing a graph, when a host read would break the capture
@@ -286,7 +318,7 @@ impl QuantMethod for UnquantLinear {
     fn gather_forward_raw(&self, a: &Tensor, indices: &Tensor) -> Result<Tensor> {
         // host-mapped layers run in f32 while an expert stack keeps its checkpoint's bf16 (f32 would double it)
         let a = &a.to_dtype(self.w.dtype())?;
-        if let Some(y) = self.grouped_gather(a, indices)? {
+        if let Some(y) = self.grouped_batch_gather(a, indices)? {
             return self.add_gather_bias(y, indices);
         }
         // Weights are [num_experts, out_features, in_features]

@@ -239,7 +239,10 @@ async fn vulkan_faults(model: TinyModel) -> Vec<Fault> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_is_answered_beside_others_as_alone_on_vulkan() -> anyhow::Result<()> {
     // the CPU is what Vulkan is held to, so without its rounding
-    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    unsafe {
+        std::env::set_var(CPU_KV_F32_ENV, "1");
+        std::env::set_var(inference_tensor::quantized::CPU_EXACT_ENV, "1");
+    }
     let Some(at_once) = vulkan_at_once() else {
         return Ok(());
     };
