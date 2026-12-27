@@ -1236,6 +1236,17 @@ inference_tensor::gpu_cases!(
     ]
 );
 
+// Metal has no such kernels: the host path reads its tensors and writes the state back
+#[cfg(feature = "metal")]
+#[test]
+fn metal_recurrences_match_the_host() -> inference_tensor::Result<()> {
+    let metal = Device::new_metal(0)?;
+    rwkv7_fused_time_mix_matches_the_composite(&metal)?;
+    rwkv6_fused_time_mix_matches_the_composite(&metal)?;
+    qrwkv6_fused_time_mix_matches_the_composite(&metal)?;
+    kda_matches_the_composite(&metal)
+}
+
 fn vulkan_rwkv7_fused_time_mix_matches_the_composite() -> inference_tensor::Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());

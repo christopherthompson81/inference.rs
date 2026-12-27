@@ -2,7 +2,7 @@
 
 use inference_tensor::{DType, Result, Tensor};
 
-use super::rwkv::WriteState;
+use super::rwkv::write_state;
 use super::ssm_cpu::SharedMut;
 
 // fla's L2 norm adds this under the square root
@@ -148,6 +148,6 @@ pub fn kda(kda: Kda<'_>, state: &Tensor) -> Result<Tensor> {
             }
         }
     });
-    state.inplace_op1(&WriteState(&s))?;
+    write_state(state, &s)?;
     Tensor::from_vec(y, (batch, seq, h), kda.q.device())?.to_dtype(kda.q.dtype())
 }
