@@ -4,6 +4,7 @@
 use rayon::prelude::*;
 
 use crate::fft::{Complex32, plan_forward_f32};
+use crate::mel::FilterBands;
 
 const FRAME_SECONDS: f32 = 0.025;
 const HOP_SECONDS: f32 = 0.010;
@@ -53,7 +54,7 @@ pub fn fbank(samples: &[f32], sample_rate: u32, n_mels: usize) -> Vec<Vec<f32>> 
             ((0.5 - 0.5 * angle.cos()) as f32).powf(POVEY_POWER)
         })
         .collect::<Vec<_>>();
-    let filters = filterbank(rate, n_fft, n_mels);
+    let bands = FilterBands::new(&filterbank(rate, n_fft, n_mels));
     let fft = plan_forward_f32(n_fft);
     (0..=(samples.len() - len) / hop)
         .into_par_iter()
@@ -66,16 +67,10 @@ pub fn fbank(samples: &[f32], sample_rate: u32, n_mels: usize) -> Vec<Vec<f32>> 
                 slot.re = (at(n) - PREEMPHASIS * at(n.saturating_sub(1))) * window[n];
             }
             fft.process(&mut buffer);
-            filters
-                .iter()
-                .map(|filter| {
-                    let power: f32 = filter
-                        .iter()
-                        .zip(&buffer)
-                        .map(|(w, c)| w * c.norm_sqr())
-                        .sum();
-                    power.max(f32::EPSILON).ln()
-                })
+            let power: Vec<f32> = buffer.iter().map(Complex32::norm_sqr).collect();
+            bands
+                .sums(&power)
+                .map(|power| power.max(f32::EPSILON).ln())
                 .collect()
         })
         .collect()

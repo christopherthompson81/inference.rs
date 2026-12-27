@@ -564,14 +564,17 @@ pub fn block_diagonal_mask(
     if cu_seqlens == [0, seq_len] {
         return Ok(None);
     }
-    let mut mask = Tensor::full(f32::MIN, (1, seq_len, seq_len), device)?.to_dtype(dtype)?;
-    for span in cu_seqlens.windows(2) {
-        let (a, b) = (span[0], span[1]);
-        mask = mask.slice_assign(
-            &[0..1, a..b, a..b],
-            &Tensor::zeros((1, b - a, b - a), dtype, device)?,
-        )?;
-    }
+    // each position's span
+    let span: Vec<u32> = (0..seq_len)
+        .map(|p| cu_seqlens.partition_point(|&start| start <= p) as u32)
+        .collect();
+    let span = Tensor::from_vec(span, seq_len, device)?;
+    let shape = (1, seq_len, seq_len);
+    let same = span
+        .reshape((1, seq_len, 1))?
+        .broadcast_eq(&span.reshape((1, 1, seq_len))?)?;
+    let outside = Tensor::full(f32::MIN, shape, device)?.to_dtype(dtype)?;
+    let mask = same.where_cond(&Tensor::zeros(shape, dtype, device)?, &outside)?;
     Ok(Some(mask))
 }
 
@@ -597,7 +600,17 @@ mod tests {
     use inference_quant::ShardedSafeTensors;
     use inference_tensor::{DType, Device, Result, Tensor};
 
-    use super::{NormKind, PatchMerger};
+    use super::{NormKind, PatchMerger, block_diagonal_mask};
+
+    #[test]
+    fn the_block_mask_opens_each_span_to_itself() -> Result<()> {
+        const M: f32 = f32::MIN;
+        let mask = block_diagonal_mask(&[0, 1, 3, 4], 4, DType::F32, &Device::Cpu)?;
+        let want = [[0., M, M, M], [M, 0., 0., M], [M, 0., 0., M], [M, M, M, 0.]];
+        assert_eq!(mask.expect("several spans").get(0)?.to_vec2::<f32>()?, want);
+        assert!(block_diagonal_mask(&[0, 4], 4, DType::F32, &Device::Cpu)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn the_merger_takes_the_exact_gelu() -> Result<()> {

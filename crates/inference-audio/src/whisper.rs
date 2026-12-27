@@ -2,7 +2,7 @@
 //! log10 floored 8 below a maximum, then `(x + 4) / 4`.
 
 use crate::fft::{Complex32, plan_forward_f32};
-use crate::mel::slaney_filterbank;
+use crate::mel::{FilterBands, slaney_filterbank};
 
 const POWER_FLOOR: f32 = 1e-10;
 const DYNAMIC_RANGE: f32 = 8.0;
@@ -143,7 +143,7 @@ impl WhisperLogMel {
         let window: Vec<f32> = (0..n_fft)
             .map(|n| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * n as f32 / n_fft as f32).cos()))
             .collect();
-        let filters = slaney_filterbank(self.sample_rate, n_fft, self.n_mels);
+        let bands = FilterBands::new(&slaney_filterbank(self.sample_rate, n_fft, self.n_mels));
         let fft = plan_forward_f32(n_fft);
         let n_freqs = n_fft / 2 + 1;
         range
@@ -155,10 +155,7 @@ impl WhisperLogMel {
                     .collect();
                 fft.process(&mut buf);
                 let power: Vec<f32> = buf[..n_freqs].iter().map(|c| c.norm_sqr()).collect();
-                filters
-                    .iter()
-                    .map(|filter| filter.iter().zip(&power).map(|(&c, &p)| p * c).sum())
-                    .collect()
+                bands.sums(&power).collect()
             })
             .collect()
     }
