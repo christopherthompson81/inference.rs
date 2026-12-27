@@ -15,7 +15,7 @@ use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_tensor::{DType, Device, Tensor, safetensors};
 
 use crate::{
-    lfm2_bidirectional_tiny::devices,
+    lfm2_bidirectional_tiny::{device_name, devices},
     speech_drawn::{Weight, drawn, samples_off_by},
     tiny_harness::control_tokens,
 };
@@ -155,14 +155,11 @@ pub async fn difference(model: &Model, chat: &Chat) -> anyhow::Result<(f32, usiz
     Ok((worst, cached))
 }
 
-async fn load(dir: &Path, gguf: bool, cuda: bool, paged: bool) -> anyhow::Result<Model> {
+async fn load(dir: &Path, gguf: bool, device: &str, paged: bool) -> anyhow::Result<Model> {
     macro_rules! place {
         ($builder:expr) => {{
             let mut builder = $builder.with_dtype(ModelDType::F32);
-            builder = match cuda {
-                true => builder.with_device("cuda:0"),
-                false => builder.with_force_cpu(),
-            };
+            builder = builder.with_device(device);
             if paged {
                 builder = builder.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
             }
@@ -184,16 +181,17 @@ async fn chats_answer_as_the_published_code() -> anyhow::Result<()> {
     for (mistake, by) in &golden.wrong {
         anyhow::ensure!(*by > VISIBLE, "the fixture hides {mistake}: {by}");
     }
-    let has_cuda = cfg!(feature = "cuda") && inference_tensor::Device::new_cuda(0).is_ok();
     let checkpoint = copied(&CHECKPOINT_FILES)?;
     let pair = copied(&[GGUF, MMPROJ])?;
     let mut failures = Vec::new();
-    for cuda in [false, true].into_iter().filter(|cuda| !cuda || has_cuda) {
-        let tol = if cuda { CUDA_TOL } else { CPU_TOL };
+    for device in devices() {
+        let tol = if device.is_cpu() { CPU_TOL } else { CUDA_TOL };
+        let cuda = device.is_cuda();
+        let device = device_name(&device);
         for (gguf, paged) in [(false, false), (false, true), (true, false), (true, true)] {
             let dir = if gguf { &pair } else { &checkpoint };
-            let label = format!("gguf={gguf} cuda={cuda} paged={paged}");
-            let model = load(dir.path(), gguf, cuda, paged).await?;
+            let label = format!("gguf={gguf} {device} paged={paged}");
+            let model = load(dir.path(), gguf, device, paged).await?;
             // each alone, then all at once over the prefixes those left behind
             let mut alone = Vec::new();
             for chat in &golden.chats {

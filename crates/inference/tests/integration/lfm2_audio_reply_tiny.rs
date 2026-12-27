@@ -31,6 +31,7 @@ use crate::{
         CPU_SPEECH_TOL, CPU_TOL, CUDA_SPEECH_TOL, CUDA_TOL, Chat, FIXTURES, PCM_PEAK,
         SPEECH_VISIBLE, difference, speaking_checkpoint, speech,
     },
+    lfm2_bidirectional_tiny::{device_name, devices},
     speech_drawn::samples_off_by,
     tiny_harness::write_mmproj_gguf,
 };
@@ -274,13 +275,10 @@ pub async fn streamed(
     Ok((transcript, pcm, parts))
 }
 
-pub async fn load(dir: &Path, cuda: bool, paged: Option<Option<usize>>) -> anyhow::Result<Model> {
-    let mut builder =
-        MultimodalModelBuilder::new(dir.to_string_lossy()).with_dtype(ModelDType::F32);
-    builder = match cuda {
-        true => builder.with_device("cuda:0"),
-        false => builder.with_force_cpu(),
-    };
+pub async fn load(dir: &Path, device: &str, paged: Option<Option<usize>>) -> anyhow::Result<Model> {
+    let mut builder = MultimodalModelBuilder::new(dir.to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_device(device);
     if let Some(context) = paged {
         let mut cache = PagedAttentionMetaBuilder::default();
         if let Some(context) = context {
@@ -312,23 +310,18 @@ pub async fn assert_replies(checkpoint: &Path, expected: &Replies) -> anyhow::Re
         ..
     } = expected;
     let clip = clip(&Path::new(FIXTURES).join("clip.wav"))?;
-    let has_cuda = cfg!(feature = "cuda") && Device::new_cuda(0).is_ok();
     let mut failures = Vec::new();
-    for (cuda, paged) in [
-        (false, None),
-        (false, Some(None)),
-        (true, None),
-        (true, Some(None)),
-    ] {
-        if cuda && !has_cuda {
-            continue;
-        }
-        let tol = match cuda {
-            true => CUDA_SPEECH_TOL,
-            false => CPU_SPEECH_TOL,
+    let runs = devices()
+        .into_iter()
+        .flat_map(|device| [(device.clone(), None), (device, Some(None))]);
+    for (device, paged) in runs {
+        let (tol, text_tol) = match device.is_cpu() {
+            true => (CPU_SPEECH_TOL, CPU_TOL),
+            false => (CUDA_SPEECH_TOL, CUDA_TOL),
         };
-        let model = load(checkpoint, cuda, paged).await?;
-        let label = format!("cuda={cuda} paged={}", paged.is_some());
+        let device = device_name(&device);
+        let model = load(checkpoint, device, paged).await?;
+        let label = format!("{device} paged={}", paged.is_some());
         for (i, reply) in replies.iter().enumerate() {
             let tol = reply.tolerance(tol);
             let alone = off_by(&model, reply, &clip).await;
@@ -351,7 +344,6 @@ pub async fn assert_replies(checkpoint: &Path, expected: &Replies) -> anyhow::Re
         }
         // every reply at once, beside chats that only write
         let spoken = futures::future::join_all(replies.iter().map(|r| off_by(&model, r, &clip)));
-        let text_tol = if cuda { CUDA_TOL } else { CPU_TOL };
         let (spoken, written) = futures::future::join(spoken, difference(&model, chat)).await;
         for (i, result) in spoken.into_iter().enumerate() {
             match result {
@@ -633,16 +625,15 @@ async fn a_reply_read_again_keeps_its_frames() -> anyhow::Result<()> {
     if cuda && Device::new_cuda(0).is_err() {
         return Ok(());
     }
-    let tol = if cuda {
-        CUDA_SPEECH_TOL
-    } else {
-        CPU_SPEECH_TOL
+    let (device, tol) = match cuda {
+        true => ("cuda:0", CUDA_SPEECH_TOL),
+        false => ("cpu", CPU_SPEECH_TOL),
     };
     let snapshotter = decode_graphs::recorder();
     let Replies { rows, replies, .. } = replies()?;
     let checkpoint = replying_checkpoint(&rows)?;
     let clip = clip(&Path::new(FIXTURES).join("clip.wav"))?;
-    let model = load(checkpoint.path(), cuda, Some(Some(CROWDED_CONTEXT))).await?;
+    let model = load(checkpoint.path(), device, Some(Some(CROWDED_CONTEXT))).await?;
     let drawn = |seed: u64| {
         let mut request = request(&replies[CROWDING], &clip)
             .set_sampler_seed(seed)
@@ -673,7 +664,7 @@ async fn a_reply_read_again_keeps_its_frames() -> anyhow::Result<()> {
 async fn what_cannot_be_spoken_is_refused() -> anyhow::Result<()> {
     let Replies { rows, replies, .. } = replies()?;
     let checkpoint = replying_checkpoint(&rows)?;
-    let model = load(checkpoint.path(), false, None).await?;
+    let model = load(checkpoint.path(), "cpu", None).await?;
     let chat = |extra: serde_json::Value| -> ChatCompletionRequest {
         let mut json = serde_json::json!({
             "messages": [{"role": "user", "content": "Hello there"}],
@@ -740,7 +731,7 @@ async fn what_cannot_be_spoken_is_refused() -> anyhow::Result<()> {
 
     // the same weights without what turns frames into samples only write
     std::fs::remove_dir_all(checkpoint.path().join("audio_detokenizer"))?;
-    let silent = load(checkpoint.path(), false, None).await?;
+    let silent = load(checkpoint.path(), "cpu", None).await?;
     let refused = silent
         .send_chat_request(request(
             &replies[0],

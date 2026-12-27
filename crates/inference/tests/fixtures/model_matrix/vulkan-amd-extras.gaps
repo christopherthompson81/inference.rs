@@ -2,7 +2,7 @@
 gguf_llama_q8_0 bf16 widened:convert_bf16
 gguf_llama_q8_0 f16 widened:convert_f16,widen_f16
 gguf_llama_q4_k bf16 widened:convert_bf16
-gguf_llama_q4_k f16 off widened:convert_f16,widen_f16
+gguf_llama_q4_k f16 widened:convert_f16,widen_f16
 gguf_llama_q6_k bf16 widened:convert_bf16
 gguf_llama_q6_k f16 widened:convert_f16,widen_f16
 gguf_llama_iq4_xs f32 off

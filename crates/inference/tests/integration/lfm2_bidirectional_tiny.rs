@@ -50,7 +50,19 @@ pub fn devices() -> Vec<Device> {
     if cfg!(feature = "cuda") {
         devices.extend(Device::new_cuda(0).ok());
     }
+    if cfg!(feature = "vulkan") {
+        devices.extend(Device::new_vulkan(0).ok());
+    }
     devices
+}
+
+/// `device` as a model builder names it.
+pub fn device_name(device: &Device) -> &'static str {
+    match device {
+        Device::Cpu => "cpu",
+        Device::Vulkan(_) => "vulkan:0",
+        _ => "cuda:0",
+    }
 }
 
 pub fn assert_matches(
@@ -215,11 +227,9 @@ fn checkpoint(name: &str) -> anyhow::Result<tempfile::TempDir> {
 }
 
 pub fn builder(dir: &Path, device: &Device) -> EmbeddingModelBuilder {
-    let builder = EmbeddingModelBuilder::new(dir.to_string_lossy()).with_dtype(ModelDType::F32);
-    match device {
-        Device::Cpu => builder.with_force_cpu(),
-        _ => builder.with_device("cuda:0"),
-    }
+    EmbeddingModelBuilder::new(dir.to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_device(device_name(device))
 }
 
 /// Every prompt in one request, so the engine batches what it can.
