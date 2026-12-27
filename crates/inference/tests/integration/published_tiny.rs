@@ -9,6 +9,9 @@ use inference::{
     PagedAttentionMetaBuilder, PagedCacheType, PromptInput, PromptLogitsRequest, TextModelBuilder,
 };
 use inference_nn::{kv_cache::CPU_KV_F32_ENV, loaders::QK_ROPE_LAYOUT_CONFIG_KEY};
+use inference_quant::requantize::{
+    DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_gguf, tensor_rules,
+};
 use inference_tensor::{
     Device, Tensor,
     quantized::{GgmlDType, QTensor, gguf_file},
@@ -1439,6 +1442,79 @@ pub(crate) fn quantized_experts(name: &str, dir: &Path) -> anyhow::Result<()> {
         &metadata,
         &tensors,
     )?;
+    Ok(())
+}
+
+/// The fixture's GGUF with its feed-forwards in NVFP4, each divided by `scale`, which goes beside it as `<weight>.scale`.
+fn nvfp4_feed_forwards(name: &str, scale: Option<f32>, dir: &Path) -> anyhow::Result<()> {
+    let mut file = std::fs::File::open(Path::new(FIXTURES).join(name).join(GGUF))?;
+    let content = gguf_file::Content::read(&mut file)?;
+    let mut tensors = Vec::new();
+    for tensor in content.tensor_infos.keys() {
+        let mut stored = content.tensor(&mut file, tensor, &Device::Cpu)?;
+        if let (Some(scale), Some(base)) = (scale, tensor.strip_suffix(".weight"))
+            && base.contains(".ffn_")
+            && stored.shape().rank() == 2
+        {
+            let weight = (stored.dequantize(&Device::Cpu)? / f64::from(scale))?;
+            stored = QTensor::quantize(&weight, GgmlDType::F32)?;
+            let scale = Tensor::new(&[scale], &Device::Cpu)?;
+            let scale = QTensor::quantize(&scale, GgmlDType::F32)?;
+            tensors.push((format!("{base}.scale"), scale));
+        }
+        tensors.push((tensor.clone(), stored));
+    }
+    let tensors: Vec<_> = tensors
+        .iter()
+        .map(|(name, stored)| (name.as_str(), stored))
+        .collect();
+    let metadata: Vec<_> = content
+        .metadata
+        .iter()
+        .map(|(key, value)| (key.as_str(), value))
+        .collect();
+    let float = dir.join("float.gguf");
+    gguf_file::write(&mut std::fs::File::create(&float)?, &metadata, &tensors)?;
+    let plan = RequantizePlan {
+        rules: tensor_rules(&["ffn_.*weight=nvfp4".to_string()])?,
+        imatrix: None,
+        quantizer: Quantizer::LlamaCpp,
+        reuse: Vec::new(),
+        only: None,
+        gpu: None,
+        hessians: None,
+        hessian_weights_only: false,
+        gptq_damp: DEFAULT_GPTQ_DAMP,
+        report_hessians: None,
+        checkpoint: None,
+    };
+    requantize_gguf(&float, &dir.join(GGUF), &plan, |_, _, _| {})?;
+    std::fs::remove_file(float)?;
+    Ok(())
+}
+
+/// A power of two moves NVFP4's block exponents alone, so a file with it and one without compute the same.
+#[tokio::test]
+async fn nvfp4_weights_take_the_scale_beside_them() -> anyhow::Result<()> {
+    const NAME: &str = "gpt_neox";
+    const TOL: f32 = 1e-4;
+    let golden = golden(NAME)?;
+    let (whole, scaled) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    nvfp4_feed_forwards(NAME, None, whole.path())?;
+    nvfp4_feed_forwards(NAME, Some(0.25), scaled.path())?;
+    let archive = inference_quant::GgufArchive::open_file(scaled.path().join(GGUF))?;
+    let nvfp4 = |info: &inference_quant::GgufTensorInfo| {
+        info.dtype().gguf_type() == Some(inference_quant::GgufType::Nvfp4)
+    };
+    assert!(archive.tensors().values().any(nvfp4));
+    for device in devices() {
+        let expected = load_gguf(whole.path(), device, true).await?;
+        let expected = prompt_logits(&expected, &golden.prompt).await?;
+        let actual = load_gguf(scaled.path(), device, true).await?;
+        let actual = prompt_logits(&actual, &golden.prompt).await?;
+        let off = max_abs_diff(&expected, &actual);
+        assert!(off < TOL, "{device:?}: {off}");
+    }
     Ok(())
 }
 
