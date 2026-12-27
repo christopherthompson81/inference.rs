@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use inference_audio::fft::plan_forward_f32;
+use inference_audio::mel::FilterBands;
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
 use inference_tensor::nn::ops::{leaky_relu, log_softmax};
 use inference_tensor::nn::{Linear, Module};
@@ -189,7 +190,7 @@ pub fn fbank(pcm: &[f32], n_mels: usize) -> Vec<Vec<f32>> {
     let window: Vec<f32> = (0..N_FFT)
         .map(|n| 0.54 - 0.46 * (2.0 * std::f32::consts::PI * n as f32 / N_FFT as f32).cos())
         .collect();
-    let filters = htk_filters(n_mels);
+    let bands = FilterBands::new(&htk_filters(n_mels));
     let fft = plan_forward_f32(N_FFT);
     let mut buffer = vec![Complex::new(0f32, 0f32); N_FFT];
     let mut mels: Vec<Vec<f32>> = (0..frames)
@@ -204,12 +205,9 @@ pub fn fbank(pcm: &[f32], n_mels: usize) -> Vec<Vec<f32>> {
                 .iter()
                 .map(Complex::norm_sqr)
                 .collect();
-            filters
-                .iter()
-                .map(|f| {
-                    let energy: f32 = f.iter().zip(&power).map(|(w, p)| w * p).sum();
-                    10.0 * energy.max(AMIN).log10()
-                })
+            bands
+                .sums(&power)
+                .map(|energy| 10.0 * energy.max(AMIN).log10())
                 .collect()
         })
         .collect();

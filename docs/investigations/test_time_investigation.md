@@ -704,3 +704,38 @@ Did not help:
 Implication: beside the CPU suite the sweeps over every tiny model still set the CUDA suite's wall (the chunk sweep takes
 155 s there and 18 s beside two others). Most of a sweep is launching many tiny ops; fused kernels, `sinkhorn_knopp`
 first (16% of the prefix sweep), are the next lever.
+
+## Run 26 - 2026-12-26 21:04
+
+Question: what do the longest tests spend processor time on, and can any more of it go?
+
+Command: `local_ci.sh --tests --cuda` under a cargo runner that records each test process's processor time; a SIGPROF
+sampler in seven of the longest tests; then the same 102 to 111 tiny model tests of both builds, 8 processes a build at
+once as in the suites, under other settings, each comparison beginning and ending with the defaults.
+
+Finding:
+- The two suites use about 3,135 of the 3,970 processor-seconds their wall allows, so only removing work shortens them.
+- `dots3_note_answers_as_transformers` spent 17-25% in the Whisper log-mel, which summed every filter over all bins,
+  though a filter weighs only a few. The Whisper, Kaldi, vocoder and language identification front ends now sum the
+  bins a filter weighs (NeMo's did already). Alone, with the worker setting below: 25 to 10 s of user time, 11 to 3.7 s.
+- `qwen2_5_omni_answers_as_transformers` spent 13% on the vision mask, which copied the whole mask once a window. It is
+  now built in one step.
+- 16-40% of the profiled tests' samples were idle pool workers spinning before they park. `local_ci.sh` now parks them
+  after 1,000 spins instead of 25,000: 173 to 163 s (CPU build) and 289 to 267 s (CUDA build) of processor time, 35.6 to
+  34.1 s of wall. No spin at all did the same. Applications keep the default.
+
+Did not help:
+- Keeping freed memory in the process (glibc's mmap and trim thresholds): a third of the page faults on the CPU, but
+  29.3 s of wall for 29.8.
+- 4 or 2 rayon threads a process: 28.9 and 28.8 s of wall, between defaults of 29.8 and 31.3 s, so within the noise.
+- Fewer loads in the picture prefix sweep: loading is 3% of its samples.
+- A first comparison run without nextest's variable, so without the shared worker slots, reached a load of 170 and did
+  not finish one setting in 3 minutes: the slots are what keeps the suites usable.
+
+The full set of modes afterwards: CPU suite 124 s, CUDA suite 250 s, Vulkan 111 s. Before, with `--tests --cuda` alone and
+so without the slim and binding checks beside them, the first two took 123 and 249 s: the savings do not show in a
+suite's wall.
+
+Implication: what the sweeps over every tiny model have left is spread over many models and ops, with no hot spot on the
+CPU. The next levers are the type matrix (a third of its time quantizes weights, one type after another) and fused CUDA
+kernels for ops made of many small ones, `sinkhorn_knopp` first.

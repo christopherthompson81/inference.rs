@@ -86,6 +86,8 @@ if [[ $tests -eq 1 || $cuda -eq 1 || $metal -eq 1 ]] && ! cargo nextest --versio
     echo "cargo-nextest is required: curl -LsSf https://get.nexte.st/latest/$platform | tar zxf - -C ~/.cargo/bin" >&2
     exit 2
 fi
+# Idle pool workers park soon: while more test processes run than cores, a worker's spin takes another test's time.
+export CANDLE_BARRIER_POOL_SPIN_LIMIT=${CANDLE_BARRIER_POOL_SPIN_LIMIT:-1000}
 # RLIMIT_NPROC counts every process the user runs, and the llama_tiny ones read the device's free memory, which the
 # Vulkan suite moves on the same GPU, so these never share the machine with another suite.
 ALONE='(package(inference-sandbox) & test(rlimit_nproc_caps_processes))
