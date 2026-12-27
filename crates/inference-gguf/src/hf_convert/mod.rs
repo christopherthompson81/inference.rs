@@ -17,6 +17,7 @@ pub(crate) mod metadata;
 mod mistral_large4;
 mod moe_decoders;
 mod nemochonk;
+mod nemotron_decision;
 mod nemotron_h;
 mod phi;
 mod pre_hashes;
@@ -685,7 +686,7 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "MuseGlimmerForConditionalGeneration" => {
             Some(Architecture::Text(text::TextFamily::MuseGlimmer))
         }
-        "Mistral3ForConditionalGeneration" | "Ministral3ForCausalLM" => {
+        "Mistral3ForConditionalGeneration" | "Ministral3ForCausalLM" | nemotron_decision::CLASS => {
             Some(Architecture::Text(text::TextFamily::Mistral3))
         }
         "SmolLM3ForCausalLM" => Some(Architecture::Text(text::TextFamily::SmolLm3)),

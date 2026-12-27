@@ -27,7 +27,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 
 | Architecture | Model families | Example |
 |---|---|---|
-| `MistralForCausalLM` | Mistral | <details><summary><code>mistralai/Mistral-7B-Instruct-v0.3</code></summary><code>inference run -m mistralai/Mistral-7B-Instruct-v0.3</code></details> |
+| `MistralForCausalLM` | Mistral, Nemotron 3.5 Decision | <details><summary><code>mistralai/Mistral-7B-Instruct-v0.3</code>, <code>nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16</code></summary><code>inference run -m mistralai/Mistral-7B-Instruct-v0.3</code><br><code>inference run -m nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16</code></details> |
 | `GemmaForCausalLM` | Gemma | <details><summary><code>google/gemma-7b-it</code></summary><code>inference run -m google/gemma-7b-it</code></details> |
 | `MixtralForCausalLM` | Mixtral | <details><summary><code>mistralai/Mixtral-8x7B-Instruct-v0.1</code></summary><code>inference run -m mistralai/Mixtral-8x7B-Instruct-v0.1</code></details> |
 | `LlamaForCausalLM` | Llama 2, Llama 3.x | <details><summary><code>meta-llama/Llama-3.1-8B-Instruct</code></summary><code>inference run -m meta-llama/Llama-3.1-8B-Instruct</code></details> |

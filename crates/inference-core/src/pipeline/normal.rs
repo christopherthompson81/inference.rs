@@ -381,6 +381,18 @@ impl NormalLoader {
         );
         super::loading::fill_bos_eos(&mut chat_template, self.inner.default_bos_eos(&config));
 
+        let (label_decision, sidecars) = match self.prepared_source.as_ref() {
+            Some(source) => (source.label_decision.clone(), Vec::new()),
+            None => {
+                let path = paths.get_config_filename();
+                let profile = super::nemotron_decision::profile(&config, path, &tokenizer)?;
+                (
+                    profile.map(Arc::new),
+                    super::nemotron_decision::sidecars(&config, path)?,
+                )
+            }
+        };
+
         // cloned out so the tracker lock is not held through calibration and the UQFF write
         let tracked = tracker.get().clone();
         let written = super::isq_flow::finish_isq_load(super::isq_flow::FinishIsqLoad {
@@ -420,7 +432,7 @@ impl NormalLoader {
                     preprocessor_filename: &None,
                     modules: None,
                     module_paths: None,
-                    sidecars: &[],
+                    sidecars: &sidecars,
                 },
             }),
         })?;
@@ -493,10 +505,7 @@ impl NormalLoader {
             source_weight_source: weight_source,
             dynamic_lora,
             switch_adapters,
-            label_decision: self
-                .prepared_source
-                .as_ref()
-                .and_then(|source| source.label_decision.clone()),
+            label_decision,
             audio_transcriber: None,
             output_special_tokens: false,
             residual_activations,

@@ -212,6 +212,7 @@ impl From<TextConfig> for mistral::Config {
             head_dim: None,
             quantization_config: val.quantization_config,
             tie_word_embeddings: false,
+            is_causal: None,
         }
     }
 }

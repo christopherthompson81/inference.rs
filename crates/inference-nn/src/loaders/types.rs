@@ -139,7 +139,7 @@ macro_rules! multimodal_loader_types {
 macro_rules! normal_loader_table {
     ($callback:ident) => {
         $callback! {
-            Mistral { cli: "mistral", hf: "MistralForCausalLM", model_type: "mistral", loader: MistralLoader, feature: "models-llama" },
+            Mistral { cli: "mistral", hf: "MistralForCausalLM" | "Ministral3ForCausalLM" | "NemotronForDecision", model_type: "mistral", loader: MistralLoader, feature: "models-llama" },
             Gemma { cli: "gemma", hf: "GemmaForCausalLM", model_type: "gemma", loader: GemmaLoader, feature: "models-gemma" },
             Mixtral { cli: "mixtral", hf: "MixtralForCausalLM", model_type: "mixtral", loader: MixtralLoader, feature: "models-llama" },
             Llama { cli: "llama", hf: "LlamaForCausalLM", model_type: "llama", loader: LlamaLoader, feature: "models-llama" },

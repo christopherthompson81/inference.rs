@@ -10,7 +10,8 @@ use super::metadata::{
     DefaultValue, Hparams, MetadataWriter, count, write_pooling_metadata, write_sampling_metadata,
 };
 use super::{
-    Checkpoint, ConvertOptions, Converted, Emitted, FloatType, Part, PartOp, ValueOp, vocab,
+    Checkpoint, ConvertOptions, Converted, Emitted, FloatType, Part, PartOp, ValueOp,
+    nemotron_decision, vocab,
 };
 
 const QUANTIZATION_VERSION: usize = 2;
@@ -1044,6 +1045,11 @@ pub(super) fn convert(
             w.u32("tokenizer.ggml.bos_token_id", im_end)?;
             w.u32("tokenizer.ggml.eos_token_id", im_end)?;
         }
+    }
+
+    if orig_class == nemotron_decision::CLASS {
+        let positions = hp.find_count(&["max_position_embeddings"])?;
+        nemotron_decision::write(arch, &checkpoint.dir, positions, &mut w)?;
     }
 
     let tensors = tensors(checkpoint, &hp, family)?;

@@ -11,8 +11,12 @@ impl NormalModelLoader for MistralLoader {
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
         let cfg = crate::mistral::Config::from_json(config)?;
+        let spec = crate::decoder::DecoderSpec {
+            bidirectional_prompt: reads_whole_prompt(&cfg),
+            ..cfg.decoder_spec()?
+        };
         Ok(Box::new(crate::mistral::Model::new(
-            &cfg.decoder_spec()?,
+            &spec,
             vb,
             self.is_gptx_for(config, &normal_loading_metadata)?,
             normal_loading_metadata,
@@ -23,6 +27,17 @@ impl NormalModelLoader for MistralLoader {
         let cfg = crate::mistral::Config::from_json(config)?;
         Ok(Box::new(cfg))
     }
+    fn supports_paged_attention(&self, config: &str) -> Result<bool> {
+        // a bidirectional prompt keeps no K/V rows
+        Ok(!reads_whole_prompt(&crate::mistral::Config::from_json(
+            config,
+        )?))
+    }
+}
+
+// Transformers' Ministral 3 decodes causally unless its config says otherwise
+fn reads_whole_prompt(cfg: &crate::mistral::Config) -> bool {
+    cfg.is_causal == Some(false)
 }
 
 impl IsqModelLoader for MistralLoader {

@@ -260,11 +260,10 @@ async fn run(
 async fn score(
     state: &SharedInferenceRsState,
     model: Option<&str>,
-    prompt: String,
+    tokens: Vec<u32>,
     groups: Vec<Vec<u32>>,
     media: &Media,
 ) -> Result<(Vec<f32>, usize), EmbeddingError> {
-    let tokens = tokenize(state, model, prompt).await?;
     let scores = Arc::new(Mutex::new(None));
     let capture = LabelCapture {
         groups,
@@ -353,6 +352,23 @@ fn pad_long_image(image: image::DynamicImage) -> image::DynamicImage {
         i64::from((new_height - height) / 2),
     );
     canvas.into()
+}
+
+/// Nemotron 3.5 Decision's label logits for one question, from a prompt whose pieces are tokenized one by one.
+async fn score_mask(
+    state: &SharedInferenceRsState,
+    profile: &LabelDecision,
+    request_state: &Value,
+    question: &LabelQuestion,
+    model: Option<&str>,
+) -> Result<(Vec<f32>, usize), EmbeddingError> {
+    let mut pieces = Vec::new();
+    for text in labels::nemotron_pieces(profile, request_state, question)? {
+        pieces.push(tokenize(state, model, text).await?);
+    }
+    let tokens = labels::nemotron_ids(profile, pieces)?;
+    let groups = question.label_groups.clone();
+    score(state, model, tokens, groups, &Media::default()).await
 }
 
 /// One prompt's pointer scores: the last token's query against each option end token's key, over the decision head's
@@ -515,6 +531,26 @@ async fn collect_media(
     Ok((state, media))
 }
 
+/// The answers of questions that ran one prompt each, with the prompt tokens read.
+fn answer_each(
+    profile: &LabelDecision,
+    questions: &[LabelQuestion],
+    runs: Vec<Result<(Vec<f32>, usize), EmbeddingError>>,
+    with_media: bool,
+) -> Result<(IndexMap<String, DecisionAnswer>, usize), EmbeddingError> {
+    let mut answers = IndexMap::with_capacity(questions.len());
+    let mut input_tokens = 0usize;
+    for (question, run) in questions.iter().zip(runs) {
+        let (logits, n) = run?;
+        answers.insert(
+            question.id.clone(),
+            labels::answer(profile, question, &[logits], with_media),
+        );
+        input_tokens = input_tokens.saturating_add(n);
+    }
+    Ok((answers, input_tokens))
+}
+
 /// Answers each question with the label logits of its rendered prompts, in the request's order; with the prompt
 /// tokens read.
 pub(crate) async fn decide(
@@ -533,11 +569,22 @@ pub(crate) async fn decide(
         return Err(invalid("`state` must be provided", "state".into()));
     }
     labels::check_request(profile, &request.state, questions.len())?;
+    labels::check_closed_request(profile, request)?;
     if profile.family.strict_payloads() && !labels::is_payload(&request.state) {
         return Err(invalid(
             "`state` must be text, an object or an array",
             "state".into(),
         ));
+    }
+    if profile.family.fills_mask() {
+        if !request.files.is_empty() || !request.images.is_empty() {
+            labels::check_media(profile, request.files.len() + request.images.len(), 0)?;
+        }
+        // the state is JSON to the model, chat messages with images in them too
+        let runs = questions
+            .iter()
+            .map(|question| score_mask(state, profile, &request.state, question, model));
+        return answer_each(profile, &questions, join_all(runs).await, false);
     }
     let (request_state, mut media) = collect_media(request, attachments).await?;
     if !media.is_empty() || profile.family.images_required().is_some() {
@@ -569,17 +616,7 @@ pub(crate) async fn decide(
             )
         }))
         .await;
-        let mut answers = IndexMap::with_capacity(questions.len());
-        let mut input_tokens = 0usize;
-        for (question, run) in questions.iter().zip(runs) {
-            let (logits, n) = run?;
-            answers.insert(
-                question.id.clone(),
-                labels::answer(profile, question, &[logits], with_media),
-            );
-            input_tokens = input_tokens.saturating_add(n);
-        }
-        return Ok((answers, input_tokens));
+        return answer_each(profile, &questions, runs, with_media);
     }
     let shared = Prompt {
         state: &input_state,
@@ -645,7 +682,12 @@ pub(crate) async fn decide(
             None if profile.family.scores_classes() => {
                 score_classes(state, model, prompt, &question.label_groups, media).await
             }
-            None => score(state, model, prompt, question.label_groups.clone(), media).await,
+            None => match tokenize(state, model, prompt).await {
+                Ok(tokens) => {
+                    score(state, model, tokens, question.label_groups.clone(), media).await
+                }
+                Err(error) => Err(error),
+            },
         };
         (index, result)
     }))

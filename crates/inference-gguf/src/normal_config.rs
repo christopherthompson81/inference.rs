@@ -1632,6 +1632,10 @@ fn build_mistral(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         }
     };
     config.insert("rope_parameters".into(), rope_parameters);
+    // Nemotron 3.5 Decision, whose layers see the whole prompt
+    if metadata.optional_bool("attention.causal")? == Some(false) {
+        config.insert("is_causal".into(), json!(false));
+    }
     Ok(JsonValue::Object(config))
 }
 

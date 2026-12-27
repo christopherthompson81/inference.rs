@@ -135,6 +135,7 @@ impl Config {
             head_dim: self.text_config.head_dim,
             quantization_config: self.text_config.quantization_config.clone(),
             tie_word_embeddings: false,
+            is_causal: None,
         }
     }
 

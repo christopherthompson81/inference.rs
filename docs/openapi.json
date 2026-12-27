@@ -6191,6 +6191,13 @@
           "questions"
         ],
         "properties": {
+          "assets": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "System One requests may carry an empty object here; Nemotron 3.5 Decision refuses anything in it."
+          },
           "files": {
             "type": "array",
             "items": {
@@ -6229,11 +6236,11 @@
               "object",
               "null"
             ],
-            "description": "`choice`: option to its description (or null); `score`: 2 to 10 level descriptions, lowest first; `noul`:\noptional descriptions of `true` and `false`."
+            "description": "`choice`: option to its description (or null); `score`: 2 to 10 level descriptions (Nemotron 3.5 Decision: 256),\nlowest first; `noul`: optional descriptions of `true` and `false`."
           },
           "instructions": {
             "type": "object",
-            "description": "The question: text, or any JSON value, which the model reads as JSON text. Required, except by vllm-d3 and\nh2o-lightning, whose prompts have a default question."
+            "description": "The question: text, or any JSON value, which the model reads as JSON text. Required, except by vllm-d3 and\nh2o-lightning, whose prompts have a default question, and Nemotron 3.5 Decision, which reads null."
           },
           "type": {
             "oneOf": [

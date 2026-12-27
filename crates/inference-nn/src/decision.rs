@@ -27,6 +27,13 @@ pub const KEV_OPTION_END: &str = "<|box_end|>";
 // d1 reads a noul's answer as any of these spellings
 const D1_YES: [&str; 3] = ["yes", "Yes", "YES"];
 const D1_NO: [&str; 3] = ["no", "No", "NO"];
+// what Nemotron 3.5 Decision's noul options mean when the question names no criteria (`_questions` in NVIDIA's code)
+const NEMOTRON_NOUL_FALSE: &str = "No, the condition does not hold.";
+const NEMOTRON_NOUL_TRUE: &str = "Yes, the condition holds.";
+/// The `<arch>.decision.type` of Nemotron 3.5 Decision, whose safetensors name a class instead.
+pub const NEMOTRON_DECISION: &str = "nvidia-nemotron-decision";
+/// The questions one request of it may ask.
+pub const NEMOTRON_MAX_QUESTIONS: usize = 512;
 // d1's score levels, as digits
 const D1_LEVELS: usize = 10;
 /// lev answers a noul by rating it on this many levels
@@ -362,6 +369,8 @@ pub enum LabelFamily {
     GraniteSwitch,
     /// one fixed task, whether an OCR text and its render match a page image: class scores read at the last token
     MiniCpmOcrJev,
+    /// a bidirectional model that reads its label at a mask token ending the prompt, the state closed by a token of its own
+    NemotronDecision,
 }
 
 impl LabelFamily {
@@ -382,6 +391,7 @@ impl LabelFamily {
             "lfm2-d1-omni" => Self::Lfm2D1Omni,
             "granite-switch" => Self::GraniteSwitch,
             MINICPM_OCR_JEV => Self::MiniCpmOcrJev,
+            NEMOTRON_DECISION => Self::NemotronDecision,
             _ => return None,
         })
     }
@@ -404,7 +414,8 @@ impl LabelFamily {
             | Self::Clef
             | Self::VllmDecision2
             | Self::Lfm2D1Omni
-            | Self::MiniCpmOcrJev => (Vec::new(), false),
+            | Self::MiniCpmOcrJev
+            | Self::NemotronDecision => (Vec::new(), false),
             _ => {
                 let letters = || 'A'..='Z';
                 let codes = letters()
@@ -472,6 +483,26 @@ impl LabelFamily {
         (self == Self::MiniCpmOcrJev).then_some(2)
     }
 
+    /// The label is read where the prompt ends in a mask token, which the model was trained to fill and not to write
+    /// past, so it answers decisions only; and its prompt is put together from two token runs around a separator.
+    pub fn fills_mask(self) -> bool {
+        self == Self::NemotronDecision
+    }
+
+    /// The request is checked as NVIDIA's code checks it: instructions and a state may be null, at least two options,
+    /// a score of as many levels as there are labels, nothing but text.
+    pub fn closed_requests(self) -> bool {
+        self == Self::NemotronDecision
+    }
+
+    /// What a noul's option means when its criteria do not say.
+    pub fn noul_meaning(self, key: &str) -> Option<&'static str> {
+        (self == Self::NemotronDecision).then_some(match key == NOUL_TRUE {
+            true => NEMOTRON_NOUL_TRUE,
+            false => NEMOTRON_NOUL_FALSE,
+        })
+    }
+
     /// The labels follow each question's type and keys (d1's `prompt.py`), so they are chosen per question.
     pub fn labels_per_question(self) -> bool {
         matches!(self, Self::Lfm2D1 | Self::Lfm3D1)
@@ -486,7 +517,7 @@ impl LabelFamily {
     pub fn accepts_null_state(self) -> bool {
         matches!(
             self,
-            Self::VllmD3 | Self::Lfm2D1 | Self::Lfm3D1 | Self::Lfm2D1Omni
+            Self::VllmD3 | Self::Lfm2D1 | Self::Lfm3D1 | Self::Lfm2D1Omni | Self::NemotronDecision
         )
     }
 
@@ -555,7 +586,10 @@ impl LabelFamily {
     /// The checkpoint reads its prompt with non-causal full attention (`noncausal_full_attention` in its decision
     /// config), whether or not its GGUF says so.
     pub fn non_causal(self) -> bool {
-        matches!(self, Self::PplxDecider | Self::VllmD3 | Self::Lfm3D1)
+        matches!(
+            self,
+            Self::PplxDecider | Self::VllmD3 | Self::Lfm3D1 | Self::NemotronDecision
+        )
     }
 
     /// The model's output rows are a decision head's `[q | k]`, read at the option end tokens and the last token, not
@@ -566,7 +600,7 @@ impl LabelFamily {
 
     /// The labels are the GGUF's `<arch>.decision.labels`, each one distinct token.
     pub fn labels_from_metadata(self) -> bool {
-        self == Self::H2oLightning
+        matches!(self, Self::H2oLightning | Self::NemotronDecision)
     }
 
     /// The template takes texts as h2o-lightning's shim writes them: the state as compact JSON cut to a token budget,
@@ -621,8 +655,10 @@ pub struct LabelDecision {
     /// the spellings of the control tokens, which the texts of a request are guarded against; empty for the families
     /// whose published code has an escape of its own
     pub control_spellings: Vec<String>,
-    /// the token a family that scores markers reads each option at (d1-omni's `[MASK]`)
+    /// the mask token an answer is read at: one per option (d1-omni) or the prompt's last (Nemotron 3.5 Decision)
     pub marker: Option<u32>,
+    /// the token between the state and the question (Nemotron 3.5 Decision)
+    pub state_end: Option<u32>,
     /// the text one image takes in the rendered prompt, when the model loaded with its projector
     pub image_placeholder: Option<String>,
     /// as `image_placeholder`, for one audio clip
@@ -674,6 +710,7 @@ impl LabelDecision {
             control_spellings: Vec::new(),
             single_tokens: HashMap::new(),
             marker: None,
+            state_end: None,
             image_placeholder: None,
             audio_placeholder: None,
         })

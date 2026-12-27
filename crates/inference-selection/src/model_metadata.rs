@@ -68,9 +68,12 @@ impl SupportedArch for NormalLoaderType {
         let m = &[Text][..];
         match self {
             Self::Mistral => ArchMetadata {
-                families: &["Mistral"],
+                families: &["Mistral", "Nemotron 3.5 Decision"],
                 modalities: m,
-                examples: &[ex!("mistralai/Mistral-7B-Instruct-v0.3")],
+                examples: &[
+                    ex!("mistralai/Mistral-7B-Instruct-v0.3"),
+                    ex!("nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16"),
+                ],
             },
             Self::Gemma => ArchMetadata {
                 families: &["Gemma"],

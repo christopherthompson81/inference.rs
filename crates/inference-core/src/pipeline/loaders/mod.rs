@@ -115,7 +115,7 @@ pub(crate) fn load_model_config(
         Some(name) if DECISION_CONFIGS.contains(&name) => {
             merge_decision_config(config_path, &config)?
         }
-        _ => config,
+        _ => super::nemotron_decision::checkpoint_config(config, config_path)?,
     };
     if !use_checkpoint_quantization {
         return Ok(config);
