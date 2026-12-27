@@ -11,9 +11,6 @@ pub struct Granite4VisionPrefixer;
 
 impl MultimodalPromptPrefixer for Granite4VisionPrefixer {
     // the chat template writes `<image>` for each image part
-    fn prefix_image(&self, _image_indexes: Vec<usize>, prompt: &str) -> String {
-        prompt.to_string()
-    }
 }
 
 impl Granite4VisionLoader {

@@ -19,9 +19,9 @@ pub struct HiggsAudioPrefixer;
 
 impl MultimodalPromptPrefixer for HiggsAudioPrefixer {
     // the chat template renders text only; the release's prompt puts the clip after its instruction
-    fn prefix_audio(&self, audio_indexes: Vec<usize>, prompt: &str) -> String {
-        let clips = format!("{AUDIO_BOS}{AUDIO_TOKEN}{AUDIO_EOS}").repeat(audio_indexes.len());
-        format!("{prompt}{clips}")
+    fn around_text(&self, audios: usize) -> Option<(String, String)> {
+        let clips = format!("{AUDIO_BOS}{AUDIO_TOKEN}{AUDIO_EOS}").repeat(audios);
+        Some((String::new(), clips))
     }
 }
 

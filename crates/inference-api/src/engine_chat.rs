@@ -10,14 +10,13 @@ use inference_core::{
     AgentPermission, AgentToolApprovalHandler, AgentToolApprovalNotifier, AudioReplyFormat,
     AudioReplyOptions, AudioReplyOrder, AudioReplyRequest, ChatCompletionChunkResponse,
     ChatCompletionResponse, ChatResponseCollector, Constraint, InferenceRs, MessageContent,
-    MessageMedia, ModelCategory, NormalRequest, Request, RequestMessage, SamplingParams,
-    TokenizationRequest, encode_agentic_tool_images, is_chat_template_request_error, prefix_media,
+    MessagePart, ModelCategory, NormalRequest, Request, RequestMessage, SamplingParams,
+    TokenizationRequest, encode_agentic_tool_images, is_chat_template_request_error, place_media,
     set_engine_text,
 };
 pub use inference_core::{
     FINISH_REASON_CANCELED, FINISH_REASON_LENGTH, ReasoningEffort, resolve_reasoning_controls,
 };
-use itertools::Itertools;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{Receiver, Sender};
 
@@ -213,6 +212,20 @@ fn template_tool_call(call: &ToolCall) -> IndexMap<String, Value> {
         fields.insert("namespace".to_string(), Value::from(namespace.as_str()));
     }
     fields
+}
+
+/// A part of a message's content as templates read it.
+fn template_part(part: MessagePart) -> IndexMap<String, Value> {
+    let (kind, text) = match part {
+        MessagePart::Text(text) => ("text", Some(text)),
+        MessagePart::Image(_) => ("image", None),
+        MessagePart::Audio(_) => ("audio", None),
+        MessagePart::Video(_) => ("video", None),
+    };
+    let text = text.map(|text| ("text".to_string(), Value::from(text)));
+    std::iter::once(("type".to_string(), Value::from(kind)))
+        .chain(text)
+        .collect()
 }
 
 fn insert_reasoning_content(output: &mut IndexMap<String, MessageContent>, message: &Message) {
@@ -430,113 +443,60 @@ async fn parse_request_inner(
                             items.push(part);
                         }
 
-                        let text_content = items
-                            .iter()
-                            .filter_map(|item| match item {
-                                ContentPart::Text(text) => Some(text),
-                                _ => None,
-                            })
-                            .join(" ");
-                        let image_urls_iter = items
-                            .iter()
-                            .filter_map(|item| match item {
-                                ContentPart::Image(image_url) => Some(image_url.clone()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>();
-
-                        let audio_urls_iter = items
-                            .iter()
-                            .filter_map(|item| match item {
-                                ContentPart::Audio(audio_url) => Some(audio_url.clone()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>();
-
-                        let video_urls_iter = items
-                            .iter()
-                            .filter_map(|item| match item {
-                                ContentPart::Video(video_url) => Some(video_url.clone()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>();
-                        let file_specs_iter = items
-                            .iter()
-                            .filter_map(|item| match item {
-                                ContentPart::File(spec) => Some(spec.clone()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>();
-                        for spec in file_specs_iter {
-                            let file = resolve_input_file(
-                                state.clone(),
-                                spec,
-                                "input_file",
-                                owner.as_deref(),
-                                &media,
-                            )
-                            .await?;
-                            state.insert_file(None, file.clone(), None, owner.as_deref())?;
-                            input_files.push(file);
+                        let mut parts = Vec::new();
+                        for item in items {
+                            let index = |urls: &mut Vec<String>, url| {
+                                urls.push(url);
+                                urls.len() - 1
+                            };
+                            parts.push(match item {
+                                ContentPart::Text(text) => MessagePart::Text(text),
+                                ContentPart::Image(url) => {
+                                    MessagePart::Image(index(&mut image_urls, url))
+                                }
+                                ContentPart::Audio(url) => {
+                                    MessagePart::Audio(index(&mut audio_urls, url))
+                                }
+                                ContentPart::Video(url) => {
+                                    MessagePart::Video(index(&mut video_urls, url))
+                                }
+                                ContentPart::File(spec) => {
+                                    let file = resolve_input_file(
+                                        state.clone(),
+                                        spec,
+                                        "input_file",
+                                        owner.as_deref(),
+                                        &media,
+                                    )
+                                    .await?;
+                                    state.insert_file(
+                                        None,
+                                        file.clone(),
+                                        None,
+                                        owner.as_deref(),
+                                    )?;
+                                    input_files.push(file);
+                                    continue;
+                                }
+                            });
                         }
-
-                        // Apply prefixer to text content if this is a multimodal model with images/audio/video
-                        // This matches the behavior of interactive mode which auto-inserts media tokens
-                        let indexes = |before: &[String], added: &[String]| {
-                            (before.len()..before.len() + added.len()).collect::<Vec<_>>()
-                        };
-                        let message_media = MessageMedia {
-                            images: indexes(&image_urls, &image_urls_iter),
-                            audios: indexes(&audio_urls, &audio_urls_iter),
-                            videos: indexes(&video_urls, &video_urls_iter),
-                        };
-                        let (text_content, engine_text) = match state.get_model_category(None) {
+                        let (parts, engine_text) = match state.get_model_category(None) {
                             Ok(ModelCategory::Multimodal { prefixer, .. }) => {
-                                prefix_media(&*prefixer, &message_media, &text_content)
+                                let placed = place_media(&*prefixer, parts);
+                                (placed.parts, placed.written)
                             }
-                            _ => (text_content, Vec::new()),
+                            _ => (parts, Vec::new()),
                         };
 
-                        let mut message_map: IndexMap<
-                            String,
-                            Either<String, Vec<IndexMap<String, Value>>>,
-                        > = IndexMap::new();
-                        message_map.insert("role".to_string(), Either::Left(message.role));
-
-                        let mut content_map: Vec<IndexMap<String, Value>> = Vec::new();
-                        for _ in &image_urls_iter {
-                            let mut content_image_map = IndexMap::new();
-                            content_image_map
-                                .insert("type".to_string(), Value::String("image".to_string()));
-                            content_map.push(content_image_map);
-                        }
-                        for _ in &audio_urls_iter {
-                            let mut content_audio_map = IndexMap::new();
-                            content_audio_map
-                                .insert("type".to_string(), Value::String("audio".to_string()));
-                            content_map.push(content_audio_map);
-                        }
-                        for _ in &video_urls_iter {
-                            let mut content_video_map = IndexMap::new();
-                            content_video_map
-                                .insert("type".to_string(), Value::String("video".to_string()));
-                            content_map.push(content_video_map);
-                        }
-                        {
-                            let mut content_text_map = IndexMap::new();
-                            content_text_map
-                                .insert("type".to_string(), Value::String("text".to_string()));
-                            content_text_map
-                                .insert("text".to_string(), Value::String(text_content));
-                            content_map.push(content_text_map);
-                        }
-
-                        message_map.insert("content".to_string(), Either::Right(content_map));
+                        let mut message_map = IndexMap::from([
+                            ("role".to_string(), Either::Left(message.role)),
+                            (
+                                "content".to_string(),
+                                Either::Right(parts.into_iter().map(template_part).collect()),
+                            ),
+                        ]);
                         set_engine_text(&mut message_map, &engine_text);
                         messages.push(message_map);
-                        image_urls.extend(image_urls_iter);
-                        audio_urls.extend(audio_urls_iter);
-                        video_urls.extend(video_urls_iter);
                     }
                 }
             }

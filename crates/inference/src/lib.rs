@@ -240,8 +240,8 @@ pub use model::{ChatEventStream, Model};
 pub use multi_model::{IntoModelSpec, MultiModelBuilder};
 pub use multimodal_model::{MultimodalModelBuilder, UqffMultimodalModelBuilder};
 pub use request::{
-    ChatRequest, DrySampling, EncodedKind, InputFile, MessageMedia, MultimodalMessages,
-    RequestBuilder, TextMessageRole, TextMessages, empty_chat_request,
+    ChatRequest, DrySampling, EncodedKind, InputFile, MessageMedia, MessagePart,
+    MultimodalMessages, RequestBuilder, TextMessageRole, TextMessages, empty_chat_request,
 };
 pub use speech_model::SpeechModelBuilder;
 pub use text_model::{TextModelBuilder, UqffTextModelBuilder};

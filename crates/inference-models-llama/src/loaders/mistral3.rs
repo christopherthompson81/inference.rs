@@ -5,11 +5,7 @@ pub struct Mistral3Loader;
 
 pub struct Mistral3Prefixer;
 
-impl MultimodalPromptPrefixer for Mistral3Prefixer {
-    fn prefix_image(&self, _image_indexes: Vec<usize>, prompt: &str) -> String {
-        prompt.to_string()
-    }
-}
+impl MultimodalPromptPrefixer for Mistral3Prefixer {}
 
 impl MultimodalModelLoader for Mistral3Loader {
     fn load(

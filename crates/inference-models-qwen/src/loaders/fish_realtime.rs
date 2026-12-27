@@ -19,10 +19,8 @@ pub struct FishRealtimeLoader;
 struct FishRealtimePrefixer;
 
 impl MultimodalPromptPrefixer for FishRealtimePrefixer {
-    // the chat template refuses audio items, so the clips go in as text
-    fn prefix_audio(&self, audio_indexes: Vec<usize>, prompt: &str) -> String {
-        let clips = format!("{AUDIO_START}{AUDIO_TOKEN}{AUDIO_END}").repeat(audio_indexes.len());
-        format!("{clips}{prompt}")
+    fn audio(&self, _index: usize) -> String {
+        format!("{AUDIO_START}{AUDIO_TOKEN}{AUDIO_END}")
     }
 }
 

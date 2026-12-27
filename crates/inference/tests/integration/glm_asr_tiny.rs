@@ -143,8 +143,8 @@ async fn a_scored_prompt_expands_its_clips_as_a_chat_does() -> anyhow::Result<()
     let request = serde_json::json!({
         "model": "default",
         "messages": [{"role": "user", "content": [
-            {"type": "text", "text": PROMPT},
             {"type": "audio_url", "audio_url": {"url": url}},
+            {"type": "text", "text": PROMPT},
         ]}],
     });
     let rendered: serde_json::Value = serde_json::from_str(

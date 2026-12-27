@@ -11,18 +11,16 @@ pub struct DeepSeekV4VlPrefixer {
 }
 
 impl MultimodalPromptPrefixer for DeepSeekV4VlPrefixer {
-    // the model's encoder joins the blocks of a user message, images among them, with a blank line
-    fn prefix_image(&self, image_indexes: Vec<usize>, prompt: &str) -> String {
-        if prompt.matches(self.placeholder).count() == image_indexes.len() {
-            return prompt.to_string();
-        }
-        let mut blocks = vec![self.placeholder; image_indexes.len()];
-        blocks.extend((!prompt.is_empty()).then_some(prompt));
-        blocks.join("\n\n")
+    fn image(&self, _index: usize) -> String {
+        self.placeholder.to_string()
     }
 
     fn placed_image(&self) -> Option<&'static str> {
         Some(self.placeholder)
+    }
+
+    fn separator(&self) -> &'static str {
+        "\n\n"
     }
 }
 
@@ -168,18 +166,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_image_is_a_block_before_the_text() {
+    fn each_part_is_a_block() {
         const IMAGE_PLACEHOLDER: &str = "<image>";
         let prefixer = DeepSeekV4VlPrefixer {
             placeholder: IMAGE_PLACEHOLDER,
         };
-        let prefix = |images, prompt| prefixer.prefix_image(images, prompt);
+        let image = MessagePart::Image;
+        let text = |text: &str| MessagePart::Text(text.to_string());
+        let written = |parts: Vec<MessagePart>| place_media(&prefixer, parts).text();
         assert_eq!(
-            prefix(vec![0, 1], "Compare them."),
+            written(vec![image(0), image(1), text("Compare them.")]),
             format!("{IMAGE_PLACEHOLDER}\n\n{IMAGE_PLACEHOLDER}\n\nCompare them.")
         );
-        assert_eq!(prefix(vec![0], ""), IMAGE_PLACEHOLDER);
+        assert_eq!(written(vec![image(0)]), IMAGE_PLACEHOLDER);
+        assert_eq!(
+            written(vec![text("Before"), image(0), text("after")]),
+            format!("Before\n\n{IMAGE_PLACEHOLDER}\n\nafter")
+        );
         let placed = format!("Compare {IMAGE_PLACEHOLDER} with the last.");
-        assert_eq!(prefix(vec![0], &placed), placed);
+        assert_eq!(written(vec![image(0), text(&placed)]), placed);
     }
 }

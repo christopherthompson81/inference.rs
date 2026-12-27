@@ -12,11 +12,7 @@ pub struct Inkling2VlLoader;
 pub struct Inkling2VlPrefixer;
 
 // the chat template writes the pad token for each picture
-impl MultimodalPromptPrefixer for Inkling2VlPrefixer {
-    fn prefix_image(&self, _image_indexes: Vec<usize>, prompt: &str) -> String {
-        prompt.to_string()
-    }
-}
+impl MultimodalPromptPrefixer for Inkling2VlPrefixer {}
 
 fn parse(config: &str) -> Result<Inkling2VlConfig> {
     Inkling2VlConfig::parse(config)

@@ -6,11 +6,8 @@ pub struct MiniCpmOLoader;
 pub struct MiniCpmOPrefixer;
 
 impl MultimodalPromptPrefixer for MiniCpmOPrefixer {
-    fn prefix_image(&self, image_indexes: Vec<usize>, prompt: &str) -> String {
-        format!(
-            "{}{prompt}",
-            "(<image>./</image>)".repeat(image_indexes.len())
-        )
+    fn image(&self, _index: usize) -> String {
+        "(<image>./</image>)".to_string()
     }
 }
 

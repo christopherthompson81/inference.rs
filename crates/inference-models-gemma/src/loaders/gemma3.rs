@@ -289,11 +289,7 @@ impl DeviceMappedModelLoader for Gemma3Loader {
 
 pub struct Gemma3Prefixer;
 
-impl MultimodalPromptPrefixer for Gemma3Prefixer {
-    fn prefix_image(&self, _image_indexes: Vec<usize>, prompt: &str) -> String {
-        prompt.to_string()
-    }
-}
+impl MultimodalPromptPrefixer for Gemma3Prefixer {}
 
 fn decoder_shape(cfg: &crate::gemma3::config::Gemma3TextConfig) -> DecoderLayerShape {
     DecoderLayerShape {

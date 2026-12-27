@@ -37,10 +37,14 @@ const NORM_EPS: f64 = 1e-7;
 
 /// The text a turn holds: the instruction in the template MERaLiON-2 was trained on, then one placeholder per clip.
 pub fn instruction(text: &str, clips: usize) -> String {
-    format!(
-        "Instruction: {text} \nFollow the text instruction based on the following audio: {}",
-        AUDIO_TOKEN.repeat(clips)
-    )
+    let (before, after) = around_instruction(clips);
+    format!("{before}{text}{after}")
+}
+
+pub fn around_instruction(clips: usize) -> (String, String) {
+    let clips = AUDIO_TOKEN.repeat(clips);
+    let after = format!(" \nFollow the text instruction based on the following audio: {clips}");
+    ("Instruction: ".to_string(), after)
 }
 
 /// A clip's chunks as sample ranges: one more than its whole chunks (the processor's `len // chunk + 1`, so a clip of

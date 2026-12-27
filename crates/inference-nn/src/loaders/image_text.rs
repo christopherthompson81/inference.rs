@@ -125,7 +125,7 @@ impl ImageTextLayout {
 /// A model of an image tower and a text decoder; every loader trait follows from this one.
 pub trait ImageTextLoader: Send + Sync {
     fn layout(&self, config: &str) -> Result<ImageTextLayout>;
-    /// What a turn opens with for each of its images, where the chat template takes plain text.
+    /// What stands for each image, on a line of its own, where the chat template takes plain text.
     fn image_text(&self) -> Option<&'static str> {
         None
     }
@@ -175,15 +175,9 @@ struct ImageTextPrefixer {
 }
 
 impl MultimodalPromptPrefixer for ImageTextPrefixer {
-    fn prefix_image(&self, image_indices: Vec<usize>, prompt: &str) -> String {
-        match self.image {
-            Some(image) => format!("{image}\n").repeat(image_indices.len()) + prompt,
-            None => prompt.to_string(),
-        }
-    }
-
-    fn placed_image(&self) -> Option<&'static str> {
+    fn image(&self, _index: usize) -> String {
         self.image
+            .map_or_else(String::new, |image| format!("{image}\n"))
     }
 
     fn hears_video(&self) -> bool {

@@ -7,11 +7,7 @@ pub struct Lfm2VlLoader;
 
 pub struct Lfm2VlPrefixer;
 
-impl MultimodalPromptPrefixer for Lfm2VlPrefixer {
-    fn prefix_image(&self, _image_indexes: Vec<usize>, prompt: &str) -> String {
-        prompt.to_string()
-    }
-}
+impl MultimodalPromptPrefixer for Lfm2VlPrefixer {}
 
 impl Lfm2VlLoader {
     fn max_image_seq_len(cfg: &Lfm2VlConfig) -> usize {

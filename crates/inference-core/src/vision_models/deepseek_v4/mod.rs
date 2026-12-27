@@ -12,5 +12,10 @@ processor_factory!(DeepSeekV4VlLoader => |model_config, _, _, _| {
     let cfg = Config::parse(model_config)?;
     let placeholder = Some(cfg.image_placeholder().to_string());
     let inputs = DeepSeekV4VlInputsProcessor::new(cfg);
-    media_processor_with_placeholder(inputs, SPECIAL_TOKENS, MessagesAction::Keep, placeholder)
+    media_processor_with_placeholder(
+        inputs,
+        SPECIAL_TOKENS,
+        MessagesAction::FlattenOnlyText,
+        placeholder,
+    )
 });

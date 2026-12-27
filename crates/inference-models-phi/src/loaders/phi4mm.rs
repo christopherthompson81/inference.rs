@@ -1,5 +1,4 @@
 use super::*;
-use itertools::Itertools;
 
 /// `MultimodalLoader` for a Phi 4MM Vision model.
 pub struct Phi4MMLoader;
@@ -7,25 +6,11 @@ pub struct Phi4MMLoader;
 pub struct Phi4MMPrefixer;
 
 impl MultimodalPromptPrefixer for Phi4MMPrefixer {
-    fn prefix_image(&self, image_indexes: Vec<usize>, prompt: &str) -> String {
-        // Image indexing starts at 0.
-        format!(
-            "{}{prompt}",
-            image_indexes
-                .into_iter()
-                .map(|image_index| format!("<|image_{}|>", image_index + 1))
-                .join("")
-        )
+    fn image(&self, index: usize) -> String {
+        format!("<|image_{}|>", index + 1)
     }
-    fn prefix_audio(&self, audio_indexes: Vec<usize>, prompt: &str) -> String {
-        // Image indexing starts at 0.
-        format!(
-            "{}{prompt}",
-            audio_indexes
-                .into_iter()
-                .map(|audio_index| format!("<|audio_{}|>", audio_index + 1))
-                .join("")
-        )
+    fn audio(&self, index: usize) -> String {
+        format!("<|audio_{}|>", index + 1)
     }
 }
 

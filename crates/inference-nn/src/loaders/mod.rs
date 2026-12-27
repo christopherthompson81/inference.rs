@@ -83,23 +83,30 @@ pub struct Modalities {
     pub output: Vec<SupportedModality>,
 }
 
-/// Prepend a vision tag appropriate for the model to the prompt. Image indexing is assumed that start at 0.
+/// What a model's prompts hold in place of media, where its chat template takes text only; nothing where the template
+/// writes it for each content part.
 pub trait MultimodalPromptPrefixer: Send + Sync {
-    /// Prefix for inclusion in messages (may do nothing if the chat template handles it).
-    fn prefix_image(&self, _image_indices: Vec<usize>, prompt: &str) -> String {
-        prompt.to_string()
+    /// What stands for the image at `index` of the conversation's.
+    fn image(&self, _index: usize) -> String {
+        String::new()
     }
-    /// The placeholder a message may hold in place of a prefix, where the user wants each image.
+    fn audio(&self, _index: usize) -> String {
+        String::new()
+    }
+    fn video(&self, _index: usize) -> String {
+        String::new()
+    }
+    /// What a message's own text may hold to say where its images go; it then has to hold one for each.
     fn placed_image(&self) -> Option<&'static str> {
         None
     }
-    /// Prefix for inclusion in messages (may do nothing if the chat template handles it).
-    fn prefix_audio(&self, _audio_indexes: Vec<usize>, prompt: &str) -> String {
-        prompt.to_string()
+    /// What goes between the parts of a message with media.
+    fn separator(&self) -> &'static str {
+        ""
     }
-    /// Prefix for inclusion in messages (may do nothing if the chat template handles it).
-    fn prefix_video(&self, _video_indexes: Vec<usize>, prompt: &str) -> String {
-        prompt.to_string()
+    /// What goes before and after the text of a message with this many clips, for a model that knows no other order.
+    fn around_text(&self, _audios: usize) -> Option<(String, String)> {
+        None
     }
     /// Whether the model hears a video's own sound along with its frames.
     fn hears_video(&self) -> bool {
@@ -107,67 +114,102 @@ pub trait MultimodalPromptPrefixer: Send + Sync {
     }
 }
 
-/// The media of one message by their indexes in the conversation.
-#[derive(Debug, Default, Clone)]
-pub struct MessageMedia {
-    pub images: Vec<usize>,
-    pub audios: Vec<usize>,
-    pub videos: Vec<usize>,
+/// A part of a message, its media by their indexes among the conversation's of their kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessagePart {
+    Text(String),
+    Image(usize),
+    Audio(usize),
+    Video(usize),
 }
 
-/// A message's `text` with the placeholders of its `media`, and the byte ranges that are placeholders rather than text.
-pub fn prefix_media(
-    prefixer: &dyn MultimodalPromptPrefixer,
-    media: &MessageMedia,
-    text: &str,
-) -> (String, Vec<Range<usize>>) {
-    /// Noncharacter that no prefixer writes.
-    const TEXT_STAND_IN: &str = "\u{fdd2}";
+/// A message's parts with the text that stands for its media.
+#[derive(Debug, Default)]
+pub struct PlacedParts {
+    pub parts: Vec<MessagePart>,
+    /// The bytes that are not the client's, in the text of all parts together.
+    pub written: Vec<Range<usize>>,
+    len: usize,
+}
 
-    let prefix = |text: &str| {
-        let mut prefixed = text.to_string();
-        if !media.images.is_empty() {
-            prefixed = prefixer.prefix_image(media.images.clone(), &prefixed);
+impl PlacedParts {
+    fn push(&mut self, part: MessagePart) {
+        if let MessagePart::Text(text) = &part {
+            self.len += text.len();
         }
-        if !media.audios.is_empty() {
-            prefixed = prefixer.prefix_audio(media.audios.clone(), &prefixed);
-        }
-        if !media.videos.is_empty() {
-            prefixed = prefixer.prefix_video(media.videos.clone(), &prefixed);
-        }
-        prefixed
-    };
-    let prefixed = prefix(text);
-    if prefixed == text {
-        let placed = prefixer
-            .placed_image()
-            .filter(|image| text.matches(image).count() == media.images.len())
-            .map(|image| {
-                text.match_indices(image)
-                    .map(|(at, image)| at..at + image.len())
-                    .collect()
-            });
-        return (prefixed, placed.unwrap_or_default());
+        self.parts.push(part);
     }
-    let around = prefix(TEXT_STAND_IN);
-    let kept = around
-        .split_once(TEXT_STAND_IN)
-        .filter(|(before, after)| {
-            prefixed.len() == before.len() + text.len() + after.len()
-                && prefixed.starts_with(before)
-                && prefixed.ends_with(after)
-        })
-        .map(|(before, _)| before.len()..before.len() + text.len());
-    let kept = match kept {
-        Some(kept) => kept,
-        // a prefixer may write an empty text differently
-        None if text.is_empty() => prefixed.len()..prefixed.len(),
-        None => 0..prefixed.len(),
-    };
-    let written = [0..kept.start, kept.end..prefixed.len()]
-        .into_iter()
-        .filter(|range| !range.is_empty());
-    (prefixed, written.collect())
+
+    fn write(&mut self, text: String) {
+        if !text.is_empty() {
+            self.written.push(self.len..self.len + text.len());
+            self.push(MessagePart::Text(text));
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let texts = self.parts.iter().filter_map(|part| match part {
+            MessagePart::Text(text) => Some(text.as_str()),
+            _ => None,
+        });
+        texts.collect()
+    }
+}
+
+/// `parts` in their order, each medium followed by what stands for it in text.
+pub fn place_media(
+    prefixer: &dyn MultimodalPromptPrefixer,
+    parts: Vec<MessagePart>,
+) -> PlacedParts {
+    let count = |of: fn(&MessagePart) -> bool| parts.iter().filter(|part| of(part)).count();
+    let texts = count(|part| matches!(part, MessagePart::Text(_)));
+    let images = count(|part| matches!(part, MessagePart::Image(_)));
+    let audios = count(|part| matches!(part, MessagePart::Audio(_)));
+    let has_media = texts < parts.len();
+    let mut placed = PlacedParts::default();
+
+    let around = (audios > 0).then(|| prefixer.around_text(audios)).flatten();
+    if let Some((before, after)) = around {
+        let (texts, media): (Vec<_>, Vec<_>) = parts
+            .into_iter()
+            .partition(|part| matches!(part, MessagePart::Text(_)));
+        media.into_iter().for_each(|part| placed.push(part));
+        placed.write(before);
+        texts.into_iter().for_each(|part| placed.push(part));
+        placed.write(after);
+        return placed;
+    }
+
+    let mark = prefixer.placed_image().filter(|mark| {
+        let marks = parts.iter().map(|part| match part {
+            MessagePart::Text(text) => text.matches(mark).count(),
+            _ => 0,
+        });
+        images > 0 && marks.sum::<usize>() == images
+    });
+    for part in parts {
+        let stands = match &part {
+            MessagePart::Text(text) => text.clone(),
+            MessagePart::Image(_) if mark.is_some() => String::new(),
+            MessagePart::Image(index) => prefixer.image(*index),
+            MessagePart::Audio(index) => prefixer.audio(*index),
+            MessagePart::Video(index) => prefixer.video(*index),
+        };
+        if has_media && placed.len > 0 && !stands.is_empty() {
+            placed.write(prefixer.separator().to_string());
+        }
+        if let MessagePart::Text(text) = &part {
+            let marks = mark.into_iter().flat_map(|mark| text.match_indices(mark));
+            let start = placed.len;
+            let marks = marks.map(|(at, mark)| start + at..start + at + mark.len());
+            placed.written.extend(marks);
+            placed.push(part);
+        } else {
+            placed.push(part);
+            placed.write(stands);
+        }
+    }
+    placed
 }
 
 /// A loader's checkpoint tensor sizes, by tensor name, safetensors dtype and stored bytes (see
@@ -813,50 +855,109 @@ pub trait EmbeddingModelLoader: IsqModelLoader + Send + Sync + DeviceMappedModel
 
 #[cfg(test)]
 mod tests {
-    use super::{MessageMedia, MultimodalPromptPrefixer, cap_context_length, prefix_media};
+    use super::{MessagePart, MultimodalPromptPrefixer, cap_context_length, place_media};
 
     const IMAGE: &str = "<image>";
 
-    /// Writes a placeholder per image before the text, or takes the ones a message has for each image.
-    struct Before;
+    #[derive(Default)]
+    struct Marks {
+        separator: &'static str,
+        takes_marks: bool,
+        clip_last: bool,
+    }
 
-    impl MultimodalPromptPrefixer for Before {
-        fn prefix_image(&self, image_indices: Vec<usize>, prompt: &str) -> String {
-            if prompt.matches(IMAGE).count() == image_indices.len() {
-                return prompt.to_string();
-            }
-            format!("{}\n{prompt}", IMAGE.repeat(image_indices.len()))
+    impl MultimodalPromptPrefixer for Marks {
+        fn image(&self, _index: usize) -> String {
+            IMAGE.to_string()
+        }
+        fn audio(&self, index: usize) -> String {
+            format!("<audio {index}>")
         }
         fn placed_image(&self) -> Option<&'static str> {
-            Some(IMAGE)
+            self.takes_marks.then_some(IMAGE)
         }
+        fn separator(&self) -> &'static str {
+            self.separator
+        }
+        fn around_text(&self, audios: usize) -> Option<(String, String)> {
+            self.clip_last
+                .then(|| ("Do: ".to_string(), "<clip>".repeat(audios)))
+        }
+    }
+
+    fn text(text: &str) -> MessagePart {
+        MessagePart::Text(text.to_string())
+    }
+
+    /// The text of the placed parts, what the engine wrote in brackets.
+    fn placed(prefixer: &Marks, parts: &[MessagePart]) -> String {
+        let placed = place_media(prefixer, parts.to_vec());
+        let (text, mut shown, mut last) = (placed.text(), String::new(), 0);
+        for range in placed.written {
+            shown += &format!("{}[{}]", &text[last..range.start], &text[range.clone()]);
+            last = range.end;
+        }
+        shown + &text[last..]
+    }
+
+    #[test]
+    fn media_stay_where_the_message_has_them() {
+        let (image, audio) = (MessagePart::Image, MessagePart::Audio);
+        let marks = Marks::default();
+        let mixed = [
+            text("a"),
+            image(0),
+            text("b "),
+            text("c"),
+            audio(3),
+            image(1),
+        ];
+        assert_eq!(placed(&marks, &mixed), "a[<image>]b c[<audio 3>][<image>]");
+        let kept = place_media(&marks, mixed.to_vec()).parts;
+        let written = [text(IMAGE), text("<audio 3>")];
+        let kept = kept.into_iter().filter(|part| !written.contains(part));
+        assert_eq!(kept.collect::<Vec<_>>(), mixed);
+
+        let blocks = Marks {
+            separator: "|",
+            ..Marks::default()
+        };
+        assert_eq!(placed(&blocks, &mixed[..3]), "a[|][<image>][|]b ");
+        assert_eq!(placed(&blocks, &[text("a"), text("b")]), "ab");
+
+        let clip_last = Marks {
+            clip_last: true,
+            ..Marks::default()
+        };
+        assert_eq!(
+            placed(&clip_last, &[audio(0), text("hear")]),
+            "[Do: ]hear[<clip>]"
+        );
+        assert_eq!(placed(&clip_last, &[text("read")]), "read");
     }
 
     #[test]
     fn placeholders_are_told_from_text_that_spells_them() {
-        let media = |images: usize| MessageMedia {
-            images: (0..images).collect(),
-            ..Default::default()
+        let image = MessagePart::Image;
+        let spelled = text("a <image> b");
+        assert_eq!(
+            placed(&Marks::default(), &[image(0), spelled.clone()]),
+            "[<image>]a <image> b"
+        );
+        let marks = Marks {
+            takes_marks: true,
+            ..Marks::default()
         };
-        let written = |images: usize, text: &str| {
-            let (text, ranges) = prefix_media(&Before, &media(images), text);
-            let written = ranges.iter().map(|range| text[range.clone()].to_string());
-            (written.collect::<Vec<_>>(), text)
-        };
-        let prefix = vec![format!("{IMAGE}{IMAGE}\n")];
-        assert_eq!(written(2, "hi").0, prefix);
-        assert_eq!(written(2, "").0, prefix);
         // one spelled for two images places none of them
-        let (ranges, text) = written(2, "a <image> b");
         assert_eq!(
-            (ranges, text.as_str()),
-            (prefix, "<image><image>\na <image> b")
+            placed(&marks, &[image(0), image(1), spelled.clone()]),
+            "[<image>][<image>]a <image> b"
         );
         assert_eq!(
-            written(1, "a <image> b"),
-            (vec![IMAGE.to_string()], "a <image> b".to_string())
+            placed(&marks, &[image(0), text("x "), spelled.clone()]),
+            "x a [<image>] b"
         );
-        assert!(written(0, "a <image> b").0.is_empty());
+        assert_eq!(placed(&marks, &[spelled]), "a <image> b");
     }
 
     const KEY: &str = "max_position_embeddings";

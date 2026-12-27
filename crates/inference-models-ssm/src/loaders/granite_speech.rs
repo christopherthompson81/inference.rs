@@ -12,11 +12,8 @@ pub struct GraniteSpeechLoader;
 pub struct GraniteSpeechPrefixer;
 
 impl MultimodalPromptPrefixer for GraniteSpeechPrefixer {
-    // its chat template renders text only; the model card puts each clip's placeholder ahead of the question
-    fn prefix_audio(&self, audio_indexes: Vec<usize>, prompt: &str) -> String {
-        let clips =
-            crate::granite_speech::inputs_processor::AUDIO_TOKEN.repeat(audio_indexes.len());
-        format!("{clips}{prompt}")
+    fn audio(&self, _index: usize) -> String {
+        crate::granite_speech::inputs_processor::AUDIO_TOKEN.to_string()
     }
 }
 

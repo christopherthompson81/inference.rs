@@ -20,9 +20,8 @@ pub struct UltravoxLoader;
 pub struct UltravoxPrefixer;
 
 impl MultimodalPromptPrefixer for UltravoxPrefixer {
-    // each clip opens the user turn, where the reference's `<|audio|>` sits
-    fn prefix_audio(&self, audio_indexes: Vec<usize>, prompt: &str) -> String {
-        format!("{}{prompt}", AUDIO_TOKEN.repeat(audio_indexes.len()))
+    fn audio(&self, _index: usize) -> String {
+        AUDIO_TOKEN.to_string()
     }
 }
 

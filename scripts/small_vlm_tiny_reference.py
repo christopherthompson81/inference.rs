@@ -73,6 +73,13 @@ CHATS = [
 ]
 
 
+def laid_out(kinds, text):
+    """A message's parts: its media, then its text; or the pieces of a list, whose next medium goes at each None."""
+    pieces = text if isinstance(text, list) else [None] * len(kinds) + [text]
+    kinds = iter(kinds)
+    return [{"type": next(kinds)} if piece is None else {"type": "text", "text": piece} for piece in pieces]
+
+
 def picture(width, height):
     """`picture` of the test: enough fine detail that every resize filter differs."""
     y, x = np.mgrid[0:height, 0:width]
@@ -86,8 +93,9 @@ def footage(size, frames):
     return np.stack([np.roll(whole, 9 * i, axis=1) for i in range(frames)])
 
 
-def resized_frames(_, videos, size, **kwargs):
+def resized_frames(_, videos=None, size=None, image=None, **kwargs):
     """Every frame as Pillow resizes it; torchvision's coarser weights leave it up to two levels away."""
+    videos = videos if videos is not None else image
     whole = [Image.fromarray(frame.permute(1, 2, 0).byte().numpy()) for frame in videos.flatten(0, 1)]
     resized = [frame.resize((size.width, size.height), Image.Resampling.BICUBIC) for frame in whole]
     stacked = torch.stack([torch.from_numpy(np.array(frame)).permute(2, 0, 1) for frame in resized])
@@ -338,7 +346,7 @@ class SmallVlm:
 
     def messages(self, turns, images):
         # a turn without images is sent as a string, as clients do
-        content = lambda shown, text: [{"type": "image"} for _ in shown] + [{"type": "text", "text": text}] if shown else text
+        content = lambda shown, text: laid_out(["image"] * len(shown), text) if shown else text
         return [{"role": role, "content": content(shown, text)} for role, shown, text in turns]
 
     def inputs(self, turns, images):
@@ -1841,7 +1849,7 @@ class InternVl(SmallVlm):
         self.wrap = ("<img>", "</img>")
 
     def stops(self):
-        return [self.tokenizer.convert_tokens_to_ids("<|im_end|>")]
+        return [self.processor.tokenizer.convert_tokens_to_ids("<|im_end|>")]
 
     def tiles(self, image):
         """`dynamic_preprocess` of the model cards."""
@@ -2066,6 +2074,7 @@ class InternVlHf(InternVl):
     # the conversion reads these names as an older Transformers wrote them
     GGUF_PRE = None
     TEMPLATE = InternVl.TEMPLATE.replace("<image>", "<IMG_CONTEXT>")
+    CHATS = CHATS + [[("user", [2, 0], ["First ", None, "and then", " this:", None, "What changed?"])]]
 
     def config(self):
         return {
@@ -2293,7 +2302,7 @@ class Phi4Vision(SmallVlm):
         return tokens, torch.stack(logits)
 
     def stops(self):
-        return [self.tokenizer.convert_tokens_to_ids("<|im_end|>")]
+        return [self.processor.tokenizer.convert_tokens_to_ids("<|im_end|>")]
 
     @torch.no_grad()
     def generate(self, inputs, steps, top):
@@ -4651,7 +4660,7 @@ class Omni(SmallVlm):
         return footage(video["size"], video["frames"]), None if video["sound"] is None else self.clip(video["sound"])
 
     def messages(self, turns, images):
-        parts = lambda shown, text: [{"type": kind} for kind, _ in shown] + [{"type": "text", "text": text}]
+        parts = lambda shown, text: laid_out([kind for kind, _ in shown], text)
         return [{"role": role, "content": parts(shown, text) if shown else text} for role, shown, text in turns]
 
     def inputs(self, turns, images):
@@ -4837,6 +4846,8 @@ class Qwen3Omni(Omni):
     FEATURES = {}
     # longer than the encoder's attention window
     CLIPS = [(11200, 0), (134920, 1), (134920, 2)]
+    CHATS = Omni.CHATS + [
+        [("user", [("video", 0), ("image", 0), ("audio", 0)], ["First ", None, "then this:", None, None, "What is new?"])]]
     # a decoder layer more than the tower hands features to
     TEXT_LAYERS, EXPERTS, EXPERT_FF, CONV = 4, 4, 48, 8
     SECTIONS = [4, 2, 2]
