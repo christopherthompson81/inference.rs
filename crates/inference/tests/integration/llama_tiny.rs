@@ -42,6 +42,9 @@ const TINY_HIDDEN: usize = 32;
 const F32_LOGPROB_TOLERANCE: f32 = 1e-2;
 // A CPU run repeats exactly.
 const CPU_PIN_TOLERANCE: f32 = 1e-5;
+// The paged kernel sums a row in another order than the plain cache's attention.
+#[cfg(not(all(feature = "cuda", target_family = "unix")))]
+const CPU_PAGED_TOLERANCE: f32 = 1e-4;
 // Cached KV comes from a different prefill than a recompute, so logprobs match only to rounding.
 const CACHED_LOGPROB_TOLERANCE: f32 = 1e-3;
 // how much more BF16 error a split model may show than the model all on the GPU
@@ -226,6 +229,34 @@ async fn a_repeated_prompt_hits_the_prefix_cache() -> anyhow::Result<()> {
         close(&first, &second, CACHED_LOGPROB_TOLERANCE),
         "a prefix hit changed decoding: {first:?} vs {second:?}"
     );
+    Ok(())
+}
+
+// Every build but CUDA's; alone in its process, for the environment it sets.
+#[cfg(not(all(feature = "cuda", target_family = "unix")))]
+#[tokio::test]
+async fn paged_attention_on_the_cpu_answers_as_the_plain_cache() -> anyhow::Result<()> {
+    unsafe {
+        std::env::set_var(inference_nn::utils::REQUIRE_PAGED_ATTN_ENV, "1");
+        // the plain cache is f16 by default, the paged one in the model's dtype
+        std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1");
+    }
+    let checkpoint = tiny_llama_checkpoint()?;
+    let plain = cpu_text_builder(checkpoint.path()).build().await?;
+    let paged = cpu_text_builder(checkpoint.path())
+        .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    for prompt in [PROMPT, LONG_PROMPT] {
+        let request =
+            || RequestBuilder::from(TextMessages::new().add_message(TextMessageRole::User, prompt));
+        let (expected, _) = greedy(&plain, request(), MAX_LEN).await?;
+        let (answer, _) = greedy(&paged, request(), MAX_LEN).await?;
+        anyhow::ensure!(
+            close(&answer, &expected, CPU_PAGED_TOLERANCE),
+            "{prompt}: {answer:?} paged, {expected:?} plain"
+        );
+    }
     Ok(())
 }
 

@@ -810,13 +810,8 @@ pub(crate) fn assert_residual_is_the_rest(
 
 async fn uqff_reload_on(device: &str) -> anyhow::Result<()> {
     exact_cpu();
-    // a GPU build has no paged attention on the CPU, which MTP needs
-    let paged = device != "cpu"
-        || cfg!(not(any(
-            feature = "cuda",
-            feature = "metal",
-            feature = "vulkan"
-        )));
+    // a CUDA build has no paged attention on the CPU, which MTP needs
+    let paged = device != "cpu" || cfg!(not(any(feature = "cuda", feature = "vulkan")));
     for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
         let tiny = build_tiny(experts, DENSE_TOPK)?;
         let reference = reference(experts, DENSE_TOPK, tiny.published.path())?;
@@ -923,7 +918,6 @@ fn published_mtp_layer_matches_its_decoded_weights() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 async fn drafts_change_nothing_on(device: &str, tol: f32) -> anyhow::Result<()> {
     for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
         let tiny = build_tiny(experts, DENSE_TOPK)?;
@@ -943,8 +937,8 @@ async fn drafts_change_nothing_on(device: &str, tol: f32) -> anyhow::Result<()> 
     Ok(())
 }
 
-// a GPU build has no paged attention on the CPU, which MTP needs
-#[cfg(not(any(feature = "cuda", feature = "metal", feature = "vulkan")))]
+// a CUDA build has no paged attention on the CPU, which MTP needs
+#[cfg(not(any(feature = "cuda", feature = "vulkan")))]
 #[tokio::test]
 async fn published_mtp_layer_drafts() -> anyhow::Result<()> {
     exact_cpu();
@@ -1288,7 +1282,6 @@ pub(crate) fn check_dspark(
 }
 
 /// Drafts of the whole block leave the answer alone, and those of a drafter that knows the answer are taken.
-#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 async fn dspark_changes_nothing_on(device: &str, tol: f32) -> anyhow::Result<()> {
     for experts in [ExpertDtype::Fp4, ExpertDtype::Fp8] {
         dspark_changes_nothing(
@@ -1303,7 +1296,6 @@ async fn dspark_changes_nothing_on(device: &str, tol: f32) -> anyhow::Result<()>
     Ok(())
 }
 
-#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 pub(crate) async fn dspark_changes_nothing(
     device: &str,
     weights: &HashMap<String, Tensor>,
@@ -1388,8 +1380,8 @@ pub(crate) async fn dspark_changes_nothing(
     Ok(())
 }
 
-// a GPU build has no paged attention on the CPU, which drafting needs
-#[cfg(not(any(feature = "cuda", feature = "metal", feature = "vulkan")))]
+// a CUDA build has no paged attention on the CPU, which drafting needs
+#[cfg(not(any(feature = "cuda", feature = "vulkan")))]
 #[tokio::test]
 async fn dspark_drafts() -> anyhow::Result<()> {
     exact_cpu();

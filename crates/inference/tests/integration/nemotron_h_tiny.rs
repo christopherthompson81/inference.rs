@@ -419,9 +419,9 @@ async fn a_long_prompt_on_quantized_experts_scores_as_its_decode() -> anyhow::Re
     .await
 }
 
-// a CPU-only build runs paged attention on the CPU: decode steps through the block tables, the prompt through a gather
+// only CUDA builds have no paged attention on the CPU: decode steps through the block tables, the prompt through a gather
 async fn a_long_prompt_scores_as_its_cpu_paged_decode() -> anyhow::Result<()> {
-    if cfg!(any(feature = "cuda", feature = "metal")) {
+    if cfg!(feature = "cuda") {
         return Ok(());
     }
     decode_scores_as_prefill(
@@ -435,7 +435,7 @@ async fn a_long_prompt_scores_as_its_cpu_paged_decode() -> anyhow::Result<()> {
 // greedy decoding with the MTP head drafting through the CPU's paged attention matches decoding without it: a verify
 // step that keeps fewer rows than it ran replays each Mamba layer's state from its stash over the kept rows
 async fn an_mtp_head_drafts_on_the_cpu_without_changing_greedy_output() -> anyhow::Result<()> {
-    if cfg!(any(feature = "cuda", feature = "metal")) {
+    if cfg!(feature = "cuda") {
         return Ok(());
     }
     drafting_keeps_greedy_output(
@@ -451,7 +451,7 @@ async fn an_mtp_head_drafts_on_the_cpu_without_changing_greedy_output() -> anyho
 
 // a Puzzle checkpoint's MTP head takes its experts from `mtp_block_configs`, not the stack's pruned ones
 async fn a_puzzle_mtp_head_drafts_without_changing_greedy_output() -> anyhow::Result<()> {
-    if cfg!(any(feature = "cuda", feature = "metal")) {
+    if cfg!(feature = "cuda") {
         return Ok(());
     }
     drafting_keeps_greedy_output(

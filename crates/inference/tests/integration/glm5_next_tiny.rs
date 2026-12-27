@@ -7,13 +7,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 use inference::PagedAttentionMetaBuilder;
 use inference::{GgufModelBuilder, ModelDType, PromptInput, PromptLogitsRequest, TextModelBuilder};
 use inference_tensor::Tensor;
 use rand::{SeedableRng, rngs::StdRng};
 
-#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 use crate::tiny_harness::total_drafts;
 use crate::tiny_harness::{
     DsaIndexerDims, MlaDims, PackedMoeDims, assert_decode_close, assert_logprobs_close,
@@ -70,11 +68,9 @@ const WEIGHT_SEED: u64 = 0x6153_F1A5;
 // Default CPU KV cache is f16; INFERENCE_RS_CPU_KV_F32=1 achieves ~3.4e-6.
 const PARITY_TOL: f32 = 5e-4;
 const LOGPROB_TOL: f32 = 5e-3;
-#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 const F16_KV_TOL: f32 = 5e-3;
 #[cfg(feature = "vulkan")]
 const VULKAN_LOGPROB_TOL: f32 = 2e-2;
-#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 const MTP_N_PREDICT: usize = 2;
 
 // 15 tokens crosses sparse_threshold = index_topk + index_kpool - 1 = 11 with a 3-token tail.
@@ -475,8 +471,8 @@ async fn glm5_next_tiny_mtp_selects_keys_through_its_indexer() -> anyhow::Result
     check_mtp_indexer(dir.path(), &mtp, device, &CROSSING_PROMPT).await
 }
 
-// GPU builds disable CPU PagedAttention, which MTP requires.
-#[cfg(not(any(all(feature = "cuda", target_family = "unix"), feature = "metal")))]
+// CUDA builds have no PagedAttention on the CPU, which MTP requires.
+#[cfg(not(all(feature = "cuda", target_family = "unix")))]
 #[tokio::test]
 async fn glm5_next_tiny_mtp_cpu_hf_and_gguf() -> anyhow::Result<()> {
     let dir = build_tiny_glm5_next(true)?;

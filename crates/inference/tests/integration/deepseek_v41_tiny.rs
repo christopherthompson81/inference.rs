@@ -840,11 +840,11 @@ async fn gguf_matches_the_published_code() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(any(feature = "cuda", not(any(feature = "metal", feature = "vulkan"))))]
+#[cfg(any(feature = "cuda", not(feature = "vulkan")))]
 #[tokio::test]
 async fn dspark_drafts() -> anyhow::Result<()> {
     exact_cpu();
-    // a GPU build has no paged attention on the CPU, which drafting needs
+    // a CUDA build has no paged attention on the CPU, which drafting needs
     #[cfg(not(feature = "cuda"))]
     let (device, tol, index_topk) = ("cpu", CPU_TOL, INDEX_TOPK);
     #[cfg(feature = "cuda")]

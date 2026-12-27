@@ -482,7 +482,7 @@ fn gap_list(backend: &str) -> String {
     )
 }
 
-// the paged cache on its own list, where the build has a paged backend for the device (a GPU build has none on the
+// the paged cache on its own list, where the build has a paged backend for the device (a CUDA build has none on the
 // CPU, and the loader turns paging off there)
 fn check(device: &Device, backend: &str) {
     let run = |cases: Vec<Case>| {

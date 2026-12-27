@@ -62,7 +62,7 @@ const MAX_POS: usize = 256;
 const WEIGHT_STD: f32 = 0.05;
 const WEIGHT_SEED: u64 = 0x6150_5701;
 const MAX_LEN: usize = 4;
-#[cfg(not(any(all(feature = "cuda", target_family = "unix"), feature = "metal")))]
+#[cfg(not(all(feature = "cuda", target_family = "unix")))]
 const MTP_N_PREDICT: usize = 2;
 const LOGPROB_TOL: f32 = 5e-3;
 #[cfg(feature = "cuda")]
@@ -523,8 +523,8 @@ async fn glm5v_tiny_cpu_image_video_sensitivity_and_cache() -> anyhow::Result<()
     Ok(())
 }
 
-// GPU builds disable CPU PagedAttention, which MTP requires.
-#[cfg(not(any(all(feature = "cuda", target_family = "unix"), feature = "metal")))]
+// CUDA builds have no PagedAttention on the CPU, which MTP requires.
+#[cfg(not(all(feature = "cuda", target_family = "unix")))]
 #[tokio::test]
 async fn glm5v_tiny_mtp_cpu_matches_target() -> anyhow::Result<()> {
     let (hf_dir, _, _) = build_tiny_glm5v(true)?;

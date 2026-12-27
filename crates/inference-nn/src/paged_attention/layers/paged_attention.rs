@@ -2284,6 +2284,7 @@ impl PagedAttention {
                 v_head_dim: self.value_dim.unwrap_or(ctx.dims.head_size),
             },
             has_sliding_window: ctx.sdpa_params.sliding_window.is_some(),
+            on_metal: key_cache_ref.device().is_metal(),
         }) {
             DecodePlan::GatherSdpa => self.run_decode_gather_sdpa(
                 ctx,
