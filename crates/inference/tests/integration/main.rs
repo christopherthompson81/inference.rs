@@ -100,6 +100,7 @@ mod nemochonk_tiny;
 mod nemotron3_diarization_tiny;
 mod nemotron_h_tiny;
 mod nemotron_omni_tiny;
+mod ocr_jev_tiny;
 mod olmo_tiny;
 mod omnivoice_tiny;
 mod outetts_tiny;

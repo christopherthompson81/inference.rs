@@ -4,6 +4,7 @@ mod auto;
 pub(crate) mod cache_manager;
 pub(crate) use crate::model::{ModelForwardContext, recurrent_batch_kind_for_input};
 pub mod chat_template;
+mod class_head;
 #[cfg(feature = "cuda")]
 pub(crate) mod cuda_graph;
 mod decoder;

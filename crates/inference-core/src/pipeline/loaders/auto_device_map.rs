@@ -62,9 +62,10 @@ pub fn get_device_layers(
     paged_attn_config: Option<&mut PagedAttentionConfig>,
 ) -> Result<DeviceMapMetadata> {
     let mapped_max = loader.mapped_max_act_size_elems(config, params)? * dtype.size_in_bytes();
-    let non_mapped_dtype = devices
-        .first()
-        .map_or(dtype, |device| loader.non_mapped_act_dtype(dtype, device));
+    let non_mapped_dtype = match devices.first() {
+        Some(device) => loader.non_mapped_act_dtype(config, dtype, device)?,
+        None => dtype,
+    };
     let non_mapped_max =
         loader.non_mapped_max_act_size_elems(config, params)? * non_mapped_dtype.size_in_bytes();
 

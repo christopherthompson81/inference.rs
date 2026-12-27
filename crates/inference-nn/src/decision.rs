@@ -33,6 +33,20 @@ const D1_LEVELS: usize = 10;
 pub const LEV_NOUL_RATINGS: usize = 9;
 /// Where a decoder's decision head sits in the native weights, beside `lm_head`, whose place it takes.
 pub const DECISION_HEAD: &str = "decision_head";
+/// Transformers' name of a sequence classifier's head, which takes the same place.
+pub const CLASS_HEAD: &str = "score";
+/// The `<arch>.decision.type` of MiniCPM-OCR-Jev, whose safetensors name no decision type.
+pub const MINICPM_OCR_JEV: &str = "openbmb-minicpm-ocr-jev";
+/// Its classes: the OCR text is inconsistent with the image, or consistent.
+pub const MINICPM_OCR_JEV_CLASSES: usize = 2;
+/// Its training prompt (`build_prompt` in OpenBMB's `infer_vllm.py`), as llama.cpp's converter writes the template.
+pub const MINICPM_OCR_JEV_TEMPLATE: &str = concat!(
+    "<|im_start|>user\n{{ images[0] }}\nOCR文本：\n{{ state }}\n{{ images[1] }}\n",
+    "第一张图是原图，第二张图是上述 OCR 文本渲染得到的图片。\n",
+    "请判断该 OCR 文本及其对应渲染图是否与原图内容一致。\n",
+    "这是一个二分类任务：一致标为 1，不一致标为 0。",
+    "{{ '<|im_end|>\\n<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' }}"
+);
 
 /// The spans a joint decision head reads, as prompt token positions: each question's type and span, each option's
 /// question and span, in prompt order; with the prompt's tokens, whose output embeddings the option spans also read.
@@ -346,6 +360,8 @@ pub enum LabelFamily {
     Lfm2D1Omni,
     /// Granite with embedded per-token adapters, its decision adapter switched on by a control token in the prompt
     GraniteSwitch,
+    /// one fixed task, whether an OCR text and its render match a page image: class scores read at the last token
+    MiniCpmOcrJev,
 }
 
 impl LabelFamily {
@@ -365,6 +381,7 @@ impl LabelFamily {
             "vllm-decision2" => Self::VllmDecision2,
             "lfm2-d1-omni" => Self::Lfm2D1Omni,
             "granite-switch" => Self::GraniteSwitch,
+            MINICPM_OCR_JEV => Self::MiniCpmOcrJev,
             _ => return None,
         })
     }
@@ -386,7 +403,8 @@ impl LabelFamily {
             | Self::Lfm3D1
             | Self::Clef
             | Self::VllmDecision2
-            | Self::Lfm2D1Omni => (Vec::new(), false),
+            | Self::Lfm2D1Omni
+            | Self::MiniCpmOcrJev => (Vec::new(), false),
             _ => {
                 let letters = || 'A'..='Z';
                 let codes = letters()
@@ -433,12 +451,25 @@ impl LabelFamily {
 
     /// A choice's options are read sorted by key.
     pub fn sorts_choices(self) -> bool {
-        self == Self::Clef
+        matches!(self, Self::Clef | Self::MiniCpmOcrJev)
     }
 
     /// The model's output is a decision head, so it answers decisions only.
     pub fn decision_only(self) -> bool {
-        matches!(self, Self::Kev | Self::Clef | Self::VllmDecision2)
+        matches!(
+            self,
+            Self::Kev | Self::Clef | Self::VllmDecision2 | Self::MiniCpmOcrJev
+        )
+    }
+
+    /// The model's output rows are class scores, read at the last token: one option a class.
+    pub fn scores_classes(self) -> bool {
+        self == Self::MiniCpmOcrJev
+    }
+
+    /// The images the prompt places, when it takes neither fewer nor more.
+    pub fn images_required(self) -> Option<usize> {
+        (self == Self::MiniCpmOcrJev).then_some(2)
     }
 
     /// The labels follow each question's type and keys (d1's `prompt.py`), so they are chosen per question.
@@ -476,6 +507,7 @@ impl LabelFamily {
                 | Self::Lfm3D1
                 | Self::Lfm2D1Omni
                 | Self::H2oLightning
+                | Self::MiniCpmOcrJev
         )
     }
 
@@ -547,7 +579,10 @@ impl LabelFamily {
 
     /// The prompt has a default question, so the instructions may be left out.
     pub fn default_question(self) -> bool {
-        matches!(self, Self::VllmD3 | Self::H2oLightning)
+        matches!(
+            self,
+            Self::VllmD3 | Self::H2oLightning | Self::MiniCpmOcrJev
+        )
     }
 
     /// The published code keeps control tokens spelled in a request's texts from being read as such.
@@ -576,7 +611,7 @@ pub struct LabelDecision {
     pub temperatures: HashMap<String, f32>,
     /// by level count, added to a score's logits
     pub score_bias: HashMap<usize, Vec<f32>>,
-    /// the token read for each option, in order, and the text the template shows for it
+    /// the token (or class row) read for each option, in order, and the text the template shows for it
     pub labels: Vec<u32>,
     pub label_texts: Vec<String>,
     /// the token that ends each option, where a pointer head reads it
@@ -623,6 +658,9 @@ impl LabelDecision {
         }
         if !family.shows_labels() {
             label_texts.clear();
+        }
+        if family.scores_classes() {
+            labels.extend(0..MINICPM_OCR_JEV_CLASSES as u32);
         }
         Ok(Self {
             family,

@@ -851,7 +851,7 @@ impl ExpertCachePlan<'_> {
     // run in chunks)
     fn activations(&self, params: &AutoDeviceMapParams) -> Result<usize> {
         let (loader, config) = (self.sizing.loader, self.sizing.config);
-        let non_mapped_dtype = loader.non_mapped_act_dtype(self.dtype, &self.devices[0]);
+        let non_mapped_dtype = loader.non_mapped_act_dtype(config, self.dtype, &self.devices[0])?;
         Ok(
             (loader.mapped_max_act_size_elems(config, params)? * self.dtype.size_in_bytes()).max(
                 loader.non_mapped_max_act_size_elems(config, params)?

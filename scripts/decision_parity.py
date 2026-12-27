@@ -7,6 +7,7 @@ Not part of local_ci.sh: it needs an `inference` and a llama.cpp build and the f
 
 usage: decision_parity.py MODEL.gguf MMPROJ.gguf --llama-server BINARY [--inference BINARY] [--port 18494]
          [--image FILE]... [--audio FILE.wav]... [--dtype auto] [--tolerance 0.06] [--mixed] [--alone]
+         [--tok-model-id REPO --ocr PAGE.png RENDER.png TEXT.txt...]   (MiniCPM-OCR-Jev, which answers nothing else)
 """
 
 import argparse
@@ -80,6 +81,8 @@ def main():
     parser.add_argument("--mixed", action="store_true", help="also ask about the first image and clip together")
     parser.add_argument("--alone", action="store_true",
                         help="one question a request: llama.cpp reads those of a request in one prompt for lfm3-d1")
+    parser.add_argument("--ocr", action="append", nargs=3, metavar=("PAGE", "RENDER", "TEXT"), default=[])
+    parser.add_argument("--tok-model-id")
     parser.add_argument("--dtype", default="auto")
     parser.add_argument("--tolerance", type=float, default=0.06)
     args = parser.parse_args()
@@ -91,6 +94,10 @@ def main():
         files = [data_url(args.audio[0], "audio"), data_url(args.image[0], "image")]
         requests["clip, image"] = {"state": None, "files": files, "questions": MEDIA_QUESTIONS}
         requests["image, clip"] = {"state": None, "files": files[::-1], "questions": MEDIA_QUESTIONS}
+    if args.ocr:
+        requests = {f"ocr {i}": {"state": Path(text).read_text(), "files": [data_url(page, "image"), data_url(render, "image")],
+                                 "questions": {"match": {"type": "noul"}}}
+                    for i, (page, render, text) in enumerate(args.ocr)}
     if args.alone:
         requests = {f"{name}, {key}": body | {"questions": {key: question}}
                     for name, body in requests.items() for key, question in body["questions"].items()}
@@ -98,7 +105,8 @@ def main():
                          "-b", str(BATCH), "-ub", str(BATCH), "-c", str(BATCH), "--port", str(args.port)],
                         args.port, requests)
     ours = answers([args.inference, "serve", "--format", "gguf", "-m", str(args.model.parent), "-f", args.model.name,
-                    "--mmproj", args.mmproj.name, "-p", str(args.port), "--no-ui", "--dtype", args.dtype],
+                    "--mmproj", args.mmproj.name, "-p", str(args.port), "--no-ui", "--dtype", args.dtype]
+                   + (["--tok-model-id", args.tok_model_id] if args.tok_model_id else []),
                    args.port, requests)
     failed = False
     for name, expected, answer in zip(requests, reference, ours):

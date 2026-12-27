@@ -186,7 +186,7 @@ fi
 VULKAN_PACKAGES=(-p vulkan-kernel-kit -p inference-vulkan -p inference-tensor -p inference-paged-attn -p inference-nn -p inference-drafters -p inference)
 VULKAN_FEATURES=vulkan,vulkan-kernel-kit/device-tests
 # these compare every device a build has with the reference, under names that do not say Vulkan
-VULKAN_MODELS='package(inference) & test(/^(chatterbox|lfm2_audio|lfm2_audio_mimi|lfm2_audio_reply|lfm2_bidirectional|omnivoice|outetts|phonon|pocket_tts)_tiny::/)'
+VULKAN_MODELS='package(inference) & test(/^(chatterbox|lfm2_audio|lfm2_audio_mimi|lfm2_audio_reply|lfm2_bidirectional|ocr_jev|omnivoice|outetts|phonon|pocket_tts)_tiny::/)'
 if [[ $vulkan -eq 1 ]]; then
     # the kit is meant to leave the workspace: it may not depend on an inference crate
     if grep -qE '^inference-' crates/vulkan-kernel-kit/Cargo.toml; then

@@ -30,6 +30,9 @@ const MAX_MEDIA: usize = 8;
 const DATA_URL: &str = "data:";
 const DATA_AUDIO: &str = "data:audio/";
 const DEFAULT_AUDIO_FORMAT: &str = "wav";
+// MiniCPM-OCR's `infer_vllm.py` pads a longer image to this ratio, short of the 200 its image processor refuses
+const MAX_ASPECT_RATIO: f64 = 199.0;
+const PAD_ROUND_UP: f64 = 0.999_999;
 const POINTER_FAILED: &str = "the decision pass returned no hidden states";
 
 /// The logits of the labels at the prompt's last position, kept as the engine samples its one token.
@@ -293,6 +296,65 @@ async fn score(
     Ok((scores, n_tokens))
 }
 
+/// The scores of a prompt's classes, the model's output row at its last token.
+async fn score_classes(
+    state: &SharedInferenceRsState,
+    model: Option<&str>,
+    prompt: String,
+    groups: &[Vec<u32>],
+    media: &Media,
+) -> Result<(Vec<f32>, usize), EmbeddingError> {
+    let message = RequestMessage::MultimodalTokens {
+        tokens: tokenize(state, model, prompt).await?,
+        images: media.images.clone(),
+        audios: media.audios.clone(),
+    };
+    let Response::Raw {
+        logits_chunks,
+        tokens,
+    } = run(state, model, message, |request| {
+        request.return_raw_logits = true;
+    })
+    .await?
+    else {
+        return Err(EmbeddingError::Internal(anyhow::anyhow!(SCORING_FAILED)));
+    };
+    let row = logits_chunks
+        .last()
+        .ok_or_else(|| EmbeddingError::Internal(anyhow::anyhow!(SCORING_FAILED)))
+        .and_then(|rows| last_row(rows).map_err(|e| EmbeddingError::Internal(e.into())))?;
+    Ok((labels::label_scores(&row, groups), tokens.len()))
+}
+
+fn last_row(rows: &Tensor) -> inference_tensor::Result<Vec<f32>> {
+    let (n, _) = rows.dims2()?;
+    rows.get(n.saturating_sub(1))?
+        .to_dtype(DType::F32)?
+        .to_vec1::<f32>()
+}
+
+/// An image too long and thin for the image processor, centered on white at the longest ratio it reads.
+fn pad_long_image(image: image::DynamicImage) -> image::DynamicImage {
+    let (width, height) = (image.width(), image.height());
+    let (longest, shortest) = (width.max(height), width.min(height).max(1));
+    if f64::from(longest) / f64::from(shortest) <= MAX_ASPECT_RATIO {
+        return image;
+    }
+    let side = shortest.max((f64::from(longest) / MAX_ASPECT_RATIO + PAD_ROUND_UP) as u32);
+    let (new_width, new_height) = match width >= height {
+        true => (width, side),
+        false => (side, height),
+    };
+    let mut canvas = image::RgbImage::from_pixel(new_width, new_height, image::Rgb([u8::MAX; 3]));
+    image::imageops::replace(
+        &mut canvas,
+        &image.to_rgb8(),
+        i64::from((new_width - width) / 2),
+        i64::from((new_height - height) / 2),
+    );
+    canvas.into()
+}
+
 /// One prompt's pointer scores: the last token's query against each option end token's key, over the decision head's
 /// `[q | k]` rows, scaled by the key width's square root.
 async fn score_pointer(
@@ -470,15 +532,19 @@ pub(crate) async fn decide(
     if request.state.is_null() && !profile.family.accepts_null_state() {
         return Err(invalid("`state` must be provided", "state".into()));
     }
+    labels::check_request(profile, &request.state, questions.len())?;
     if profile.family.strict_payloads() && !labels::is_payload(&request.state) {
         return Err(invalid(
             "`state` must be text, an object or an array",
             "state".into(),
         ));
     }
-    let (request_state, media) = collect_media(request, attachments).await?;
-    if !media.is_empty() {
+    let (request_state, mut media) = collect_media(request, attachments).await?;
+    if !media.is_empty() || profile.family.images_required().is_some() {
         labels::check_media(profile, media.images.len(), media.audios.len())?;
+    }
+    if profile.family.scores_classes() {
+        media.images = media.images.into_iter().map(pad_long_image).collect();
     }
     let with_media = !media.is_empty();
     let (request_state, questions) = match with_media {
@@ -576,6 +642,9 @@ pub(crate) async fn decide(
             Some(option_end) => {
                 score_pointer(state, model, prompt, option_end, question.options.len()).await
             }
+            None if profile.family.scores_classes() => {
+                score_classes(state, model, prompt, &question.label_groups, media).await
+            }
             None => score(state, model, prompt, question.label_groups.clone(), media).await,
         };
         (index, result)
@@ -648,6 +717,22 @@ mod tests {
             "questions": {"q": {"type": "noul", "instructions": "x"}},
         }))
         .unwrap()
+    }
+
+    // MiniCPM-OCR's `to_data_url`: 1000 / 199 rounds up to 6 rows, the image's own in the middle
+    #[test]
+    fn a_long_image_is_padded_with_white() {
+        let black = |w, h| image::DynamicImage::new_rgb8(w, h);
+        assert_eq!(pad_long_image(black(995, 5)), black(995, 5));
+        for (w, h) in [(1000, 2), (2, 1000)] {
+            let padded = pad_long_image(black(w, h)).to_rgb8();
+            assert_eq!(padded.width().min(padded.height()), 6);
+            let line = (0..6).map(|i| match w > h {
+                true => padded[(500, i)][0],
+                false => padded[(i, 500)][0],
+            });
+            assert_eq!(line.collect::<Vec<_>>(), [255, 255, 0, 0, 255, 255]);
+        }
     }
 
     // `images` and a chat state's image parts both load, and the parts leave the state

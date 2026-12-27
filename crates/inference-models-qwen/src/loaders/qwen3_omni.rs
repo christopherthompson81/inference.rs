@@ -211,8 +211,14 @@ impl DeviceMappedModelLoader for Qwen3OmniMoeLoader {
             params,
         )
     }
-    fn non_mapped_act_dtype(&self, dtype: DType, device: &inference_tensor::Device) -> DType {
-        inference_nn::vision::qwen3_vl::compute_dtype(device, dtype)
+    fn non_mapped_act_dtype(
+        &self,
+        config: &str,
+        dtype: DType,
+        device: &inference_tensor::Device,
+    ) -> Result<DType> {
+        let vision = parse_config(config)?.thinker_config.vision_config;
+        Ok(vision.compute_dtype(device, dtype))
     }
     fn non_mapped_max_act_size_elems(
         &self,

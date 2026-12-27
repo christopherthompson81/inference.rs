@@ -273,7 +273,7 @@ pub(super) trait StackTower {
     fn mapped_act_elems(&self, params: &AutoDeviceMapParams) -> Result<usize>;
     /// What the tower holds at once, in `act_dtype`.
     fn act_elems(&self, params: &AutoDeviceMapParams) -> Result<usize>;
-    fn act_dtype(dtype: DType, _device: &inference_tensor::Device) -> DType {
+    fn act_dtype(&self, dtype: DType, _device: &inference_tensor::Device) -> DType {
         dtype
     }
 }
@@ -312,8 +312,8 @@ impl StackTower for Qwen3_5Config {
         super::qwen3vl::qwen3_vision_non_mapped_act_elems(&self.vision_config, params)
     }
 
-    fn act_dtype(dtype: DType, device: &inference_tensor::Device) -> DType {
-        inference_nn::vision::qwen3_vl::compute_dtype(device, dtype)
+    fn act_dtype(&self, dtype: DType, device: &inference_tensor::Device) -> DType {
+        self.vision_config.compute_dtype(device, dtype)
     }
 }
 
@@ -362,10 +362,11 @@ macro_rules! qwen3_5_stack {
             }
             fn non_mapped_act_dtype(
                 &self,
+                config: &str,
                 dtype: DType,
                 device: &inference_tensor::Device,
-            ) -> DType {
-                <$config as StackTower>::act_dtype(dtype, device)
+            ) -> Result<DType> {
+                Ok(($parse)(config)?.act_dtype(dtype, device))
             }
             fn non_mapped_max_act_size_elems(
                 &self,

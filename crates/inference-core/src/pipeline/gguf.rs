@@ -1043,6 +1043,9 @@ impl GGUFLoader {
                 option_head_config(&config, archive)?
             }
             Some(decision) if decision.family.joint() => joint_head_config(&config, archive)?,
+            Some(decision) if decision.family.scores_classes() => {
+                super::class_head::with_head_size(&config)?
+            }
             _ => config,
         };
         // the GGUF's template stands in for one the original repo's files leave out

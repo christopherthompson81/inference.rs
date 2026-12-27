@@ -227,8 +227,13 @@ pub trait DeviceMappedModelLoader {
         Ok(0)
     }
     /// The dtype the non-mapped parts' activations take on `device` when the model's is `dtype`.
-    fn non_mapped_act_dtype(&self, dtype: DType, _device: &inference_tensor::Device) -> DType {
-        dtype
+    fn non_mapped_act_dtype(
+        &self,
+        _config: &str,
+        dtype: DType,
+        _device: &inference_tensor::Device,
+    ) -> Result<DType> {
+        Ok(dtype)
     }
     /// Maximum activation size of mapped parts of the model; the default is a text decoder's attention scores.
     fn mapped_max_act_size_elems(

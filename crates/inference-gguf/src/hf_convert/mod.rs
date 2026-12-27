@@ -735,9 +735,10 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "SeedOssForCausalLM" => Some(Architecture::Text(text::TextFamily::SeedOss)),
         "QWenLMHeadModel" => Some(Architecture::Qwen(qwen::QwenFamily::Qwen)),
         "Qwen3NextForCausalLM" => Some(Architecture::Qwen(qwen::QwenFamily::Qwen3Next)),
-        "Qwen3_5ForConditionalGeneration" | "Qwen3_5ForCausalLM" | "Qwen3_5TextModel" => {
-            Some(Architecture::Qwen(qwen::QwenFamily::Qwen35))
-        }
+        "Qwen3_5ForConditionalGeneration"
+        | "Qwen3_5ForSequenceClassification"
+        | "Qwen3_5ForCausalLM"
+        | "Qwen3_5TextModel" => Some(Architecture::Qwen(qwen::QwenFamily::Qwen35)),
         "Qwen3_5MoeForConditionalGeneration"
         | "Qwen3_5MoeForCausalLM"
         | fish_realtime_bindings::CLASS => Some(Architecture::Qwen(qwen::QwenFamily::Qwen35Moe)),

@@ -15,6 +15,8 @@ const NOUL_KEYS: [&str; 2] = ["false", "true"];
 const NOUL_TRUE: &str = "true";
 const NOUL_YES: &str = "yes";
 const NOUL_NO: &str = "no";
+// MiniCPM-OCR-Jev's classes: inconsistent, consistent
+const CLASS_KEYS: [&str; 2] = ["0", "1"];
 // h2o-lightning's state budget, past which its head and tail are kept around an ellipsis line
 pub const H2O_MAX_STATE_TOKENS: usize = 32_000;
 const H2O_CUT: &str = "\n...\n";
@@ -107,6 +109,9 @@ pub fn parse(
 ) -> Result<LabelQuestion, FormatError> {
     let param = format!("questions.{id}.criteria");
     let relaxed = profile.family.prepares_texts();
+    if profile.family.scores_classes() {
+        fixed_question(id, question)?;
+    }
     let kind = kind_of(match question.kind {
         None if relaxed => DecisionQuestionType::Choice,
         kind => required_kind(id, kind)?,
@@ -243,6 +248,65 @@ pub fn parse(
         label_texts,
         label_groups,
     })
+}
+
+/// MiniCPM-OCR-Jev's one question, whose task is in the prompt: a noul, or a choice between its classes.
+fn fixed_question(id: &str, question: &DecisionRequestQuestion) -> Result<(), FormatError> {
+    let fail = |message: &str, field: &str| {
+        Err(FormatError::invalid(
+            message,
+            format!("questions.{id}.{field}"),
+        ))
+    };
+    if !question.instructions.is_null() {
+        return fail(
+            "`instructions` are not used by this model, the task is part of its prompt",
+            "instructions",
+        );
+    }
+    let criteria = question.criteria.as_ref().filter(|c| !c.is_null());
+    match question.kind {
+        Some(DecisionQuestionType::Score) => {
+            fail("this model answers choice and noul questions only", "type")
+        }
+        Some(DecisionQuestionType::Choice)
+            if criteria != Some(&json!({CLASS_KEYS[0]: null, CLASS_KEYS[1]: null})) =>
+        {
+            fail(
+                r#"a choice question's criteria must be {"0": null, "1": null}"#,
+                "criteria",
+            )
+        }
+        Some(DecisionQuestionType::Noul) if criteria.is_some() => fail(
+            "a noul question takes no criteria, the task is part of the prompt",
+            "criteria",
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// What a model with one fixed task takes beside its question: a text state, and no second question.
+pub fn check_request(
+    profile: &LabelDecision,
+    state: &Value,
+    questions: usize,
+) -> Result<(), FormatError> {
+    if !profile.family.scores_classes() {
+        return Ok(());
+    }
+    if questions != 1 {
+        return Err(FormatError::invalid(
+            "this model answers exactly one question",
+            "questions",
+        ));
+    }
+    if !state.is_string() {
+        return Err(FormatError::invalid(
+            "`state` must be the OCR text",
+            "state",
+        ));
+    }
+    Ok(())
 }
 
 /// Text, an object or an array: what vllm-decision2's reference takes as a state, instructions or description.
@@ -1065,7 +1129,12 @@ pub fn check_media(
     if images > 0 && profile.image_placeholder.is_none() {
         return fail(NO_PROJECTOR);
     }
-    Ok(())
+    match profile.family.images_required() {
+        Some(required) if images != required => fail(&format!(
+            "this model needs exactly {required} images (the original, then the rendered one), got {images}"
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1453,6 +1522,99 @@ mod tests {
         let order = [MediaKind::Image, MediaKind::Audio, MediaKind::Image];
         let placed = media_placeholders(&d3, &order);
         assert_eq!(placed, json!(["<img>", "<sound>", "<img>"]));
+    }
+
+    // the text of `build_prompt` in MiniCPM-OCR's `infer_vllm.py`, which scores are only comparable with
+    #[test]
+    fn minicpm_ocr_jev_renders_its_training_prompt() {
+        let jev = ocr_jev();
+        let q = parse(
+            &jev,
+            "q",
+            &fixed(Some(DecisionQuestionType::Noul), Value::Null),
+        )
+        .unwrap_or_else(|_| panic!("a bare noul parses"));
+        assert_eq!(q.label_groups, [[0], [1]]);
+        let prompt = Prompt {
+            state: &json!(" a < b\n"),
+            questions: &[],
+            images: json!(["<1>", "<2>"]),
+        };
+        assert_eq!(
+            render(&jev, &prompt, &q, 0).unwrap(),
+            "<|im_start|>user\n<1>\nOCR文本：\n a < b\n\n<2>\n\
+             第一张图是原图，第二张图是上述 OCR 文本渲染得到的图片。\n\
+             请判断该 OCR 文本及其对应渲染图是否与原图内容一致。\n\
+             这是一个二分类任务：一致标为 1，不一致标为 0。\
+             <|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
+    }
+
+    #[test]
+    fn minicpm_ocr_jev_answers_one_fixed_question() {
+        use DecisionQuestionType::{Choice, Noul, Score};
+        let jev = ocr_jev();
+        let ok = |kind, criteria| parse(&jev, "q", &fixed(Some(kind), criteria)).is_ok();
+        assert!(ok(Noul, Value::Null) && ok(Choice, json!({"1": null, "0": null})));
+        assert!(!ok(Noul, json!({"true": "same"})));
+        assert!(!ok(Choice, Value::Null) && !ok(Choice, json!({"0": null})));
+        assert!(!ok(Choice, json!({"0": "differs", "1": null})));
+        assert!(!ok(Score, json!(["a", "b"])));
+        assert!(parse(&jev, "q", &fixed(None, Value::Null)).is_err());
+        let mut told = fixed(Some(Noul), Value::Null);
+        told.instructions = json!("Same?");
+        assert!(parse(&jev, "q", &told).is_err());
+
+        assert!(check_request(&jev, &json!("text"), 1).is_ok());
+        assert!(check_request(&jev, &json!("text"), 2).is_err());
+        assert!(check_request(&jev, &json!({"text": "t"}), 1).is_err());
+        assert!([0, 1, 3].iter().all(|&n| check_media(&jev, n, 0).is_err()));
+        assert!(check_media(&jev, 2, 0).is_ok() && check_media(&jev, 2, 1).is_err());
+    }
+
+    // class 1 is "consistent", whichever way it is asked
+    #[test]
+    fn minicpm_ocr_jev_reads_its_second_class_as_true() {
+        let jev = ocr_jev();
+        let scores = [vec![0.5, 2.0]];
+        let want = 1.0 / (1.0 + (-1.5f64).exp());
+        for (kind, criteria) in [
+            (DecisionQuestionType::Noul, Value::Null),
+            (DecisionQuestionType::Choice, json!({"1": null, "0": null})),
+        ] {
+            let q = parse(&jev, "q", &fixed(Some(kind), criteria))
+                .unwrap_or_else(|_| panic!("the question parses"));
+            let p = match answer(&jev, &q, &scores, true) {
+                DecisionAnswer::Noul { noul } => noul,
+                DecisionAnswer::Choice {
+                    choice,
+                    probabilities,
+                    ..
+                } => {
+                    assert_eq!(choice, "1");
+                    probabilities["1"]
+                }
+                DecisionAnswer::Score { .. } => panic!(),
+            };
+            assert!((p - want).abs() < 1e-12);
+        }
+    }
+
+    fn ocr_jev() -> LabelDecision {
+        let mut jev = profile(
+            LabelFamily::MiniCpmOcrJev,
+            inference_nn::decision::MINICPM_OCR_JEV_TEMPLATE,
+        );
+        jev.image_placeholder = Some("<img>".into());
+        jev
+    }
+
+    fn fixed(kind: Option<DecisionQuestionType>, criteria: Value) -> DecisionRequestQuestion {
+        DecisionRequestQuestion {
+            kind,
+            instructions: Value::Null,
+            criteria: Some(criteria),
+        }
     }
 
     #[test]
