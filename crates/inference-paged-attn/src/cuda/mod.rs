@@ -15,5 +15,4 @@ pub use backend::{
     flashinfer_mla_decode, gather_kv_cache, gather_kv_cache_flashinfer, gather_kv_cache_quant,
     gather_mla_cache, hadamard, is_flashinfer_cache, kv_scale_update, nvfp4_round_trip,
     quant_cache_bits, reshape_and_cache, reshape_and_cache_flashinfer, reshape_and_cache_quant,
-    swap_blocks,
 };

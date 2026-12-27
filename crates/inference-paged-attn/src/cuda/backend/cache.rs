@@ -1,9 +1,8 @@
 use std::{collections::HashMap, iter::zip, mem::size_of, sync::Arc};
 
-use crate::cuda::backend::{slice_ptr, slice_ptr_on_stream};
+use crate::cuda::backend::slice_ptr_on_stream;
 use crate::cuda::ffi::{copy_blocks_bf16, copy_blocks_f16, copy_blocks_f32, copy_blocks_u8};
 use inference_tensor::Result;
-use inference_tensor::backend::BackendDevice;
 use inference_tensor::cuda_backend::CudaStorageSlice;
 use inference_tensor::cuda_backend::cudarc::driver::CudaStream;
 use inference_tensor::cuda_backend::cudarc::driver::sys::CUstreamCaptureStatus;
@@ -256,123 +255,6 @@ pub fn copy_blocks(
         _ => unreachable!(),
     }
     drop(cache_guards);
-
-    Ok(())
-}
-
-// `dst` REALLY should be &mut. That's the only reason this is unsafe.
-/// # Safety
-/// `dst` is the only shared reference and upholds the `&mut` aliasing guarantee.
-pub unsafe fn swap_blocks(
-    src: Tensor,
-    dst: &Tensor,
-    block_mapping: HashMap<usize, usize>,
-) -> Result<()> {
-    let block_size_in_bytes = src.dtype().size_in_bytes() * src.dims()[0];
-    match (src.device(), dst.device()) {
-        (Device::Cuda(src_dev), Device::Cuda(dst_dev)) => {
-            if src_dev.location() != dst_dev.location() {
-                inference_tensor::bail!(
-                    "Tensors must be on the same device to copy, got locations {:?} (src) and {:?} (dst).",
-                    src_dev.location(),
-                    dst_dev.location()
-                );
-            }
-            let (src_storage, src_layout) = src.storage_and_layout();
-            let (dst_storage, dst_layout) = dst.storage_and_layout();
-            assert!(matches!(&*src_storage, Storage::Cuda(_)));
-            assert!(matches!(&*dst_storage, Storage::Cuda(_)));
-            let Storage::Cuda(src_storage) = &*src_storage else {
-                unreachable!()
-            };
-            let Storage::Cuda(dst_storage) = &*dst_storage else {
-                unreachable!()
-            };
-            let (src_ptr, dst_ptr) = match (&src_storage.slice, &dst_storage.slice) {
-                (CudaStorageSlice::BF16(slice_src), CudaStorageSlice::BF16(slice_dst)) => {
-                    let (ptr_src, _src_guard) = slice_ptr(slice_src, src_layout.start_offset());
-                    let (ptr_dst, _dst_guard) = slice_ptr(slice_dst, dst_layout.start_offset());
-                    (ptr_src, ptr_dst)
-                }
-                (CudaStorageSlice::F16(slice_src), CudaStorageSlice::F16(slice_dst)) => {
-                    let (ptr_src, _src_guard) = slice_ptr(slice_src, src_layout.start_offset());
-                    let (ptr_dst, _dst_guard) = slice_ptr(slice_dst, dst_layout.start_offset());
-                    (ptr_src, ptr_dst)
-                }
-                (CudaStorageSlice::F32(slice_src), CudaStorageSlice::F32(slice_dst)) => {
-                    let (ptr_src, _src_guard) = slice_ptr(slice_src, src_layout.start_offset());
-                    let (ptr_dst, _dst_guard) = slice_ptr(slice_dst, dst_layout.start_offset());
-                    (ptr_src, ptr_dst)
-                }
-                (CudaStorageSlice::F8E4M3(slice_src), CudaStorageSlice::F8E4M3(slice_dst)) => {
-                    let (ptr_src, _src_guard) = slice_ptr(slice_src, src_layout.start_offset());
-                    let (ptr_dst, _dst_guard) = slice_ptr(slice_dst, dst_layout.start_offset());
-                    (ptr_src, ptr_dst)
-                }
-                _ => {
-                    inference_tensor::bail!(
-                        "only f32, f16, bf16 and f8e4m3 input data types are supported"
-                    )
-                }
-            };
-
-            for (src_block_number, dst_block_number) in block_mapping {
-                let src_offset: u64 = (src_block_number * block_size_in_bytes).try_into().unwrap();
-                let dst_offset: u64 = (dst_block_number * block_size_in_bytes).try_into().unwrap();
-                // u8s because we copy by bytes
-                let src_slice: CudaSlice<u8> = unsafe {
-                    src_dev
-                        .cuda_stream()
-                        .upgrade_device_ptr(src_ptr + src_offset, block_size_in_bytes)
-                };
-                let mut dst_slice = unsafe {
-                    dst_dev
-                        .cuda_stream()
-                        .upgrade_device_ptr(dst_ptr + dst_offset, block_size_in_bytes)
-                };
-
-                src_dev.memcpy_dtod(&src_slice, &mut dst_slice)?;
-            }
-        }
-        (Device::Cpu, Device::Cuda(dst_dev)) => {
-            let (src_storage, _src_layout) = src.storage_and_layout();
-            let (dst_storage, dst_layout) = dst.storage_and_layout();
-            assert!(matches!(&*src_storage, Storage::Cpu(_)));
-            assert!(matches!(&*dst_storage, Storage::Cuda(_)));
-            let Storage::Cpu(src_storage) = &*src_storage else {
-                unreachable!()
-            };
-            let Storage::Cuda(dst_storage) = &*dst_storage else {
-                unreachable!()
-            };
-            let (dst_ptr, _guard_dst) = slice_ptr(
-                dst_storage.as_cuda_slice::<u8>()?,
-                dst_layout.start_offset(),
-            );
-            let src_slice = src_storage.as_slice::<u8>()?;
-
-            for (src_block_number, dst_block_number) in block_mapping {
-                let src_offset = src_block_number * block_size_in_bytes;
-                let dst_offset: u64 = (dst_block_number * block_size_in_bytes).try_into().unwrap();
-                // u8s because we copy by bytes
-                let mut dst_slice: CudaSlice<u8> = unsafe {
-                    dst_dev
-                        .cuda_stream()
-                        .upgrade_device_ptr(dst_ptr + dst_offset, block_size_in_bytes)
-                };
-
-                dst_dev.memcpy_htod(
-                    &src_slice[src_offset..src_offset + block_size_in_bytes],
-                    &mut dst_slice,
-                )?;
-            }
-        }
-        (src, dst) => {
-            inference_tensor::bail!(
-                "Tensors must be on either the GPU or CPU to swap, got {src:?} (src) and {dst:?} (dst)."
-            );
-        }
-    }
 
     Ok(())
 }
