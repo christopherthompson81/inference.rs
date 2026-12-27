@@ -326,7 +326,7 @@ inference quantize hessians [OPTIONS] --model-id <MODEL_ID> --calibration-file <
 | `--tok-model-id <TOK_MODEL_ID>` |  | For a GGUF, the original model whose `config.json` and tokenizer a multimodal GGUF needs |
 | `--chunk-size <CHUNK_SIZE>` | `1024` | Tokens the model reads at once, besides the BOS |
 | `--per-expert` | `false` | Give a MoE layer's experts each their own Hessian for the gate and up projections, from the tokens routed to them, instead of the shared expert's for all |
-| `--twin <TWIN>` |  | A GGUF quantization of the model to run beside it: Hessians of its inputs, with their cross moment with the drift from the model's, for GPTAQ (`-m` a GGUF, streamed) |
+| `--twin <TWIN>` |  | A quantized GGUF of the model run beside it, routed as the model: writes GPTAQ's statistics, each dense linear's Hessian over the quantized model's inputs and their cross moment with the drift from the model's (`-m` a GGUF, streamed). For measuring a finished file; to make one with GPTAQ, use `quantize gguf --calibration-file` |
 | `--twin-free-routes` | `false` | Route the twin's experts by its own router instead of the model's routes |
 | `--resident` | `false` | Load the model whole onto its device and collect over it, instead of a layer at a time (which a model that cannot stream falls back to) |
 | `--device <DEVICE>` |  | The device to run on (`cuda:N`, `vulkan:N`, `cpu`, ...) [default: the best available] |

@@ -1118,3 +1118,180 @@ The same result: each difference is within one standard error and far below the 
 34). The bytes differ. The inputs already do, by the moved chunk edges, and the chain also multiplied by dequantized
 weights in f32 where the engine runs its Q4_K kernels, and summed its moments in f64 where the engine sums in f32. These
 three were not told apart. Layer 0's q/k/v, which see no drift, get a scale of 0 and so plain GPTQ.
+
+## GPTAQ on a mixture of experts (rules written 2026-12-26 10:49, before any result)
+
+Qwen3.6 35B A3B (40 layers, 256 experts, 8 a token), Run 29's recipe (`alloc_v2`: experts IQ4_KS, `ssm_out` and
+attention Q8_0, `attn_qkv`/`attn_gate`/embedding/output Q6_K, the shared expert Q8_0), quantized in the order the
+model runs by one pass, so that every arm differs in its corrections alone:
+
+- `plain`: no correction, GPTQ from the Hessians of the inputs the copy gives. `dense`: the linears outside the
+  expert stacks corrected. `everything`: the stacks too. Same rules, bytes, calibration text and order.
+- Gate and up experts read every token, so a layer's drift map is one function for all of them: one Hessian, cross
+  moment and scale a layer, over all tokens (~135K rows a half for 2,048 inputs; an expert's own ~4,200 would be mostly
+  noise). Down experts read their own rows (512 inputs, ~4,200 rows a half): each its own. One with fewer rows than
+  inputs in either half gets no correction and the stack's mean Hessian, in every arm.
+- The copy takes the model's routes while calibrating, so rows pair one to one. The files are scored on their own
+  routes; the KLD on the BF16 model's routes and the routes' agreement with it (top-8 Jaccard, same set) go beside it.
+- Scored by `quantize kld` against our own engine's BF16 base on three texts (WikiText test, docs, Rust; 80 chunks of
+  512), paired by chunk. An arm wins if its KLD is under `plain`'s on all three, each by more than two standard errors
+  of the paired difference, and by 5% or more on average. The winner is run once more on a second calibration draw. If
+  both win, `everything` is taken only if it beats `dense` by more than two standard errors on average. Anything else
+  is a loss.
+- Early stop: over the first 10 layers of `everything`, each linear is also quantized from half of the calibration
+  chunks with the correction and without, at the same inputs. If the correction does not lower the output error on
+  the other half's rows for most linears, the run stops there.
+- Recorded a layer, on held-out rows: the share of the input drift's effect on the output of the router and of each
+  linear that a linear map of the copy's inputs foretells. Run 27 put the router's at 1 to 4% from 52K rows for 2,048
+  inputs, which reads low.
+
+## Run 38 - 2026-12-26 11:14
+
+Question: does the tiny mixture-of-experts test fail when the pass pairs or pools the experts' rows wrongly? The test
+rebuilds the experts on its own: the MoE inputs of the model and of a copy holding the tensors written so far, from a
+separate diagnostic run (`INFERENCE_STREAM_ROUTER_DUMP`); the routes, and each down expert's inputs in both, worked out
+from the weights in f64; then the moments, scales and solver. A tiny Qwen3.5 with five experts, one of which no token
+takes. The share of each tensor's bytes that differ (limit 0.15):
+
+```
+pass                                             gate, up        down          verdict
+as written                                       0.03-0.05       0.02, 0.09    passes
+the copy's rows one off within the experts       0.03-0.08       0.80, 0.81    fails
+down fit as one matrix                           0.03-0.06       0.35, 0.37    fails
+gate and up fit an expert at a time              0.23-0.30       0.04, 0.09    fails
+the copy on its own routes                       -               -             the pass itself refuses ("routed unlike")
+a stopped run started over                       -               -             fails the test of going on by layer
+```
+
+A run now leaves its finished layers (an overlay a group, both models' states, a record of the settings) beside the
+output and goes on from them. A stopped and continued run writes the same bytes as a whole one.
+
+The first run on the 35B, `everything` at layer 0, ran out of GPU memory in the down experts: 21.7 GB with the model's
+layer, the copy's, both models' states and the moments held at once. The model now runs a layer once, its linears'
+inputs kept on the host, and only then is the copy's layer built; states stay on the host. Peak 11 GB, 2.5 minutes a
+layer with the held-out check. The tiny tests pass on it unchanged.
+
+Calibration: `calib_mix_4x.txt` is not the file Runs 14-29 used. It holds documentation dated after them and gives
+297,558 tokens where they had about 260 chunks of 1024: the same mix, made again later. Every arm uses it alike, so
+the arms compare, but these KLDs do not compare with Run 29's 0.0140.
+
+## Run 39 - 2026-12-26 12:15
+
+Question: why is `ssm_out` the one tensor the correction makes worse? Over the first three layers of the 35B, held-out
+output error corrected / plain was 1.00, 1.11 and 1.15 for it and below 1 for all eight others.
+
+The pass scrambled its columns. The converter tiles the GDN's value heads, and a layer built from the GGUF runs them
+tiled, so the moments are already in the tensor's order; the pass reordered them again, as is right only for a
+checkpoint's layer. Hessian and drift both, so its plain GPTQ was wrong too. A new test on a tiny dense Qwen3.5 (2 key
+heads, 4 value heads) rebuilds `ssm_out` on its own:
+
+```
+pass                 scale   bytes apart (limit 0.15)
+moments reordered    0.732   0.475   fails
+as captured          0.732   0.029   passes
+```
+
+The dense pass as first written had the fault, for every hybrid model with more value heads than key heads; the
+Qwen3-0.6B results (Runs 32-37) have no GDN and stand. The three layers are discarded and the arm starts over.
+
+The same reorder is applied to Hessians read from files (`quantize gguf --hessians`), which record no order: right for
+ones collected from a checkpoint, wrong for ones collected from a GGUF. Read from the code, untested, not fixed here.
+The 35B's runs from GGUF Hessians had it on `ssm_out`, at Q6_K or Q8_0.
+
+## Run 40 - 2026-12-26 12:30
+
+Question: the early stop. Over the first ten layers of `everything`, is each linear's held-out output error lower with
+the correction than without, both quantized from the same Hessian and read on the copy's own drifted inputs?
+
+`quantize gguf -m <BF16> --calibration-file calib_mix_4x.txt --chunk-size 1024` with the v2 rules, resumed a layer at a
+time (12:30 to 13:20). Error over the odd chunks; the map was fit on the even ones. Means over the layers, the ratio a
+geometric mean:
+
+```
+tensor            scale   drift foretold   corrected / plain   lower
+attn_qkv           0.98       22%               0.760           8/8
+attn_gate          0.98       23%               0.753           8/8
+ssm_out            0.73      3.5%               0.966           8/8
+attn_q, k, v       1.00    12-14%           0.865-0.883         6/6
+attn_output        0.35      0.5%               0.995           2/2
+gate, up shexp     0.95    18-19%           0.780-0.794        20/20
+down shexp         0.45      0.2%               0.998          10/10
+gate, up exps      0.94       18%           0.943-0.944        20/20
+down exps          0.47      7.8%               0.960          10/10
+router (kept F32)  0.97       21%                  -              -
+```
+
+Lower on 92 of 92, so the arm goes on. Two cautions. The scale is itself chosen on these held-out rows, one number a
+tensor (one an expert for the downs), which flatters the correction a little. And the share foretold falls with depth:
+the router's 50, 40, 24% at layers 0-2 is the embedding's own error, and from layer 3 on it is 11-17%, gate and up 13%
+down to 7.8%, the experts' downs 7.7% to 3.7%. In layers 1-9, 143 experts were short of rows in one half (at most 34 a
+layer) and took the stack's Hessian with no correction. GPU peak 10.7-12.8 GB a layer.
+
+## Run 41 - 2026-12-26 18:09
+
+Question: the BF16 model's KLD bases over wiki, docs and rust, 80 chunks of 512 each, for the rule. Three failures of
+the tooling before any base was written:
+
+- From the external disk a layer took 33-57 s, so no run could end inside its 290 s limit. Reading the file into the
+  page cache first did not help: with 60 GB of memory free, `kswapd` evicted it about as fast as it was read, and the
+  file never got past 35% resident. Turning readahead off changed nothing. A temporary copy on NVMe did help: 1-3 s a
+  layer, a base in 1-2 minutes. It is removed again.
+- Making room for that copy, the worktree's `target/debug` was deleted, and with it the CUDA kernel libraries the
+  experiment's binary opens at runtime: "`libinferencenn.so` is not installed for this GPU's arch".
+- Another checkout's libraries, copied beside the binary, did not load either: they carry a build id. The binary was
+  rebuilt from the same source and its own libraries kept beside it.
+
+The two quantized files were written before all this, by the earlier binary.
+
+## Run 42 - 2026-12-26 18:31
+
+Question: the one the rules above decide, does the correction lower the 35B's KLD? `everything` against `plain`, both
+19,972,917,184 bytes, `quantize kld --dtype f32` a text at a time; `BF16 routes` replays the full-precision model's
+routes (`INFERENCE_ROUTE_DUMP`, `INFERENCE_ROUTE_FORCE`). Paired by chunk:
+
+```
+routes        text   plain     everything   difference               change   chunks lower
+own           wiki   0.01305   0.01299      -0.00007 +/- 0.00030      -0.5%   46/80
+own           docs   0.01295   0.01181      -0.00114 +/- 0.00027      -8.8%   61/80
+own           rust   0.00929   0.00954      +0.00024 +/- 0.00021      +2.6%   36/80
+own           mean                                                    -2.2%
+BF16 routes   wiki   0.00550   0.00542      -0.00007 +/- 0.00008      -1.4%   41/80
+BF16 routes   docs   0.00432   0.00395      -0.00037 +/- 0.00007      -8.5%   60/80
+BF16 routes   rust   0.00391   0.00405      +0.00014 +/- 0.00008      +3.7%   29/80
+BF16 routes   mean                                                    -2.1%
+
+routing agreement with BF16    wiki            docs            rust
+plain        Jaccard, same set 0.9211  67.4%   0.9136  65.0%   0.8926  59.1%
+everything   Jaccard, same set 0.9212  67.5%   0.9156  65.7%   0.8925  59.0%
+```
+
+A loss: one text of three is lower by more than two standard errors, and the mean cut is 2.2% where the rule asks 5%.
+So `dense` and the second calibration draw were not run, and whether correcting only the dense linears does better is
+not known.
+
+It is not the routing: the two arms route alike, and on the BF16 routes the result is the same. There was little for the
+map to foretell. The share of the held-out output drift it predicts, in percent, mean over the layers:
+
+```
+                    plain, layers                        everything, layers
+tensor              0-2    3-9   10-29  30-39  all       0-2    3-9   10-29  30-39  all
+router             29.4    6.8    2.6    2.4    5.3     38.1   14.5   14.8   22.1   18.3
+attn_qkv           45.9    6.3    1.7    2.0    7.0     48.8    9.2    5.7    4.4   10.3
+attn_gate          46.5    6.6    1.8    2.1    7.1     49.5   10.1    6.2    4.8   10.9
+attn_q               -    10.0    2.1    2.0    3.6       -    12.0    5.9    3.6    6.4
+gate, exps         35.0    6.5    2.0    2.0    5.3     39.8    9.7    5.5    3.4    8.3
+down, exps         18.3    5.6    1.7    2.8    3.9     15.7    5.1    1.5    2.7    3.5
+gate, shexp        37.0    6.6    1.6    1.9    5.2     42.3   11.1    7.0    4.1    9.6
+ssm_out            17.0    4.6    1.2    1.5    3.4      6.2    1.9    0.7    0.5    1.4
+```
+
+The first three layers' drift is the embedding's error, mostly linear. From layer 10 on `plain`'s is about 2% linear,
+near Run 27's 1-4%, where the dense model's was 17% in its first layers (Run 33). In both arms 1,427 of the 10,240
+experts were short of rows in one half.
+
+The per-layer check (Run 40) was lower on 92 of 92 linears and did not foresee this: it scores the calibration mix's own
+held-out rows. The mix holds WikiText and documentation, and the text that gained is documentation; the Rust text, in no
+part of the mix, lost if anything. That the gain is particular to the calibration text is a reading, not tested.
+
+The pass goes on refusing models with experts, and the code for them (per-expert moments, resuming by layer) is not
+kept. `quantize gguf --hessians` on files collected from a GGUF still has the `ssm_out` order of Run 39, untested.
