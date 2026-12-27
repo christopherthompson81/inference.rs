@@ -11,7 +11,6 @@ use rand::{SeedableRng, rngs::StdRng};
 
 #[cfg(feature = "cuda")]
 use crate::tiny_harness::load_hf_cuda;
-#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 use crate::tiny_harness::total_drafts;
 use crate::tiny_harness::{
     DsaIndexerDims, MlaDims, PackedMoeDims, ReferenceLogits, assert_decode_close,
@@ -555,7 +554,6 @@ async fn glm_moe_dsa_tiny_vulkan_paged_matches_cpu() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 const MTP_N_PREDICT: usize = 2;
 
 #[tokio::test]
@@ -569,8 +567,8 @@ async fn glm_moe_dsa_tiny_mtp_selects_keys_through_its_indexer() -> anyhow::Resu
     check_mtp_indexer(dir.path(), &mtp, device, &SPARSE_PROMPT).await
 }
 
-// GPU builds disable CPU PagedAttention, which MTP requires.
-#[cfg(not(any(all(feature = "cuda", target_family = "unix"), feature = "metal")))]
+// CUDA builds have no PagedAttention on the CPU, which MTP requires.
+#[cfg(not(all(feature = "cuda", target_family = "unix")))]
 #[tokio::test]
 async fn glm_moe_dsa_tiny_mtp_cpu_hf_and_gguf() -> anyhow::Result<()> {
     let dir = build_tiny_glm_dsa_with_mtp(SPARSE_TOPK, true, true)?;

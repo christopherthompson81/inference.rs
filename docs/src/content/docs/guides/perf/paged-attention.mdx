@@ -18,7 +18,7 @@ inference serve --paged-attn on --pa-memory-mb 8192 -m Qwen/Qwen3-4B
 inference serve --paged-attn off -m Qwen/Qwen3-4B
 ```
 
-`--paged-attn` accepts `auto` (default), `on`, or `off`. `auto` enables paged attention on CUDA and disables it on Metal and CPU.
+`--paged-attn` accepts `auto` (default), `on`, or `off`. `auto` enables paged attention on CUDA and disables it on Metal and CPU. `on` serves it on Metal and, in every build except a CUDA one, on the CPU with the CPU's own kernels.
 
 </TabItem>
 <TabItem label="Python">
@@ -57,7 +57,7 @@ let model = ModelBuilder::new("Qwen/Qwen3-4B")
     .await?;
 ```
 
-`with_paged_attn` is silently ignored on platforms without paged attention support. [Full example](/examples/rust/advanced/paged-attn/).
+`with_paged_attn` is ignored with a warning where paged attention is not supported: a CUDA build running on the CPU, or a Metal model with layers on the CPU. [Full example](/examples/rust/advanced/paged-attn/).
 
 </TabItem>
 </Tabs>

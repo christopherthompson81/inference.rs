@@ -2209,6 +2209,7 @@ impl PagedAttention {
             },
             has_alibi: ctx.alibi_slopes.is_some(),
             has_sliding_window: ctx.sdpa_params.sliding_window.is_some(),
+            on_metal: key_cache_ref.device().is_metal(),
         })? {
             DecodePlan::GatherSdpa => self.run_decode_gather_sdpa(
                 ctx,

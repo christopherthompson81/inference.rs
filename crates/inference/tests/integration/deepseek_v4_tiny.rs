@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-#[cfg(any(feature = "cuda", feature = "vulkan", not(feature = "metal")))]
 use inference::{GgufModelBuilder, ModelDType, PagedAttentionMetaBuilder, TextModelBuilder};
 use inference_tensor::{Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
@@ -576,7 +575,7 @@ fn build_tiny_deepseek_v4_with_mtp(index_topk: usize) -> anyhow::Result<tempfile
     Ok(dir)
 }
 
-#[cfg(not(any(feature = "cuda", feature = "metal", feature = "vulkan")))]
+#[cfg(not(any(feature = "cuda", feature = "vulkan")))]
 #[tokio::test]
 async fn deepseek_v4_tiny_mtp_hf_and_gguf_match_non_mtp() -> anyhow::Result<()> {
     unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };

@@ -32,30 +32,42 @@ macro_rules! serde_default_fn {
     };
 }
 
+const CUDA_BUILD: bool = cfg!(all(feature = "cuda", target_family = "unix"));
+
 /// `true`: every build has a PagedAttention backend (CUDA, Metal or the CPU kernels); see [`paged_attn_supported_on`].
 pub const fn paged_attn_supported() -> bool {
     true
 }
 
-/// Whether this build's PagedAttention kernels serve `device`: the CPU kernels are the backend of CPU-only builds.
+/// Whether this build's PagedAttention kernels serve `device`. A CUDA build has the CPU's, for the CPU layers of a model
+/// that drafts ([`paged_attn_splits_to_cpu`]).
 pub fn paged_attn_supported_on(device: &inference_tensor::Device) -> bool {
-    const GPU_BUILD: bool = cfg!(any(
-        all(feature = "cuda", target_family = "unix"),
-        feature = "metal"
-    ));
     match device {
-        inference_tensor::Device::Cpu => !GPU_BUILD,
-        inference_tensor::Device::Cuda(_) => cfg!(all(feature = "cuda", target_family = "unix")),
+        inference_tensor::Device::Cpu => !CUDA_BUILD,
+        inference_tensor::Device::Cuda(_) => CUDA_BUILD,
         inference_tensor::Device::Metal(_) => cfg!(feature = "metal"),
         inference_tensor::Device::Vulkan(_) => cfg!(feature = "vulkan"),
     }
 }
 
-/// Whether PagedAttention can serve a model with layers on the CPU beside a GPU's: a CUDA build's kernels take CPU
-/// tensors to the CPU's own.
-pub fn paged_attn_splits_to_cpu() -> bool {
-    paged_attn_supported_on(&inference_tensor::Device::Cpu)
-        || cfg!(all(feature = "cuda", target_family = "unix"))
+/// Whether PagedAttention serves a model with layers on the CPU beside a GPU's: in a CUDA build only one that drafts,
+/// and none beside Metal's.
+pub fn paged_attn_splits_to_cpu(drafts: bool) -> bool {
+    if CUDA_BUILD {
+        drafts
+    } else {
+        cfg!(not(feature = "metal"))
+    }
+}
+
+/// Set, a load that cannot run the PagedAttention it was asked for fails instead of going on without it.
+pub const REQUIRE_PAGED_ATTN_ENV: &str = "INFERENCE_RS_REQUIRE_PAGED_ATTN";
+
+/// Says that a load goes on without its PagedAttention, an error under [`REQUIRE_PAGED_ATTN_ENV`].
+pub fn drop_paged_attn(why: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(std::env::var_os(REQUIRE_PAGED_ATTN_ENV).is_none(), "{why}");
+    tracing::warn!("{why}");
+    Ok(())
 }
 
 /// `true` if a CUDA FlashAttention backend runs here: fattn on Turing or newer, FA3 with its feature.

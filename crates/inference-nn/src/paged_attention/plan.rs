@@ -737,19 +737,13 @@ pub struct DecodePlanInput {
     pub spec: crate::paged_attention::attention_backend::AttentionLayerSpec,
     pub has_alibi: bool,
     pub has_sliding_window: bool,
+    pub on_metal: bool,
 }
 
 // Whether the Standard layout's paged decode kernel is built for this head size
 #[cfg(not(all(feature = "cuda", target_family = "unix")))]
-fn paged_kernel_takes(head_dim: usize) -> bool {
-    #[cfg(feature = "metal")]
-    let takes = inference_paged_attn::METAL_PAGED_HEAD_SIZES.contains(&head_dim);
-    #[cfg(not(feature = "metal"))]
-    let takes = {
-        let _ = head_dim;
-        true
-    };
-    takes
+fn paged_kernel_takes(head_dim: usize, on_metal: bool) -> bool {
+    !on_metal || inference_paged_attn::METAL_PAGED_HEAD_SIZES.contains(&head_dim)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -757,7 +751,7 @@ pub enum DecodePlan {
     #[cfg(all(feature = "cuda", target_family = "unix"))]
     FlashInfer(FlashInferDecodePlan),
     GatherSdpa,
-    // the Standard layout's paged kernel, which only Metal still has
+    // the Standard layout's paged kernel, which Metal and the CPU have
     #[cfg(not(all(feature = "cuda", target_family = "unix")))]
     PagedAttention,
 }
@@ -804,7 +798,8 @@ impl DecodePlan {
             AttentionBackendKind::Standard => Ok(Self::GatherSdpa),
             #[cfg(not(all(feature = "cuda", target_family = "unix")))]
             AttentionBackendKind::Standard
-                if input.has_sliding_window || !paged_kernel_takes(input.spec.k_head_dim) =>
+                if input.has_sliding_window
+                    || !paged_kernel_takes(input.spec.k_head_dim, input.on_metal) =>
             {
                 Ok(Self::GatherSdpa)
             }
@@ -1430,6 +1425,7 @@ mod tests {
             spec: spec((8, 2), 128),
             has_alibi: false,
             has_sliding_window: true,
+            on_metal: false,
         })
         .unwrap();
 
@@ -1438,15 +1434,17 @@ mod tests {
 
     #[test]
     fn decode_gathers_where_fattn_cannot_read_the_cache() {
-        let plan = |kind, spec| {
+        let plan_on = |on_metal, kind, spec| {
             DecodePlan::choose(DecodePlanInput {
                 attention_backend: kind,
                 spec,
                 has_alibi: false,
                 has_sliding_window: false,
+                on_metal,
             })
             .unwrap()
         };
+        let plan = |kind, spec| plan_on(false, kind, spec);
         let standard = plan(AttentionBackendKind::Standard, spec((8, 2), 128));
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         {
@@ -1467,11 +1465,13 @@ mod tests {
         }
         #[cfg(not(all(feature = "cuda", target_family = "unix")))]
         assert!(matches!(standard, DecodePlan::PagedAttention));
-        // Metal's paged kernel has no instance at this head dim
-        #[cfg(feature = "metal")]
-        assert!(matches!(
-            plan(AttentionBackendKind::Standard, spec((2, 1), 16)),
-            DecodePlan::GatherSdpa
-        ));
+        // Metal's paged kernel has no instance at this head dim, which the CPU's takes
+        #[cfg(not(all(feature = "cuda", target_family = "unix")))]
+        {
+            let narrow =
+                |on_metal| plan_on(on_metal, AttentionBackendKind::Standard, spec((2, 1), 16));
+            assert!(matches!(narrow(true), DecodePlan::GatherSdpa));
+            assert!(matches!(narrow(false), DecodePlan::PagedAttention));
+        }
     }
 }

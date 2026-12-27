@@ -22,7 +22,6 @@ use inference_tensor::{DType, Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
 
 use crate::glm5_next_tiny::{glm5_next_text_config, insert_glm5_next_text_weights};
-#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 use crate::tiny_harness::total_drafts;
 use crate::tiny_harness::{
     assert_max_diff, assert_trace_matches, gguf_pair, near_one as near_one_std,
@@ -80,7 +79,6 @@ const LOGPROB_TOL: f32 = 5e-3;
 const CUDA_LOGPROB_TOL: f32 = 1e-2;
 #[cfg(feature = "vulkan")]
 const VULKAN_LOGPROB_TOL: f32 = 2e-2;
-#[cfg(any(not(feature = "metal"), feature = "cuda", feature = "vulkan"))]
 const MTP_N_PREDICT: usize = 2;
 
 fn near_one(rng: &mut StdRng, shape: &[usize]) -> anyhow::Result<Tensor> {
@@ -646,7 +644,7 @@ async fn glm5_next_vl_tiny_cpu_media_sensitivity_cache_gguf_and_mtp() -> anyhow:
     );
 
     // Built-in NextN/MTP with KDA replay rollback on CPU.
-    #[cfg(not(any(all(feature = "cuda", target_family = "unix"), feature = "metal")))]
+    #[cfg(not(all(feature = "cuda", target_family = "unix")))]
     {
         let mtp = MultimodalModelBuilder::new(hf_dir.path().to_string_lossy())
             .with_dtype(ModelDType::F32)

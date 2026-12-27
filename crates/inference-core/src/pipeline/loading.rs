@@ -69,21 +69,19 @@ pub(crate) fn materialize_device_mapper(
     mapper.set_model_dtype(dtype);
     pipeline_mapper.set_model_dtype(dtype);
 
-    // a drafter reads the target's paged cache, so only drafting keeps one that a GPU build splits with the CPU
-    let splits_to_cpu = inference_nn::utils::paged_attn_splits_to_cpu();
+    let devices = mapper.get_unique_devices();
+    let beside_gpu = devices.iter().any(|device| !device.is_cpu());
     let serves = |config: &PagedAttentionConfig, device: &Device| {
-        inference_nn::utils::paged_attn_supported_on(device)
-            || device.is_cpu() && splits_to_cpu && config.drafts()
+        let split = device.is_cpu() && beside_gpu;
+        !split && inference_nn::utils::paged_attn_supported_on(device)
+            || device.is_cpu() && inference_nn::utils::paged_attn_splits_to_cpu(config.drafts())
     };
     if let Some(config) = paged_attn_config
-        && !mapper
-            .get_unique_devices()
-            .iter()
-            .all(|device| serves(config, device))
+        && !devices.iter().all(|device| serves(config, device))
     {
-        warn!(
-            "Device mapping places layers where this build has no PagedAttention backend (a GPU build on the CPU), disabling PagedAttention."
-        );
+        inference_nn::utils::drop_paged_attn(
+            "Device mapping places layers where this build has no PagedAttention backend (a CUDA build on the CPU, or the CPU beside a GPU), disabling PagedAttention.",
+        )?;
         *paged_attn_config = None;
     }
     Ok(MaterializedDeviceMapper {

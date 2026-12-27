@@ -315,7 +315,7 @@ impl DecoderPipeline {
         };
         let devices = self.core.mapper.get_unique_devices();
         if self.model.device().is_cpu()
-            || inference_nn::utils::paged_attn_supported_on(&Device::Cpu)
+            || inference_nn::utils::paged_attn_splits_to_cpu(false)
             || !devices.iter().any(Device::is_cpu)
         {
             return false;

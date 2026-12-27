@@ -873,7 +873,7 @@ impl InferenceRsForServerBuilder {
                 device
             }
         };
-        let paged_attn = configure_paged_attn(&device, self.paged_attn);
+        let paged_attn = configure_paged_attn(&device, self.paged_attn)?;
         let requested_cache = init_cache_config(
             self.paged_attn_block_size,
             self.paged_attn_gpu_mem,
@@ -1016,7 +1016,7 @@ impl InferenceRsForServerBuilder {
         };
 
         let mapper = init_mapper(&self.num_device_layers, &auto_device_map_params)?;
-        let paged_attn = configure_paged_attn(&device, self.paged_attn);
+        let paged_attn = configure_paged_attn(&device, self.paged_attn)?;
 
         let cache_config = reserve_external_mtp_memory_with_runtime(
             init_cache_config(
@@ -1320,13 +1320,13 @@ fn inference_instance_info(loader: &dyn Loader) {
 }
 
 /// Determines whether paged attention should be enabled based on device type and preferences.
-fn configure_paged_attn(device: &Device, paged_attn: Option<bool>) -> bool {
-    if inference_core::distributed::use_nccl() {
+fn configure_paged_attn(device: &Device, paged_attn: Option<bool>) -> Result<bool> {
+    Ok(if inference_core::distributed::use_nccl() {
         paged_attn.unwrap_or(defaults::PAGED_ATTN_CUDA)
     } else if device.is_cpu() {
         let supported = inference_core::paged_attn_supported_on(device);
         if paged_attn == Some(true) && !supported {
-            warn!("Paged attention runs on the CPU only in CPU-only builds.");
+            inference_core::drop_paged_attn("A CUDA build has no paged attention on the CPU.")?;
         }
         supported && paged_attn.unwrap_or(defaults::PAGED_ATTN_CPU)
     } else if device.is_cuda() {
@@ -1338,7 +1338,7 @@ fn configure_paged_attn(device: &Device, paged_attn: Option<bool>) -> bool {
         inference_core::paged_attn_supported_on(device) && paged_attn.unwrap_or(true)
     } else {
         false
-    }
+    })
 }
 
 /// Initializes the cache configuration for paged attention based on provided parameters.

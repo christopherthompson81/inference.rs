@@ -416,7 +416,7 @@ pub(super) fn seeded_unit_input(
         .to_device(dev)
 }
 
-// paged attention on its own list, where the build has a paged backend for the device (a GPU build has none on the
+// paged attention on its own list, where the build has a paged backend for the device (a CUDA build has none on the
 // CPU, and the loader turns paging off there)
 fn check(device: &Device, backend: &str) {
     let rt = runtime();

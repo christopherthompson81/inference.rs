@@ -33,6 +33,7 @@ For the offline workflow (pre-downloading models, local paths), see [run models]
 |---|---|
 | `INFERENCE_RS_NO_MMAP` | `INFERENCE_RS_NO_MMAP=1` loads safetensors without mmap. |
 | `INFERENCE_RS_ISQ_SINGLETHREAD` | If set, runs [ISQ (in-situ quantization)](/reference/quantization-types/) single-threaded. |
+| `INFERENCE_RS_REQUIRE_PAGED_ATTN` | If set, a load that asks for [paged attention](/guides/perf/paged-attention/) where this build cannot serve it fails instead of going on without it, as the Metal test suite wants. |
 
 ## CPU runtime
 

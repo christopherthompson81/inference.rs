@@ -160,7 +160,8 @@ failed=0
 if [[ $metal -eq 1 ]]; then
     # Metal and the CPU suite share one chip, so this runs in series rather than beside them like the CUDA suite
     cargo "${CLIPPY[@]}" --features metal -- -D warnings || failed=1
-    nextest --no-fail-fast "${NO_TESTS[@]}" --profile metal --features metal "${TEST_TARGETS[@]}" \
+    # a test that asks for paged attention fails here rather than passing without it
+    INFERENCE_RS_REQUIRE_PAGED_ATTN=1 nextest --no-fail-fast "${NO_TESTS[@]}" --profile metal --features metal "${TEST_TARGETS[@]}" \
         -E "$(narrowed "all()")" || failed=1
 fi
 VULKAN_PACKAGES=(-p vulkan-kernel-kit -p inference-vulkan -p inference-tensor -p inference-paged-attn -p inference-nn -p inference-drafters -p inference)
