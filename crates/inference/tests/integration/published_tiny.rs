@@ -86,9 +86,13 @@ fn half_split_rope() -> Value {
     json!({QK_ROPE_LAYOUT_CONFIG_KEY: "half_split"})
 }
 
+fn cuda_only() -> bool {
+    std::env::var_os("INFERENCE_TEST_CUDA_ONLY").is_some()
+}
+
 /// The CPU, and the GPU where there is one.
 fn devices() -> Vec<Option<&'static str>> {
-    let mut devices = vec![None];
+    let mut devices = if cuda_only() { vec![] } else { vec![None] };
     if cfg!(feature = "cuda") && Device::new_cuda(0).is_ok() {
         devices.push(Some("cuda:0"));
     }
@@ -523,15 +527,17 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
             }
         }
     }
-    for edit in &case.wrong {
-        let dir = checkpoint(name, Some(edit))?;
-        let model = load_safetensors(dir.path(), None, false).await?;
-        let difference = prompt_difference(&model, &golden).await?;
-        eprintln!("{name} with {edit}: off by {difference:.3e}");
-        if difference < VISIBLE {
-            failures.push(format!(
-                "{name}: {edit} moves the logits by only {difference}"
-            ));
+    if !cuda_only() {
+        for edit in &case.wrong {
+            let dir = checkpoint(name, Some(edit))?;
+            let model = load_safetensors(dir.path(), None, false).await?;
+            let difference = prompt_difference(&model, &golden).await?;
+            eprintln!("{name} with {edit}: off by {difference:.3e}");
+            if difference < VISIBLE {
+                failures.push(format!(
+                    "{name}: {edit} moves the logits by only {difference}"
+                ));
+            }
         }
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));

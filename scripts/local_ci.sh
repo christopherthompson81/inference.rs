@@ -88,6 +88,11 @@ if [[ $tests -eq 1 || $cuda -eq 1 || $metal -eq 1 ]] && ! cargo nextest --versio
 fi
 # Idle pool workers park soon: while more test processes run than cores, a worker's spin takes another test's time.
 export CANDLE_BARRIER_POOL_SPIN_LIMIT=${CANDLE_BARRIER_POOL_SPIN_LIMIT:-1000}
+cpus=$(nproc 2> /dev/null || sysctl -n hw.ncpu 2> /dev/null || echo 4)
+half_cpus=$((cpus > 1 ? cpus / 2 : 1))
+# Per-test compute threads: keeps candle/barrier/rayon pools from multiplying by nextest's process count (and turns off
+# smt_gemm_pool) without throttling build.rs kernel compiles, which run under --no-run before nextest().
+test_rayon_threads=${RAYON_NUM_THREADS:-2}
 # RLIMIT_NPROC counts every process the user runs, and the llama_tiny ones read the device's free memory, which the
 # Vulkan suite moves on the same GPU, so these never share the machine with another suite.
 ALONE='(package(inference-sandbox) & test(rlimit_nproc_caps_processes))
@@ -100,6 +105,7 @@ SAME_BINARY='package(inference-protocol) | package(inference-code-exec) | packag
 CPU_ONLY="$SAME_BINARY"'
     | test(/cpu_.*_matrix_matches_its_gap_list$/)
     | (package(inference) & test(/^(whisper|reply_formats|silero|in_order|gguf_sweep|uqff_reload)_tiny::/))
+    | (package(inference) & test(/^(measure_tiny::a_streamed_measurement_is_the_resident_one|batches_tiny::a_request_is_answered_beside_others_as_alone)$/))
     | (package(inference) & test(/^kokoro_tiny::/) & !test(on_the_default_device))
     | (package(inference) & test(/^image_sizes_tiny::/) & !test(a_kept_prefix))
     | (package(inference) & test(/^chatterbox_tiny::(an_audiocpp_package|it_is_detected)/))
@@ -120,7 +126,7 @@ nextest() {
     for ((i = 0; i + 1 < ${#args[@]}; i++)); do [[ ${args[i]} == --profile ]] && profile=${args[i + 1]}; done
     local report=target/nextest/$profile/junit.xml
     rm -f -- "$report"
-    cargo nextest run "$@" || status=$?
+    RAYON_NUM_THREADS=$test_rayon_threads cargo nextest run "$@" || status=$?
     if [[ $status -ne 0 && -f $report ]]; then scripts/junit_failures.py "$report" >> "$failures"; fi
     return $status
 }
@@ -141,17 +147,27 @@ start_size_build() {
     fi
 }
 trap cleanup EXIT
+builds=$((lint + tests + cuda + metal + vulkan + slim + docs + bindings))
+if [[ $builds -gt 0 ]]; then start_size_build; fi
 if [[ $cuda -eq 1 ]]; then
     cargo "${CLIPPY[@]}" --features cuda -- -D warnings
     # GPU tests skip themselves without a device
-    if [[ $lint -eq 1 || $tests -eq 1 ]]; then
+    cargo nextest run --no-run --features cuda "${TEST_TARGETS[@]}"
+    if [[ $lint -eq 1 || $tests -eq 1 || $vulkan -eq 1 ]]; then
         # The CUDA suite is GPU-bound, so it runs in the background while the CPU lint and tests use the cores.
-        cargo nextest run --no-run --features cuda "${TEST_TARGETS[@]}"
         cuda_log=$(mktemp)
         cuda_exclude="not ($ALONE)"
-        if [[ $tests -eq 1 ]]; then cuda_exclude="not (($ALONE) | ($CPU_ONLY))"; fi
-        nextest --no-fail-fast "${NO_TESTS[@]}" --profile cuda --features cuda "${TEST_TARGETS[@]}" \
-            -E "$(narrowed "$cuda_exclude")" > "$cuda_log" 2>&1 &
+        cuda_only=0
+        if [[ $tests -eq 1 ]]; then
+            cuda_exclude="not (($ALONE) | ($CPU_ONLY))"
+            # The CPU suite already runs the CPU half of dual-device tests (published_tiny, small_vlm_tiny).
+            cuda_only=1
+        fi
+        (
+            [[ $cuda_only -eq 1 ]] && export INFERENCE_TEST_CUDA_ONLY=1
+            nextest --no-fail-fast "${NO_TESTS[@]}" --test-threads "$half_cpus" --profile cuda --features cuda "${TEST_TARGETS[@]}" \
+                -E "$(narrowed "$cuda_exclude")"
+        ) > "$cuda_log" 2>&1 &
         cuda_pid=$!
     else
         nextest --no-fail-fast "${NO_TESTS[@]}" --profile cuda --features cuda "${TEST_TARGETS[@]}" \
@@ -162,6 +178,7 @@ failed=0
 if [[ $metal -eq 1 ]]; then
     # Metal and the CPU suite share one chip, so this runs in series rather than beside them like the CUDA suite
     cargo "${CLIPPY[@]}" --features metal -- -D warnings || failed=1
+    cargo nextest run --no-run --features metal "${TEST_TARGETS[@]}" || failed=1
     # a test that asks for paged attention fails here rather than passing without it
     INFERENCE_RS_REQUIRE_PAGED_ATTN=1 nextest --no-fail-fast "${NO_TESTS[@]}" --profile metal --features metal "${TEST_TARGETS[@]}" \
         -E "$(narrowed "all()")" || failed=1
@@ -177,25 +194,29 @@ if [[ $vulkan -eq 1 ]]; then
         failed=1
     fi
     cargo clippy "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" --tests -- -D warnings || failed=1
+    cargo nextest run --no-run "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" || failed=1
     # an iGPU's tests run a few at a time (nextest's igpu profile); without vulkaninfo, assume one
     vulkan_profile=igpu
     if vulkaninfo --summary 2> /dev/null | grep -q PHYSICAL_DEVICE_TYPE_DISCRETE_GPU; then vulkan_profile=default; fi
-    # after a shader edit each test process would compile the same pipelines at once, every one across every core
-    # (load past 200, tests past their timeout): one process fills the pipeline cache first, the rest build on 2 threads.
-    # It prunes a cache grown past half its cap, so the rest never find what it wrote past the cap
-    VULKAN_KIT_PRUNE_PIPELINE_CACHE=1 nextest "${NO_TESTS[@]}" --profile "$vulkan_profile" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
-        -E 'package(inference-vulkan) & test(=kernels::tests::every_shader_fits_the_device_shared_memory)' || failed=1
-    VULKAN_KIT_BUILD_THREADS=2 nextest --no-fail-fast "${NO_TESTS[@]}" --profile "$vulkan_profile" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
-        -E "$(narrowed "package(inference-vulkan) | package(vulkan-kernel-kit) | test(vulkan) | ($VULKAN_MODELS)")" || failed=1
+    run_vulkan_tests() {
+        # after a shader edit each test process would compile the same pipelines at once, every one across every core
+        # (load past 200, tests past their timeout): one process fills the pipeline cache first, the rest build on 2 threads.
+        # It prunes a cache grown past half its cap, so the rest never find what it wrote past the cap
+        VULKAN_KIT_PRUNE_PIPELINE_CACHE=1 nextest "${NO_TESTS[@]}" --profile "$vulkan_profile" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
+            -E 'package(inference-vulkan) & test(=kernels::tests::every_shader_fits_the_device_shared_memory)' || failed=1
+        VULKAN_KIT_BUILD_THREADS=2 nextest --no-fail-fast "${NO_TESTS[@]}" --profile "$vulkan_profile" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
+            -E "$(narrowed "package(inference-vulkan) | package(vulkan-kernel-kit) | test(vulkan) | ($VULKAN_MODELS)")" || failed=1
+    }
+    # When CUDA is running in the background, defer Vulkan GPU tests until CUDA finishes so they do not thrash one GPU.
+    if [[ -z $cuda_pid ]]; then run_vulkan_tests; fi
 fi
 if [[ $lint -eq 1 ]]; then
     cargo "${CLIPPY[@]}" -- -D warnings || failed=1
 fi
 if [[ $tests -eq 1 ]]; then
     cargo nextest run --no-run "${TEST_TARGETS[@]}"
-    start_size_build
     if [[ -n $cuda_pid ]]; then
-        nextest --no-fail-fast "${NO_TESTS[@]}" "${TEST_TARGETS[@]}" -E "$(narrowed "not ($ALONE)")" \
+        nextest --no-fail-fast "${NO_TESTS[@]}" --test-threads "$half_cpus" "${TEST_TARGETS[@]}" -E "$(narrowed "not ($ALONE)")" \
             || failed=1
     else
         nextest --no-fail-fast "${NO_TESTS[@]}" "${TEST_TARGETS[@]}" -E "$(narrowed "all()")" || failed=1
@@ -279,6 +300,7 @@ if [[ -n $cuda_pid ]]; then
     wait "$cuda_pid" || failed=1
     echo "---- CUDA suite ----"
     cat "$cuda_log"
+    if [[ $vulkan -eq 1 ]]; then run_vulkan_tests; fi
     # Last and alone: it counts every process the user runs, the lint and binding tests above included.
     nextest --no-fail-fast "${NO_TESTS[@]}" --profile cuda --features cuda "${TEST_TARGETS[@]}" \
         -E "$(narrowed "$ALONE")" || failed=1
@@ -306,7 +328,6 @@ if command -v coredumpctl > /dev/null; then
     done < <(coredumpctl --no-pager --no-legend list --since "$run_start" 2> /dev/null \
         | awk -v root="$PWD/target/" 'index($10, root) == 1 { print $5, $10 }')
 fi
-builds=$((lint + tests + cuda + metal + vulkan + slim + docs + bindings))
 # A failed run records nothing (a replay would rebuild what failed) and deletes only what live units no longer read:
 # renamed codegen units' split debug info and older incremental sessions, which need no replay to find.
 if [[ $failed -ne 0 ]]; then

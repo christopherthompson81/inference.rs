@@ -679,15 +679,33 @@ pub(crate) async fn assert_no_new_faults<F>(
 where
     F: Future<Output = Vec<Fault>> + Send + 'static,
 {
+    assert_no_new_faults_shard(0, 1, at_once, gaps, faults).await
+}
+
+pub(crate) async fn assert_no_new_faults_shard<F>(
+    shard: usize,
+    shards: usize,
+    at_once: usize,
+    gaps: &[(&str, &str)],
+    faults: fn(TinyModel) -> F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = Vec<Fault>> + Send + 'static,
+{
     let permits = Arc::new(Semaphore::new(at_once));
     let mut running = JoinSet::new();
     let mut names = std::collections::HashMap::new();
+    let mut included = std::collections::HashSet::new();
     let only = std::env::var("INFERENCE_TEST_CASE").ok();
-    for model in tiny_models()? {
+    for (idx, model) in tiny_models()?.into_iter().enumerate() {
+        if idx % shards != shard {
+            continue;
+        }
         if only.as_ref().is_some_and(|only| !model.name.contains(only)) {
             continue;
         }
         let name = model.name.clone();
+        included.insert(name.clone());
         let permits = Arc::clone(&permits);
         let task = running.spawn(async move {
             let _permit = permits.acquire_owned().await;
@@ -711,7 +729,11 @@ where
         .filter(|(case, _)| gaps.iter().all(|(gap, _)| gap != case));
     let mut wrong: Vec<String> = new.map(|(case, what)| format!("{case}: {what}")).collect();
     for (gap, reason) in gaps {
-        if only.is_none() && found.iter().all(|(case, _)| case != gap) {
+        let model_name = gap.split_whitespace().next().unwrap_or("");
+        if only.is_none()
+            && included.contains(model_name)
+            && found.iter().all(|(case, _)| case != gap)
+        {
             wrong.push(format!(
                 "{gap}: no longer a gap ({reason}), take it off the list"
             ));

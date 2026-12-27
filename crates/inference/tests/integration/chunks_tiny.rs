@@ -5,13 +5,13 @@ use inference::Model;
 use tokio::sync::oneshot;
 
 #[cfg(feature = "cuda")]
-use crate::tiny_models::{AT_ONCE_ON_CUDA, CUDA};
+use crate::tiny_models::{AT_ONCE_ON_CUDA, CUDA, assert_no_new_faults_shard};
 use crate::tiny_models::{
-    Chunks, Fault, Load, Medium, Steps, TinyModel, Tolerances, answer, assert_no_new_faults,
-    differing, media_answer, prompt, streamed, tolerance,
+    Chunks, Fault, Load, Medium, Steps, TinyModel, Tolerances, answer, differing, media_answer,
+    prompt, streamed, tolerance,
 };
 #[cfg(feature = "vulkan")]
-use crate::tiny_models::{VULKAN, vulkan_at_once};
+use crate::tiny_models::{VULKAN, assert_no_new_faults, vulkan_at_once};
 
 // a whole prompt runs on CUDA's half-precision attention, its later chunks on the paged one: these models' whole answers
 // are as far from the CPU's, and their chunked ones closer
@@ -165,13 +165,24 @@ async fn cuda_faults(model: TinyModel) -> Vec<Fault> {
 }
 
 #[cfg(feature = "cuda")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_prompt_is_read_in_chunks_as_whole_on_cuda() -> anyhow::Result<()> {
+async fn cuda_chunks_shard(shard: usize) -> anyhow::Result<()> {
     if inference_tensor::Device::new_cuda(0).is_err() {
         eprintln!("SKIP: no CUDA device");
         return Ok(());
     }
-    assert_no_new_faults(AT_ONCE_ON_CUDA, CUDA_GAPS, cuda_faults).await
+    assert_no_new_faults_shard(shard, 2, AT_ONCE_ON_CUDA, CUDA_GAPS, cuda_faults).await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_is_read_in_chunks_as_whole_on_cuda_0() -> anyhow::Result<()> {
+    cuda_chunks_shard(0).await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_is_read_in_chunks_as_whole_on_cuda_1() -> anyhow::Result<()> {
+    cuda_chunks_shard(1).await
 }
 
 #[cfg(feature = "vulkan")]

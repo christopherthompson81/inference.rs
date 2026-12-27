@@ -484,13 +484,22 @@ fn built_checkpoints() -> Vec<(String, anyhow::Result<tempfile::TempDir>)> {
 }
 
 fn fixture_checkpoints() -> anyhow::Result<Vec<(String, anyhow::Result<tempfile::TempDir>)>> {
+    let mut entries = std::fs::read_dir(FIXTURES)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
     let mut checkpoints = Vec::new();
-    for entry in std::fs::read_dir(FIXTURES)? {
-        let entry = entry?;
+    for entry in entries {
         let name = entry.file_name().to_string_lossy().to_string();
         checkpoints.push((name, copied(&entry.path(), false)));
     }
     Ok(checkpoints)
+}
+
+fn shard<T>(items: Vec<T>, shard: usize, shards: usize) -> Vec<T> {
+    items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, item)| (idx % shards == shard).then_some(item))
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -506,13 +515,23 @@ async fn fixture_models_answer_or_refuse_every_picture() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_kept_prefix_changes_no_built_models_answer() -> anyhow::Result<()> {
-    assert_faultless(built_checkpoints(), prefix_faults).await
+async fn a_kept_prefix_changes_no_built_models_answer_0() -> anyhow::Result<()> {
+    assert_faultless(shard(built_checkpoints(), 0, 2), prefix_faults).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_kept_prefix_changes_no_fixture_models_answer() -> anyhow::Result<()> {
-    assert_faultless(fixture_checkpoints()?, prefix_faults).await
+async fn a_kept_prefix_changes_no_built_models_answer_1() -> anyhow::Result<()> {
+    assert_faultless(shard(built_checkpoints(), 1, 2), prefix_faults).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_prefix_changes_no_fixture_models_answer_0() -> anyhow::Result<()> {
+    assert_faultless(shard(fixture_checkpoints()?, 0, 2), prefix_faults).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_prefix_changes_no_fixture_models_answer_1() -> anyhow::Result<()> {
+    assert_faultless(shard(fixture_checkpoints()?, 1, 2), prefix_faults).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
