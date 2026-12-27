@@ -442,6 +442,56 @@ mod tests {
         assert_eq!(grammar.grammars.len(), 2);
     }
 
+    // Granite 3's calls have no closing tag and Phi-4-mini's are a list: neither is Aion's, whose tags they share
+    #[test]
+    fn granite_and_phi_calls_are_left_as_text() {
+        const GRANITE: &str =
+            r#"<|tool_call|>[{"name": "get_weather", "arguments": {"city": "Paris"}}]"#;
+        let tools = vec![tool("get_weather")];
+        for reply in [GRANITE.to_string(), format!("{GRANITE}<|/tool_call|>")] {
+            let mut state = ToolCallState::new(ToolChoice::Auto, Some(&tools), None).unwrap();
+            for end in 1..=reply.len() {
+                let text = &reply[..end];
+                assert!(
+                    state
+                        .maybe_activate_continuation_grammar(Some(text))
+                        .is_none(),
+                    "{text}"
+                );
+                let held = text.ends_with('<');
+                assert_eq!(state.prefix_status(text).unwrap(), (held, false), "{text}");
+            }
+            let parsed = state
+                .finalize_for_response(&reply, None, None, None)
+                .unwrap();
+            assert!(parsed.tool_calls.is_empty());
+            assert_eq!(parsed.content.as_deref(), Some(reply.as_str()));
+        }
+    }
+
+    #[test]
+    fn aion_calls_are_read_where_the_format_is_known() {
+        let tools = vec![tool("get_weather")];
+        let format = Some(ToolCallFormat::Aion);
+        let mut state = ToolCallState::new(ToolChoice::Auto, Some(&tools), format).unwrap();
+        let open = "<|tool_call|>";
+        assert_eq!(state.prefix_status(open).unwrap(), (true, false));
+        let grammar = state.maybe_activate_continuation_grammar(Some(open));
+        assert!(lark(&grammar.unwrap()).contains("<|/tool_call|>"));
+        let reply = format!(
+            r#"{open}{{"name": "get_weather", "arguments": {{"city": "Paris"}}}}<|/tool_call|>"#
+        );
+        assert!(state.prefix_status(&reply).unwrap().1);
+        let parsed = state
+            .finalize_for_response(&reply, None, None, None)
+            .unwrap();
+        assert_eq!(
+            parsed.tool_calls[0].function.arguments,
+            r#"{"city":"Paris"}"#
+        );
+        assert_eq!(parsed.content, None);
+    }
+
     #[test]
     fn tool_call_choice_none_does_not_activate_continuation_grammar() {
         let tools = vec![tool("get_weather")];

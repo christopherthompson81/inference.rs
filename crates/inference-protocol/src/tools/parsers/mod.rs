@@ -24,7 +24,10 @@ mod tagged_args;
 
 pub(crate) use cohere::CitationFilter;
 pub(crate) use mistral_args::mistral_more_calls_possible;
-pub(crate) use qwen::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN, has_bare_values};
+pub(crate) use qwen::{
+    AION_TOOL_CALL_CLOSE, AION_TOOL_CALL_OPEN, SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN,
+    has_aion_calls, has_bare_values,
+};
 
 use anyhow::Result;
 use llguidance::api::TopLevelGrammar;
@@ -40,6 +43,8 @@ const REQUIRED_TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
     "</tool_call>",
     SEED_TOOL_CALL_OPEN,
     SEED_TOOL_CALL_CLOSE,
+    AION_TOOL_CALL_OPEN,
+    AION_TOOL_CALL_CLOSE,
     "<|python_tag|>",
     mistral_args::CALL,
     mistral_args::ARGS,
@@ -80,6 +85,8 @@ pub enum ToolCallFormat {
     MiMo,
     /// `<seed:tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></seed:tool_call>`
     Seed,
+    /// `<|tool_call|>{"name":"...","arguments":{...}}<|/tool_call|>`
+    Aion,
     /// `<|python_tag|>{"name":"...","parameters":{...}}`
     Llama,
     /// `<|tool_call_start|>[name(arg="value")]<|tool_call_end|>`
@@ -194,6 +201,7 @@ static PARSERS: std::sync::LazyLock<Vec<Box<dyn ToolFormatParser>>> =
             Box::new(qwen::QwenParser::new(qwen::QWEN_WRAPPER)),
             Box::new(qwen::QwenParser::new(qwen::MIMO_WRAPPER)),
             Box::new(qwen::QwenParser::new(qwen::SEED_WRAPPER)),
+            Box::new(qwen::QwenParser::new(qwen::AION_WRAPPER)),
             Box::new(k2_horizon::K2HorizonParser),
             Box::new(hunyuan::HunyuanParser),
             Box::new(mistral_nemo::MistralNemoParser),
@@ -202,10 +210,9 @@ static PARSERS: std::sync::LazyLock<Vec<Box<dyn ToolFormatParser>>> =
         ]
     });
 
-/// Check whether `text` could contain a tool call prefix from any supported
-/// format.
-pub fn contains_tool_call_prefix(text: &str) -> bool {
-    PARSERS.iter().any(|p| p.could_be_tool_call(text))
+/// Check whether `text` could contain a tool call prefix from any format a model of `format` is read for.
+pub fn contains_tool_call_prefix(text: &str, format: Option<ToolCallFormat>) -> bool {
+    parsers_for(format).any(|p| p.could_be_tool_call(text))
 }
 
 /// Whether `text` ends partway into a marker that opens a call, as models without a token for the marker write it.
@@ -354,14 +361,18 @@ pub(crate) fn reply_format(format: ToolCallFormat) -> Option<&'static ReplyForma
     }
 }
 
-/// The parsers in order, after the one of the model's own format: MiMo's calls look like Qwen's.
+/// The parsers in order, after the one of the model's own format: MiMo's calls look like Qwen's. Aion's is for its own
+/// models only, since Granite 3 and Phi-4-mini write other calls after the same tag.
 fn parsers_for(
     format: Option<ToolCallFormat>,
 ) -> impl Iterator<Item = &'static dyn ToolFormatParser> {
     let own = PARSERS
         .iter()
         .filter(move |parser| Some(parser.format()) == format);
-    own.chain(PARSERS.iter()).map(AsRef::as_ref)
+    let any = PARSERS
+        .iter()
+        .filter(|parser| parser.format() != ToolCallFormat::Aion);
+    own.chain(any).map(AsRef::as_ref)
 }
 
 /// Try each parser in order to extract tool calls from `message`.
@@ -398,6 +409,9 @@ fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
         }
         ToolCallFormat::Seed => {
             strip_delimited_segments(message, SEED_TOOL_CALL_OPEN, SEED_TOOL_CALL_CLOSE)
+        }
+        ToolCallFormat::Aion => {
+            strip_delimited_segments(message, AION_TOOL_CALL_OPEN, AION_TOOL_CALL_CLOSE)
         }
         ToolCallFormat::Gemma4 => strip_delimited_segments(message, "<|tool_call>", "<tool_call|>"),
         ToolCallFormat::DeepSeek => {

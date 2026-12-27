@@ -1,5 +1,5 @@
-//! Qwen tool call parser, MiMo's, whose XML values have no newlines around them, and Seed-OSS's, which wraps such an
-//! XML body in `<seed:tool_call>`.
+//! Qwen tool call parser, MiMo's, whose XML values have no newlines around them, Seed-OSS's, which wraps such an XML
+//! body in `<seed:tool_call>`, and Aion's, which wraps the JSON one in `<|tool_call|>`.
 //!
 //! Formats:
 //! `<tool_call>{"name":"...", "arguments":{...}}</tool_call>`
@@ -23,6 +23,8 @@ static QWEN_PARAMETER_REGEX: OnceLock<Regex> = OnceLock::new();
 
 pub(crate) const SEED_TOOL_CALL_OPEN: &str = "<seed:tool_call>";
 pub(crate) const SEED_TOOL_CALL_CLOSE: &str = "</seed:tool_call>";
+pub(crate) const AION_TOOL_CALL_OPEN: &str = "<|tool_call|>";
+pub(crate) const AION_TOOL_CALL_CLOSE: &str = "<|/tool_call|>";
 
 /// The tags around each call and the format they mark.
 #[derive(Clone, Copy)]
@@ -54,6 +56,13 @@ pub(crate) const SEED_WRAPPER: CallWrapper = CallWrapper {
     framed_values: true,
 };
 
+pub(crate) const AION_WRAPPER: CallWrapper = CallWrapper {
+    open: AION_TOOL_CALL_OPEN,
+    close: AION_TOOL_CALL_CLOSE,
+    format: ToolCallFormat::Aion,
+    framed_values: true,
+};
+
 /// Whether `template` writes the values of XML calls as they are: Qwen's ends every parameter tag with a newline.
 pub(crate) fn has_bare_values(template: &str) -> bool {
     let mut openers = template.split("<parameter=").skip(1).peekable();
@@ -62,6 +71,15 @@ pub(crate) fn has_bare_values(template: &str) -> bool {
             let value = rest.split_once('>').map_or("", |(_, value)| value);
             !value.starts_with('\n') && !value.starts_with(r"\n")
         })
+}
+
+/// Whether `template` has Aion's calls, one JSON object between the tags: other models write a list after the same one.
+pub(crate) fn has_aion_calls(template: &str) -> bool {
+    template.contains(AION_TOOL_CALL_CLOSE)
+        && template
+            .split(AION_TOOL_CALL_OPEN)
+            .skip(1)
+            .any(|body| body.starts_with(r#"{"name""#) || body.starts_with(r#"{\"name\""#))
 }
 
 pub struct QwenParser {
@@ -341,7 +359,7 @@ qwen_xml_generic_param: "<parameter=" /[a-zA-Z_][a-zA-Z0-9_]*/ ">" "\n"? xml_par
 
 #[cfg(test)]
 mod tests {
-    use super::{MIMO_WRAPPER, QWEN_WRAPPER, QwenParser, SEED_WRAPPER};
+    use super::{AION_WRAPPER, MIMO_WRAPPER, QWEN_WRAPPER, QwenParser, SEED_WRAPPER};
     use crate::Tool;
     use crate::chat_template::{
         ChatTemplateValue, apply_chat_template_to, template_tool_call_format,
@@ -425,6 +443,21 @@ celsius
             r#"[{"country":"France","city":"Paris"}]"#
         );
         assert_eq!(value[0]["arguments"]["temp_units"], "celsius");
+    }
+
+    #[test]
+    fn aion_wraps_the_json_body_in_its_own_tags() {
+        let aion = QwenParser::new(AION_WRAPPER);
+        let call =
+            r#"<|tool_call|>{"name": "get_weather", "arguments": {"city": "Paris"}}<|/tool_call|>"#;
+        assert!(aion.could_be_tool_call(call));
+        assert!(!qwen().could_be_tool_call(call));
+        let value: Value = serde_json::from_str(&aion.parse(call).unwrap().unwrap()).unwrap();
+        assert_eq!(value["name"], "get_weather");
+        assert_eq!(value["arguments"]["city"], "Paris");
+        let two: Value =
+            serde_json::from_str(&aion.parse(&call.repeat(2)).unwrap().unwrap()).unwrap();
+        assert_eq!(two.as_array().unwrap().len(), 2);
     }
 
     #[test]
