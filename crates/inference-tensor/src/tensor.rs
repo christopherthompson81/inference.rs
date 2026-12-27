@@ -988,6 +988,21 @@ impl Tensor {
         self.sum_over(sum_dims.to_indexes(self.shape(), "sum")?, keepdim)
     }
 
+    // a 16-bit float tensor whose ops [`crate::quantized::cpu_exact`] runs in f32
+    pub(crate) fn is_exact_half(&self) -> bool {
+        self.device().is_cpu()
+            && matches!(self.dtype(), DType::F16 | DType::BF16)
+            && crate::quantized::cpu_exact()
+    }
+
+    fn scaled_sum(&self, sum_dims: Vec<usize>, keepdim: bool, scale: f64) -> Result<Self> {
+        if self.is_exact_half() {
+            let sum = self.to_dtype(DType::F32)?.sum_over(sum_dims, keepdim)?;
+            return (sum * scale)?.to_dtype(self.dtype());
+        }
+        self.sum_over(sum_dims, keepdim)? * scale
+    }
+
     fn sum_over(&self, sum_dims: Vec<usize>, keepdim: bool) -> Result<Self> {
         let storage = self
             .storage()
@@ -1054,7 +1069,7 @@ impl Tensor {
         let mean_dims = mean_dims.to_indexes(self.shape(), "mean-keepdim")?;
         let reduced_dim: usize = mean_dims.iter().map(|i| self.dims()[*i]).product();
         let scale = 1f64 / (reduced_dim as f64);
-        self.sum_impl(mean_dims, true)? * scale
+        self.scaled_sum(mean_dims, true, scale)
     }
 
     /// Returns the mean of all elements in the input tensor. The mean is performed over all the
@@ -1064,7 +1079,7 @@ impl Tensor {
         let mean_dims = mean_dims.to_indexes(self.shape(), "mean")?;
         let reduced_dim: usize = mean_dims.iter().map(|i| self.dims()[*i]).product();
         let scale = 1f64 / (reduced_dim as f64);
-        self.sum_impl(mean_dims, false)? * scale
+        self.scaled_sum(mean_dims, false, scale)
     }
 
     /// Gathers the maximum value across the selected dimension. The resulting shape has the same
