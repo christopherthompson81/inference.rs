@@ -380,7 +380,15 @@ fn load_f32_param(vb: &ShardedVarBuilder, len: usize, name: &str) -> Result<Tens
     }
 }
 
-fn sinkhorn_knopp(mut comb: Tensor, iters: usize, eps: f64) -> Result<Tensor> {
+fn sinkhorn_knopp(comb: Tensor, iters: usize, eps: f64) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if iters > 0 && crate::cuda::hyper::takes_sinkhorn(&comb) {
+        return crate::cuda::hyper::sinkhorn(&comb, iters, eps);
+    }
+    sinkhorn_by_ops(comb, iters, eps)
+}
+
+fn sinkhorn_by_ops(mut comb: Tensor, iters: usize, eps: f64) -> Result<Tensor> {
     if iters == 0 {
         return Ok(comb);
     }
@@ -403,6 +411,34 @@ mod tests {
     use inference_tensor::{DType, Device, Tensor};
 
     use super::*;
+
+    // over whole and cut-off thread blocks
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn the_fused_sinkhorn_matches_the_tensor_ops() -> Result<()> {
+        const TOLERANCE: f32 = 1e-6;
+        const EPS: f64 = 1e-6;
+        let Ok(cuda) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        for (tokens, streams, iters) in [(1, 4, 20), (600, 4, 20), (3, 8, 3), (5, 2, 1)] {
+            let shape = (2, tokens, streams, streams);
+            let values = (0..2 * tokens * streams * streams)
+                .map(|i| ((i * 37 + i / 7) % 211) as f32 / 40.0 - 2.0)
+                .collect::<Vec<_>>();
+            let logits = Tensor::from_vec(values, shape, &Device::Cpu)?;
+            let comb = (inference_tensor::nn::ops::softmax_last_dim(&logits)? + EPS)?;
+            let expected = sinkhorn_by_ops(comb.clone(), iters, EPS)?;
+            let comb = comb.to_device(&cuda)?;
+            assert!(crate::cuda::hyper::takes_sinkhorn(&comb));
+            let got = crate::cuda::hyper::sinkhorn(&comb, iters, EPS)?;
+            let off = (got.to_device(&Device::Cpu)? - &expected)?.abs()?;
+            let off = off.max_all()?.to_scalar::<f32>()?;
+            assert!(off < TOLERANCE, "{shape:?}, {iters} iterations: {off}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn sinkhorn_produces_doubly_stochastic_matrix() -> Result<()> {

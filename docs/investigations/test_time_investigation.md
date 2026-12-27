@@ -739,3 +739,22 @@ suite's wall.
 Implication: what the sweeps over every tiny model have left is spread over many models and ops, with no hot spot on the
 CPU. The next levers are the type matrix (a third of its time quantizes weights, one type after another) and fused CUDA
 kernels for ops made of many small ones, `sinkhorn_knopp` first.
+
+## Run 27 - 2026-12-26 21:30
+
+Question: does one fused kernel for `sinkhorn_knopp`, 117 small launches a call at 20 iterations, shorten the sweeps?
+
+Command: the CUDA build's chunk sweep, text prefix sweep and DeepSeek-V4 and GLM-5 tests, alone, with the tensor ops and
+with the kernel (a temporary switch; one run each for the sweeps, the best of two for the others); then 122 calls in a
+row, a DeepSeek-V4 token's worth (61 layers, two each), on a 3090.
+
+Finding:
+- Tests of these models that use the GPU: 9-26% less wall (`dspark_drafts` 1.63 to 1.20 s).
+- The sweeps hardly move: chunks 8.84 to 8.50 s, text prefixes 3.73 to 3.68 s. A few of their models normalize so.
+- 122 calls at 1 token: 58 ms by tensor ops, 5.2 ms with a kernel taking any stream count, whose matrix sits in local
+  memory, 0.54 ms with one compiled for 4 streams, whose matrix stays in registers. At 2,048 tokens: 58, 5.3 and 1.2 ms.
+- The same loop on the CPU changed no test's time, so the CPU keeps the tensor ops.
+
+Implication: the kernel is worth having for the models, not for the suite. No single op's launches hold the sweeps up, so
+fusing more of them for the suite's sake is not worth it. The chunk sweep takes 9 s alone and took 155 s in the suite:
+what is left there is contention.
