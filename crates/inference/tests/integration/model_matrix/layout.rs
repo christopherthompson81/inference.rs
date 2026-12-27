@@ -20,6 +20,8 @@ const YOLO_CLASSES: usize = 3;
 const YOLO_REG_MAX: usize = 16;
 const LAYOUT_INPUT: usize = 96;
 const MIN_F32_TOL: f32 = 2e-3;
+// the models whose products run exact: rounding to f16 puts them ~6e-4 off, or on some inputs a whole box
+const EXACT_F32_TOL: f32 = 1e-4;
 const MIN_F16_TOL: f32 = 5e-3;
 const MIN_BF16_TOL: f32 = 2e-2;
 
@@ -300,8 +302,12 @@ fn cases() -> Vec<Case> {
     vec![
         Case::new("msda", run_msda).fixed_reference(),
         Case::new("doclayout_yolo", move |i| run_doclayout_yolo(&yolo_ckpt, i)).fixed_reference(),
-        Case::new("pp_doclayout_v3", run_pp_doclayout_v3).fixed_reference(),
-        Case::new("pp_doclayout_v4", run_pp_doclayout_v4).fixed_reference(),
+        Case::new("pp_doclayout_v3", run_pp_doclayout_v3)
+            .fixed_reference()
+            .with_dtype_tolerance(DType::F32, EXACT_F32_TOL),
+        Case::new("pp_doclayout_v4", run_pp_doclayout_v4)
+            .fixed_reference()
+            .with_dtype_tolerance(DType::F32, EXACT_F32_TOL),
     ]
 }
 

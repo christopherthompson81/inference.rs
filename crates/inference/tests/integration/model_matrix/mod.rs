@@ -162,7 +162,8 @@ async fn load(
     Ok(builder.build().await?)
 }
 
-// each position's log-prob of the next token, less the row's mean (the vocabulary's -ln(V) every row shares)
+// each scored position's log-prob of the next token, less their mean (the vocabulary's -ln(V) every row shares); zero
+// for the prompt positions a decode run leaves unscored
 async fn scores(model: &Model, decode_from: Option<usize>) -> anyhow::Result<Vec<f32>> {
     let scored = model
         .prompt_logits(PromptLogitsRequest {
@@ -175,14 +176,15 @@ async fn scores(model: &Model, decode_from: Option<usize>) -> anyhow::Result<Vec
             audio: Vec::new(),
         })
         .await?;
-    let row: Vec<f32> = scored
-        .token_logprobs
-        .iter()
-        .skip(1)
-        .map(|l| l.unwrap_or(f32::NAN))
-        .collect();
-    let mean = row.iter().sum::<f32>() / row.len() as f32;
-    Ok(row.iter().map(|l| l - mean).collect())
+    let row = &scored.token_logprobs[1..];
+    let known = row.iter().flatten().count();
+    anyhow::ensure!(
+        known == row.len() - decode_from.unwrap_or(0),
+        "scored {known} of {} positions",
+        row.len()
+    );
+    let mean = row.iter().flatten().sum::<f32>() / known as f32;
+    Ok(row.iter().map(|l| l.map_or(0.0, |l| l - mean)).collect())
 }
 
 fn run(
