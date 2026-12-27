@@ -2,6 +2,7 @@ use inference_protocol::chat_template::{ChatTemplate, is_chat_template_request_e
 
 use crate::{
     AudioInput, ModelCategory, RequestMessage, Response, SupportedModality, VideoInput,
+    kv_cache::RecurrentSnapshotSlot,
     panics::contain_panic,
     pipeline::{
         KvCache, NormalCache, is_inputs_processor_validation_error,
@@ -36,7 +37,7 @@ use crate::{
 
 use super::{
     AGENTIC_LOOP_REENTRY_SENTINEL, Engine, TERMINATE_ALL_NEXT_STEP,
-    registered_tool_active_for_request,
+    recurrent_slot::take_recurrent_slot, registered_tool_active_for_request,
 };
 
 const LATE_INTERACTION_ONLY_RANKS: &str = "this is a late-interaction model (ColBERT): it gives a vector per token, \
@@ -864,21 +865,14 @@ impl Engine {
                     .map_err(|e| Response::InternalError(e.into()))?
             };
 
-            // Otherwise the slot this request takes could evict the very snapshot it matched
-            if let Some(MatchingCache::Normal {
-                recurrent_snapshot: Some(snapshot),
-                ..
-            }) = &prefill_cache
-            {
-                let pipeline = get_mut_arcmutex!(self.pipeline);
-                if pipeline.cache().is_hybrid() {
-                    pipeline
-                        .cache()
-                        .hybrid()
-                        .touch_recurrent_snapshot(*snapshot);
-                }
-            }
-            self.assign_recurrent_slot(&mut seq)?;
+            let matched = match &prefill_cache {
+                Some(MatchingCache::Normal {
+                    recurrent_snapshot: Some(snapshot),
+                    ..
+                }) => Some(*snapshot),
+                _ => self.matched_paged_snapshot(&seq),
+            };
+            self.assign_recurrent_slot(&mut seq, matched)?;
             // after the slot, which could otherwise reclaim the restored snapshot's
             self.promote_stored_prefix(&seq);
 
@@ -1740,7 +1734,11 @@ impl Engine {
         Ok(())
     }
 
-    fn assign_recurrent_slot(&self, seq: &mut Sequence) -> Result<(), Box<Response>> {
+    fn assign_recurrent_slot(
+        &self,
+        seq: &mut Sequence,
+        matched: Option<RecurrentSnapshotSlot>,
+    ) -> Result<(), Box<Response>> {
         let pipeline = get_mut_arcmutex!(self.pipeline);
         if pipeline.get_metadata().no_kv_cache || !pipeline.cache().is_hybrid() {
             return Ok(());
@@ -1748,11 +1746,7 @@ impl Engine {
         let defer_initialization = pipeline.get_metadata().cache_config.is_some();
         let mut hybrid_cache = pipeline.cache().hybrid();
         let generation_before = hybrid_cache.recurrent_storage_generation();
-        let slot = if defer_initialization {
-            hybrid_cache.reserve_seq_uninitialized(*seq.id())
-        } else {
-            hybrid_cache.allocate_seq(*seq.id())
-        };
+        let slot = take_recurrent_slot(&mut hybrid_cache, matched, *seq.id(), defer_initialization);
         let storage_changed = hybrid_cache.recurrent_storage_generation() != generation_before;
         drop(hybrid_cache);
         if storage_changed {
