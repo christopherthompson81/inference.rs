@@ -28,6 +28,8 @@ const TOKENIZER: &str = "tokenizer.json";
 const CLONING: &str = "german";
 // of the largest value
 const CPU_TOL: f32 = 1e-3;
+// one ulp of the cloned clip moves the speech after it by up to 1.5e-3 from the reference
+const CPU_CLONED_SPEECH_TOL: f32 = 3e-3;
 const CUDA_TOL: f32 = 5e-3;
 // CUDA's attention rounds to f16, which feeding each frame back multiplies: it is held to the first 4 frames of 8 values
 const OPENING: usize = 4 * 8;
@@ -166,21 +168,28 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
         let (dir, voice) = written(root.path(), name, checkpoint)?;
         for device in devices() {
             let tol = if device.is_cpu() { CPU_TOL } else { CUDA_TOL };
-            let mut check = |what: String, ours: &[f32], stride: usize, expected: &[f32]| {
-                let off = samples_off_by(ours, stride, expected)?;
-                eprintln!("{device:?} {name}: {what} off by {off}");
-                if off > tol {
-                    failures.push(format!("{device:?} {name}: {what} off by {off}"));
-                }
-                anyhow::Ok(())
-            };
+            let mut check =
+                |what: String, ours: &[f32], stride: usize, expected: &[f32], tol: f32| {
+                    let off = samples_off_by(ours, stride, expected)?;
+                    eprintln!("{device:?} {name}: {what} off by {off}");
+                    if off > tol {
+                        failures.push(format!("{device:?} {name}: {what} off by {off}"));
+                    }
+                    anyhow::Ok(())
+                };
             let model = PocketTts::load(&dir, std::slice::from_ref(&voice), &device)?;
 
             let decoded = &checkpoint.decoded;
             let latents = noise(decoded.seed, decoded.frames * 8, 1.0);
             let latents = Tensor::from_vec(latents, (decoded.frames, 8), &device)?;
             let samples = model.codec().decode(&latents)?;
-            check("decoded".into(), &samples, decoded.stride, &decoded.samples)?;
+            check(
+                "decoded".into(),
+                &samples,
+                decoded.stride,
+                &decoded.samples,
+                tol,
+            )?;
 
             let heard = &checkpoint.clip;
             let cache = model.clip(&reference)?;
@@ -190,7 +199,7 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
                 let half = half.expect("the clip was read");
                 state.extend(half.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?);
             }
-            check("the clip".into(), &state, heard.stride, &heard.samples)?;
+            check("the clip".into(), &state, heard.stride, &heard.samples, tol)?;
 
             for said in &checkpoint.said {
                 let sampling = PocketTtsSampling {
@@ -217,7 +226,7 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
                         OPENING
                     };
                     let kept = &said.latents[i][..compared.div_ceil(KEPT_LATENTS)];
-                    check(what, &latents[..compared], KEPT_LATENTS, kept)?;
+                    check(what, &latents[..compared], KEPT_LATENTS, kept, tol)?;
                 }
                 if !device.is_cpu() {
                     continue;
@@ -225,7 +234,12 @@ fn each_part_and_the_whole_match_the_published_code() -> anyhow::Result<()> {
                 let mut noise = signed(said.seed);
                 let samples = model.speak(&said.text, start(said.clip)?, &sampling, &mut noise)?;
                 let what = format!("speech of {:.20}", said.text);
-                check(what, &samples, said.stride, &said.samples)?;
+                let tol = if said.clip {
+                    CPU_CLONED_SPEECH_TOL
+                } else {
+                    tol
+                };
+                check(what, &samples, said.stride, &said.samples, tol)?;
             }
         }
     }
