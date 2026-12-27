@@ -29,7 +29,7 @@ mod traces;
 use crate::{
     lfm2_audio_tiny::{
         CPU_SPEECH_TOL, CPU_TOL, CUDA_SPEECH_TOL, CUDA_TOL, Chat, FIXTURES, PCM_PEAK,
-        SPEECH_VISIBLE, difference, speaking_checkpoint, speech,
+        SPEECH_VISIBLE, VULKAN_TOL, difference, speaking_checkpoint, speech,
     },
     lfm2_bidirectional_tiny::{device_name, devices},
     speech_drawn::samples_off_by,
@@ -315,9 +315,10 @@ pub async fn assert_replies(checkpoint: &Path, expected: &Replies) -> anyhow::Re
         .into_iter()
         .flat_map(|device| [(device.clone(), None), (device, Some(None))]);
     for (device, paged) in runs {
-        let (tol, text_tol) = match device.is_cpu() {
-            true => (CPU_SPEECH_TOL, CPU_TOL),
-            false => (CUDA_SPEECH_TOL, CUDA_TOL),
+        let (tol, text_tol) = match (device.is_cpu(), device.is_vulkan()) {
+            (true, _) => (CPU_SPEECH_TOL, CPU_TOL),
+            (_, true) => (CUDA_SPEECH_TOL, VULKAN_TOL),
+            _ => (CUDA_SPEECH_TOL, CUDA_TOL),
         };
         let device = device_name(&device);
         let model = load(checkpoint, device, paged).await?;
