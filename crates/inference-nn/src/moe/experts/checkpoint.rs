@@ -112,6 +112,38 @@ impl<'a> ExpertCheckpoint<'a> {
                     shard(shard_dim, self.rank, self.world_size),
                 )
             }
+            ExpertSourceLayout::FlatStacked {
+                gate,
+                up,
+                down,
+                down_transposed,
+            } => {
+                let (name, transpose) = match proj {
+                    ExpertProj::Gate => (*gate, false),
+                    ExpertProj::Up => (*up, false),
+                    ExpertProj::Down => (*down, *down_transposed),
+                };
+                let full = self
+                    .vb
+                    .get(
+                        (num_experts * cfg.moe_intermediate_size, cfg.hidden_size),
+                        name,
+                    )?
+                    .reshape((num_experts, cfg.moe_intermediate_size, cfg.hidden_size))?;
+                let full = if transpose {
+                    full.transpose(1, 2)?.contiguous()?
+                } else {
+                    full
+                };
+                if self.world_size > 1 {
+                    let shard_dim = if transpose { 2 } else { 1 };
+                    let inter_shard = cfg.moe_intermediate_size / self.world_size;
+                    full.narrow(shard_dim, self.rank * inter_shard, inter_shard)?
+                        .contiguous()
+                } else {
+                    Ok(full)
+                }
+            }
         }
     }
 
@@ -119,7 +151,10 @@ impl<'a> ExpertCheckpoint<'a> {
     pub(super) fn stacked_enk(&self) -> Result<(Tensor, Tensor)> {
         let cfg = self.cfg;
         let num_experts = cfg.num_experts;
-        if let ExpertSourceLayout::Stacked = self.layout {
+        if matches!(
+            self.layout,
+            ExpertSourceLayout::Stacked | ExpertSourceLayout::FlatStacked { .. }
+        ) {
             let gate_up = Tensor::cat(
                 &[
                     &self.stacked_proj(ExpertProj::Gate)?,
@@ -357,6 +392,13 @@ pub(super) enum ExpertSourceLayout {
     Fused { transposed: bool, inter: usize },
     /// `{gate,up,down}_proj.weight`, each a `[E, out, in]` stack (Step-3.5).
     Stacked,
+    /// Flat 2D `[E * inter, hidden]` tensors without `.weight` (DBRX: `w1`, `v1`, `w2` with `w2` transposed).
+    FlatStacked {
+        gate: &'static str,
+        up: &'static str,
+        down: &'static str,
+        down_transposed: bool,
+    },
 }
 
 // a stack's name is its canonical key's last part
@@ -382,6 +424,18 @@ impl ExpertSourceLayout {
 
         if shape_of(&format!("{}.weight", stacked_name(proj))).is_some_and(|dims| dims.len() == 3) {
             return Some(Self::Stacked);
+        }
+
+        if shape_of("w1").is_some_and(|dims| dims.len() == 2)
+            && shape_of("v1").is_some_and(|dims| dims.len() == 2)
+            && shape_of("w2").is_some_and(|dims| dims.len() == 2)
+        {
+            return Some(Self::FlatStacked {
+                gate: "w1",
+                up: "v1",
+                down: "w2",
+                down_transposed: true,
+            });
         }
 
         let gu = shape_of("gate_up_proj")?;
@@ -454,6 +508,9 @@ impl ExpertSourceLayout {
                 &inference_tensor::Device::Cpu,
                 None,
             ),
+            Self::FlatStacked { .. } => inference_tensor::bail!(
+                "rebuilding flat 2D expert projections without num_experts is unsupported"
+            ),
         }
     }
 
@@ -516,7 +573,7 @@ impl ExpertSourceLayout {
                     ExpertProj::Down => Ok(Some(bias)),
                 }
             }
-            Self::Stacked => Ok(None),
+            Self::Stacked | Self::FlatStacked { .. } => Ok(None),
         }
     }
 }

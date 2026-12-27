@@ -3273,6 +3273,31 @@ impl Mlp {
         hidden_act: Activation,
         comm: &Arc<inference_quant::Comm>,
     ) -> Result<Self> {
+        Self::new_merged_named(
+            vb,
+            hidden_size,
+            intermediate_size,
+            chunks,
+            quantization_config,
+            hidden_act,
+            "gate_up_proj",
+            "down_proj",
+            comm,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_merged_named(
+        vb: ShardedVarBuilder,
+        hidden_size: usize,
+        intermediate_size: usize,
+        chunks: usize,
+        quantization_config: &Option<QuantizedConfig>,
+        hidden_act: Activation,
+        gate_up_name: &'static str,
+        down_name: &'static str,
+        comm: &Arc<inference_quant::Comm>,
+    ) -> Result<Self> {
         assert!(chunks == 2, "Only gate_up_proj merge is supported!");
         let packed = ColumnParallelLayer::new_packed_from_fused(
             hidden_size,
@@ -3280,7 +3305,7 @@ impl Mlp {
             2,
             quantization_config,
             comm,
-            vb.pp("gate_up_proj"),
+            vb.pp(gate_up_name),
         )?;
         let (gate, up, merged_gate_up) = match &packed {
             Some(group) => (
@@ -3296,7 +3321,7 @@ impl Mlp {
                     quantization_config,
                     false,
                     comm,
-                    vb.pp("gate_up_proj"),
+                    vb.pp(gate_up_name),
                 )?;
                 (
                     gate_up_projs[0].to_owned(),
@@ -3315,7 +3340,7 @@ impl Mlp {
                 quantization_config,
                 false,
                 comm,
-                vb.pp("down_proj"),
+                vb.pp(down_name),
             )?,
             merged_gate_up,
             act: hidden_act,
@@ -3518,9 +3543,29 @@ impl FusedGateUpMlp {
         act: Activation,
         linear: impl Fn(usize, usize, ShardedVarBuilder) -> Result<Arc<dyn QuantMethod>>,
     ) -> Result<Self> {
+        Self::new_named(
+            vb,
+            hidden_size,
+            intermediate_size,
+            act,
+            "gate_up_proj",
+            "down_proj",
+            linear,
+        )
+    }
+
+    pub fn new_named(
+        vb: ShardedVarBuilder,
+        hidden_size: usize,
+        intermediate_size: usize,
+        act: Activation,
+        gate_up_name: &'static str,
+        down_name: &'static str,
+        linear: impl Fn(usize, usize, ShardedVarBuilder) -> Result<Arc<dyn QuantMethod>>,
+    ) -> Result<Self> {
         Ok(Self {
-            gate_up: linear(hidden_size, 2 * intermediate_size, vb.pp("gate_up_proj"))?,
-            down: linear(intermediate_size, hidden_size, vb.pp("down_proj"))?,
+            gate_up: linear(hidden_size, 2 * intermediate_size, vb.pp(gate_up_name))?,
+            down: linear(intermediate_size, hidden_size, vb.pp(down_name))?,
             act,
             params: vec![hidden_size, intermediate_size],
         })

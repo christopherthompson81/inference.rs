@@ -47,6 +47,7 @@ pub mod minicpm3;
 pub mod mistral4;
 mod moonvit_inputs;
 pub mod nemochonk;
+pub mod plm;
 pub mod prompts;
 mod recurrent_pass;
 #[cfg(test)]
@@ -73,5 +74,6 @@ inference_nn::json_config!(
     minicpm3::MiniCpm3Config,
     mistral4::Mistral4Config,
     mistral4::MistralSmall4Config,
+    plm::PlmConfig,
     youtu_vl::YoutuVlConfig,
 );

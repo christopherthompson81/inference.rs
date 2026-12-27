@@ -13,13 +13,14 @@ pub use mla::{MlaAttention, MlaConfig, O_PROJ, VALUE_GATE, mla_softmax_scale};
 
 use crate::model::{NormalLoadingMetadata, NormalModel};
 use crate::{
+    amoe::MlpLayer,
     decoder::{
         CausalLm, DecoderLayer, DecoderStack, LayerActs, LayerAttention, LayerBuilder, LayerFfn,
         LayerLoad, LayerNorms, MlpKind, MtpHead, MtpHeadParts, MtpPlace, MtpSpec, Norm, NormKind,
         NormNames, StackShape, StandardMtpBlock, build_layer,
     },
     device_map::{DeviceMapper, DummyDeviceMapper},
-    layers::{Activation, Mlp, RmsNorm},
+    layers::{Activation, Mlp, PlainMlp, RmsNorm},
     moe::{GroupedRouter, GroupedRouterConfig, MoEExperts, MoEExpertsConfig},
     paged_attention::{AttentionImplementation, ModelConfigMetadata, PagedAttention},
     utils::unvarbuilder::UnVarBuilder,
@@ -454,16 +455,23 @@ impl Moe {
     }
 }
 
+const PLAIN_UP_DOWN: [crate::amoe::AnyMoeLoraTarget; 2] = [
+    crate::amoe::AnyMoeLoraTarget::up("up_proj"),
+    crate::amoe::AnyMoeLoraTarget::down("down_proj"),
+];
+
 /// A family layer's feed-forward: a routed MoE block, or a dense MLP on the first dense layers.
 pub enum MoeOrMlp {
     Moe(Box<Moe>),
     Mlp(Mlp),
+    Plain(PlainMlp),
 }
 
 impl LayerFfn for MoeOrMlp {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
             Self::Mlp(mlp) => mlp.forward(xs),
+            Self::Plain(mlp) => mlp.forward(xs),
             Self::Moe(moe) => moe.forward(xs),
         }
     }
@@ -496,6 +504,7 @@ struct FamilyLayers<'a, T: FamilyAttention> {
     windowed_ropes: HashMap<DeviceLocation, Arc<T::Rope>>,
     real_device: Device,
     dsa_shared: Arc<crate::dsa::DsaSharedState>,
+    plain_mlp: bool,
 }
 
 impl<T: FamilyAttention> LayerBuilder for FamilyLayers<'_, T> {
@@ -532,6 +541,17 @@ impl<T: FamilyAttention> LayerBuilder for FamilyLayers<'_, T> {
                 vb.pp("mlp"),
                 self.real_device.clone(),
             )?))
+        } else if self.plain_mlp {
+            MoeOrMlp::Plain(PlainMlp::new(
+                load.mapper
+                    .set_device(load.layer_idx, vb.pp("mlp"), load.loading_isq),
+                &[cfg.hidden_size, cfg.intermediate_size],
+                &PLAIN_UP_DOWN,
+                false,
+                &cfg.quantization_config,
+                cfg.hidden_act,
+                load.comm,
+            )?)
         } else {
             MoeOrMlp::Mlp(Mlp::new(
                 load.mapper
@@ -577,6 +597,8 @@ fn family_shape<'a, C>(
         embed_scale: cfg.embed_scale,
         embed_norm: None,
         gated_residuals: None,
+        layer_gains: None,
+        residual_mlp: None,
         final_logit_softcap: None,
         mlp: MlpKind::Gated,
         lm_head_bias: false,
@@ -603,6 +625,25 @@ pub fn new_family_model<T: FamilyAttention>(
     )
 }
 
+/// As [`new_family_model`], using an ungated `up_proj`/`down_proj` MLP (PLM).
+pub fn new_family_model_plain_mlp<T: FamilyAttention>(
+    cfg: &FamilyConfig<T::Config>,
+    vb: ShardedVarBuilder,
+    is_gptx: bool,
+    normal_loading_metadata: NormalLoadingMetadata,
+    attention_mechanism: AttentionImplementation,
+) -> Result<FamilyModel<T>> {
+    new_family_model_inner(
+        cfg,
+        vb,
+        is_gptx,
+        normal_loading_metadata,
+        attention_mechanism,
+        "model",
+        true,
+    )
+}
+
 /// As [`new_family_model`], loading and reporting residual tensors under a dotted `model_prefix` (for example
 /// `"model.language_model"` inside a multimodal checkpoint).
 pub fn new_family_model_with_prefix<T: FamilyAttention>(
@@ -613,8 +654,34 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
     attention_mechanism: AttentionImplementation,
     model_prefix: &'static str,
 ) -> Result<FamilyModel<T>> {
+    new_family_model_inner(
+        cfg,
+        vb,
+        is_gptx,
+        normal_loading_metadata,
+        attention_mechanism,
+        model_prefix,
+        false,
+    )
+}
+
+fn new_family_model_inner<T: FamilyAttention>(
+    cfg: &FamilyConfig<T::Config>,
+    vb: ShardedVarBuilder,
+    is_gptx: bool,
+    normal_loading_metadata: NormalLoadingMetadata,
+    attention_mechanism: AttentionImplementation,
+    model_prefix: &'static str,
+    plain_mlp: bool,
+) -> Result<FamilyModel<T>> {
     let layer_windows = cfg.layer_windows();
-    let shape = family_shape(cfg, &layer_windows, model_prefix);
+    let mut shape = family_shape(cfg, &layer_windows, model_prefix);
+    if plain_mlp {
+        shape.mlp = MlpKind::Plain {
+            projections: &PLAIN_UP_DOWN,
+            bias: false,
+        };
+    }
     let loading_isq = normal_loading_metadata.loading_isq;
     let dtype = vb.dtype();
     let vb_model = model_prefix
@@ -635,14 +702,17 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
                 windowed_ropes: windowed.transpose()?.unwrap_or_default(),
                 real_device: load.device.clone(),
                 dsa_shared: dsa_shared.clone(),
+                plain_mlp,
             };
             let layer_windows = cfg.layer_windows();
-            build_layer(
-                &builder,
-                &family_shape(&cfg, &layer_windows, model_prefix),
-                load,
-                vb,
-            )
+            let mut layer_shape = family_shape(&cfg, &layer_windows, model_prefix);
+            if plain_mlp {
+                layer_shape.mlp = MlpKind::Plain {
+                    projections: &PLAIN_UP_DOWN,
+                    bias: false,
+                };
+            }
+            build_layer(&builder, &layer_shape, load, vb)
         })
     };
     let mut stack = DecoderStack::new_rebuilding(
@@ -675,6 +745,7 @@ pub fn new_family_model_with_prefix<T: FamilyAttention>(
                 windowed_ropes: windowed.transpose()?.unwrap_or_default(),
                 real_device: real_device.clone(),
                 dsa_shared: Arc::new(crate::dsa::DsaSharedState::default()),
+                plain_mlp,
             })
         },
     )?;
@@ -794,6 +865,8 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
         },
         streams: None,
         gated_residuals: None,
+        layer_gains: None,
+        residual_mlp: None,
         parallel: false,
     };
     let shared_norm_vb = names

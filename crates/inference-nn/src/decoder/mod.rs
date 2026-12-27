@@ -231,6 +231,8 @@ pub enum NormKind {
     Rms,
     Gemma,
     Layer,
+    /// A LayerNorm whose stored weight has 1 added to it (`(1 + weight) * norm(x) + bias`, Nemotron).
+    Layer1p,
     F32Rms,
     /// A LayerNorm with a weight and no bias (Cohere).
     LayerNoBias,
@@ -483,6 +485,23 @@ pub struct SinkSpec {
     pub sliding: bool,
 }
 
+/// A dense gated MLP run on `attn_out + residual` in parallel with a layer's MoE on `residual` (Snowflake Arctic).
+#[derive(Clone, Copy, Debug)]
+pub struct ResidualMlpSpec {
+    pub name: &'static str,
+    pub norm: &'static str,
+    pub intermediate_size: usize,
+    pub projections: ExpertProjNames,
+}
+
+/// Scalar gains on a layer's attention, MLP and embedding skip outputs (Talkie).
+#[derive(Clone, Copy, Debug)]
+pub struct LayerGainsSpec {
+    pub attn: (&'static str, &'static str),
+    pub mlp: (&'static str, &'static str),
+    pub embed_skip: (&'static str, &'static str),
+}
+
 /// The shape and switches of one decoder stack; a model's config builds it.
 #[derive(Clone, Debug, Default)]
 pub struct DecoderSpec {
@@ -493,8 +512,14 @@ pub struct DecoderSpec {
     /// The width q, k and v read, when not `hidden_size` (EAGLE-3's concatenated embedding and fused state).
     pub attention_input_size: Option<usize>,
     pub intermediate_size: usize,
+    /// Per-layer dense MLP intermediate sizes (empty for uniform `intermediate_size`; `0` skips the FFN).
+    pub layer_intermediate_sizes: Vec<usize>,
     pub num_heads: usize,
     pub num_kv_heads: usize,
+    /// Per-layer query head counts (empty for uniform; `0` skips attention and its input norm).
+    pub layer_heads: Vec<usize>,
+    /// Per-layer K/V head counts (empty for uniform; `0` with `heads > 0` runs a single linear projection).
+    pub layer_kv_heads: Vec<usize>,
     pub head_dim: usize,
     pub hidden_act: Activation,
     /// Each layer's activations (an MTP layer's after the stack's); a layer past the end takes `hidden_act`.
@@ -504,11 +529,15 @@ pub struct DecoderSpec {
     pub rope: RopeKind,
     /// The checkpoint's queries and keys rotate in adjacent pairs, not as two halves.
     pub adjacent_rope: bool,
+    /// The checkpoint's RoPE uses `+sin` / `-sin` inverted relative to standard half-split RoPE (Talkie safetensors).
+    pub inverse_rope: bool,
     pub max_position_embeddings: usize,
     pub qkv_bias: bool,
     /// q, k and v clamped to `[-clip, clip]` after their projections (OLMo 1).
     pub clip_qkv: Option<f64>,
     pub qk_norm: Option<QkNorm>,
+    /// Per-head scalar gain `(module, tensor)` multiplying `q` after `qk_norm` (Talkie).
+    pub q_head_gain: Option<(&'static str, &'static str)>,
     /// A weightless RMS norm of each head's output, before the gate and the output projection (Muse Spark).
     pub heads_norm: bool,
     /// Layers that skip RoPE (NoPE).
@@ -555,6 +584,8 @@ pub struct DecoderSpec {
     pub o_bias: bool,
     /// The attention output projection's name, when not `o_proj`.
     pub o_proj_name: Option<&'static str>,
+    /// Linear-attention projection name when a layer has `heads > 0` and `kv_heads == 0` (DeciLM's `linear_attn`).
+    pub linear_attn_name: Option<&'static str>,
     /// q, k and v come from one `qkv_proj`; it and the output projection are replicated, not split across ranks.
     pub fused_qkv: bool,
     /// The ranks an FP8 `qkv_proj` was saved over, each writing its rows of q, k and v together.
@@ -571,8 +602,13 @@ pub struct DecoderSpec {
     pub embed_scale: Option<f64>,
     pub embed_norm: Option<EmbedNorm>,
     pub gated_residuals: Option<GatedResiduals>,
+    pub layer_gains: Option<LayerGainsSpec>,
+    /// A dense gated MLP run on `attn_out + residual` alongside a parallel MoE (Snowflake Arctic).
+    pub residual_mlp: Option<ResidualMlpSpec>,
     /// Multiplies the output logits.
     pub logit_scale: Option<f64>,
+    /// Scalar `(module, tensor)` at the root multiplying the output logits when `logit_scale` is unset (Talkie).
+    pub lm_head_gain: Option<(&'static str, &'static str)>,
     /// Tokens the model is trained on and never writes: their logits become the lowest there is (Chameleon's images).
     pub muted_tokens: Vec<u32>,
     pub mlp: MlpKind,
@@ -662,6 +698,9 @@ impl DecoderSpec {
 
     /// The heads of layer `layer`.
     pub(crate) fn heads(&self, layer: usize) -> usize {
+        if let Some(&heads) = self.layer_heads.get(layer) {
+            return heads;
+        }
         match self.local_heads {
             Some(heads) if self.layer_windows[layer].is_some() => heads,
             _ => self.num_heads,
@@ -670,7 +709,23 @@ impl DecoderSpec {
 
     /// The K/V heads of layer `layer`.
     pub(crate) fn kv_heads(&self, layer: usize) -> usize {
+        if let Some(&kv_heads) = self.layer_kv_heads.get(layer) {
+            return kv_heads;
+        }
         self.kv_heads_of(self.layer_windows[layer].is_some())
+    }
+
+    /// The dense MLP intermediate size of layer `layer`.
+    pub(crate) fn intermediate_size(&self, layer: usize) -> usize {
+        self.layer_intermediate_sizes
+            .get(layer)
+            .copied()
+            .unwrap_or(self.intermediate_size)
+    }
+
+    /// Whether every layer has the same non-zero attention head shape (required by PagedAttention).
+    pub fn has_uniform_attention(&self) -> bool {
+        self.layer_heads.is_empty() && self.layer_kv_heads.is_empty()
     }
 
     pub(crate) fn kv_heads_of(&self, sliding: bool) -> usize {
@@ -876,6 +931,8 @@ impl DecoderSpec {
             embed_scale: self.embed_scale,
             embed_norm: self.embed_norm,
             gated_residuals: self.gated_residuals.as_ref(),
+            layer_gains: self.layer_gains,
+            residual_mlp: self.residual_mlp,
             final_logit_softcap: self.final_logit_softcap,
             mlp: self.mlp,
             lm_head_bias: self.lm_head_bias,
@@ -963,14 +1020,26 @@ enum ValueProj {
     Experts(Box<ValueExperts>),
 }
 
-/// Separate q/k/v/o projections, optional per-head q/k RMS norm, RoPE, and the engine's attention dispatch.
-pub struct AttentionBlock {
+/// Separate q/k/v/o projections, optional per-head q/k RMS norm, RoPE, and the engine's attention dispatch,
+/// or a single linear projection / no-op for NAS architectures (DeciLM).
+pub enum AttentionBlock {
+    Full(Box<FullAttention>),
+    Linear {
+        proj: Arc<dyn QuantMethod>,
+        name: &'static str,
+    },
+    NoOp,
+}
+
+pub struct FullAttention {
     qkv: QkvProj,
     o_proj: Arc<dyn QuantMethod>,
     o_proj_name: &'static str,
     qkv_proj_name: &'static str,
     qk_norm: Option<(QkNorm, Norm, Norm)>,
+    q_head_gain: Option<((&'static str, &'static str), Tensor)>,
     heads_norm: Option<Norm>,
+    inverse_rope: bool,
     clip_qkv: Option<f64>,
     num_heads: usize,
     num_kv_heads: usize,
@@ -1050,6 +1119,11 @@ pub trait LayerAttention: Send + Sync + 'static {
         false
     }
 
+    /// Whether this layer skips attention (and its input norm) completely.
+    fn is_noop(&self) -> bool {
+        false
+    }
+
     /// The tensors ISQ leaves alone, under `self_attn`.
     fn add_residual(&self, uvb: &UnVarBuilder);
 
@@ -1103,6 +1177,11 @@ pub trait LayerFfn: Send + Sync + 'static {
         true
     }
 
+    /// Whether this layer skips its feed-forward (and its pre-FFN norm) completely.
+    fn is_noop(&self) -> bool {
+        false
+    }
+
     /// The dense MLP AnyMoE can wrap in experts, when this is one.
     fn as_mlp(&self) -> Option<&dyn MlpLayer> {
         None
@@ -1113,14 +1192,19 @@ pub trait LayerFfn: Send + Sync + 'static {
     }
 }
 
-/// A layer's dense MLP or its experts.
+/// A layer's dense MLP, its experts, or a no-op.
 pub enum Ffn {
     Dense(Box<dyn MlpLayer>, &'static str),
     Moe(Box<SparseMoe>),
+    NoOp,
 }
 
 impl LayerFfn for Ffn {
     const AMOE: bool = true;
+
+    fn is_noop(&self) -> bool {
+        matches!(self, Self::NoOp)
+    }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
@@ -1129,6 +1213,7 @@ impl LayerFfn for Ffn {
                 inference_tensor::bail!("this router reads its layer's input")
             }
             Self::Moe(moe) => moe.forward(xs, xs),
+            Self::NoOp => Ok(xs.clone()),
         }
     }
     fn forward_in_layer(
@@ -1146,6 +1231,7 @@ impl LayerFfn for Ffn {
         match self {
             Self::Dense(_, name) => name,
             Self::Moe(moe) => moe.name(),
+            Self::NoOp => MLP,
         }
     }
     fn moe_experts(&self) -> bool {
@@ -1153,7 +1239,7 @@ impl LayerFfn for Ffn {
     }
     fn cuda_decode_graphs(&self) -> bool {
         match self {
-            Self::Dense(..) => true,
+            Self::Dense(..) | Self::NoOp => true,
             Self::Moe(moe) => moe.cuda_decode_graphs(),
         }
     }
@@ -1161,6 +1247,7 @@ impl LayerFfn for Ffn {
         match self {
             Self::Dense(mlp, _) => mlp.add_residual(uvb),
             Self::Moe(moe) => moe.add_residual(uvb),
+            Self::NoOp => {}
         }
     }
     fn add_layer_residual(&self, uvb_l: &UnVarBuilder) {
@@ -1176,13 +1263,13 @@ impl LayerFfn for Ffn {
     fn as_mlp(&self) -> Option<&dyn MlpLayer> {
         match self {
             Self::Dense(mlp, _) => Some(&**mlp),
-            Self::Moe(_) => None,
+            Self::Moe(_) | Self::NoOp => None,
         }
     }
     fn as_mlp_mut(&mut self) -> Option<&mut Box<dyn MlpLayer>> {
         match self {
             Self::Dense(mlp, _) => Some(mlp),
-            Self::Moe(_) => None,
+            Self::Moe(_) | Self::NoOp => None,
         }
     }
 }
@@ -1239,6 +1326,8 @@ pub struct StackShape<'a> {
     pub embed_scale: Option<f64>,
     pub embed_norm: Option<EmbedNorm>,
     pub gated_residuals: Option<&'a GatedResiduals>,
+    pub layer_gains: Option<LayerGainsSpec>,
+    pub residual_mlp: Option<ResidualMlpSpec>,
     pub final_logit_softcap: Option<f32>,
     pub mlp: MlpKind,
     pub lm_head_bias: bool,
@@ -1325,6 +1414,10 @@ impl LayerBuilder for StandardLayers<'_> {
             )?;
             return Ok((attention, Ffn::Moe(Box::new(experts))));
         }
+        let intermediate_size = spec.intermediate_size(load.layer_idx);
+        if intermediate_size == 0 {
+            return Ok((attention, Ffn::NoOp));
+        }
         let act = spec.layer_acts(load.layer_idx).mlp;
         let mlp_kind = match spec.mlp {
             // the halves share a key, so a UQFF can only store them whole
@@ -1337,37 +1430,47 @@ impl LayerBuilder for StandardLayers<'_> {
             kind => kind,
         };
         let ffn = spec.module_names.ffn;
+        let gate_up_name = if spec.module_names.mlp.gate == "gate_proj" {
+            "gate_up_proj"
+        } else {
+            spec.module_names.mlp.gate
+        };
+        let down_name = spec.module_names.mlp.down;
         let mlp: Box<dyn MlpLayer> = match mlp_kind {
-            MlpKind::FusedGateUp => Box::new(FusedGateUpMlp::new(
+            MlpKind::FusedGateUp => Box::new(FusedGateUpMlp::new_named(
                 place(ffn),
                 spec.hidden_size,
-                spec.intermediate_size,
+                intermediate_size,
                 act,
+                gate_up_name,
+                down_name,
                 |in_dim, out_dim, vb| spec.replicated_linear(in_dim, out_dim, false, vb),
             )?),
             MlpKind::Gated => Box::new(Mlp::new_named(
                 place(ffn),
                 spec.hidden_size,
-                spec.intermediate_size,
+                intermediate_size,
                 &spec.quantization_config,
                 act,
                 spec.mlp_bias,
                 spec.module_names.mlp,
                 load.comm,
             )?),
-            MlpKind::MergedGateUp => Box::new(Mlp::new_merged(
+            MlpKind::MergedGateUp => Box::new(Mlp::new_merged_named(
                 place(ffn),
                 spec.hidden_size,
-                spec.intermediate_size,
+                intermediate_size,
                 MERGED_GATE_UP_CHUNKS,
                 &spec.quantization_config,
                 act,
+                gate_up_name,
+                down_name,
                 load.comm,
             )?),
             MlpKind::Plain { projections, bias } => Box::new(
                 PlainMlp::new(
                     place(ffn),
-                    &[spec.hidden_size, spec.intermediate_size],
+                    &[spec.hidden_size, intermediate_size],
                     projections,
                     bias,
                     &spec.quantization_config,
@@ -1382,6 +1485,53 @@ impl LayerBuilder for StandardLayers<'_> {
 }
 
 impl AttentionBlock {
+    fn new(
+        spec: &DecoderSpec,
+        load: &LayerLoad<'_>,
+        vb: ShardedVarBuilder,
+        rotary_emb: Arc<LayerRope>,
+        paged_attn: Option<PagedAttention>,
+    ) -> Result<Self> {
+        let num_heads = spec.heads(load.layer_idx);
+        if num_heads == 0 {
+            return Ok(Self::NoOp);
+        }
+        let num_kv_heads = spec.kv_heads(load.layer_idx);
+        if num_kv_heads == 0 {
+            let input = spec.attention_input_size.unwrap_or(spec.hidden_size);
+            let o_proj_name = spec.o_proj_name.unwrap_or(O_PROJ);
+            let linear_name = spec
+                .linear_attn_name
+                .filter(|name| {
+                    crate::layers::contains_tensor_or_weight_source(&vb.pp(name), WEIGHT)
+                })
+                .unwrap_or(o_proj_name);
+            let proj = spec.replicated_linear(
+                input,
+                spec.hidden_size,
+                spec.o_bias,
+                load.mapper
+                    .set_device(load.layer_idx, vb.pp(linear_name), load.loading_isq),
+            )?;
+            return Ok(Self::Linear {
+                proj,
+                name: linear_name,
+            });
+        }
+        Ok(Self::Full(Box::new(FullAttention::new(
+            spec, load, vb, rotary_emb, paged_attn,
+        )?)))
+    }
+
+    fn rotary_emb(&self) -> Option<&LayerRope> {
+        match self {
+            Self::Full(attn) => attn.rotary_emb.as_deref(),
+            Self::Linear { .. } | Self::NoOp => None,
+        }
+    }
+}
+
+impl FullAttention {
     fn new(
         spec: &DecoderSpec,
         load: &LayerLoad<'_>,
@@ -1568,13 +1718,42 @@ impl AttentionBlock {
             Some(alibi) => paged_attn.map(|paged| paged.with_alibi(alibi.clone())),
             None => paged_attn,
         };
+        let q_head_gain = spec
+            .q_head_gain
+            .map(|(module, tensor)| -> Result<_> {
+                let g_vb = mapper.set_device(layer_idx, vb.pp(module), false);
+                let shape = g_vb.tensor_shape(tensor).unwrap_or(&[]);
+                let g = if shape.len() == 2 {
+                    g_vb.get_with_hints_dtype(
+                        (num_heads * world_size, 1),
+                        tensor,
+                        Default::default(),
+                        DType::F32,
+                    )?
+                    .squeeze(1)?
+                } else {
+                    g_vb.get_with_hints_dtype(
+                        num_heads * world_size,
+                        tensor,
+                        Default::default(),
+                        DType::F32,
+                    )?
+                };
+                let g = g
+                    .narrow(0, (comm.rank() % world_size) * num_heads, num_heads)?
+                    .reshape((1, num_heads, 1, 1))?;
+                Ok(((module, tensor), g))
+            })
+            .transpose()?;
         Ok(Self {
             qkv,
             o_proj,
             o_proj_name,
             qkv_proj_name: spec.module_names.qkv_proj,
             qk_norm,
+            q_head_gain,
             heads_norm,
+            inverse_rope: spec.inverse_rope,
             clip_qkv: spec.clip_qkv,
             num_heads,
             num_kv_heads,
@@ -1813,6 +1992,15 @@ impl AttentionBlock {
         let positions = ctx
             .text_positions(q.device(), q.dim(2)?)?
             .ok_or_else(|| inference_tensor::Error::msg("missing RoPE positions"))?;
+        let (q, k) = if self.inverse_rope {
+            let half = self.head_dim / 2;
+            let flip = |t: Tensor| -> Result<Tensor> {
+                Tensor::cat(&[t.narrow(3, 0, half)?, t.narrow(3, half, half)?.neg()?], 3)
+            };
+            (flip(q)?, flip(k)?)
+        } else {
+            (q, k)
+        };
         let (q, k) = match &self.qk_norm {
             Some((QkNorm::BeforeRope { .. } | QkNorm::HalvesBeforeRope { .. }, q_norm, k_norm)) => {
                 match (&**rope, q_norm.rms_params(), k_norm.rms_params()) {
@@ -1835,6 +2023,13 @@ impl AttentionBlock {
             Some((QkNorm::FullWidth { .. }, ..)) | None => {
                 rope.forward(&q, &k, positions, &position_ids)?
             }
+        };
+        let q = match &self.q_head_gain {
+            Some((_, gain)) => q
+                .to_dtype(DType::F32)?
+                .broadcast_mul(gain)?
+                .to_dtype(q.dtype())?,
+            None => q,
         };
         let Some(AttentionTemperature { scale, floor_scale }) = self.attention_temperature else {
             return Ok((q, k));
@@ -1864,10 +2059,17 @@ impl AttentionBlock {
                 }
             }
         }
+        if let Some(((module, tensor), gain)) = &self.q_head_gain {
+            uvb.pp(module)
+                .add_tensor(tensor, gain.flatten_all().expect("head gain"));
+        }
     }
 }
 
 impl LayerAttention for AttentionBlock {
+    fn is_noop(&self) -> bool {
+        matches!(self, Self::NoOp)
+    }
     fn forward(
         &self,
         xs: &Tensor,
@@ -1877,25 +2079,35 @@ impl LayerAttention for AttentionBlock {
         layer_idx: usize,
         flash: Option<&FlashParams>,
     ) -> Result<Tensor> {
-        self.attend(xs, attention_mask, kv_cache, ctx, layer_idx, flash)
+        match self {
+            Self::Full(attn) => attn.attend(xs, attention_mask, kv_cache, ctx, layer_idx, flash),
+            Self::Linear { proj, .. } => proj.forward(xs),
+            Self::NoOp => Ok(xs.clone()),
+        }
     }
     fn sliding_window(&self) -> Option<usize> {
-        self.sdpa_params.sliding_window
+        match self {
+            Self::Full(attn) => attn.sdpa_params.sliding_window,
+            Self::Linear { .. } | Self::NoOp => None,
+        }
     }
     fn supports_packed_prefill(&self) -> bool {
-        if self.value_dim != self.head_dim {
+        let Self::Full(attn) = self else {
+            return true;
+        };
+        if attn.value_dim != attn.head_dim {
             return false;
         }
-        if self.alibi.is_some() {
-            return self.paged_attn.is_some();
+        if attn.alibi.is_some() {
+            return attn.paged_attn.is_some();
         }
-        self.sdpa_params.softcap.is_none()
-            || crate::attention::flash_backend_supports(self.head_dim, true)
+        attn.sdpa_params.softcap.is_none()
+            || crate::attention::flash_backend_supports(attn.head_dim, true)
     }
     // LongRoPE and M-RoPE pick their tables on the host, which a replayed graph would freeze
     fn cuda_decode_graphs(&self) -> bool {
         !matches!(
-            self.rotary_emb.as_deref(),
+            self.rotary_emb(),
             Some(
                 LayerRope::Phi(_)
                     | LayerRope::MRope(_)
@@ -1905,42 +2117,51 @@ impl LayerAttention for AttentionBlock {
         )
     }
     fn rope_tables(&self, planes: &Tensor, dtype: DType) -> Option<Result<(Tensor, Tensor)>> {
-        self.rotary_emb.as_deref()?.mrope_cos_sin(planes, dtype)
+        self.rotary_emb()?.mrope_cos_sin(planes, dtype)
     }
     fn needs_cache(&self) -> bool {
-        self.alibi.is_some()
+        matches!(self, Self::Full(attn) if attn.alibi.is_some())
     }
     fn add_residual(&self, uvb: &UnVarBuilder) {
-        self.qk_norm_residual(uvb);
-        if let (Some(name), Some(sinks)) = (self.sinks_name, &self.sdpa_params.sinks) {
+        let Self::Full(attn) = self else {
+            return;
+        };
+        attn.qk_norm_residual(uvb);
+        if let (Some(name), Some(sinks)) = (attn.sinks_name, &attn.sdpa_params.sinks) {
             uvb.add_tensor(name, sinks.clone());
         }
-        if let Some(gate) = &self.output_gate {
+        if let Some(gate) = &attn.output_gate {
             gate.add_residual(uvb);
         }
         if let QkvProj::Split {
             v: ValueProj::Experts(v),
             ..
-        } = &self.qkv
+        } = &attn.qkv
         {
             v.add_residual(uvb);
         }
     }
     fn add_projections(&self, uvb: &UnVarBuilder) {
-        match &self.qkv {
-            QkvProj::Split { q, k, v } => {
-                uvb.pp("q_proj").add(q);
-                uvb.pp("k_proj").add(k);
-                match v {
-                    ValueProj::Proj(v) => uvb.pp("v_proj").add(v),
-                    ValueProj::Experts(v) => v.add_projection(uvb),
+        match self {
+            Self::Full(attn) => {
+                match &attn.qkv {
+                    QkvProj::Split { q, k, v } => {
+                        uvb.pp("q_proj").add(q);
+                        uvb.pp("k_proj").add(k);
+                        match v {
+                            ValueProj::Proj(v) => uvb.pp("v_proj").add(v),
+                            ValueProj::Experts(v) => v.add_projection(uvb),
+                        }
+                    }
+                    QkvProj::Fused(qkv) => uvb.pp(attn.qkv_proj_name).add(qkv),
+                }
+                uvb.pp(attn.o_proj_name).add(&attn.o_proj);
+                if let Some(gate) = &attn.output_gate {
+                    gate.add_projection(uvb);
                 }
             }
-            QkvProj::Fused(qkv) => uvb.pp(self.qkv_proj_name).add(qkv),
-        }
-        uvb.pp(self.o_proj_name).add(&self.o_proj);
-        if let Some(gate) = &self.output_gate {
-            gate.add_projection(uvb);
+            Self::Linear { proj, name } => uvb.pp(name).add(proj),
+            Self::NoOp => {}
         }
     }
 }
@@ -1950,6 +2171,11 @@ pub enum Norm {
     Rms(RmsNorm),
     Gemma(GemmaRmsNorm),
     Layer(LayerNorm),
+    Layer1p {
+        inner: LayerNorm,
+        stored_weight: Tensor,
+        bias: Tensor,
+    },
     F32Rms(F32RmsNorm),
     /// No stored weights: unit scale, zero shift.
     Bare(LayerNorm),
@@ -1977,6 +2203,16 @@ impl Norm {
             NormKind::Rms => Self::Rms(RmsNorm::new(size, eps, vb)?),
             NormKind::Gemma => Self::Gemma(GemmaRmsNorm::new(size, eps, vb)?),
             NormKind::Layer => Self::Layer(layer_norm(size, eps, vb)?),
+            NormKind::Layer1p => {
+                let stored_weight = vb.get(size, "weight")?;
+                let bias = vb.get(size, "bias")?;
+                let inner = LayerNorm::new((&stored_weight + 1.)?, bias.clone(), eps);
+                Self::Layer1p {
+                    inner,
+                    stored_weight,
+                    bias,
+                }
+            }
             NormKind::LayerNoBias => {
                 let config = LayerNormConfig {
                     affine: false,
@@ -2068,7 +2304,9 @@ impl Norm {
             }
             Self::Rms(norm) | Self::BareRms(norm) => norm.forward(xs),
             Self::Gemma(norm) => norm.forward(xs),
-            Self::Layer(norm) | Self::Bare(norm) => norm.forward(xs),
+            Self::Layer(norm) | Self::Bare(norm) | Self::Layer1p { inner: norm, .. } => {
+                norm.forward(xs)
+            }
             Self::F32Rms(norm) => norm.forward(xs),
             Self::Split(norms) => {
                 let width = xs.dim(D::Minus1)? / norms.len();
@@ -2091,6 +2329,7 @@ impl Norm {
             Self::Gemma(norm) => norm.forward_residual(x, residual),
             Self::F32Rms(norm) => norm.forward_residual(x, residual),
             Self::Layer(_)
+            | Self::Layer1p { .. }
             | Self::Bare(_)
             | Self::Split(_)
             | Self::PerHead { .. }
@@ -2105,6 +2344,7 @@ impl Norm {
             Self::Gemma(norm) => norm.forward_add_rms_norm(x, residual),
             Self::F32Rms(_)
             | Self::Layer(_)
+            | Self::Layer1p { .. }
             | Self::Bare(_)
             | Self::Split(_)
             | Self::PerHead { .. }
@@ -2134,6 +2374,7 @@ impl Norm {
                 norm.forward_residual_then_rms_norm(x, residual, next)
             }
             (Self::Layer(_), Self::Layer(_))
+            | (Self::Layer1p { .. }, Self::Layer1p { .. })
             | (Self::Bare(_), Self::Bare(_))
             | (Self::GroupedRms { .. }, Self::GroupedRms { .. }) => {
                 let xs = self.forward_residual(x, residual)?;
@@ -2149,6 +2390,14 @@ impl Norm {
             Self::Rms(norm) => uvb.add(norm),
             Self::Gemma(norm) => uvb.add(norm),
             Self::Layer(norm) => uvb.add(norm),
+            Self::Layer1p {
+                stored_weight,
+                bias,
+                ..
+            } => {
+                uvb.add_tensor("weight", stored_weight.clone());
+                uvb.add_tensor("bias", bias.clone());
+            }
             Self::F32Rms(norm) => uvb.add(norm),
             Self::Bare(_) | Self::BareRms(_) => {}
             Self::GroupedRms { weight, .. } => uvb.add_tensor("weight", weight.clone()),
@@ -2169,6 +2418,7 @@ impl Norm {
             Self::Rms(norm) | Self::BareRms(norm) => Some((norm.weight(), norm.eps())),
             Self::Gemma(norm) => Some((norm.weight(), norm.eps())),
             Self::Layer(_)
+            | Self::Layer1p { .. }
             | Self::F32Rms(_)
             | Self::Bare(_)
             | Self::Split(_)
@@ -2276,14 +2526,31 @@ pub struct DecoderLayer<A, F> {
     pub streams: Option<LayerStreams>,
     /// How the attention's and the feed-forward's outputs join the stream, in place of plain adds.
     pub gated_residuals: Option<[GatedResidual; 2]>,
+    pub layer_gains: Option<LoadedLayerGains>,
+    pub residual_mlp: Option<LoadedResidualMlp>,
     /// The feed-forward reads the layer's input through `pre_ffn`.
     pub parallel: bool,
 }
 
+pub struct LoadedLayerGains {
+    spec: LayerGainsSpec,
+    attn: Tensor,
+    mlp: Tensor,
+    embed_skip: Tensor,
+}
+
+pub struct LoadedResidualMlp {
+    spec: ResidualMlpSpec,
+    norm: Norm,
+    mlp: Box<dyn MlpLayer>,
+}
+
 impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
+    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         xs: &Tensor,
+        embed_skip: Option<&Tensor>,
         attention_mask: &AttentionMask,
         kv_cache: Option<&mut KvCache>,
         ctx: &mut ModelForwardContext<'_>,
@@ -2306,6 +2573,35 @@ impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
             let out = self.mlp.forward_routed(&out, ctx.token_experts())?;
             return streams.ffn.post_merge(&out, &xs, &mix);
         }
+        if self.self_attn.is_noop() || self.mlp.is_noop() {
+            let mut h = xs.clone();
+            if !self.self_attn.is_noop() {
+                let normed = match &self.norms.input {
+                    Some(input) => input.forward(&h)?,
+                    None => h.clone(),
+                };
+                let attn_out = self.self_attn.forward(
+                    &normed,
+                    attention_mask,
+                    kv_cache,
+                    ctx,
+                    layer_idx,
+                    flash,
+                )?;
+                h = (h + attn_out)?;
+            }
+            if !self.mlp.is_noop() {
+                let normed = match &self.norms.pre_ffn {
+                    Some(pre_ffn) => pre_ffn.forward(&h)?,
+                    None => h.clone(),
+                };
+                let mlp_out = self
+                    .mlp
+                    .forward_in_layer(&normed, xs, ctx.token_experts())?;
+                h = (h + mlp_out)?;
+            }
+            return Ok(h);
+        }
         let residual = xs;
         let normed = match &self.norms.input {
             Some(input) => input.forward(xs)?,
@@ -2314,6 +2610,13 @@ impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
         let xs =
             self.self_attn
                 .forward(&normed, attention_mask, kv_cache, ctx, layer_idx, flash)?;
+        let xs = match &self.layer_gains {
+            Some(gains) => xs
+                .to_dtype(DType::F32)?
+                .broadcast_mul(&gains.attn)?
+                .to_dtype(xs.dtype())?,
+            None => xs,
+        };
         if let Some([attn, ffn]) = &self.gated_residuals {
             let xs = attn.forward(&xs, residual)?;
             let mlp_in = match &self.norms.pre_ffn {
@@ -2340,6 +2643,16 @@ impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
             return (xs + mlp_out)? + residual;
         };
         if self.parallel {
+            if let Some(res) = &self.residual_mlp {
+                let ffn_inp = (xs + residual)?;
+                let res_out = res.mlp.forward(&res.norm.forward(&ffn_inp)?)?;
+                let ffn_out = (res_out + ffn_inp)?;
+                let moe_in = pre_ffn.forward(residual)?;
+                let moe_out = self
+                    .mlp
+                    .forward_in_layer(&moe_in, residual, ctx.token_experts())?;
+                return ffn_out + moe_out;
+            }
             let mlp_in = pre_ffn.forward(residual)?;
             let mlp_out = self
                 .mlp
@@ -2352,7 +2665,25 @@ impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
             let mlp_out = self
                 .mlp
                 .forward_in_layer(&normed, layer_input, ctx.token_experts())?;
-            return residual + mlp_out;
+            let out = match &self.layer_gains {
+                Some(gains) => {
+                    let mlp_out = mlp_out
+                        .to_dtype(DType::F32)?
+                        .broadcast_mul(&gains.mlp)?
+                        .to_dtype(mlp_out.dtype())?;
+                    let mut out = (residual + mlp_out)?;
+                    if let Some(skip) = embed_skip {
+                        let scaled = skip
+                            .to_dtype(DType::F32)?
+                            .broadcast_mul(&gains.embed_skip)?
+                            .to_dtype(out.dtype())?;
+                        out = (out + scaled)?;
+                    }
+                    out
+                }
+                None => (residual + mlp_out)?,
+            };
+            return Ok(out);
         };
         let (xs, mlp_in) = post_attn.forward_residual_then_norm(&xs, residual, pre_ffn)?;
         let mlp_out = self
@@ -2437,13 +2768,21 @@ pub fn build_layer<B: LayerBuilder>(
         ),
     };
     Ok(DecoderLayer {
-        self_attn,
-        mlp,
         norms: LayerNorms {
-            input: names.input.map(norm).transpose()?,
-            pre_ffn: names.pre_ffn.map(norm).transpose()?,
+            input: names
+                .input
+                .filter(|_| !self_attn.is_noop())
+                .map(norm)
+                .transpose()?,
+            pre_ffn: names
+                .pre_ffn
+                .filter(|_| !mlp.is_noop())
+                .map(norm)
+                .transpose()?,
             post,
         },
+        self_attn,
+        mlp,
         streams: shape
             .streams
             .map(|spec| LayerStreams::new(spec, shape, load, &vb))
@@ -2455,6 +2794,46 @@ pub fn build_layer<B: LayerBuilder>(
                 let vb = load.mapper.set_device(load.layer_idx, vb.clone(), false);
                 let branch = |names| GatedResidual::new(spec, names, shape.hidden_size, &vb);
                 Ok([branch(spec.attn)?, branch(spec.ffn)?])
+            })
+            .transpose()?,
+        layer_gains: shape
+            .layer_gains
+            .map(|spec| -> Result<_> {
+                let vb = load.mapper.set_device(load.layer_idx, vb.clone(), false);
+                let scalar = |(module, name): (&str, &str)| {
+                    vb.pp(module)
+                        .get_with_hints_dtype(1, name, Default::default(), DType::F32)
+                };
+                Ok(LoadedLayerGains {
+                    spec,
+                    attn: scalar(spec.attn)?,
+                    mlp: scalar(spec.mlp)?,
+                    embed_skip: scalar(spec.embed_skip)?,
+                })
+            })
+            .transpose()?,
+        residual_mlp: shape
+            .residual_mlp
+            .map(|spec| -> Result<_> {
+                let res_norm = norm(spec.norm)?;
+                let res_vb =
+                    load.mapper
+                        .set_device(load.layer_idx, vb.pp(spec.name), load.loading_isq);
+                let res_mlp: Box<dyn MlpLayer> = Box::new(Mlp::new_named(
+                    res_vb,
+                    shape.hidden_size,
+                    spec.intermediate_size,
+                    shape.quantization_config,
+                    Activation::Silu,
+                    false,
+                    spec.projections,
+                    load.comm,
+                )?);
+                Ok(LoadedResidualMlp {
+                    spec,
+                    norm: res_norm,
+                    mlp: res_mlp,
+                })
             })
             .transpose()?,
     })
@@ -2922,6 +3301,11 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             };
             xs = add_positions(&xs, table, positions)?;
         }
+        let embed_skip = self
+            .layers
+            .first()
+            .is_some_and(|layer| layer.layer_gains.is_some())
+            .then(|| xs.clone());
         xs = self.spread(xs)?;
         let passes = (0..self.loops.count).flat_map(|_| self.layers.iter().enumerate());
         for (kv_layer, (i, layer)) in passes.enumerate() {
@@ -2931,6 +3315,10 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
                     .forward(&self.mapper.cast_nm_device(&xs, false)?)?;
             }
             xs = self.mapper.map(xs, i)?;
+            let skip = embed_skip
+                .as_ref()
+                .map(|skip| self.mapper.map(skip.clone(), i))
+                .transpose()?;
             let layer_mask = match (&masks.sliding, &masks.full) {
                 (Some(sliding), _) if layer.self_attn.sliding_window().is_some() => sliding,
                 (_, Some(full)) => full,
@@ -2940,6 +3328,7 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             let kv_cache = cache.as_deref_mut().map(|cache| &mut cache[kv_layer]);
             xs = layer.forward(
                 &xs,
+                skip.as_ref(),
                 &layer_mask.get(xs.device()),
                 kv_cache,
                 ctx,
@@ -3019,6 +3408,19 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             for gated in layer.gated_residuals.iter().flatten() {
                 gated.add_residual(&uvb_l);
             }
+            if let Some(gains) = &layer.layer_gains {
+                for ((module, tensor), value) in [
+                    (gains.spec.attn, &gains.attn),
+                    (gains.spec.mlp, &gains.mlp),
+                    (gains.spec.embed_skip, &gains.embed_skip),
+                ] {
+                    uvb_l.pp(module).add_tensor(tensor, value.clone());
+                }
+            }
+            if let Some(res) = &layer.residual_mlp {
+                res.norm.add_residual(&uvb_l.pp(res.spec.norm));
+                res.mlp.add_residual(&uvb_l.pp(res.spec.name));
+            }
             layer.self_attn.add_residual(&uvb_l.pp(modules.self_attn));
             let uvb_ffn = uvb_l.pp(layer.mlp.name());
             layer.mlp.add_residual(&uvb_ffn);
@@ -3050,6 +3452,8 @@ pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     auxiliary_paged_layers: Option<crate::paged_attention::AuxiliaryPagedLayers>,
     // each stack layer's paged window (none where a prompt-keeping window spares the prompt), for the sliding pool
     layer_windows: Vec<Option<usize>>,
+    // per-layer KV head counts when non-uniform (empty for uniform)
+    layer_kv_heads: Vec<usize>,
     // the windowed layers' paged metadata, where it differs from `cfg`
     windowed_cfg: Option<ModelConfigMetadata>,
     // the MTP heads attend as the windowed layers do
@@ -3068,14 +3472,30 @@ impl CausalLm {
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
     ) -> Result<Self> {
-        let mut model = Self::new_inner(
+        let head_name = spec.lm_head_name.unwrap_or(LM_HEAD);
+        let bare_head = (!spec.tie_word_embeddings
+            && vb.weight_source().is_none()
+            && !vb.pp(head_name).contains_tensor(WEIGHT)
+            && vb.contains_tensor(head_name))
+        .then(|| vb.clone());
+        let mut model = Self::new_inner_with_bare(
             spec,
             vb.pp(spec.module_names.model),
-            vb.pp(spec.lm_head_name.unwrap_or(LM_HEAD)),
+            vb.pp(head_name),
+            bare_head,
             is_gptx,
             normal_loading_metadata,
             attention_mechanism,
         )?;
+        if model.logit_scale.is_none()
+            && let Some((module, tensor)) = spec.lm_head_gain
+        {
+            let gain = vb
+                .pp(module)
+                .get_with_hints_dtype(1, tensor, Default::default(), DType::F32)?
+                .to_vec1::<f32>()?[0];
+            model.logit_scale = Some(f64::from(gain));
+        }
         if let Some(head) = &spec.option_head {
             let vb = model.stack.mapper.set_nm_device(vb.pp("decision"), false);
             model.option_head = Some(crate::option_head::OptionHead::new(
@@ -3092,6 +3512,27 @@ impl CausalLm {
         spec: &DecoderSpec,
         vb_m: ShardedVarBuilder,
         vb_lm_head: ShardedVarBuilder,
+        is_gptx: bool,
+        normal_loading_metadata: NormalLoadingMetadata,
+        attention_mechanism: AttentionImplementation,
+    ) -> Result<Self> {
+        Self::new_inner_with_bare(
+            spec,
+            vb_m,
+            vb_lm_head,
+            None,
+            is_gptx,
+            normal_loading_metadata,
+            attention_mechanism,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner_with_bare(
+        spec: &DecoderSpec,
+        vb_m: ShardedVarBuilder,
+        vb_lm_head: ShardedVarBuilder,
+        bare_head_root: Option<ShardedVarBuilder>,
         is_gptx: bool,
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
@@ -3139,15 +3580,21 @@ impl CausalLm {
             v_head_dim: spec.value_width(),
             kv_cache_layout: KvCacheLayout::Standard,
         };
-        let mut model = Self::with_stack(
+        let mut model = Self::with_stack_and_bare(
             stack,
             spec.shape(),
             vb_lm_head,
+            bare_head_root.map(|root| (root, spec.lm_head_name.unwrap_or(LM_HEAD))),
             loading_isq,
             spec.max_position_embeddings,
             cfg,
         )?;
         model.logit_scale = spec.logit_scale;
+        model.layer_kv_heads = spec
+            .layer_kv_heads
+            .iter()
+            .map(|&kv| if kv == 0 { 0 } else { (kv / world_size).max(1) })
+            .collect();
         model.windowed_cfg = spec.windowed_metadata(&model.cfg, world_size);
         model.windowed_heads = spec.mtp.is_some_and(|mtp| mtp.sliding);
         model.muted = MutedTokens::new(&spec.muted_tokens, spec.vocab_size, &model.stack.device)?;
@@ -3198,8 +3645,7 @@ impl<F: LayerFfn> DecoderStack<AttentionBlock, F> {
         let tables = self.layers.iter().find_map(|layer| {
             layer
                 .self_attn
-                .rotary_emb
-                .as_deref()?
+                .rotary_emb()?
                 .mrope_cos_sin(position_ids, dtype)
         });
         match tables {
@@ -3218,10 +3664,8 @@ impl<F: LayerFfn> CausalLm<AttentionBlock, F> {
     /// Decode graph support for a caller that builds its M-RoPE tables on the device from the step's positions.
     pub fn supports_decode_graphs_with_device_mrope(&self) -> bool {
         self.stack.layers.iter().all(|layer| {
-            !matches!(
-                layer.self_attn.rotary_emb.as_deref(),
-                Some(LayerRope::Phi(_))
-            ) && layer.mlp.cuda_decode_graphs()
+            !matches!(layer.self_attn.rotary_emb(), Some(LayerRope::Phi(_)))
+                && layer.mlp.cuda_decode_graphs()
         })
     }
 }
@@ -3229,9 +3673,29 @@ impl<F: LayerFfn> CausalLm<AttentionBlock, F> {
 impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
     /// The stack's model, with the `lm_head` (or the tied embedding) and the KV cache its layers' windows need.
     pub fn with_stack(
+        stack: DecoderStack<A, F>,
+        shape: StackShape<'_>,
+        vb_lm_head: ShardedVarBuilder,
+        loading_isq: bool,
+        max_position_embeddings: usize,
+        cfg: ModelConfigMetadata,
+    ) -> Result<Self> {
+        Self::with_stack_and_bare(
+            stack,
+            shape,
+            vb_lm_head,
+            None,
+            loading_isq,
+            max_position_embeddings,
+            cfg,
+        )
+    }
+
+    fn with_stack_and_bare(
         mut stack: DecoderStack<A, F>,
         shape: StackShape<'_>,
         vb_lm_head: ShardedVarBuilder,
+        bare_head: Option<(ShardedVarBuilder, &'static str)>,
         loading_isq: bool,
         max_position_embeddings: usize,
         cfg: ModelConfigMetadata,
@@ -3247,6 +3711,13 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
                 inference_tensor::bail!("a tied lm_head with a bias is not supported");
             }
             stack.embed_tokens.clone()
+        } else if let Some((root_vb, name)) = bare_head {
+            let root_vb = stack.mapper.set_nm_device(root_vb, loading_isq);
+            let weight = root_vb.get((shape.vocab_size, shape.hidden_size), name)?;
+            ReplicatedLayer::from_linear(
+                Linear::new(weight, None),
+                stack.mapper.set_nm_device(vb_lm_head, loading_isq),
+            )?
         } else {
             if let Some(rebuild) = &mut stack.rebuild {
                 rebuild.head = Some((vb_lm_head.prefix(), shape.lm_head_bias));
@@ -3304,6 +3775,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             cfg,
             auxiliary_paged_layers: None,
             layer_windows: windows,
+            layer_kv_heads: Vec::new(),
             windowed_cfg: None,
             windowed_heads: false,
             mtp: None,
@@ -4004,7 +4476,12 @@ impl<A: LayerAttention, F: LayerFfn> NormalModel for CausalLm<A, F> {
     }
     fn model_config(&self) -> Arc<dyn crate::paged_attention::ModelConfigLike + Send + Sync> {
         let base: Arc<dyn crate::paged_attention::ModelConfigLike + Send + Sync> =
-            if self.layer_windows.iter().all(Option::is_none) {
+            if !self.layer_kv_heads.is_empty() {
+                Arc::new(crate::paged_attention::PerLayerKvConfig {
+                    base: self.cfg.clone(),
+                    layer_kv_heads: self.layer_kv_heads.clone(),
+                })
+            } else if self.layer_windows.iter().all(Option::is_none) {
                 Arc::new(self.cfg.clone())
             } else {
                 Arc::new(crate::paged_attention::WindowedModelConfig {

@@ -70,8 +70,9 @@ macro_rules! decoder_loader {
                 config: &str,
                 device: &inference_tensor::Device,
             ) -> anyhow::Result<bool> {
-                Ok(Self::spec(config)?.alibi.is_none()
-                    || $crate::attention::paged_alibi_runs_on(device))
+                let spec = Self::spec(config)?;
+                Ok(spec.has_uniform_attention()
+                    && (spec.alibi.is_none() || $crate::attention::paged_alibi_runs_on(device)))
             }
 
             fn get_config_repr(&self, config: &str) -> anyhow::Result<Box<dyn std::fmt::Debug>> {
@@ -152,9 +153,14 @@ macro_rules! decoder_loader {
                 &self,
                 config: &str,
             ) -> anyhow::Result<Box<dyn $crate::paged_attention::ModelConfigLike>> {
-                Ok(Box::new($crate::loaders::spec_model_config(&Self::spec(
-                    config,
-                )?)))
+                let spec = Self::spec(config)?;
+                if !spec.layer_kv_heads.is_empty() {
+                    return Ok(Box::new($crate::paged_attention::PerLayerKvConfig {
+                        base: $crate::loaders::spec_model_config(&spec).base,
+                        layer_kv_heads: spec.layer_kv_heads,
+                    }));
+                }
+                Ok(Box::new($crate::loaders::spec_model_config(&spec)))
             }
         }
     };
@@ -176,7 +182,12 @@ fn mlp_projections(spec: &DecoderSpec) -> String {
     match spec.mlp {
         MlpKind::Plain { projections, .. } => projections.each_ref().map(|to| to.name).join("|"),
         MlpKind::MergedGateUp | MlpKind::FusedGateUp => {
-            format!("gate_up_proj|{}", spec.module_names.mlp.down)
+            let gate_up = if spec.module_names.mlp.gate == "gate_proj" {
+                "gate_up_proj"
+            } else {
+                spec.module_names.mlp.gate
+            };
+            format!("{gate_up}|{}", spec.module_names.mlp.down)
         }
         MlpKind::Gated => any_of(spec.module_names.mlp),
     }
@@ -217,7 +228,7 @@ fn experts_within(spec: &DecoderSpec) -> Vec<String> {
         .chain(spec.group_experts.map(|group| group.name))
         .map(|experts| {
             let dir = expert_dir(moe, experts);
-            format!(r"{dir}\.(?:\d+\.({names})|gate_up_proj|gate_proj|up_proj|down_proj)")
+            format!(r"{dir}\.(?:\d+\.({names})|({names})|gate_up_proj|gate_proj|up_proj|down_proj)")
         })
         .collect()
 }
@@ -230,10 +241,15 @@ fn modules_within(spec: &DecoderSpec) -> Vec<String> {
         false => vec!["q_proj", "k_proj", "v_proj"],
     };
     attention.push(spec.o_proj_name.unwrap_or(O_PROJ));
+    attention.extend(spec.linear_attn_name);
     attention.extend(spec.output_gate.map(|gate| gate.proj));
     let mut modules = vec![
-        format!(r"{}\.({})", names.self_attn, attention.join("|")),
-        format!(r"{}\.({})", names.ffn, mlp_projections(spec)),
+        format!(
+            r"{}\.({})",
+            regex::escape(names.self_attn),
+            attention.join("|")
+        ),
+        format!(r"{}\.({})", regex::escape(names.ffn), mlp_projections(spec)),
     ];
     if spec.value_experts.is_some() {
         modules.push(format!(r"{}\.v_experts(\.\d+)?", names.self_attn));
@@ -251,6 +267,9 @@ fn modules_within(spec: &DecoderSpec) -> Vec<String> {
             expert_dir(moe, shared.name),
             any_of(ExpertProjNames::DEFAULT)
         ));
+    }
+    if let Some(res) = spec.residual_mlp {
+        modules.push(format!(r"{}\.({})", res.name, any_of(res.projections)));
     }
     if let Some(mtp) = &spec.mtp
         && let MtpPlace::LayersAfterStack | MtpPlace::Numbered(_) = mtp.place
@@ -310,19 +329,24 @@ pub fn spec_non_mapped_bytes(
         Some(_) => spec.max_position_embeddings * spec.hidden_size,
         None => 0,
     };
-    let norm = spec.hidden_size + norm_bias(spec);
+    let norm = match spec.last_norm_kind.unwrap_or(spec.norm) {
+        NormKind::RmsNoWeight | NormKind::LayerNoAffine => 0,
+        _ => spec.hidden_size + norm_bias(spec),
+    };
     let embed_norm = match spec.embed_norm.map(|norm| norm.kind) {
         None | Some(NormKind::RmsNoWeight | NormKind::LayerNoAffine) => 0,
-        Some(NormKind::Layer) => 2 * spec.hidden_size,
+        Some(NormKind::Layer | NormKind::Layer1p) => 2 * spec.hidden_size,
         Some(_) => spec.hidden_size,
     };
-    let ends = (rows / embed_pack + head + positions + embed_norm + norm) * dtype.size_in_bytes();
+    let head_gain = usize::from(spec.lm_head_gain.is_some());
+    let ends = (rows / embed_pack + head + positions + embed_norm + norm + head_gain)
+        * dtype.size_in_bytes();
     Ok(ends + mtp_bytes(spec, dtype, pack))
 }
 
 fn norm_bias(spec: &DecoderSpec) -> usize {
     match spec.norm {
-        NormKind::Layer => spec.hidden_size,
+        NormKind::Layer | NormKind::Layer1p => spec.hidden_size,
         _ => 0,
     }
 }
@@ -340,12 +364,15 @@ fn mtp_bytes(spec: &DecoderSpec, dtype: DType, pack: PackFactor) -> usize {
     let moe = spec.moe.as_ref().filter(|_| !mtp.dense_block);
     let head = mtp.lm_head.map_or(0, |_| hidden * spec.vocab_size / pack);
     let around = 2 * hidden * hidden / pack + MTP_NORMS * hidden + head;
-    mtp.heads * (block_bytes(spec, heads, moe, dtype, pack) + around * dtype.size_in_bytes())
+    mtp.heads
+        * (block_bytes(spec, heads, spec.intermediate_size, moe, dtype, pack)
+            + around * dtype.size_in_bytes())
 }
 
 fn block_shape(
     spec: &DecoderSpec,
     (heads, kv_heads): (usize, usize),
+    dense_intermediate: usize,
     moe: Option<&MoeSpec>,
 ) -> DecoderLayerShape {
     let intermediate_size = match moe {
@@ -355,9 +382,18 @@ fn block_shape(
                     .shared_expert
                     .map_or(0, |shared| shared.intermediate_size)
         }
-        None => spec.intermediate_size,
+        None => dense_intermediate,
     };
     let names = spec.norm_names;
+    let norms = [
+        names.input.filter(|_| heads > 0),
+        names.pre_ffn.filter(|_| intermediate_size > 0),
+        names.post_attn,
+        names.post_ffn,
+    ]
+    .iter()
+    .flatten()
+    .count();
     DecoderLayerShape {
         hidden_size: spec.hidden_size,
         num_attention_heads: heads,
@@ -365,11 +401,8 @@ fn block_shape(
         head_dim: spec.head_dim,
         qkv_bias: spec.qkv_bias,
         o_bias: spec.o_bias,
-        qk_norm: spec.qk_norm.is_some(),
-        norms: [names.input, names.pre_ffn, names.post_attn, names.post_ffn]
-            .iter()
-            .flatten()
-            .count(),
+        qk_norm: spec.qk_norm.is_some() && kv_heads > 0,
+        norms,
         mlp: match spec.mlp {
             MlpKind::Plain { bias, .. } => MlpShape::Plain {
                 intermediate_size,
@@ -383,31 +416,69 @@ fn block_shape(
 fn block_bytes(
     spec: &DecoderSpec,
     (heads, kv_heads): (usize, usize),
+    dense_intermediate: usize,
     moe: Option<&MoeSpec>,
     dtype: DType,
     pack: PackFactor,
 ) -> usize {
     let hidden = spec.hidden_size;
-    let shape = block_shape(spec, (heads, kv_heads), moe);
+    // linear-attention layers (`heads > 0 && kv_heads == 0`) have one `hidden x hidden` projection instead of q/k/v/o
+    let shape_heads = if heads > 0 && kv_heads == 0 {
+        (0, 0)
+    } else {
+        (heads, kv_heads)
+    };
+    let mut shape = block_shape(spec, shape_heads, dense_intermediate, moe);
+    if heads > 0 && kv_heads == 0 && spec.norm_names.input.is_some() {
+        shape.norms += 1;
+    }
     let mut elems = shape.elems(pack) + shape.norms * norm_bias(spec);
+    if heads > 0 && kv_heads == 0 {
+        elems += hidden * hidden / pack + usize::from(spec.o_bias) * hidden;
+    }
+    if matches!(spec.norm, NormKind::RmsNoWeight | NormKind::LayerNoAffine) {
+        elems = elems.saturating_sub(shape.norms * hidden);
+    }
+    if matches!(
+        spec.qk_norm_kind.unwrap_or(spec.norm),
+        NormKind::RmsNoWeight
+    ) && spec.qk_norm.is_some()
+        && kv_heads > 0
+    {
+        elems = elems.saturating_sub(2 * spec.head_dim);
+    }
     // the shape's v and output projections are as wide as `head_dim`
-    for heads in [heads, kv_heads] {
-        elems -= hidden * heads * spec.head_dim / pack - hidden * heads * spec.value_width() / pack;
+    if kv_heads > 0 {
+        for heads in [heads, kv_heads] {
+            elems -=
+                hidden * heads * spec.head_dim / pack - hidden * heads * spec.value_width() / pack;
+        }
     }
     elems += spec.sinks.map_or(0, |_| heads);
+    let mut f32_elems = 0;
+    if spec.q_head_gain.is_some() {
+        f32_elems += heads;
+    }
+    if spec.layer_gains.is_some() {
+        f32_elems += 3;
+    }
+    if let Some(res) = spec.residual_mlp {
+        elems += 3 * hidden * res.intermediate_size / pack + hidden + norm_bias(spec);
+    }
     let qk_kind = spec.qk_norm_kind.unwrap_or(spec.norm);
     let per_head = matches!(
         qk_kind,
         NormKind::LayerPerHead | NormKind::LayerPerHeadNoBias
     );
     let full_width = matches!(spec.qk_norm, Some(QkNorm::FullWidth { .. }));
-    if full_width || (per_head && spec.qk_norm.is_some()) {
+    if kv_heads > 0 && (full_width || (per_head && spec.qk_norm.is_some())) {
         // the shape's norms are one head wide
         let bias = matches!(qk_kind, NormKind::Layer | NormKind::LayerPerHead);
         elems += (heads + kv_heads) * spec.head_dim * (1 + usize::from(bias)) - 2 * spec.head_dim;
     }
-    let mut f32_elems = 0;
-    if let Some(gate) = spec.output_gate {
+    if let Some(gate) = spec.output_gate
+        && kv_heads > 0
+    {
         let width = match gate.per_head {
             true => heads,
             false => heads * spec.value_width(),
@@ -449,6 +520,7 @@ fn layer_bytes(spec: &DecoderSpec, layer: usize, dtype: DType, pack: PackFactor)
     block_bytes(
         spec,
         (spec.heads(layer), spec.kv_heads(layer)),
+        spec.intermediate_size(layer),
         moe,
         dtype,
         pack,
@@ -476,12 +548,17 @@ pub fn spec_prompt_bytes_per_token(spec: &DecoderSpec) -> Option<usize> {
 
 /// The paged K/V metadata: the stack's layers for each of its passes, then one for each MTP head.
 pub fn spec_model_config(spec: &DecoderSpec) -> WindowedModelConfig {
-    let mut config = block_shape(spec, (spec.num_heads, spec.num_kv_heads), None)
-        .windowed_model_config(
-            spec.num_layers() * spec.loops.count + spec.mtp.map_or(0, |mtp| mtp.heads),
-            spec.max_position_embeddings,
-            spec.layer_windows.clone(),
-        );
+    let mut config = block_shape(
+        spec,
+        (spec.num_heads, spec.num_kv_heads),
+        spec.intermediate_size,
+        None,
+    )
+    .windowed_model_config(
+        spec.num_layers() * spec.loops.count + spec.mtp.map_or(0, |mtp| mtp.heads),
+        spec.max_position_embeddings,
+        spec.layer_windows.clone(),
+    );
     config.base.v_head_dim = spec.value_width();
     config.windowed = spec.windowed_metadata(&config.base, 1);
     config.windowed_tail = spec.mtp.is_some_and(|mtp| mtp.sliding);

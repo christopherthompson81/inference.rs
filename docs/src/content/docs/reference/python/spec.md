@@ -921,6 +921,14 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.XVERSE` | `'xverse'` |
 | `NormalLoaderType.ORION` | `'orion'` |
 | `NormalLoaderType.GROK` | `'grok'` |
+| `NormalLoaderType.NEMOTRON` | `'nemotron'` |
+| `NormalLoaderType.DBRX` | `'dbrx'` |
+| `NormalLoaderType.ARCTIC` | `'arctic'` |
+| `NormalLoaderType.TALKIE` | `'talkie'` |
+| `NormalLoaderType.OPENELM` | `'openelm'` |
+| `NormalLoaderType.DECI` | `'deci'` |
+| `NormalLoaderType.PLM` | `'plm'` |
+| `NormalLoaderType.HRM_TEXT` | `'hrm-text'` |
 | `NormalLoaderType.MAINCODER` | `'maincoder'` |
 | `NormalLoaderType.CHATGLM` | `'chatglm'` |
 | `NormalLoaderType.BAICHUAN` | `'baichuan'` |

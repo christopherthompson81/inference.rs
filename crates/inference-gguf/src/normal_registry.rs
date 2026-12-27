@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 125;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 133;
 
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 122;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 130;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -110,6 +110,14 @@ pub enum CanonicalGgufArchitecture {
     ChatGlm,
     Maincoder,
     Grok,
+    Nemotron,
+    Dbrx,
+    Arctic,
+    Talkie,
+    OpenElm,
+    Deci,
+    Plm,
+    HrmText,
     Orion,
     Xverse,
     StableLm,
@@ -239,6 +247,14 @@ impl CanonicalGgufArchitecture {
             Self::ChatGlm => "chatglm",
             Self::Maincoder => "maincoder",
             Self::Grok => "grok",
+            Self::Nemotron => "nemotron",
+            Self::Dbrx => "dbrx",
+            Self::Arctic => "arctic",
+            Self::Talkie => "talkie",
+            Self::OpenElm => "openelm",
+            Self::Deci => "deci",
+            Self::Plm => "plm",
+            Self::HrmText => "hrm_text",
             Self::Orion => "orion",
             Self::Xverse => "xverse",
             Self::StableLm => "stablelm",
@@ -376,6 +392,14 @@ impl FromStr for CanonicalGgufArchitecture {
             "chatglm" => Ok(Self::ChatGlm),
             "maincoder" => Ok(Self::Maincoder),
             "grok" => Ok(Self::Grok),
+            "nemotron" => Ok(Self::Nemotron),
+            "dbrx" => Ok(Self::Dbrx),
+            "arctic" => Ok(Self::Arctic),
+            "talkie" => Ok(Self::Talkie),
+            "openelm" => Ok(Self::OpenElm),
+            "deci" => Ok(Self::Deci),
+            "plm" => Ok(Self::Plm),
+            "hrm_text" => Ok(Self::HrmText),
             "orion" => Ok(Self::Orion),
             "xverse" => Ok(Self::Xverse),
             "stablelm" => Ok(Self::StableLm),
@@ -873,6 +897,14 @@ const STABLE_LM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::StableLm];
 const XVERSE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Xverse];
 const ORION_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Orion];
 const GROK_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Grok];
+const NEMOTRON_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Nemotron];
+const DBRX_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Dbrx];
+const ARCTIC_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Arctic];
+const TALKIE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Talkie];
+const OPENELM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::OpenElm];
+const DECI_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Deci];
+const PLM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Plm];
+const HRM_TEXT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::HrmText];
 const MAINCODER_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Maincoder];
 const CHAT_GLM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::ChatGlm];
 const REFACT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Refact];
@@ -1564,6 +1596,70 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: NO_REQUIREMENTS,
         required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Nemotron,
+        compatible_loaders: NEMOTRON_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Dbrx,
+        compatible_loaders: DBRX_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Arctic,
+        compatible_loaders: ARCTIC_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: MOE_METADATA,
+        required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Talkie,
+        compatible_loaders: TALKIE_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::OpenElm,
+        compatible_loaders: OPENELM_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Deci,
+        compatible_loaders: DECI_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Plm,
+        compatible_loaders: PLM_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::HrmText,
+        compatible_loaders: HRM_TEXT_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -2516,6 +2612,46 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {
+        loader: NormalLoaderType::Nemotron,
+        architectures: &[CanonicalGgufArchitecture::Nemotron],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Dbrx,
+        architectures: &[CanonicalGgufArchitecture::Dbrx],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Arctic,
+        architectures: &[CanonicalGgufArchitecture::Arctic],
+        layouts: &[GgufLayout::ConverterPermutedQk],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Talkie,
+        architectures: &[CanonicalGgufArchitecture::Talkie],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::OpenElm,
+        architectures: &[CanonicalGgufArchitecture::OpenElm],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Deci,
+        architectures: &[CanonicalGgufArchitecture::Deci],
+        layouts: &[GgufLayout::ConverterPermutedQk],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Plm,
+        architectures: &[CanonicalGgufArchitecture::Plm],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::HrmText,
+        architectures: &[CanonicalGgufArchitecture::HrmText],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
         loader: NormalLoaderType::Maincoder,
         architectures: &[CanonicalGgufArchitecture::Maincoder],
         layouts: &[GgufLayout::Direct],
@@ -3205,6 +3341,9 @@ mod tests {
             CanonicalGgufArchitecture::BailingMoe,
             CanonicalGgufArchitecture::BailingMoe3,
             CanonicalGgufArchitecture::Baichuan,
+            CanonicalGgufArchitecture::Arctic,
+            CanonicalGgufArchitecture::Deci,
+            CanonicalGgufArchitecture::Plm,
         ];
         for architecture in adjacent {
             assert_eq!(schema_for(architecture).rope_pairing, RopePairing::Adjacent);

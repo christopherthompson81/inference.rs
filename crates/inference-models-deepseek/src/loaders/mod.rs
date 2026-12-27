@@ -46,6 +46,7 @@ mod minicpm3;
 mod mistral4;
 mod mistral4_vl;
 mod nemochonk;
+mod plm;
 mod sarvam_mla;
 mod youtu_vl;
 
@@ -76,6 +77,7 @@ pub use minicpm3::*;
 pub use mistral4::*;
 pub use mistral4_vl::*;
 pub use nemochonk::*;
+pub use plm::*;
 pub use sarvam_mla::*;
 pub use youtu_vl::*;
 
@@ -99,6 +101,7 @@ inference_nn::boxed_loaders!(
     MiniCpm3Loader,
     Mistral4Loader,
     NemoChonkLoader,
+    PlmLoader,
 );
 inference_nn::boxed_loaders!(
     MultimodalModelLoader:

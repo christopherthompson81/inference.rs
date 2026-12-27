@@ -21,6 +21,7 @@ use regex::Regex;
 use crate::paddleocr_vl::{PaddleOcrVlModel, config::Config as PaddleOcrVlConfig};
 
 mod afmoe;
+mod arctic;
 mod baichuan;
 mod bailing_moe;
 mod beam;
@@ -31,6 +32,8 @@ mod bloom;
 mod chatglm;
 mod cohere;
 mod cohere_vision;
+mod dbrx;
+mod deci;
 mod ernie4_5;
 mod exaone;
 mod exaone4;
@@ -41,6 +44,7 @@ mod gpt2;
 mod gpt_neox;
 mod gpt_oss;
 mod grok;
+mod hrm_text;
 mod hunyuan_v1_dense;
 mod hunyuan_v1_moe;
 mod hunyuan_vl;
@@ -60,9 +64,11 @@ mod minimax_m3_vl;
 mod modern_bert;
 mod modern_bert_decision;
 mod mpt;
+mod nemotron;
 mod neo_bert;
 mod nomic_bert;
 mod olmo;
+mod openelm;
 mod orion;
 mod paddleocr_vl;
 mod plamo;
@@ -76,12 +82,14 @@ mod starcoder2;
 mod step3p5;
 mod step3p7;
 mod t5;
+mod talkie;
 mod xverse;
 
 #[cfg(test)]
 mod sizing_tests;
 
 pub use afmoe::*;
+pub use arctic::*;
 pub use baichuan::*;
 pub use bailing_moe::*;
 pub use beam::*;
@@ -92,6 +100,8 @@ pub use bloom::*;
 pub use chatglm::*;
 pub use cohere::*;
 pub use cohere_vision::*;
+pub use dbrx::*;
+pub use deci::*;
 pub use ernie4_5::*;
 pub use exaone::*;
 pub use exaone_moe::*;
@@ -102,6 +112,7 @@ pub use gpt_neox::*;
 pub use gpt_oss::*;
 pub use gpt2::*;
 pub use grok::*;
+pub use hrm_text::*;
 pub use hunyuan_v1_dense::*;
 pub use hunyuan_v1_moe::*;
 pub use hunyuan_vl::*;
@@ -121,9 +132,11 @@ pub use minimax_m3_vl::*;
 pub use modern_bert::*;
 pub use modern_bert_decision::*;
 pub use mpt::*;
+pub use nemotron::*;
 pub use neo_bert::*;
 pub use nomic_bert::*;
 pub use olmo::*;
+pub use openelm::*;
 pub use orion::*;
 pub use paddleocr_vl::*;
 pub use plamo::*;
@@ -137,6 +150,7 @@ pub use starcoder2::*;
 pub use step3p5::*;
 pub use step3p7::*;
 pub use t5::*;
+pub use talkie::*;
 pub use xverse::*;
 
 inference_nn::boxed_loaders!(
@@ -163,6 +177,13 @@ inference_nn::boxed_loaders!(
     ChatGlmLoader,
     MaincoderLoader,
     GrokLoader,
+    NemotronLoader,
+    DbrxLoader,
+    ArcticLoader,
+    TalkieLoader,
+    OpenElmLoader,
+    DeciLoader,
+    HrmTextLoader,
     OrionLoader,
     XverseLoader,
     StableLmLoader,

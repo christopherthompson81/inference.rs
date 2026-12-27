@@ -407,6 +407,38 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_grok,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Nemotron,
+        build: build_nemotron,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Dbrx,
+        build: build_dbrx,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Arctic,
+        build: build_arctic,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Talkie,
+        build: build_talkie,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::OpenElm,
+        build: build_openelm,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Deci,
+        build: build_deci,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Plm,
+        build: build_plm,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::HrmText,
+        build: build_hrm_text,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Maincoder,
         build: build_maincoder,
     },
@@ -2090,6 +2122,229 @@ fn build_grok(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(JsonValue::Object(config))
 }
 
+fn build_nemotron(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let rotated = metadata
+        .optional_usize("rope.dimension_count")?
+        .unwrap_or(fields.head_dim);
+    let partial_rotary_factor = rotated as f64 / fields.head_dim as f64;
+    let attention_bias = metadata.has_tensor_marker("blk.0.attn_output.bias");
+    let mlp_bias = metadata.has_tensor_marker("blk.0.ffn_up.bias");
+    Ok(json!({
+        "vocab_size": fields.vocab_size,
+        "hidden_size": fields.hidden_size,
+        "intermediate_size": fields.intermediate_size,
+        "num_hidden_layers": fields.num_hidden_layers,
+        "num_attention_heads": fields.num_attention_heads,
+        "num_key_value_heads": fields.num_key_value_heads,
+        "head_dim": fields.head_dim,
+        "hidden_act": "relu2",
+        "norm_eps": fields.norm_epsilon,
+        "max_position_embeddings": fields.max_position_embeddings,
+        "rope_theta": fields.rope_theta,
+        "partial_rotary_factor": partial_rotary_factor,
+        "rope_scaling": llama_rope_scaling(metadata)?,
+        "attention_bias": attention_bias,
+        "mlp_bias": mlp_bias,
+        "tie_word_embeddings": fields.tie_word_embeddings,
+        "norm_1p": false,
+    }))
+}
+
+fn build_dbrx(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(500_000.0))?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    let experts = metadata.required_usize("expert_count")?;
+    let top_k = metadata.required_usize("expert_used_count")?;
+    let clip_qkv = metadata.optional_f64("attention.clamp_kqv")?;
+    Ok(json!({
+        "vocab_size": fields.vocab_size,
+        "d_model": fields.hidden_size,
+        "n_heads": fields.num_attention_heads,
+        "n_layers": fields.num_hidden_layers,
+        "max_seq_len": fields.max_position_embeddings,
+        "tie_word_embeddings": fields.tie_word_embeddings,
+        "attn_config": {
+            "kv_n_heads": fields.num_key_value_heads,
+            "clip_qkv": clip_qkv,
+            "rope_theta": fields.rope_theta,
+        },
+        "ffn_config": {
+            "ffn_hidden_size": fields.intermediate_size,
+            "moe_num_experts": experts,
+            "moe_top_k": top_k,
+        },
+    }))
+}
+
+fn build_arctic(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    let experts = metadata.required_usize("expert_count")?;
+    let top_k = metadata.required_usize("expert_used_count")?;
+    let mut config = fields.rms_json();
+    config.insert("hidden_act".into(), json!("silu"));
+    config.insert("num_local_experts".into(), json!(experts));
+    config.insert("num_experts_per_tok".into(), json!(top_k));
+    config.insert("moe_layer_frequency".into(), json!(1));
+    config.insert("parallel_attn_mlp_res".into(), json!(true));
+    Ok(JsonValue::Object(config))
+}
+
+fn build_talkie(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(1_000_000.0))?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    Ok(json!({
+        "vocab_size": fields.vocab_size,
+        "hidden_size": fields.hidden_size,
+        "intermediate_size": fields.intermediate_size,
+        "num_hidden_layers": fields.num_hidden_layers,
+        "num_attention_heads": fields.num_attention_heads,
+        "num_key_value_heads": fields.num_key_value_heads,
+        "head_dim": fields.head_dim,
+        "max_position_embeddings": fields.max_position_embeddings,
+        "rope_theta": fields.rope_theta,
+        "tie_word_embeddings": fields.tie_word_embeddings,
+        "logit_scale": metadata.optional_f64("logit_scale")?,
+        "inverse_rope": false,
+    }))
+}
+
+fn build_openelm(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let num_layers = transformer_block_count(metadata)?;
+    let req_per_layer = |suffix: &str| -> SynthesisResult<Vec<usize>> {
+        metadata
+            .per_layer_usize(suffix, num_layers)?
+            .ok_or_else(|| {
+                NormalConfigSynthesisError::new(format!(
+                    "GGUF metadata is missing required key `{}`",
+                    metadata.key(suffix)
+                ))
+            })
+    };
+    let num_query_heads = req_per_layer("attention.head_count")?;
+    let num_kv_heads = req_per_layer("attention.head_count_kv")?;
+    let ffn_sizes = req_per_layer("feed_forward_length")?;
+    let model_dim = metadata.required_usize("embedding_length")?;
+    let max_heads = num_query_heads.iter().copied().max().unwrap_or(1).max(1);
+    let head_dim = metadata
+        .optional_usize("attention.key_length")?
+        .unwrap_or(model_dim / max_heads);
+    Ok(json!({
+        "vocab_size": metadata.vocab_size()?,
+        "model_dim": model_dim,
+        "head_dim": head_dim,
+        "num_transformer_layers": num_layers,
+        "num_query_heads": num_query_heads,
+        "num_kv_heads": num_kv_heads,
+        "ffn_intermediate_sizes": ffn_sizes,
+        "normalize_qk_projections": metadata.has_tensor("blk.0.attn_q_norm.weight"),
+        "share_input_output_layers": !metadata.has_tensor("output.weight"),
+        "max_context_length": metadata.required_usize("context_length")?,
+        "rope_freq_constant": metadata.optional_f64("rope.freq_base")?.unwrap_or(10_000.0),
+        "rms_norm_eps": metadata.optional_f64("attention.layer_norm_rms_epsilon")?.unwrap_or(1e-6),
+    }))
+}
+
+fn build_deci(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let num_layers = transformer_block_count(metadata)?;
+    let req_per_layer = |suffix: &str| -> SynthesisResult<Vec<usize>> {
+        metadata
+            .per_layer_usize(suffix, num_layers)?
+            .ok_or_else(|| {
+                NormalConfigSynthesisError::new(format!(
+                    "GGUF metadata is missing required key `{}`",
+                    metadata.key(suffix)
+                ))
+            })
+    };
+    let layer_heads = req_per_layer("attention.head_count")?;
+    let layer_kv_heads = req_per_layer("attention.head_count_kv")?;
+    let layer_ffn = req_per_layer("feed_forward_length")?;
+    let hidden_size = metadata.required_usize("embedding_length")?;
+    let num_attention_heads = layer_heads.iter().copied().max().unwrap_or(1).max(1);
+    let head_dim = metadata
+        .optional_usize("attention.key_length")?
+        .unwrap_or(hidden_size / num_attention_heads);
+    Ok(json!({
+        "vocab_size": metadata.vocab_size()?,
+        "hidden_size": hidden_size,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": num_attention_heads,
+        "head_dim": head_dim,
+        "layer_heads": layer_heads,
+        "layer_kv_heads": layer_kv_heads,
+        "layer_intermediate_sizes": layer_ffn,
+        "max_position_embeddings": metadata.required_usize("context_length")?,
+        "rms_norm_eps": metadata.optional_f64("attention.layer_norm_rms_epsilon")?.unwrap_or(1e-5),
+        "rope_theta": metadata.optional_f64("rope.freq_base")?.unwrap_or(10_000.0),
+        "rope_scaling": llama_rope_scaling(metadata)?,
+        "tie_word_embeddings": !metadata.has_tensor("output.weight"),
+        "attention_bias": metadata.has_tensor("blk.0.attn_q.bias") || metadata.has_tensor("blk.0.attn_output.bias"),
+        "mlp_bias": metadata.has_tensor("blk.0.ffn_gate.bias"),
+    }))
+}
+
+fn build_plm(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(100_000.0))?;
+    let qk_rope = metadata.required_usize("rope.dimension_count")?;
+    let key_len = metadata.required_usize("attention.key_length")?;
+    let qk_nope = key_len.checked_sub(qk_rope).ok_or_else(|| {
+        NormalConfigSynthesisError::new(format!(
+            "`{}` ({qk_rope}) exceeds `{}` ({key_len})",
+            metadata.key("rope.dimension_count"),
+            metadata.key("attention.key_length")
+        ))
+    })?;
+    let v_head_dim = metadata.required_usize("attention.value_length")?;
+    let kv_lora_rank = metadata.required_usize("attention.kv_lora_rank")?;
+    let q_lora_rank = metadata.optional_usize("attention.q_lora_rank")?;
+    Ok(json!({
+        "vocab_size": fields.vocab_size,
+        "hidden_size": fields.hidden_size,
+        "intermediate_size": fields.intermediate_size,
+        "num_hidden_layers": fields.num_hidden_layers,
+        "num_attention_heads": fields.num_attention_heads,
+        "kv_lora_rank": kv_lora_rank,
+        "q_lora_rank": q_lora_rank,
+        "qk_nope_head_dim": qk_nope,
+        "qk_rope_head_dim": qk_rope,
+        "v_head_dim": v_head_dim,
+        "hidden_act": "relu2",
+        "max_position_embeddings": fields.max_position_embeddings,
+        "rms_norm_eps": metadata.optional_f64("attention.layer_norm_rms_epsilon")?.unwrap_or(1e-6),
+        "rope_theta": fields.rope_theta,
+        "tie_word_embeddings": fields.tie_word_embeddings,
+    }))
+}
+
+fn build_hrm_text(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    let layers_per_stack = metadata.required_usize("hrm.layers_per_stack")?;
+    let h_cycles = metadata.required_usize("hrm.h_cycles")?;
+    let l_cycles = metadata.required_usize("hrm.l_cycles")?;
+    let embedding_scale = metadata.optional_f64("embedding_scale")?;
+    Ok(json!({
+        "vocab_size": fields.vocab_size,
+        "hidden_size": fields.hidden_size,
+        "intermediate_size": fields.intermediate_size,
+        "num_hidden_layers": fields.num_hidden_layers,
+        "num_layers_per_stack": layers_per_stack,
+        "num_attention_heads": fields.num_attention_heads,
+        "num_key_value_heads": fields.num_key_value_heads,
+        "head_dim": fields.head_dim,
+        "H_cycles": h_cycles,
+        "L_cycles": l_cycles,
+        "embedding_scale": embedding_scale,
+        "rms_norm_eps": metadata.optional_f64("attention.layer_norm_rms_epsilon")?.unwrap_or(1e-6),
+        "hidden_act": "silu",
+        "max_position_embeddings": fields.max_position_embeddings,
+        "rope_theta": fields.rope_theta,
+        "tie_word_embeddings": fields.tie_word_embeddings,
+    }))
+}
+
 fn build_maincoder(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     require_full_rotary(metadata, fields.head_dim)?;
@@ -2214,12 +2469,16 @@ pub fn add_metadata_fields(
 ) -> anyhow::Result<String> {
     let token_map = metadata.get(V41_TOKEN_MAP).and_then(values_usize);
     let apertus = matches!(loader, NormalLoaderType::Apertus);
-    if !apertus && token_map.is_none() {
+    let talkie = matches!(loader, NormalLoaderType::Talkie);
+    if !apertus && !talkie && token_map.is_none() {
         return Ok(config);
     }
     let mut fields: JsonMap<String, JsonValue> = serde_json::from_str(&config)?;
     if apertus {
         insert_xielu(&mut fields, metadata)?;
+    }
+    if talkie && let Some(scale) = metadata.get("talkie.logit_scale").and_then(value_f64) {
+        fields.insert("logit_scale".into(), json!(scale));
     }
     if let Some(token_map) = token_map {
         fields.insert(V41_TOKEN_MAP_FIELD.into(), json!(token_map));
@@ -6705,18 +6964,19 @@ mod tests {
     mod models {
         pub use inference_models_deepseek::{
             bailing_moe_v3, deepseek, deepseek_v4, dots3_note, glm_moe_dsa, glm4, glm4_moe,
-            glm4_moe_lite, hy4, kimi_k3, kimi_linear, minicpm3, mistral4, sarvam_mla,
+            glm4_moe_lite, hy4, kimi_k3, kimi_linear, minicpm3, mistral4, plm, sarvam_mla,
         };
         pub use inference_models_gemma::{gemma, gemma2};
         pub use inference_models_llama::{
             apertus, arcee, chameleon, llada, llama, minicpm, mistral, mixtral, nanbeige, smollm3,
         };
         pub use inference_models_other::{
-            afmoe, baichuan, bailing_moe, beam, bigcode, bitnet, bloom, chatglm, cohere, ernie4_5,
-            exaone, exaone_moe, exaone4, falcon, flint, gpt_neox, gpt_oss, gpt2, grok,
-            hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2, k2_horizon, maincoder, maple,
-            mellum, mimo_v2, minimax_01, minimax_m2, minimax_m3, mpt, olmo, plamo, plamo3, refact,
-            seed_oss, smallthinker, spark2_5, stablelm, starcoder2, step3p5, t5, xverse,
+            afmoe, arctic, baichuan, bailing_moe, beam, bigcode, bitnet, bloom, chatglm, cohere,
+            dbrx, deci, ernie4_5, exaone, exaone_moe, exaone4, falcon, flint, gpt_neox, gpt_oss,
+            gpt2, grok, hrm_text, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2, k2_horizon,
+            maincoder, maple, mellum, mimo_v2, minimax_01, minimax_m2, minimax_m3, mpt, nemotron,
+            olmo, openelm, plamo, plamo3, refact, seed_oss, smallthinker, spark2_5, stablelm,
+            starcoder2, step3p5, t5, talkie, xverse,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -6798,6 +7058,8 @@ mod tests {
             loader,
             NormalLoaderType::Mixtral
                 | NormalLoaderType::Grok
+                | NormalLoaderType::Dbrx
+                | NormalLoaderType::Arctic
                 | NormalLoaderType::Phi3_5MoE
                 | NormalLoaderType::DeepSeekV2
                 | NormalLoaderType::Mistral4
@@ -6921,6 +7183,16 @@ mod tests {
             insert_u32(&mut metadata, architecture, "rope.dimension_count", 32);
             insert_u32(&mut metadata, architecture, "attention.q_lora_rank", 64);
             insert_u32(&mut metadata, architecture, "attention.kv_lora_rank", 32);
+        }
+        if matches!(loader, NormalLoaderType::Plm) {
+            insert_u32(&mut metadata, architecture, "rope.dimension_count", 32);
+            insert_u32(&mut metadata, architecture, "attention.kv_lora_rank", 32);
+            insert_u32(&mut metadata, architecture, "attention.value_length", 64);
+        }
+        if matches!(loader, NormalLoaderType::HrmText) {
+            insert_u32(&mut metadata, architecture, "hrm.layers_per_stack", 2);
+            insert_u32(&mut metadata, architecture, "hrm.h_cycles", 2);
+            insert_u32(&mut metadata, architecture, "hrm.l_cycles", 2);
         }
         if is_moe(loader) {
             insert_u32(&mut metadata, architecture, "expert_count", 8);
@@ -7850,6 +8122,30 @@ mod tests {
             }
             NormalLoaderType::Grok => {
                 assert_deserializes(loader, config, models::grok::GrokConfig::from_json)
+            }
+            NormalLoaderType::Nemotron => {
+                assert_deserializes(loader, config, models::nemotron::NemotronConfig::from_json)
+            }
+            NormalLoaderType::Dbrx => {
+                assert_deserializes(loader, config, models::dbrx::DbrxConfig::from_json)
+            }
+            NormalLoaderType::Arctic => {
+                assert_deserializes(loader, config, models::arctic::ArcticConfig::from_json)
+            }
+            NormalLoaderType::Talkie => {
+                assert_deserializes(loader, config, models::talkie::TalkieConfig::from_json)
+            }
+            NormalLoaderType::OpenElm => {
+                assert_deserializes(loader, config, models::openelm::OpenElmConfig::from_json)
+            }
+            NormalLoaderType::Deci => {
+                assert_deserializes(loader, config, models::deci::DeciConfig::from_json)
+            }
+            NormalLoaderType::Plm => {
+                assert_deserializes(loader, config, models::plm::PlmConfig::from_json)
+            }
+            NormalLoaderType::HrmText => {
+                assert_deserializes(loader, config, models::hrm_text::HrmTextConfig::from_json)
             }
             NormalLoaderType::Maincoder => assert_deserializes(
                 loader,

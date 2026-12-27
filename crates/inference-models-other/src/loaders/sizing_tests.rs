@@ -97,7 +97,7 @@ const FIXTURES: &str = concat!(
 );
 
 // what a module loads its part of a stored tensor as
-const LOADED_AS: [(&str, &str); 8] = [
+const LOADED_AS: [(&str, &str); 11] = [
     ("dense_h_to_4h.", "gate_up_proj."),
     ("dense_4h_to_h.", "down_proj."),
     (
@@ -111,6 +111,9 @@ const LOADED_AS: [(&str, &str); 8] = [
     ),
     ("attn.q.", "attn.q_proj."),
     ("attn.kv.", "attn.k_proj."),
+    ("attn.attn_query.", "attn.q_proj."),
+    ("attn.attn_key.", "attn.k_proj."),
+    ("attn.attn_value.", "attn.v_proj."),
     ("mlp.gate_up_proj.", "mlp.gate_proj."),
 ];
 
@@ -118,7 +121,7 @@ const LOADED_AS: [(&str, &str); 8] = [
 /// projection quantized but the routers and the embeddings.
 #[test]
 fn decoder_specs_account_for_their_checkpoints() {
-    let loaders: [(&str, &dyn NormalModelLoader); 32] = [
+    let loaders: [(&str, &dyn NormalModelLoader); 38] = [
         ("hy3", &Hy3Loader),
         ("step3p5", &Step3p5Loader),
         ("kolibri", &AfmoeLoader),
@@ -145,6 +148,12 @@ fn decoder_specs_account_for_their_checkpoints() {
         ("chatglm4", &ChatGlmLoader),
         ("maincoder", &MaincoderLoader),
         ("grok", &GrokLoader),
+        ("nemotron", &NemotronLoader),
+        ("dbrx", &DbrxLoader),
+        ("arctic", &ArcticLoader),
+        ("talkie", &TalkieLoader),
+        ("openelm", &OpenElmLoader),
+        ("deci", &DeciLoader),
         ("baichuan", &BaichuanLoader),
         ("baichuan_13b", &BaichuanLoader),
         ("laguna", &AfmoeLoader),
@@ -186,19 +195,27 @@ fn decoder_specs_account_for_their_checkpoints() {
                 "embedding",
                 "embed_positions",
                 "embed_tokens",
-                "norm",
+                "model.embed.",
+                ".norm.",
+                "norm_1",
+                "norm_2",
+                "norm_f",
+                "layernorm",
+                "rms_norm",
                 "word_embeddings",
                 ".attn.bias",
                 "wte",
                 "wpe",
                 "ln_",
-                "gate.weight",
+                ".gate.weight",
                 "router.weight",
+                ".router.layer.weight",
                 "primary_router",
             ];
             let wanted = view.shape().len() > 1
+                && tensor != "lm_head"
                 && (tensor.contains(".experts.") || !kept.iter().any(|part| tensor.contains(part)));
-            let renames = matches!(name, "refact" | "chatglm" | "chatglm4" | "grok");
+            let renames = matches!(name, "refact" | "chatglm" | "chatglm4" | "grok" | "talkie");
             let module = LOADED_AS
                 .iter()
                 .find(|(stored, _)| renames && tensor.contains(stored))

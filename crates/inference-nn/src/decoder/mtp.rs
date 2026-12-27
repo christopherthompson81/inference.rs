@@ -232,6 +232,7 @@ impl<A: LayerAttention, F: LayerFfn> MtpBlock for StandardMtpBlock<A, F> {
     ) -> Result<Tensor> {
         self.layer.forward(
             xs,
+            None,
             &AttentionMask::None,
             Some(kv_cache),
             ctx,
@@ -459,6 +460,8 @@ impl MtpHead<StandardMtpBlock> {
                 let layer = DecoderLayer {
                     streams: None,
                     gated_residuals: None,
+                    layer_gains: None,
+                    residual_mlp: None,
                     parallel: spec.parallel_residual,
                     self_attn,
                     mlp,

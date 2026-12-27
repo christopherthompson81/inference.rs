@@ -366,6 +366,11 @@ impl FastExpertsWeights {
                 experts_vb.pp("up_proj"),
                 experts_vb.pp("down_proj"),
             ),
+            super::checkpoint::ExpertSourceLayout::FlatStacked { gate, up, down, .. } => (
+                experts_vb.pp(*gate),
+                experts_vb.pp(*up),
+                experts_vb.pp(*down),
+            ),
         };
         // a model's predicates may name the experts in another layout than the checkpoint's
         let selected = |source: ShardedVarBuilder, name: &str| {

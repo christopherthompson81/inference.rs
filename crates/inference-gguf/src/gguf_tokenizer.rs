@@ -881,7 +881,7 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             normalize_nfc: false,
         },
         // Inkling 2 is GPT-4o's split (llama.cpp's `inkling2` profile differs only in having no BOS)
-        "gpt-4o" | "llama4" | "inkling2" => BpePreTokenizerSpec {
+        "gpt-4o" | "llama4" | "inkling2" | "talkie" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Gpt4O,
             regexes: &[GPT4O_REGEX],
             ignore_merges: false,

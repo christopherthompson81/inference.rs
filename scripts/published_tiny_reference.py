@@ -615,13 +615,16 @@ def patch_baichuan_converter():
 
 
 def patch_sentencepiece_converters():
+    from conversion.arctic import ArcticModel
     from conversion.baichuan import BaichuanModel
     from conversion.base import TextModel
+    from conversion.deci import DeciModel
     from conversion.internlm import InternLM2Model, InternLM3Model
     from conversion.minicpm import MiniCPM3Model, MiniCPMModel
+    from conversion.openelm import OpenELMModel
     from conversion.orion import OrionModel
 
-    for model in [BaichuanModel, InternLM2Model, InternLM3Model, MiniCPMModel, MiniCPM3Model, OrionModel]:
+    for model in [ArcticModel, BaichuanModel, DeciModel, InternLM2Model, InternLM3Model, MiniCPMModel, MiniCPM3Model, OpenELMModel, OrionModel]:
         model.set_vocab = TextModel._set_vocab_gpt2
 
 
@@ -2957,7 +2960,446 @@ def lfm3_weights(c):
     return tensors
 
 
+NEMOTRON = IDS | {
+    "architectures": ["NemotronForCausalLM"], "attention_bias": False, "attention_dropout": 0.0, "head_dim": 8,
+    "hidden_act": "relu2", "hidden_size": HIDDEN, "initializer_range": 0.0134, "intermediate_size": 96,
+    "max_position_embeddings": 512, "mlp_bias": False, "model_type": "nemotron", "norm_eps": 1e-05,
+    "num_attention_heads": 4, "num_hidden_layers": 2, "num_key_value_heads": 2, "partial_rotary_factor": 0.5,
+    "rope_theta": 10000.0, "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True,
+}
+
+
+def nemotron_weights(c):
+    tensors = llama_weights(c, bias=False, mlp=("up_proj", "down_proj"))
+    hidden = c["hidden_size"]
+    # LayerNorm1p adds 1 to the stored weight; center around 0 so the offset moves logits visibly
+    tensors["model.norm.weight"] = rand(hidden, std=0.2)
+    tensors["model.norm.bias"] = rand(hidden, std=0.2)
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        for name in ("input_layernorm", "post_attention_layernorm"):
+            tensors[f"{p}.{name}.weight"] = rand(hidden, std=0.2)
+            tensors[f"{p}.{name}.bias"] = rand(hidden, std=0.2)
+    return tensors
+
+
+DBRX = IDS | {
+    "architectures": ["DbrxForCausalLM"], "d_model": HIDDEN, "emb_pdrop": 0.0, "initializer_range": 0.02,
+    "max_seq_len": 512, "model_type": "dbrx", "n_heads": 4, "n_layers": 2, "resid_pdrop": 0.0,
+    "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True,
+    "attn_config": {"attn_pdrop": 0.0, "clip_qkv": 8.0, "kv_n_heads": 2, "rope_theta": 500000.0},
+    "ffn_config": {"ffn_act_fn": {"name": "silu"}, "ffn_hidden_size": 24, "moe_jitter_eps": None,
+                   "moe_loss_weight": 0.01, "moe_normalize_expert_weights": 1.0, "moe_num_experts": 4,
+                   "moe_top_k": 2},
+}
+
+
+def dbrx_weights(c):
+    hidden, heads = c["d_model"], c["n_heads"]
+    kv, head = c["attn_config"]["kv_n_heads"], hidden // heads
+    ff, experts = c["ffn_config"]["ffn_hidden_size"], c["ffn_config"]["moe_num_experts"]
+    tensors = {
+        "transformer.wte.weight": rand(VOCAB, hidden), "transformer.norm_f.weight": norm(hidden, BF16),
+        "lm_head.weight": rand(VOCAB, hidden),
+    }
+    for layer in range(c["n_layers"]):
+        p = f"transformer.blocks.{layer}"
+        tensors |= {
+            f"{p}.norm_attn_norm.norm_1.weight": norm(hidden, BF16),
+            f"{p}.norm_attn_norm.norm_2.weight": norm(hidden, BF16),
+            f"{p}.norm_attn_norm.attn.Wqkv.weight": rand((heads + 2 * kv) * head, hidden, std=0.5),
+            f"{p}.norm_attn_norm.attn.out_proj.weight": rand(hidden, hidden),
+            f"{p}.ffn.router.layer.weight": rand(experts, hidden),
+            f"{p}.ffn.experts.mlp.w1": rand(experts * ff, hidden),
+            f"{p}.ffn.experts.mlp.v1": rand(experts * ff, hidden),
+            f"{p}.ffn.experts.mlp.w2": rand(experts * ff, hidden),
+        }
+    return tensors
+
+
+ARCTIC = IDS | {
+    "architectures": ["ArcticForCausalLM"],
+    "auto_map": {"AutoConfig": "configuration_arctic.ArcticConfig", "AutoModel": "modeling_arctic.ArcticModel",
+                 "AutoModelForCausalLM": "modeling_arctic.ArcticForCausalLM"},
+    "attention_dropout": 0.0, "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02,
+    "intermediate_size": 24, "max_position_embeddings": 512, "max_sequence_length": 512, "model_type": "arctic",
+    "moe_layer_frequency": 1, "num_attention_heads": 4, "num_experts_per_tok": 2, "num_hidden_layers": 2,
+    "num_key_value_heads": 2, "num_local_experts": 4, "parallel_attn_mlp_res": True, "rms_norm_eps": 1e-05,
+    "rope_theta": 10000.0, "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True,
+    "use_residual": True,
+}
+
+
+def arctic_weights(c):
+    hidden, heads, kv = c["hidden_size"], c["num_attention_heads"], c["num_key_value_heads"]
+    head, ff, experts = hidden // heads, c["intermediate_size"], c["num_local_experts"]
+    tensors = {
+        "model.embed_tokens.weight": rand(VOCAB, hidden), "model.norm.weight": norm(hidden, BF16),
+        "lm_head.weight": rand(VOCAB, hidden),
+    }
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        tensors |= {
+            f"{p}.input_layernorm.weight": norm(hidden, BF16),
+            f"{p}.post_attention_layernorm.weight": norm(hidden, BF16),
+            f"{p}.residual_layernorm.weight": norm(hidden, BF16),
+            f"{p}.self_attn.q_proj.weight": rand(heads * head, hidden),
+            f"{p}.self_attn.k_proj.weight": rand(kv * head, hidden),
+            f"{p}.self_attn.v_proj.weight": rand(kv * head, hidden),
+            f"{p}.self_attn.o_proj.weight": rand(hidden, heads * head),
+            f"{p}.residual_mlp.w1.weight": rand(hidden, hidden),
+            f"{p}.residual_mlp.w2.weight": rand(hidden, hidden),
+            f"{p}.residual_mlp.w3.weight": rand(hidden, hidden),
+            f"{p}.block_sparse_moe.gate.weight": rand(experts, hidden),
+        }
+        for e in range(experts):
+            tensors |= {
+                f"{p}.block_sparse_moe.experts.{e}.w1.weight": rand(ff, hidden),
+                f"{p}.block_sparse_moe.experts.{e}.w2.weight": rand(hidden, ff),
+                f"{p}.block_sparse_moe.experts.{e}.w3.weight": rand(ff, hidden),
+            }
+    return tensors
+
+
+def dbrx_model(checkpoint):
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    config = AutoConfig.from_pretrained(checkpoint)
+    config.rope_parameters = {"rope_theta": config.attn_config.rope_theta, "rope_type": "default"}
+    model, info = AutoModelForCausalLM.from_pretrained(
+        checkpoint, config=config, dtype=torch.float32, attn_implementation="eager", output_loading_info=True)
+    assert not any(info.values()), info
+    return model.eval()
+
+
+def arctic_model(checkpoint):
+    import transformers.activations  # noqa: F401
+    import transformers.dynamic_module_utils as dmu
+    import transformers.utils
+    import transformers.utils.import_utils as import_utils
+
+    transformers.utils.is_flash_attn_2_available = lambda: False
+    import_utils.is_torch_fx_available = lambda: False
+    import transformers.integrations.deepspeed as ds_int
+
+    ds_int.is_deepspeed_available = lambda: False
+    sys.modules.setdefault("deepspeed", types.ModuleType("deepspeed"))
+    check = dmu.check_imports
+    dmu.check_imports = lambda filename: []
+    try:
+        return legacy_cache_model(checkpoint)
+    finally:
+        dmu.check_imports = check
+
+
+TALKIE = IDS | {
+    "architectures": ["TalkieForCausalLM"],
+    "auto_map": {"AutoConfig": "configuration_talkie.TalkieConfig",
+                 "AutoModelForCausalLM": "modeling_talkie.TalkieForCausalLM"},
+    "dtype": "bfloat16", "head_dim": 8, "hidden_size": HIDDEN, "intermediate_size": 96,
+    "max_position_embeddings": 512, "model_type": "talkie", "num_attention_heads": 4, "num_hidden_layers": 2,
+    "rope_theta": 1000000.0, "tie_word_embeddings": False,
+}
+
+
+def talkie_weights(c):
+    hidden, heads, ff = c["hidden_size"], c["num_attention_heads"], c["intermediate_size"]
+    tensors = {
+        "model.embed.weight": rand(VOCAB, hidden), "lm_head": rand(VOCAB, hidden),
+        "lm_head_gain.w_g": torch.tensor([1.15], dtype=BF16),
+    }
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.blocks.{layer}"
+        tensors |= {
+            f"{p}.attn.attn_query.weight": rand(hidden, hidden),
+            f"{p}.attn.attn_key.weight": rand(hidden, hidden),
+            f"{p}.attn.attn_value.weight": rand(hidden, hidden),
+            f"{p}.attn.attn_resid.weight": rand(hidden, hidden),
+            f"{p}.attn.head_gain.head_g": (1.0 + rand(heads, std=0.25)).to(BF16),
+            f"{p}.attn_gain.a_g": torch.tensor([0.65 + 0.1 * layer], dtype=BF16),
+            f"{p}.mlp_gain.a_g": torch.tensor([0.75 - 0.1 * layer], dtype=BF16),
+            f"{p}.embed_skip.a_g": torch.tensor([0.25 + 0.15 * layer], dtype=BF16),
+            f"{p}.mlp.mlp_gate.weight": rand(ff, hidden),
+            f"{p}.mlp.mlp_linear.weight": rand(ff, hidden),
+            f"{p}.mlp.mlp_resid.weight": rand(hidden, ff),
+        }
+    return tensors
+
+
+def talkie_model(checkpoint):
+    # TalkieForCausalLM has no KV cache and casts RoPE cos/sin to bf16 even in float32; keep f32 cos/sin for f32 parity
+    inner = remote_model(checkpoint)
+    mod = sys.modules[type(inner).__module__]
+    orig = mod._precompute_rotary_embeddings
+
+    def f32_rope(seq_len, head_dim, base, device):
+        channel_range = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
+        inv_freq = 1.0 / (base ** (channel_range / head_dim))
+        t = torch.arange(seq_len, dtype=torch.float32, device=device)
+        freqs = torch.outer(t, inv_freq)
+        return freqs.cos()[None, :, None, :], freqs.sin()[None, :, None, :]
+
+    mod._precompute_rotary_embeddings = f32_rope
+
+    class Wrapper(torch.nn.Module):
+        def forward(self, input_ids, past_key_values=None, use_cache=True):
+            full = input_ids if past_key_values is None else torch.cat([past_key_values, input_ids], dim=1)
+            out = inner(input_ids=full)
+            return types.SimpleNamespace(logits=out.logits[:, -input_ids.shape[1]:, :], past_key_values=full)
+
+    return Wrapper()
+
+
+OPENELM = IDS | {
+    "activation_fn_name": "swish", "architectures": ["OpenELMForCausalLM"],
+    "auto_map": {"AutoConfig": "configuration_openelm.OpenELMConfig",
+                 "AutoModelForCausalLM": "modeling_openelm.OpenELMForCausalLM"},
+    "ffn_dim_divisor": 16, "ffn_multipliers": [1.5, 2.5, 3.0], "ffn_with_glu": True, "head_dim": 8,
+    "initializer_range": 0.02, "max_context_length": 512, "model_dim": HIDDEN, "model_type": "openelm",
+    "normalization_layer_name": "rms_norm", "normalize_qk_projections": True, "num_gqa_groups": 2,
+    "num_kv_heads": [1, 2, 3], "num_query_heads": [2, 4, 6], "num_transformer_layers": 3,
+    "qkv_multipliers": [0.5, 1.5], "rope_freq_constant": 10000, "rope_max_length": 512,
+    "share_input_output_layers": True, "torch_dtype": "bfloat16",
+}
+
+
+def openelm_make_divisible(v, divisor):
+    new_v = max(divisor, int(v + divisor / 2) // divisor * divisor)
+    return new_v + divisor if new_v < 0.9 * v else new_v
+
+
+def openelm_weights(c):
+    hidden, head = c["model_dim"], c["head_dim"]
+    tensors = {
+        "transformer.token_embeddings.weight": rand(VOCAB, hidden),
+        "transformer.norm.weight": norm(hidden, BF16),
+    }
+    for layer in range(c["num_transformer_layers"]):
+        p = f"transformer.layers.{layer}"
+        q, kv = c["num_query_heads"][layer], c["num_kv_heads"][layer]
+        ff = openelm_make_divisible(c["ffn_multipliers"][layer] * hidden, c["ffn_dim_divisor"])
+        tensors |= {
+            f"{p}.attn_norm.weight": norm(hidden, BF16),
+            f"{p}.ffn_norm.weight": norm(hidden, BF16),
+            f"{p}.attn.qkv_proj.weight": rand((q + 2 * kv) * head, hidden),
+            f"{p}.attn.q_norm.weight": norm(head, BF16),
+            f"{p}.attn.k_norm.weight": norm(head, BF16),
+            f"{p}.attn.out_proj.weight": rand(hidden, q * head),
+            f"{p}.ffn.proj_1.weight": rand(2 * ff, hidden),
+            f"{p}.ffn.proj_2.weight": rand(hidden, ff),
+        }
+    return tensors
+
+
+def openelm_model(checkpoint):
+    # OpenELM ties classifier to token_embeddings with no lm_head key; transformers 5 passes extra kwargs to __post_init__
+    from transformers import PretrainedConfig
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    cfg_dict = json.loads((checkpoint / "config.json").read_text())
+    cfg_class = get_class_from_dynamic_module(cfg_dict["auto_map"]["AutoConfig"], checkpoint)
+    orig_post = cfg_class.__post_init__
+    cfg_class.__post_init__ = lambda self, **_: orig_post(self)
+    for k, v in PretrainedConfig().__dict__.items():
+        if not hasattr(cfg_class, k):
+            setattr(cfg_class, k, v)
+    config = cfg_class(**cfg_dict)
+    model_class = get_class_from_dynamic_module(cfg_dict["auto_map"]["AutoModelForCausalLM"], checkpoint)
+    model = model_class(config)
+    model.load_state_dict(load_file(checkpoint / "model.safetensors"), strict=True)
+    inner = model.float().eval()
+
+    class Wrapper(torch.nn.Module):
+        def forward(self, input_ids, past_key_values=None, use_cache=True):
+            full = input_ids if past_key_values is None else torch.cat([past_key_values, input_ids], dim=1)
+            out = inner(input_ids=full, use_cache=False)
+            return types.SimpleNamespace(logits=out.logits[:, -input_ids.shape[1]:, :], past_key_values=full)
+
+    return Wrapper()
+
+
+DECI = IDS | {
+    "architectures": ["DeciLMForCausalLM"],
+    "auto_map": {"AutoConfig": "configuration_decilm.DeciLMConfig",
+                 "AutoModelForCausalLM": "modeling_decilm.DeciLMForCausalLM"},
+    "attention_bias": False, "attention_dropout": 0.0, "hidden_act": "silu", "hidden_size": HIDDEN,
+    "initializer_range": 0.02, "max_position_embeddings": 512, "mlp_bias": False, "model_type": "deci",
+    "num_attention_heads": 4, "num_hidden_layers": 4, "rms_norm_eps": 1e-05, "rope_theta": 10000.0,
+    "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True,
+    "block_configs": [
+        {"attention": {"n_heads_in_group": 1, "no_op": False, "replace_with_linear": False},
+         "ffn": {"ffn_mult": 1.5, "no_op": False, "replace_with_linear": False}},
+        {"attention": {"n_heads_in_group": None, "no_op": False, "replace_with_linear": True},
+         "ffn": {"ffn_mult": 2.0, "no_op": False, "replace_with_linear": False}},
+        {"attention": {"n_heads_in_group": None, "no_op": True, "replace_with_linear": False},
+         "ffn": {"ffn_mult": 1.0, "no_op": False, "replace_with_linear": False}},
+        {"attention": {"n_heads_in_group": 2, "no_op": False, "replace_with_linear": False},
+         "ffn": {"ffn_mult": 1.5, "no_op": False, "replace_with_linear": False}},
+    ],
+}
+
+
+def deci_ffn_dim(ffn_mult, hidden):
+    inter = int(2 * ffn_mult * hidden / 3)
+    return inter if inter % 256 == 0 else inter + 256 - (inter % 256)
+
+
+def deci_weights(c):
+    hidden, heads = c["hidden_size"], c["num_attention_heads"]
+    head = hidden // heads
+    tensors = {
+        "model.embed_tokens.weight": rand(VOCAB, hidden), "model.norm.weight": norm(hidden, BF16),
+        "lm_head.weight": rand(VOCAB, hidden),
+    }
+    for layer, bc in enumerate(c["block_configs"]):
+        p = f"model.layers.{layer}"
+        attn, ffn = bc["attention"], bc["ffn"]
+        if not attn["no_op"]:
+            tensors[f"{p}.input_layernorm.weight"] = norm(hidden, BF16)
+            if attn["replace_with_linear"]:
+                tensors[f"{p}.self_attn.linear_attn.weight"] = rand(hidden, hidden)
+            else:
+                kv = heads // attn["n_heads_in_group"]
+                tensors |= {
+                    f"{p}.self_attn.q_proj.weight": rand(heads * head, hidden),
+                    f"{p}.self_attn.k_proj.weight": rand(kv * head, hidden),
+                    f"{p}.self_attn.v_proj.weight": rand(kv * head, hidden),
+                    f"{p}.self_attn.o_proj.weight": rand(hidden, heads * head),
+                }
+        if not ffn["no_op"]:
+            inter = deci_ffn_dim(ffn["ffn_mult"], hidden)
+            tensors |= {
+                f"{p}.post_attention_layernorm.weight": norm(hidden, BF16),
+                f"{p}.mlp.gate_proj.weight": rand(inter, hidden),
+                f"{p}.mlp.up_proj.weight": rand(inter, hidden),
+                f"{p}.mlp.down_proj.weight": rand(hidden, inter),
+            }
+    return tensors
+
+
+def deci_model(checkpoint):
+    import transformers.generation.utils as gen_utils
+    import transformers.utils
+    import transformers.utils.import_utils as import_utils
+
+    transformers.utils.is_flash_attn_2_available = lambda: False
+    import_utils.is_torch_fx_available = lambda: False
+    if not hasattr(gen_utils, "NEED_SETUP_CACHE_CLASSES_MAPPING"):
+        gen_utils.NEED_SETUP_CACHE_CLASSES_MAPPING = {}
+    inner = remote_model(checkpoint)
+
+    class Wrapper(torch.nn.Module):
+        def forward(self, input_ids, past_key_values=None, use_cache=True):
+            full = input_ids if past_key_values is None else torch.cat([past_key_values, input_ids], dim=1)
+            out = inner(input_ids=full, use_cache=False)
+            return types.SimpleNamespace(logits=out.logits[:, -input_ids.shape[1]:, :], past_key_values=full)
+
+    return Wrapper()
+
+
+PLM = IDS | {
+    "architectures": ["PLMForCausalLM"],
+    "auto_map": {"AutoConfig": "configuration_plm.PLMConfig",
+                 "AutoModelForCausalLM": "modeling_plm.PLMForCausalLM"},
+    "attention_bias": False, "attention_dropout": 0.0, "hidden_act": "relu2", "hidden_size": HIDDEN,
+    "initializer_range": 0.02, "intermediate_size": 96, "kv_lora_rank": 16, "max_position_embeddings": 512,
+    "model_type": "plm", "num_attention_heads": 4, "num_hidden_layers": 2, "num_key_value_heads": 4,
+    "q_lora_rank": None, "qk_nope_head_dim": 8, "qk_rope_head_dim": 8, "rms_norm_eps": 1e-06,
+    "rope_scaling": None, "rope_theta": 100000.0, "tie_word_embeddings": True, "torch_dtype": "bfloat16",
+    "use_cache": True, "v_head_dim": 8,
+}
+
+
+def plm_weights(c):
+    hidden, heads = c["hidden_size"], c["num_attention_heads"]
+    nope, rope, vdim, kv_lora = c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"], c["kv_lora_rank"]
+    inter = c["intermediate_size"]
+    tensors = {
+        "model.embed_tokens.weight": rand(VOCAB, hidden), "model.norm.weight": norm(hidden, BF16),
+    }
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        tensors |= {
+            f"{p}.input_layernorm.weight": norm(hidden, BF16),
+            f"{p}.post_attention_layernorm.weight": norm(hidden, BF16),
+            f"{p}.self_attn.q_proj.weight": rand(heads * (nope + rope), hidden),
+            f"{p}.self_attn.kv_a_proj_with_mqa.weight": rand(kv_lora + rope, hidden),
+            f"{p}.self_attn.kv_a_layernorm.weight": norm(kv_lora, BF16),
+            f"{p}.self_attn.kv_b_proj.weight": rand(heads * (nope + vdim), kv_lora),
+            f"{p}.self_attn.o_proj.weight": rand(hidden, heads * vdim),
+            f"{p}.mlp.up_proj.weight": rand(inter, hidden),
+            f"{p}.mlp.down_proj.weight": rand(hidden, inter),
+        }
+    return tensors
+
+
+def plm_model(checkpoint):
+    import transformers.utils
+    import transformers.utils.import_utils as import_utils
+    from transformers import AutoConfig
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    transformers.utils.is_flash_attn_2_available = lambda: False
+    import_utils.is_torch_fx_available = lambda: False
+    config = AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
+    config.rope_scaling = None
+    if not hasattr(config, "pad_token_id"):
+        config.pad_token_id = None
+    cfg_dict = json.loads((checkpoint / "config.json").read_text())
+    model_class = get_class_from_dynamic_module(cfg_dict["auto_map"]["AutoModelForCausalLM"], checkpoint)
+    model_class._tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
+    inner = model_class(config)
+    inner.load_state_dict(load_file(checkpoint / "model.safetensors"), strict=False)
+    inner.tie_weights()
+    inner = inner.float().eval()
+
+    class Wrapper(torch.nn.Module):
+        def forward(self, input_ids, past_key_values=None, use_cache=True):
+            full = input_ids if past_key_values is None else torch.cat([past_key_values, input_ids], dim=1)
+            out = inner(input_ids=full, use_cache=False)
+            return types.SimpleNamespace(logits=out.logits[:, -input_ids.shape[1]:, :], past_key_values=full)
+
+    return Wrapper()
+
+
+HRM_TEXT = IDS | {
+    "architectures": ["HrmTextForCausalLM"], "attention_bias": False, "attention_dropout": 0.0,
+    "embedding_scale": 5.656854249492381, "H_cycles": 2, "head_dim": 8, "hidden_act": "silu",
+    "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": 96, "L_cycles": 2,
+    "max_position_embeddings": 512, "mlp_bias": False, "model_type": "hrm_text", "num_attention_heads": 4,
+    "num_hidden_layers": 12, "num_layers_per_stack": 2, "prefix_lm": False, "rms_norm_eps": 1e-06,
+    "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"}, "tie_word_embeddings": False,
+    "torch_dtype": "bfloat16", "use_cache": True,
+}
+
+
+def hrm_text_weights(c):
+    hidden, heads, head, inter = c["hidden_size"], c["num_attention_heads"], c["head_dim"], c["intermediate_size"]
+    tensors = {
+        "model.embed_tokens.weight": rand(VOCAB, hidden), "lm_head.weight": rand(VOCAB, hidden),
+        "model.z_L_init": rand(hidden, std=0.2),
+    }
+    for stack in ("L_module", "H_module"):
+        for layer in range(c["num_layers_per_stack"]):
+            p = f"model.{stack}.layers.{layer}"
+            tensors |= {
+                f"{p}.attn.gqkv_proj.weight": rand(4 * heads * head, hidden),
+                f"{p}.attn.o_proj.weight": rand(hidden, heads * head),
+                f"{p}.mlp.gate_up_proj.weight": rand(2 * inter, hidden),
+                f"{p}.mlp.down_proj.weight": rand(hidden, inter),
+            }
+    return tensors
+
+
 CASES = {
+    "plm": (PLM, plm_weights, plm_model, "qwen2"),
+    "hrm_text": (HRM_TEXT, hrm_text_weights, transformers_model, "gpt-2"),
+    "openelm": (OPENELM, openelm_weights, openelm_model, "llama-bpe"),
+    "deci": (DECI, deci_weights, deci_model, "llama-bpe"),
+    "nemotron": (NEMOTRON, nemotron_weights, transformers_model, "llama-bpe"),
+    "dbrx": (DBRX, dbrx_weights, dbrx_model, "dbrx"),
+    "arctic": (ARCTIC, arctic_weights, arctic_model, "llama-bpe"),
+    "talkie": (TALKIE, talkie_weights, talkie_model, "talkie"),
     "chatglm": (CHATGLM, chatglm_weights, chatglm_model, "chatglm-bpe"),
     "chatglm4": (CHATGLM4, chatglm_weights, chatglm_model, "chatglm-bpe"),
     "maincoder": (MAINCODER, maincoder_weights, maincoder_model, "qwen2"),
@@ -3059,7 +3501,7 @@ LLAMA_CPP_DROPS_MTP = {"hy4", "dots3"}
 RAW_CONFIG = {"gpt_neox", "gpt_neox_sequential", "dots3", "step3p5", "mimo_v2_flash"}
 # whose seed is the first where no token's last chosen expert is this close to the next one: half-precision attention moves
 # the router's logits by about a tenth of it, and the other expert's answer is another answer
-CLEAR_ROUTES = {"grok", "cohere2_moe", "dots3", "afmoe", "kolibri", "flint", "mellum", "laguna", "laguna_m", "k2_horizon_moe",
+CLEAR_ROUTES = {"dbrx", "arctic", "grok", "cohere2_moe", "dots3", "afmoe", "kolibri", "flint", "mellum", "laguna", "laguna_m", "k2_horizon_moe",
                 "k2_horizon_mova", "smallthinker", "smallthinker_4b", "grove_moe", "kolibri_fp8", "laguna_fp8", "qwen3_moe_fp8",
                 "qwen3_moe_modelopt_fp8",
                 "hy3", "hy4", "step3p5", "ling", "ling2", "sarvam_mla", "ling3", "ling3_flash", "ling3_fp8",
@@ -3332,7 +3774,7 @@ def bf16_linears_are_harmless(name, checkpoint, prompt):
 
 def choices_are_clear(name, model, prompt):
     selections = SELECTIONS_ARE_CLEAR.get(name, lambda *_: True)
-    margin = LING_ROUTER_MARGIN if name.startswith(("ling", "sarvam", "qwen3_moe", "mellum")) else ROUTER_MARGIN
+    margin = LING_ROUTER_MARGIN if name.startswith(("dbrx", "arctic", "ling", "sarvam", "qwen3_moe", "mellum")) else ROUTER_MARGIN
     return routes_are_clear(model, prompt, margin) and selections(model, prompt)
 
 
@@ -3389,7 +3831,7 @@ def main():
                 patch_mimo_converter(0 if name == "mimo_v2_flash" else MIMO_MTP_LAYERS)
             if name in RAW_CONFIG:
                 patch_config_loading()
-            if name.startswith(("internlm", "minicpm", "baichuan", "orion")):
+            if name.startswith(("internlm", "minicpm", "baichuan", "orion", "arctic", "openelm", "deci")):
                 patch_sentencepiece_converters()
             if name.startswith("baichuan"):
                 patch_baichuan_converter()

@@ -8,6 +8,7 @@ use inference_nn::{
 };
 
 pub mod afmoe;
+pub mod arctic;
 pub mod baichuan;
 pub mod bailing_moe;
 pub mod beam;
@@ -18,6 +19,8 @@ pub mod bloom;
 pub mod chatglm;
 pub mod classifier;
 pub mod cohere;
+pub mod dbrx;
+pub mod deci;
 pub mod ernie4_5;
 #[cfg(test)]
 mod ernie4_5_tests;
@@ -30,6 +33,7 @@ pub mod gpt2;
 pub mod gpt_neox;
 pub mod gpt_oss;
 pub mod grok;
+pub mod hrm_text;
 #[cfg(test)]
 mod hunyuan_dense_tests;
 mod hunyuan_rope;
@@ -54,9 +58,11 @@ pub mod minimax_m3_vl;
 pub mod modern_bert;
 pub mod modern_bert_decision;
 pub mod mpt;
+pub mod nemotron;
 pub mod neo_bert;
 pub mod nomic_bert;
 pub mod olmo;
+pub mod openelm;
 pub mod paddleocr_vl;
 #[cfg(test)]
 mod paddleocr_vl_tests;
@@ -73,6 +79,7 @@ pub mod starcoder2;
 mod starcoder2_tests;
 pub mod step3p5;
 pub mod t5;
+pub mod talkie;
 pub mod xverse;
 
 inference_nn::json_config!(
@@ -99,6 +106,13 @@ inference_nn::json_config!(
     chatglm::ChatGlmConfig,
     maincoder::MaincoderConfig,
     grok::GrokConfig,
+    nemotron::NemotronConfig,
+    dbrx::DbrxConfig,
+    arctic::ArcticConfig,
+    talkie::TalkieConfig,
+    openelm::OpenElmConfig,
+    deci::DeciConfig,
+    hrm_text::HrmTextConfig,
     stablelm::OrionConfig,
     xverse::XverseConfig,
     stablelm::StableLmConfig,
