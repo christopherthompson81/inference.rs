@@ -1586,10 +1586,24 @@ pub fn sdpa(
         &Sdpa {
             scale,
             softcapping,
-            mask: mask.cloned(),
+            mask: mask.map(from_start).transpose()?,
             do_causal,
         },
     )
+}
+
+// `mask` as Metal's kernel reads it: from the start of its buffer, with any strides
+fn from_start(mask: &Tensor) -> Result<Tensor> {
+    if mask.layout().start_offset() == 0 {
+        return Ok(mask.clone());
+    }
+    let mut unrepeated = mask.clone();
+    for (dim, &stride) in mask.stride().iter().enumerate() {
+        if stride == 0 {
+            unrepeated = unrepeated.narrow(dim, 0, 1)?;
+        }
+    }
+    unrepeated.force_contiguous()?.broadcast_as(mask.shape())
 }
 
 #[cfg(test)]
@@ -1635,6 +1649,30 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    // a window's cache drops keys its mask still counts, so the mask's last columns are the ones that apply
+    #[cfg(feature = "metal")]
+    #[test]
+    fn a_mask_narrowed_to_its_last_keys_applies() -> Result<()> {
+        const DROPPED: usize = 40;
+        const HEADS: usize = 2;
+        const QUERIES: usize = 20;
+        const KEYS: usize = 52;
+        const DIM: usize = 64;
+        let metal = Device::new_metal(0)?;
+        let q = Tensor::randn(0f32, 1., (1, HEADS, QUERIES, DIM), &metal)?;
+        let k = Tensor::randn(0f32, 1., (1, HEADS, KEYS, DIM), &metal)?;
+        let hidden = Tensor::full(f32::NEG_INFINITY, (QUERIES, DROPPED), &metal)?;
+        let seen = Tensor::zeros((QUERIES, KEYS), DType::F32, &metal)?;
+        let mask = Tensor::cat(&[&hidden, &seen], 1)?
+            .narrow(1, DROPPED, KEYS)?
+            .broadcast_as((1, HEADS, QUERIES, KEYS))?;
+        let got = super::sdpa(&q, &k, &k, Some(&mask), false, 1., 1.)?;
+        let want = super::sdpa(&q, &k, &k, None, false, 1., 1.)?;
+        let error = (got - want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(error < 1e-5, "off by {error}");
         Ok(())
     }
 
