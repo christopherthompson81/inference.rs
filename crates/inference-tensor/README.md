@@ -37,8 +37,8 @@ Derived from [candle](https://github.com/huggingface/candle) 0.11.0 at rev `e65e
   (one block a row from shared memory up to 8192 padded columns; past that a global bitonic sort over every row, a
   launch a step) in place of candle's per-row kernel.
 - `src/conv.rs`, `src/metal_backend/`, `build.rs`: a Metal `conv1d` of many small groups runs one kernel of ours
-  (`kernels/metal/grouped_conv1d.metal`) in place of one convolution a group. The other Metal kernels are
-  candle-metal-kernels'.
+  (`kernels/metal/grouped_conv1d.metal`) in place of one convolution a group, and `rms_norm` one that rounds f16 and
+  bf16 once, at the store (`kernels/metal/rms_norm.metal`). The other Metal kernels are candle-metal-kernels'.
 - `src/quantized/metal.rs`: a quantized product with one vector a batch dispatches candle's matvec kernels itself, once
   for the whole batch. Those compute whole groups of rows (upstream wrote past the output and read past the weight), so
   leftover rows run as the weight's last full group, and a weight smaller than a group goes to the matrix kernel, which

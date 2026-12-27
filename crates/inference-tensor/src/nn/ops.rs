@@ -694,9 +694,8 @@ impl crate::CustomOp2 for RmsNorm {
                     })
                     .sum::<f32>();
                 let m = (sum2 / n as f32 + eps).sqrt();
-                let m = T::from_f32(m).unwrap_or_else(T::nan);
                 for ((d, s), alpha) in dst.iter_mut().zip(src.iter()).zip(alpha) {
-                    *d = *s / m * *alpha
+                    *d = T::from_f32(s.as_() / m * alpha.as_()).unwrap_or_else(T::nan)
                 }
             }
 
@@ -876,46 +875,10 @@ impl crate::CustomOp2 for RmsNorm {
         s2: &crate::MetalStorage,
         l2: &Layout,
     ) -> Result<(crate::MetalStorage, Shape)> {
-        use crate::backend::BackendStorage;
-        let device = s1.device();
-        let encoder = device.command_encoder()?;
-        encoder.set_label("rmsnorm");
-        let kernels = device.kernels();
-        let name = match (s1.dtype(), s2.dtype()) {
-            (DType::F32, DType::F32) => "rmsnorm_f32",
-            (DType::F16, DType::F16) => "rmsnorm_f16",
-            (DType::BF16, DType::BF16) => "rmsnorm_bf16",
-            (dt1, dt2) => crate::bail!("rmsnorm is not implemented for {dt1:?} {dt2:?}"),
-        };
-
         if !(l1.is_contiguous() && l2.is_contiguous()) {
             crate::bail!("Non contiguous rmsnorm is not implemented");
         }
-
-        let last_dim = l1.dims()[l1.shape().rank() - 1];
-        let elem_count = l1.shape().elem_count();
-        let output = device
-            .new_buffer_builder()
-            .with_size_for(elem_count, s1.dtype())
-            .with_label("rmsnorm")
-            .build()?;
-        candle_metal_kernels::call_rms_norm(
-            device.metal_device(),
-            &encoder,
-            kernels,
-            name,
-            elem_count,
-            last_dim,
-            self.eps,
-            s1.buffer(),
-            l1.start_offset() * s1.dtype().size_in_bytes(),
-            s2.buffer(),
-            l2.start_offset() * s2.dtype().size_in_bytes(),
-            &output,
-        )
-        .map_err(crate::Error::wrap)?;
-        let newstorage = crate::MetalStorage::new(output, device.clone(), elem_count, s1.dtype());
-        Ok((newstorage, l1.shape().clone()))
+        Ok((s1.rms_norm(l1, s2, l2, self.eps)?, l1.shape().clone()))
     }
 }
 
@@ -1673,6 +1636,56 @@ mod tests {
         let want = super::sdpa(&q, &k, &k, None, false, 1., 1.)?;
         let error = (got - want)?.abs()?.max_all()?.to_scalar::<f32>()?;
         assert!(error < 1e-5, "off by {error}");
+        Ok(())
+    }
+
+    fn check_rms_norm_rounds_once(device: &Device) -> Result<()> {
+        const ROWS: usize = 40;
+        const EPS: f32 = 1e-6;
+        const SLACK: f32 = 1.05;
+        // the last is wider than one pass of Metal's largest threadgroup
+        for dim in [1, 7, 64, 130, 700, 2048, 9001] {
+            // the rows start inside a larger buffer
+            let xs = Tensor::randn(0f32, 3., (ROWS + 1, dim), &Device::Cpu)?;
+            let alpha = Tensor::rand(0.5f32, 2., dim, &Device::Cpu)?;
+            for (dtype, half_ulp) in [
+                (DType::F32, 1e-5),
+                (DType::F16, f32::powi(2., -11)),
+                (DType::BF16, f32::powi(2., -8)),
+            ] {
+                let xs = xs.to_dtype(dtype)?.narrow(0, 1, ROWS)?;
+                let alpha = alpha.to_dtype(dtype)?;
+                let (x, a) = (xs.to_dtype(DType::F32)?, alpha.to_dtype(DType::F32)?);
+                let rms = (x.sqr()?.mean_keepdim(1)? + f64::from(EPS))?.sqrt()?;
+                let want = x.broadcast_div(&rms)?.broadcast_mul(&a)?;
+                let got = super::rms_norm(&xs.to_device(device)?, &alpha.to_device(device)?, EPS)?;
+                assert_eq!(got.dtype(), dtype);
+                let got = got.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+                // f16's error is absolute below its normal range
+                let allowed = ((want.abs()? * f64::from(half_ulp * SLACK))? + 1e-7)?;
+                let worst = (got - &want)?.abs()?.div(&allowed)?.max_all()?;
+                let worst = worst.to_scalar::<f32>()?;
+                assert!(worst <= 1., "{dtype:?} dim {dim}: {worst} of one rounding");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rms_norm_rounds_once() -> Result<()> {
+        check_rms_norm_rounds_once(&Device::Cpu)
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn rms_norm_on_metal_rounds_once() -> Result<()> {
+        let Ok(metal) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        check_rms_norm_rounds_once(&metal)?;
+        let empty = Tensor::zeros((0, 8), DType::BF16, &metal)?;
+        let alpha = Tensor::ones(8, DType::BF16, &metal)?;
+        assert_eq!(super::rms_norm(&empty, &alpha, 1e-6)?.dims(), [0, 8]);
         Ok(())
     }
 

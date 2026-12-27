@@ -1992,7 +1992,78 @@ struct GroupedConv1dParams {
     kernel_strides: [u32; 3],
 }
 
+// `RmsNormParams` in rms_norm.metal
+#[repr(C)]
+struct RmsNormParams {
+    dim: u32,
+    eps: f32,
+}
+
+// `READS` in rms_norm.metal
+const RMS_NORM_READS: usize = 8;
+const SIMD_WIDTH: usize = 32;
+
 impl MetalStorage {
+    // contiguous rows of `weight`'s length
+    pub(crate) fn rms_norm(
+        &self,
+        layout: &Layout,
+        weight: &Self,
+        weight_l: &Layout,
+        eps: f32,
+    ) -> Result<Self> {
+        let name = match (self.dtype, weight.dtype) {
+            (DType::F32, DType::F32) => "rms_norm_f32",
+            (DType::F16, DType::F16) => "rms_norm_f16",
+            (DType::BF16, DType::BF16) => "rms_norm_bf16",
+            (dt1, dt2) => crate::bail!("rmsnorm is not implemented for {dt1:?} {dt2:?}"),
+        };
+        let (count, dim) = (layout.shape().elem_count(), weight_l.shape().elem_count());
+        let dst = self
+            .device
+            .new_buffer_builder()
+            .with_size_for(count, self.dtype)
+            .with_label("rmsnorm")
+            .build()?;
+        let pipeline = kernels::pipeline(&self.device.device, name)?;
+        let threads = dim
+            .div_ceil(RMS_NORM_READS)
+            .next_multiple_of(SIMD_WIDTH)
+            .min(pipeline.max_total_threads_per_threadgroup());
+        let guard = self.device.command_encoder()?;
+        guard.set_label("rmsnorm");
+        let encoder: &ComputeCommandEncoder = guard.as_ref();
+        let (src, scale) = (
+            buffer_o(&self.buffer, layout, self.dtype),
+            buffer_o(&weight.buffer, weight_l, self.dtype),
+        );
+        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.set_input_buffer(0, Some(src.buffer), src.offset_in_bytes);
+        encoder.set_input_buffer(1, Some(scale.buffer), scale.offset_in_bytes);
+        encoder.set_output_buffer(2, Some(&dst), 0);
+        encoder.set_bytes(
+            3,
+            &RmsNormParams {
+                dim: dim as u32,
+                eps,
+            },
+        );
+        encoder.set_threadgroup_memory_length(0, threads * size_of::<f32>());
+        let groups = MTLSize {
+            width: count / dim,
+            height: 1,
+            depth: 1,
+        };
+        let group = MTLSize {
+            width: threads,
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatch_thread_groups(groups, group);
+        drop(guard);
+        Ok(Self::new(dst, self.device.clone(), count, self.dtype))
+    }
+
     fn contiguous_copy(&self, layout: &Layout) -> Result<(Self, Layout)> {
         // SAFETY: the copy writes every element
         let mut copy = unsafe { self.device.alloc_uninit(layout.shape(), self.dtype)? };
