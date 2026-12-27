@@ -43,7 +43,14 @@ fn checkpoint(fixture: &Path) -> Result<tempfile::TempDir> {
 fn described(metadata: impl Iterator<Item = (String, Value)>) -> BTreeMap<String, String> {
     metadata
         .filter(|(key, _)| !UNCOMPARED.contains(&key.as_str()))
-        .map(|(key, value)| (key, format!("{value:?}")))
+        .map(|(key, value)| match value {
+            // named from a Python set, in any order
+            Value::Array(mut names) if key == "tokenizer.chat_templates" => {
+                names.sort_by_key(|name| format!("{name:?}"));
+                (key, format!("{names:?}"))
+            }
+            value => (key, format!("{value:?}")),
+        })
         .collect()
 }
 
@@ -178,6 +185,8 @@ fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
             "published_tiny/kolibri",
             "published_tiny/laguna",
             "published_tiny/laguna_m",
+            "published_tiny/lfm3",
+            "published_tiny/lfm3_no_sandwich",
             "published_tiny/ling3",
             "published_tiny/ling3_flash",
             "published_tiny/mellum",
@@ -189,6 +198,9 @@ fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
             "published_tiny/starcoder",
             "published_tiny/xverse",
             "small_vlm_tiny/glm5v",
+            "small_vlm_tiny/lfm3_audio",
+            "small_vlm_tiny/lfm3_omni",
+            "small_vlm_tiny/lfm3_vl",
             "small_vlm_tiny/ling3_vl",
             "small_vlm_tiny/mimo_v2_mm",
             "small_vlm_tiny/mistral_small4",
@@ -204,6 +216,9 @@ fn a_tiny_projector_is_written_as_llama_cpp_writes_it() {
         "nemochonk_tiny/score",
         "small_vlm_tiny/glm5v",
         "small_vlm_tiny/kimi_k3",
+        "small_vlm_tiny/lfm3_audio",
+        "small_vlm_tiny/lfm3_omni",
+        "small_vlm_tiny/lfm3_vl",
         "small_vlm_tiny/ling3_vl",
     ];
     assert_same(&models, projector_differences);

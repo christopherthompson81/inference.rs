@@ -762,7 +762,8 @@ fn dir_model(dir: &Path, origin: Origin<'_>) -> InventoryModel {
             .map(str::to_string);
         model.context_length = config["max_position_embeddings"]
             .as_u64()
-            .or_else(|| config["text_config"]["max_position_embeddings"].as_u64());
+            .or_else(|| config["text_config"]["max_position_embeddings"].as_u64())
+            .or_else(|| config["lfm"]["max_position_embeddings"].as_u64());
         model.quantization = config["quantization_config"]["quant_method"]
             .as_str()
             .map(str::to_string);
@@ -1232,6 +1233,14 @@ mod tests {
         )
         .unwrap();
         fs::write(checkpoint.join("model.safetensors"), b"").unwrap();
+        let speaker = root.join("tiny-speaker");
+        fs::create_dir(&speaker).unwrap();
+        fs::write(
+            speaker.join("config.json"),
+            r#"{"architectures": ["Lfm3AudioForConditionalGeneration"], "lfm": {"max_position_embeddings": 512}}"#,
+        )
+        .unwrap();
+        fs::write(speaker.join("model.safetensors"), b"").unwrap();
         let config_only = root.join("config-only");
         fs::create_dir(&config_only).unwrap();
         fs::write(
@@ -1247,7 +1256,8 @@ mod tests {
         });
 
         assert!(scan.errors.is_empty());
-        assert_eq!(scan.models.len(), 6, "{:?}", scan.models);
+        assert_eq!(scan.models.len(), 7, "{:?}", scan.models);
+        assert_eq!(by_name(&scan, "tiny-speaker").context_length, Some(512));
         let alpha = by_name(&scan, "Alpha-7B-Q4_K_M.gguf");
         assert_eq!(alpha.kind, Some(InventoryKind::Text));
         assert_eq!(alpha.architecture.as_deref(), Some("qwen3"));

@@ -292,6 +292,8 @@ pub(super) fn supports_dynamic_lora_loader(loader: &MultimodalLoaderType) -> boo
             | MultimodalLoaderType::Mistral3
             | MultimodalLoaderType::Llama4
             | MultimodalLoaderType::Lfm2Vl
+            | MultimodalLoaderType::Lfm3Vl
+            | MultimodalLoaderType::Lfm3Omni
             | MultimodalLoaderType::Gemma4
             | MultimodalLoaderType::MuseGlimmer
     )
@@ -705,6 +707,7 @@ impl MultimodalLoader {
                 .map(|decision| {
                     let mut decision = (*decision).clone();
                     decision.image_placeholder = processor.image_placeholder();
+                    decision.audio_placeholder = processor.audio_placeholder();
                     Arc::new(decision)
                 }),
             audio_transcriber: self.inner.audio_transcriber(&config),

@@ -6,7 +6,9 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value as Json;
 
 use super::metadata::{DefaultValue, Hparams, MetadataWriter, count, write_pooling_metadata};
-use super::text::{full_rope_params, normalize_rope_parameters, write_text_metadata};
+use super::text::{
+    full_rope_params, normalize_rope_parameters, partial_rope_freqs, write_text_metadata,
+};
 use super::vocab::{
     gemma3_real_vocab_size, write_bpe_vocab_opt, write_gemma4_vocab, write_sentencepiece_vocab,
 };
@@ -464,17 +466,7 @@ fn collect_tensors(
             .and_then(Json::as_f64)
             .context("Gemma 4 missing `partial_rotary_factor`")?;
         let n_rot = (head_dim_full as f64 * partial / 2.0) as usize;
-        let n_unrot = head_dim_full / 2 - n_rot;
-        let mut freqs = vec![1.0f32; n_rot];
-        freqs.extend(std::iter::repeat_n(1e30f32, n_unrot));
-        emitted.push(Emitted {
-            name: "rope_freqs.weight".to_string(),
-            parts: Vec::new(),
-            concat_axis1: false,
-            op: ValueOp::Generated(freqs),
-            shape: vec![head_dim_full / 2],
-            role_f32: true,
-        });
+        emitted.push(partial_rope_freqs(n_rot, head_dim_full / 2));
     }
 
     let real_vocab = if matches!(

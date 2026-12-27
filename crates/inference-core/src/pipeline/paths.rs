@@ -664,9 +664,21 @@ impl<'a> RepoFiles<'a> {
         self.has(file).then(|| self.get(file)).transpose()
     }
 
-    /// LFM2.5-Audio's detokenizer, or the Mimi file LFM2-Audio has in its place; whether there is either.
+    /// The config of an audio codec whose weights are loaded among the model's own (MiMo V2.5's).
+    fn merged_audio_codec(&self) -> Result<Option<PathBuf>> {
+        let config = self.get_listed(inference_nn::loaders::AUDIO_CODEC_CONFIG_FILE)?;
+        Ok(config.filter(|config| !inference_nn::loaders::is_liquid_codec(config)))
+    }
+
+    /// LFM2.5-Audio's detokenizer, LFM3's codec, or the Mimi file LFM2-Audio has in their place; whether there is any.
     pub fn fetch_audio_detokenizer(&self) -> Result<bool> {
-        use inference_nn::loaders::{AUDIO_DETOKENIZER_FILES, MIMI_FILE};
+        use inference_nn::loaders::{AUDIO_DETOKENIZER_FILES, LIQUID_CODEC_FILES, MIMI_FILE};
+        let [config, weights] = LIQUID_CODEC_FILES;
+        if let Some(config) = self.get_listed(config)?
+            && inference_nn::loaders::is_liquid_codec(&config)
+        {
+            return Ok(self.get_listed(weights)?.is_some());
+        }
         if AUDIO_DETOKENIZER_FILES.iter().all(|file| self.has(file)) {
             for file in AUDIO_DETOKENIZER_FILES {
                 self.get(file)?;
@@ -745,7 +757,7 @@ pub(crate) fn get_paths(
             }
             None => None,
         };
-    if !request.loading_uqff {
+    if !request.loading_uqff && repo.merged_audio_codec()?.is_some() {
         filenames.extend(repo.get_listed(inference_nn::loaders::AUDIO_CODEC_WEIGHTS_FILE)?);
     }
     // found beside config.json by the loader
@@ -800,7 +812,7 @@ impl ProcessorConfigs {
             processor_config: repo.get_listed("processor_config.json")?,
             alignment_tokenizer: repo
                 .get_listed(inference_nn::loaders::ALIGNMENT_TOKENIZER_FILE)?,
-            audio_codec_config: repo.get_listed(inference_nn::loaders::AUDIO_CODEC_CONFIG_FILE)?,
+            audio_codec_config: repo.merged_audio_codec()?,
             prompt_encoder: repo.get_listed(inference_nn::loaders::PROMPT_ENCODER_FILE)?,
         })
     }

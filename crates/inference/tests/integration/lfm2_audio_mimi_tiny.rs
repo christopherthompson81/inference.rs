@@ -14,8 +14,8 @@ use inference_tensor::{DType, safetensors};
 
 use crate::{
     lfm2_audio_reply_tiny::{
-        SAMPLES_PER_FRAME, assert_a_uqff_speaks, assert_replies, clip, load, replies,
-        replying_checkpoint, request,
+        SAMPLES_PER_FRAME, SPEECH_TENSORS, assert_a_uqff_speaks, assert_replies, clip, load,
+        replies, replying_checkpoint, request,
     },
     lfm2_audio_tiny::{
         CPU_SPEECH_TOL, CUDA_SPEECH_TOL, DETOKENIZER, FIXTURES, LongRun, SPEECH_VISIBLE,
@@ -116,7 +116,7 @@ async fn mimi_replies_are_what_the_published_code_says() -> anyhow::Result<()> {
     for (reply, samples) in replies.replies.iter_mut().zip(mimi.replies) {
         reply.samples = samples;
     }
-    assert_replies(checkpoint.path(), &replies).await
+    assert_replies(checkpoint.path(), &replies.replies, Some(&replies.written)).await
 }
 
 #[tokio::test]
@@ -125,7 +125,13 @@ async fn a_uqff_keeps_mimi() -> anyhow::Result<()> {
     let checkpoint = replying_checkpoint(&replies.rows)?;
     drop_detokenizer(checkpoint.path())?;
     mimi()?.write(checkpoint.path())?;
-    assert_a_uqff_speaks(checkpoint.path(), &replies.replies[0], &[MIMI_FILE]).await
+    assert_a_uqff_speaks(
+        checkpoint.path(),
+        &replies.replies[0],
+        &[MIMI_FILE],
+        &SPEECH_TENSORS,
+    )
+    .await
 }
 
 #[tokio::test]

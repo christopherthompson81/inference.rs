@@ -1,6 +1,8 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
+#include "shared_memory.cuh"
+
 constexpr int kLstmThreads = 1024;
 constexpr int kLstmUnroll = 4;
 
@@ -62,9 +64,8 @@ extern "C" int lstm_bidirectional_f32(const void *gx, const void *w_hh_t,
   // h, c and the four gates
   const size_t shared = static_cast<size_t>(6) * hidden * sizeof(float);
   if (shared > 48 * 1024) {
-    cudaError_t status = cudaFuncSetAttribute(
-        lstm_bidirectional_f32_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
+    cudaError_t status = raise_shared_memory_limit(
+        reinterpret_cast<const void *>(lstm_bidirectional_f32_kernel), shared);
     if (status != cudaSuccess)
       return static_cast<int>(status);
   }

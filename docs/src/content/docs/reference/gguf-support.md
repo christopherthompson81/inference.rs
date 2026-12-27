@@ -62,6 +62,7 @@ Fine-tunes and model sizes within a family use the same entry.
 | Step-3.5-Flash | `step35` |
 | LFM2 and LFM2.5 dense | `lfm2` |
 | LFM2 and LFM2.5 MoE | `lfm2moe` |
+| LFM3 | `lfm3` |
 | Seed-OSS | `seed_oss` |
 | EXAONE 3.0 and 3.5 | `exaone` |
 | EXAONE 4.0 | `exaone4` |
@@ -120,6 +121,9 @@ files when the repository and GGUF metadata identify them unambiguously. The dir
 | Kimi-K3 | `kimi-k3` (projector `kimik3`) |
 | LFM2-Audio and LFM2.5-Audio | `lfm2` (projector `lfm2a`; LFM2.5-Audio speaks with its `vocoder-*` and `tokenizer-*` files) |
 | LFM2-VL and LFM2.5-VL | `lfm2` |
+| LFM3-VL | `lfm3` (projector `lfm3vl`) |
+| LFM3-Audio | `lfm3` (projectors `lfm3a` and `lfm3a_gen`) |
+| LFM3-Omni | `lfm3` (projectors `lfm3vl`, `lfm3a` and `lfm3a_gen`) |
 | Muse Glimmer | `muse-glimmer` |
 | Nemotron 3.5 Bolt (Nemotron-H Omni) | `nemotron_h_moe` (projector `nemotron_omni`) |
 | Nemotron 3.5 Super VL (Nemotron-H Omni) | `nemotron_h_moe` (projector `nemotron_omni`) |
@@ -212,9 +216,9 @@ from Mistral's:
 
 - images: DeepSeek V4 Vision, DeepSeek-OCR and OCR 2, EXAONE 4.5, Gemma 3, 3n and 4, GLM-4V, GLM-4.5V and GLM-OCR, GLM-5V,
   GLM-5.x-Flash, Granite 4 Vision, Idefics3 and SmolVLM, Inkling 2, InternVL in transformers' layout (`-HF`), Kimi-VL,
-  Kimi K2.5 and K3, LFM2-VL, Ling 3.0 VL, Llama 4, MiniMax M3, Mistral 3 and Pixtral, Muse Glimmer, Nemotron-H Omni and
+  Kimi K2.5 and K3, LFM2-VL, LFM3-VL and LFM3-Omni, Ling 3.0 VL, Llama 4, MiniMax M3, Mistral 3 and Pixtral, Muse Glimmer, Nemotron-H Omni and
   Nano VL, PaddleOCR-VL, Qwen2-VL to Qwen4
-- audio: Audio Flamingo 3, Fish Audio Realtime, GLM-ASR, Granite Speech, Higgs Audio v3 STT, MERaLiON-2, Qwen2-Audio,
+- audio: Audio Flamingo 3, Fish Audio Realtime, GLM-ASR, Granite Speech, Higgs Audio v3 STT, LFM3-Audio and LFM3-Omni, MERaLiON-2, Qwen2-Audio,
   Qwen2.5 and Qwen3 Omni, Qwen3-ASR, Ultravox, Voxtral
 
 `inference quantize gguf --checkpoint` writes the text model as llama.cpp's converter does. FP8 weights become floats
@@ -234,7 +238,7 @@ weights in the projector.
 
 The `gemma3n`, `gemma4`, `llama4`, `qwen2vl`, `qwen3vl`, and `qwen3vlmoe` architectures always need a
 projector. Architectures that appear in both tables above, including `gemma3`, `llama`, `mistral3`,
-`lfm2`, `qwen35`, and `qwen35moe`, load as text models when no projector is supplied.
+`lfm2`, `lfm3`, `qwen35`, and `qwen35moe`, load as text models when no projector is supplied.
 
 ## Storage formats
 

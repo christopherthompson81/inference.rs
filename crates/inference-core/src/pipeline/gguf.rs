@@ -76,8 +76,8 @@ const DETOKENIZER_FILE_PREFIX: &str = "tokenizer-";
 const GGUF_LAYER_PREFIX: &str = "blk.";
 const GGUF_EMBEDDING: &str = "token_embd.weight";
 const GGUF_HEAD: &str = "output.weight";
-// the architecture whose full-attention layers can read a prompt bidirectionally
-const BIDIRECTIONAL_ARCHITECTURE: &str = "qwen35";
+// the architectures whose full-attention layers can read a prompt bidirectionally
+const BIDIRECTIONAL_ARCHITECTURES: [&str; 2] = ["qwen35", "lfm3"];
 // clef's GGUF is Qwen3.5 under its own name, with a joint decision head after the trunk
 const CLEF_ARCHITECTURE: &str = "clef";
 const CLEF_TRUNK: &str = "qwen35";
@@ -908,7 +908,7 @@ fn label_decision(
         .and_then(|value| value.to_bool().ok());
     // d1-omni's encoder reads its prompt both ways by construction
     if (causal == Some(false) || family.non_causal())
-        && architecture != BIDIRECTIONAL_ARCHITECTURE
+        && !BIDIRECTIONAL_ARCHITECTURES.contains(&architecture.as_str())
         && !family.scores_markers()
     {
         warn!(
@@ -2525,6 +2525,7 @@ mod tests {
             MultimodalLoaderType::KimiK3Vl,
             MultimodalLoaderType::Llama4,
             MultimodalLoaderType::Lfm2Vl,
+            MultimodalLoaderType::Lfm3Vl,
             MultimodalLoaderType::MinimaxM3Vl,
             MultimodalLoaderType::Mistral3,
             MultimodalLoaderType::MuseGlimmer,

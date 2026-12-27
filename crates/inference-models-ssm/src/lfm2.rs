@@ -22,21 +22,25 @@ use crate::model::ForwardMaskCache;
 use crate::model::IsqModel;
 use crate::model::ModelForwardContext;
 use crate::model::NormalLoadingMetadata;
-use crate::model::NormalModel;
+use crate::model::{LayerStream, NormalModel, StreamedLayer};
 use crate::{
     amoe::AnyMoeBaseModelMixin,
-    attention::{AttentionMask, SdpaParams},
-    device_map::{DeviceMappedMask, DeviceMapper},
+    attention::{AttentionMask, FlashParams, SdpaParams},
+    decoder::{GateAct, GateShape, LoadedGate, OutputGate},
+    device_map::{DeviceMappedMask, DeviceMapper, DummyDeviceMapper},
     kv_cache::{
         HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType, RecurrentLayerConfig,
     },
-    layers::masker::{CausalMaskConfig, PastKvLenCache},
+    layers::masker::{CausalMaskConfig, NotACache, PastKvLenCache},
     layers::{
         self, Activation, CausalMasker, RmsNorm, RotaryEmbedding, Sdpa,
         embedding_with_legacy_tied_uqff,
     },
     moe::{MoEExperts, MoEExpertsConfig},
-    paged_attention::{AttentionImplementation, ModelConfigMetadata, PagedAttention},
+    paged_attention::{
+        AttentionImplementation, HybridPagedKvCacheConfig, ModelConfigLike, ModelConfigMetadata,
+        PagedAttention,
+    },
     serde_default_fn,
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
 };
@@ -61,20 +65,44 @@ serde_default_fn!(f64, default_block_ffn_dim_multiplier, 1.0);
 serde_default_fn!(f64, default_rope_theta, 1_000_000.0);
 serde_default_fn!(f64, default_routed_scaling_factor, 1.0);
 
+const KV_SEQ_DIM: usize = 2;
+const LFM3_MODEL_TYPE: &str = "lfm3";
+pub(crate) const POST_OPERATOR_NORM: &str = "post_operator_norm";
+pub(crate) const POST_FFN_NORM: &str = "post_ffn_norm";
+const LFM3_CLASS: &str = "Lfm3ForCausalLM";
+// a GGUF's divisors of LFM3's full-attention frequencies, huge where the head does not rotate
+const ROPE_FREQS: &str = "rope_freqs.weight";
+
 #[derive(Debug, Clone, inference_json::FromJson, Serialize)]
 pub struct RopeParameters {
     #[serde(default = "default_rope_theta")]
     pub rope_theta: f64,
     #[serde(default)]
     pub rope_type: String,
+    #[serde(default)]
+    pub partial_rotary_factor: Option<f64>,
+}
+
+/// LFM2's one RoPE, or LFM3's two by layer type.
+#[derive(Debug, Clone, inference_json::FromJson, Serialize)]
+pub struct LayerRopeParameters {
+    #[serde(default)]
+    pub rope_theta: Option<f64>,
+    #[serde(default)]
+    pub rope_type: String,
+    #[serde(default)]
+    pub full_attention: Option<RopeParameters>,
+    #[serde(default)]
+    pub sliding_attention: Option<RopeParameters>,
 }
 
 #[derive(Debug, Clone, inference_json::FromJson, Serialize)]
 pub struct Config {
     #[serde(default)]
     pub model_type: Option<String>,
+    /// null in a config that sits in another one
     #[serde(default)]
-    pub architectures: Vec<String>,
+    pub architectures: Option<Vec<String>>,
     #[serde(default = "default_vocab_size")]
     pub vocab_size: usize,
     #[serde(default = "default_hidden_size")]
@@ -89,12 +117,21 @@ pub struct Config {
     pub num_attention_heads: usize,
     #[serde(default = "default_num_key_value_heads")]
     pub num_key_value_heads: usize,
+    #[serde(default)]
+    pub head_dim: Option<usize>,
+    #[serde(default)]
+    pub sliding_window: Option<usize>,
+    #[serde(default)]
+    pub use_sandwich_norm: bool,
+    /// whether the full-attention layers see only what came before; the sliding ones and the convolutions always do
+    #[serde(default = "default_true")]
+    pub is_causal: bool,
     #[serde(default = "default_max_position_embeddings")]
     pub max_position_embeddings: usize,
     #[serde(default = "default_norm_eps")]
     pub norm_eps: f64,
     #[serde(default)]
-    pub rope_parameters: Option<RopeParameters>,
+    pub rope_parameters: Option<LayerRopeParameters>,
     /// where configs older than `rope_parameters` keep it
     #[serde(default)]
     pub rope_theta: Option<f64>,
@@ -133,11 +170,36 @@ pub struct Config {
     pub quantization_config: Option<QuantizedConfig>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LayerType {
     Attention,
+    SlidingAttention,
     Conv,
 }
+
+/// The attention's tensors that LFM3 renamed.
+struct AttentionNames {
+    out_proj: &'static str,
+    q_norm: &'static str,
+    k_norm: &'static str,
+}
+
+const LFM2_ATTENTION: AttentionNames = AttentionNames {
+    out_proj: "out_proj",
+    q_norm: "q_layernorm",
+    k_norm: "k_layernorm",
+};
+const LFM3_ATTENTION: AttentionNames = AttentionNames {
+    out_proj: "o_proj",
+    q_norm: "q_norm",
+    k_norm: "k_norm",
+};
+const LFM3_GATE: OutputGate = OutputGate {
+    proj: "gate_proj",
+    act: GateAct::Sigmoid,
+    per_head: true,
+    bias: None,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedForwardType {
@@ -147,11 +209,30 @@ pub enum FeedForwardType {
 
 impl Config {
     pub fn head_dim(&self) -> usize {
-        self.hidden_size / self.num_attention_heads
+        self.head_dim
+            .unwrap_or(self.hidden_size / self.num_attention_heads)
+    }
+
+    fn is_class(&self, class: &str) -> bool {
+        self.architectures
+            .iter()
+            .flatten()
+            .any(|name| name == class)
+    }
+
+    pub fn is_lfm3(&self) -> bool {
+        self.model_type.as_deref() == Some(LFM3_MODEL_TYPE) || self.is_class(LFM3_CLASS)
+    }
+
+    fn attention_names(&self) -> &'static AttentionNames {
+        match self.is_lfm3() {
+            true => &LFM3_ATTENTION,
+            false => &LFM2_ATTENTION,
+        }
     }
 
     pub fn intermediate_size(&self) -> usize {
-        if self.is_moe() {
+        if self.is_moe() || self.is_lfm3() {
             return self.intermediate_size;
         }
         let mut intermediate_size = self.block_ff_dim.unwrap_or(self.intermediate_size);
@@ -167,9 +248,166 @@ impl Config {
     pub fn rope_theta(&self) -> f32 {
         self.rope_parameters
             .as_ref()
-            .map(|rope| rope.rope_theta)
+            .and_then(|rope| rope.rope_theta)
             .or(self.rope_theta)
             .unwrap_or_else(default_rope_theta) as f32
+    }
+
+    /// The RoPE base of the layers of this type.
+    pub(crate) fn layer_rope_theta(&self, layer_type: LayerType) -> f32 {
+        self.rope(layer_type)
+            .map_or_else(|_| self.rope_theta(), |rope| rope.rope_theta as f32)
+    }
+
+    /// The part of each head that RoPE turns in the layers of this type.
+    pub(crate) fn rotated(&self, layer_type: LayerType) -> f64 {
+        self.rope(layer_type)
+            .ok()
+            .and_then(|rope| rope.partial_rotary_factor)
+            .unwrap_or(1.0)
+    }
+
+    /// The RoPE of the layers of this type.
+    fn rope(&self, layer_type: LayerType) -> Result<RopeParameters> {
+        let layered = self
+            .rope_parameters
+            .as_ref()
+            .and_then(|rope| match layer_type {
+                LayerType::SlidingAttention => rope.sliding_attention.clone(),
+                _ => rope.full_attention.clone(),
+            });
+        let rope = match layered {
+            Some(rope) => rope,
+            None if self.is_lfm3() => {
+                inference_tensor::bail!(
+                    "LFM3 has no `rope_parameters` for its {layer_type:?} layers"
+                )
+            }
+            None => RopeParameters {
+                rope_theta: self.rope_theta().into(),
+                rope_type: match &self.rope_parameters {
+                    Some(rope) => rope.rope_type.clone(),
+                    None => String::new(),
+                },
+                partial_rotary_factor: None,
+            },
+        };
+        if !matches!(rope.rope_type.as_str(), "" | "default") {
+            inference_tensor::bail!("LFM rope type `{}` is not supported", rope.rope_type);
+        }
+        Ok(rope)
+    }
+
+    /// The RoPE of the layers of this type, none for a convolution. `freqs` is a GGUF's `ROPE_FREQS`.
+    fn rotary(
+        &self,
+        layer_type: LayerType,
+        freqs: Option<&Tensor>,
+        device: &Device,
+        is_gptx: bool,
+        dtype: DType,
+    ) -> Result<Option<Arc<RotaryEmbedding>>> {
+        if layer_type == LayerType::Conv {
+            return Ok(None);
+        }
+        let factors = freqs
+            .filter(|_| layer_type == LayerType::Attention)
+            .map(Tensor::to_vec1::<f32>)
+            .transpose()?;
+        let rope = RotaryEmbedding::from_inv_freq(
+            inv_freq(&self.rope(layer_type)?, self.head_dim(), factors.as_deref()),
+            self.max_position_embeddings,
+            device,
+            is_gptx,
+            dtype,
+        )?;
+        Ok(Some(Arc::new(rope)))
+    }
+
+    /// Each layer's attention window, `None` where it attends its whole context or is a convolution.
+    pub fn layer_windows(&self) -> Vec<Option<usize>> {
+        self.layer_types()
+            .into_iter()
+            .map(|layer_type| match layer_type {
+                LayerType::SlidingAttention => self.sliding_window,
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What each layer's weights take, the linears packed by `weight_pack_factor`.
+    pub fn layer_sizes_in_bytes(
+        &self,
+        dtype: DType,
+        weight_pack_factor: inference_quant::PackFactor,
+    ) -> Vec<usize> {
+        let hidden = self.hidden_size;
+        let head_dim = self.head_dim();
+        let norms = if self.use_sandwich_norm { 4 } else { 2 } * hidden;
+        self.layer_types()
+            .into_iter()
+            .enumerate()
+            .map(|(layer_idx, layer_type)| {
+                let feed_forward = match self.feed_forward_type(layer_idx) {
+                    FeedForwardType::Dense => {
+                        3 * hidden * self.intermediate_size() / weight_pack_factor
+                    }
+                    FeedForwardType::Moe => {
+                        let gate = hidden * self.num_experts;
+                        let expert_bias = if self.use_expert_bias {
+                            self.num_experts
+                        } else {
+                            0
+                        };
+                        let experts = 3 * self.num_experts * hidden * self.moe_intermediate_size
+                            / weight_pack_factor;
+                        gate + expert_bias + experts
+                    }
+                };
+                let operator = match layer_type {
+                    LayerType::Attention | LayerType::SlidingAttention => {
+                        let q_dim = self.num_attention_heads * head_dim;
+                        let kv_dim = self.num_key_value_heads * head_dim;
+                        let gate = if self.is_lfm3() {
+                            hidden * self.num_attention_heads
+                        } else {
+                            0
+                        };
+                        (2 * hidden * (q_dim + kv_dim) + gate) / weight_pack_factor + 2 * head_dim
+                    }
+                    LayerType::Conv => {
+                        let bias = if self.conv_bias { 5 * hidden } else { 0 };
+                        4 * hidden * hidden / weight_pack_factor + hidden * self.conv_l_cache + bias
+                    }
+                };
+                (norms + operator + feed_forward) * dtype.size_in_bytes()
+            })
+            .collect()
+    }
+
+    /// The model's shape on one rank.
+    pub fn base_config(&self) -> ModelConfigMetadata {
+        ModelConfigMetadata {
+            max_seq_len: self.max_position_embeddings,
+            num_layers: self.num_hidden_layers,
+            hidden_size: self.hidden_size,
+            num_kv_heads: self.num_key_value_heads,
+            num_attn_heads: self.num_attention_heads,
+            sliding_window: self.layer_windows().into_iter().flatten().next(),
+            k_head_dim: self.head_dim(),
+            v_head_dim: self.head_dim(),
+            kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+        }
+    }
+
+    /// The paged cache's view of `base`: the convolutions keep none.
+    pub fn paged_config(&self, base: ModelConfigMetadata) -> HybridPagedKvCacheConfig {
+        let paged = self
+            .layer_types()
+            .into_iter()
+            .map(|layer_type| layer_type != LayerType::Conv)
+            .collect();
+        HybridPagedKvCacheConfig::new(base, paged)
     }
 
     pub fn tie_word_embeddings(&self) -> bool {
@@ -196,6 +434,7 @@ impl Config {
             .iter()
             .map(|layer_type| match layer_type.as_str() {
                 "full_attention" => LayerType::Attention,
+                "sliding_attention" => LayerType::SlidingAttention,
                 "conv" => LayerType::Conv,
                 _ => LayerType::Attention,
             })
@@ -203,11 +442,7 @@ impl Config {
     }
 
     pub fn is_moe(&self) -> bool {
-        self.model_type.as_deref() == Some("lfm2_moe")
-            || self
-                .architectures
-                .iter()
-                .any(|architecture| architecture == "Lfm2MoeForCausalLM")
+        self.model_type.as_deref() == Some("lfm2_moe") || self.is_class("Lfm2MoeForCausalLM")
     }
 
     pub fn feed_forward_type(&self, layer_idx: usize) -> FeedForwardType {
@@ -385,6 +620,14 @@ impl FeedForward {
     }
 }
 
+/// What a layer's tokens may attend to.
+#[derive(Clone, Copy)]
+struct Sight<'a> {
+    mask: &'a AttentionMask,
+    /// the pass's own when absent
+    flash_params: Option<&'a FlashParams>,
+}
+
 struct Attention {
     q_proj: Arc<dyn QuantMethod>,
     k_proj: Arc<dyn QuantMethod>,
@@ -392,6 +635,8 @@ struct Attention {
     out_proj: Arc<dyn QuantMethod>,
     q_layernorm: RmsNorm,
     k_layernorm: RmsNorm,
+    gate: Option<LoadedGate>,
+    names: &'static AttentionNames,
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
@@ -407,6 +652,7 @@ impl Attention {
         vb: ShardedVarBuilder,
         mapper: &dyn DeviceMapper,
         layer_idx: usize,
+        sliding_window: Option<usize>,
         loading_isq: bool,
         rotary_emb: Arc<RotaryEmbedding>,
         paged_attn: Option<PagedAttention>,
@@ -414,6 +660,7 @@ impl Attention {
     ) -> Result<Self> {
         let vb_attn = mapper.set_device(layer_idx, vb.pp("self_attn"), loading_isq);
         let head_dim = cfg.head_dim();
+        let names = cfg.attention_names();
         let q_proj = ColumnParallelLayer::new(
             cfg.hidden_size,
             cfg.num_attention_heads * head_dim,
@@ -447,11 +694,30 @@ impl Attention {
             &cfg.quantization_config,
             false,
             comm,
-            vb_attn.pp("out_proj"),
+            vb_attn.pp(names.out_proj),
         )?;
         let vb_norms = mapper.set_device(layer_idx, vb.pp("self_attn"), false);
-        let q_layernorm = RmsNorm::new(head_dim, cfg.norm_eps, vb_norms.pp("q_layernorm"))?;
-        let k_layernorm = RmsNorm::new(head_dim, cfg.norm_eps, vb_norms.pp("k_layernorm"))?;
+        let q_layernorm = RmsNorm::new(head_dim, cfg.norm_eps, vb_norms.pp(names.q_norm))?;
+        let k_layernorm = RmsNorm::new(head_dim, cfg.norm_eps, vb_norms.pp(names.k_norm))?;
+        let gate = cfg
+            .is_lfm3()
+            .then(|| {
+                let shape = GateShape {
+                    input: cfg.hidden_size,
+                    heads: cfg.num_attention_heads,
+                    head_dim,
+                    replicated: false,
+                };
+                let place = |isq| {
+                    if isq {
+                        vb_attn.clone()
+                    } else {
+                        vb_norms.clone()
+                    }
+                };
+                LoadedGate::new(LFM3_GATE, shape, &cfg.quantization_config, comm, place)
+            })
+            .transpose()?;
         Ok(Self {
             q_proj,
             k_proj,
@@ -459,6 +725,8 @@ impl Attention {
             out_proj,
             q_layernorm,
             k_layernorm,
+            gate,
+            names,
             num_heads: cfg.num_attention_heads / comm.world_size(),
             num_kv_heads: (cfg.num_key_value_heads / comm.world_size()).max(1),
             head_dim,
@@ -472,7 +740,7 @@ impl Attention {
                 )?,
                 softcap: None,
                 softmax_scale: 1.0 / (head_dim as f32).sqrt(),
-                sliding_window: None,
+                sliding_window,
                 sinks: None,
                 chunk: None,
             },
@@ -482,7 +750,7 @@ impl Attention {
     fn forward(
         &self,
         x: &Tensor,
-        attention_mask: &AttentionMask,
+        sight: Sight<'_>,
         kv_cache: &mut KvCache,
         ctx: &mut ModelForwardContext<'_>,
         layer_idx: usize,
@@ -521,6 +789,8 @@ impl Attention {
             rope_positions,
         )?;
 
+        let attention_mask = sight.mask;
+        let flash_params = sight.flash_params.unwrap_or(ctx.flash_params());
         let metadata = ctx.paged_layer(layer_idx);
         let y = match &self.paged_attn {
             Some(paged_attn) => match metadata {
@@ -533,7 +803,7 @@ impl Attention {
                     Some(value_cache),
                     input_metadata,
                     &self.sdpa_params,
-                    Some(ctx.flash_params()),
+                    Some(flash_params),
                 )?,
                 None => {
                     let input_metadata = PagedAttentionInputMetadata::dummy(q.device())?;
@@ -546,7 +816,7 @@ impl Attention {
                         None,
                         &input_metadata,
                         &self.sdpa_params,
-                        Some(ctx.flash_params()),
+                        Some(flash_params),
                     )?
                 }
             },
@@ -557,7 +827,7 @@ impl Attention {
                     &k,
                     &v,
                     attention_mask,
-                    Some(ctx.flash_params()),
+                    Some(flash_params),
                     &self.sdpa_params,
                 )?
             }
@@ -567,6 +837,10 @@ impl Attention {
             y.transpose(1, 2)?.reshape((b_sz, seq_len, ()))?
         } else {
             y.reshape((b_sz, seq_len, ()))?
+        };
+        let y = match &self.gate {
+            Some(gate) => gate.forward(x, &y)?,
+            None => y,
         };
         self.out_proj.forward(&y)
     }
@@ -846,7 +1120,7 @@ impl ShortConv {
 }
 
 enum LayerImpl {
-    Attention(Attention),
+    Attention(Box<Attention>),
     Conv(ShortConv),
 }
 
@@ -855,6 +1129,8 @@ struct DecoderLayer {
     feed_forward: FeedForward,
     operator_norm: RmsNorm,
     ffn_norm: RmsNorm,
+    // LFM3's norms of what the operator and the feed-forward give
+    post_norms: Option<(RmsNorm, RmsNorm)>,
 }
 
 impl DecoderLayer {
@@ -871,16 +1147,20 @@ impl DecoderLayer {
         comm: &Arc<inference_quant::Comm>,
     ) -> Result<Self> {
         let layer_impl = match layer_type {
-            LayerType::Attention => LayerImpl::Attention(Attention::new(
-                cfg,
-                vb.clone(),
-                mapper,
-                layer_idx,
-                loading_isq,
-                rotary_emb.expect("attention layers require RoPE"),
-                paged_attn,
-                comm,
-            )?),
+            LayerType::Attention | LayerType::SlidingAttention => {
+                LayerImpl::Attention(Box::new(Attention::new(
+                    cfg,
+                    vb.clone(),
+                    mapper,
+                    layer_idx,
+                    cfg.sliding_window
+                        .filter(|_| layer_type == LayerType::SlidingAttention),
+                    loading_isq,
+                    rotary_emb.expect("attention layers require RoPE"),
+                    paged_attn,
+                    comm,
+                )?))
+            }
             LayerType::Conv => LayerImpl::Conv(ShortConv::new(
                 cfg,
                 vb.clone(),
@@ -906,28 +1186,41 @@ impl DecoderLayer {
                 comm,
             )?),
         };
-        let operator_norm = RmsNorm::new(
-            cfg.hidden_size,
-            cfg.norm_eps,
-            mapper.set_device(layer_idx, vb.pp("operator_norm"), false),
-        )?;
-        let ffn_norm = RmsNorm::new(
-            cfg.hidden_size,
-            cfg.norm_eps,
-            mapper.set_device(layer_idx, vb.pp("ffn_norm"), false),
-        )?;
+        let norm = |name| {
+            let vb = mapper.set_device(layer_idx, vb.pp(name), false);
+            RmsNorm::new(cfg.hidden_size, cfg.norm_eps, vb)
+        };
         Ok(Self {
             layer_impl,
             feed_forward,
-            operator_norm,
-            ffn_norm,
+            operator_norm: norm("operator_norm")?,
+            ffn_norm: norm("ffn_norm")?,
+            post_norms: match cfg.use_sandwich_norm {
+                true => Some((norm(POST_OPERATOR_NORM)?, norm(POST_FFN_NORM)?)),
+                false => None,
+            },
         })
+    }
+
+    /// The rest of a layer whose operator gave `out` for `residual`.
+    fn finish(&self, out: Tensor, residual: &Tensor) -> Result<Tensor> {
+        let out = match &self.post_norms {
+            Some((norm, _)) => norm.forward(&out)?,
+            None => out,
+        };
+        let x = (out + residual)?;
+        let out = self.feed_forward.forward(&self.ffn_norm.forward(&x)?)?;
+        let out = match &self.post_norms {
+            Some((_, norm)) => norm.forward(&out)?,
+            None => out,
+        };
+        out + x
     }
 
     fn forward_attention(
         &self,
         x: &Tensor,
-        attention_mask: &AttentionMask,
+        sight: Sight<'_>,
         kv_cache: &mut KvCache,
         ctx: &mut ModelForwardContext<'_>,
         layer_idx: usize,
@@ -935,18 +1228,14 @@ impl DecoderLayer {
         let LayerImpl::Attention(attn) = &self.layer_impl else {
             inference_tensor::bail!("expected attention layer")
         };
-        let residual = x;
         let attn_out = attn.forward(
             &self.operator_norm.forward(x)?,
-            attention_mask,
+            sight,
             kv_cache,
             ctx,
             layer_idx,
         )?;
-        let x = (attn_out + residual)?;
-        let residual = &x;
-        let ffn_out = self.feed_forward.forward(&self.ffn_norm.forward(&x)?)?;
-        ffn_out + residual
+        self.finish(attn_out, x)
     }
 
     fn forward_conv(
@@ -960,7 +1249,6 @@ impl DecoderLayer {
         let LayerImpl::Conv(conv) = &self.layer_impl else {
             inference_tensor::bail!("expected conv layer")
         };
-        let residual = x;
         let normalized = self.operator_norm.forward(x)?;
         let conv_out = if let Some(query_lens) = packed_query_lens {
             if batch_kind != RecurrentBatchKind::Prefill {
@@ -970,14 +1258,12 @@ impl DecoderLayer {
         } else {
             conv.forward(&normalized, conv_state, batch_kind, use_existing_state)?
         };
-        let x = (conv_out + residual)?;
-        let residual = &x;
-        let ffn_out = self.feed_forward.forward(&self.ffn_norm.forward(&x)?)?;
-        ffn_out + residual
+        self.finish(conv_out, x)
     }
 }
 
 pub struct Model {
+    bidirectional_prompt: bool,
     embed_tokens: Arc<dyn QuantMethod>,
     layers: Vec<DecoderLayer>,
     layer_types: Vec<LayerType>,
@@ -988,7 +1274,141 @@ pub struct Model {
     device: Device,
     mapper: Box<dyn DeviceMapper + Send + Sync>,
     cfg: ModelConfigMetadata,
+    paged_cfg: Arc<HybridPagedKvCacheConfig>,
+    sliding_window: Option<usize>,
+    rope_freqs: Option<Tensor>,
     max_seq_len: usize,
+    rebuild: Rebuild,
+}
+
+/// What builds the layers and the head again on a device a converter chooses.
+struct Rebuild {
+    cfg: Config,
+    vb_m: ShardedVarBuilder,
+    head_prefix: String,
+    is_gptx: bool,
+    // the final norm where a streamed run's states are
+    device_norm: Mutex<Option<RmsNorm>>,
+}
+
+impl Rebuild {
+    fn layer(
+        &self,
+        layer_idx: usize,
+        device: &Device,
+        vb_m: &ShardedVarBuilder,
+        rope_freqs: Option<&Tensor>,
+    ) -> Result<LoneLayer> {
+        let cfg = &self.cfg;
+        let mapper = DummyDeviceMapper::new(device.clone());
+        let vb_m = vb_m.clone().set_device(device.clone());
+        let layer_type = cfg.layer_types()[layer_idx];
+        let before = vb_m.tracker().get().len();
+        let layer = DecoderLayer::new(
+            cfg,
+            layer_type,
+            vb_m.pp("layers").pp(layer_idx),
+            &mapper,
+            layer_idx,
+            false,
+            cfg.rotary(layer_type, rope_freqs, device, self.is_gptx, vb_m.dtype())?,
+            None,
+            &mapper.get_comm_for(layer_idx)?,
+        )?;
+        Ok(LoneLayer {
+            layer,
+            sliding_window: cfg
+                .sliding_window
+                .filter(|_| layer_type == LayerType::SlidingAttention),
+            modules: vb_m.tracker().get().split_off(before),
+        })
+    }
+
+    /// The embedding, which is the head where the config ties them, of another checkpoint of the model.
+    fn embed_tokens(&self, weights: &ShardedVarBuilder) -> Result<Arc<dyn QuantMethod>> {
+        let cfg = &self.cfg;
+        embedding_with_legacy_tied_uqff(
+            cfg.vocab_size,
+            cfg.hidden_size,
+            weights.pp(self.vb_m.prefix()).pp("embed_tokens"),
+            cfg.tie_word_embeddings()
+                .then(|| weights.pp(&self.head_prefix)),
+            &cfg.quantization_config,
+        )
+    }
+}
+
+/// A layer run alone over whole sequences, from no state.
+struct LoneLayer {
+    layer: DecoderLayer,
+    sliding_window: Option<usize>,
+    modules: Vec<inference_quant::TrackedModule>,
+}
+
+impl StreamedLayer for LoneLayer {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let (batch, tokens, _) = xs.dims3()?;
+        if matches!(self.layer.layer_impl, LayerImpl::Conv(_)) {
+            // a prefill from no state only writes it
+            let mut state = xs.clone();
+            return self.layer.forward_conv(
+                xs,
+                &mut state,
+                RecurrentBatchKind::Prefill,
+                false,
+                None,
+            );
+        }
+        let ids = Tensor::zeros((batch, tokens), DType::U32, xs.device())?;
+        let mask = CausalMasker.make_causal_mask(
+            &ids,
+            &NotACache,
+            xs.dtype(),
+            &CausalMaskConfig {
+                sliding_window: self.sliding_window,
+                ..Default::default()
+            },
+        )?;
+        let mask = DeviceMappedMask::from_single(mask).get(xs.device());
+        let (offsets, context_lens, position_ids) = (
+            vec![0; batch],
+            vec![(0, tokens); batch],
+            vec![tokens; batch],
+        );
+        let flash = FlashParams::empty(true);
+        let mut ctx =
+            ModelForwardContext::new(&offsets, &context_lens, &position_ids, None, &flash);
+        let mut kv_cache = KvCache::new_normal(KV_SEQ_DIM, tokens, tokens);
+        let sight = Sight {
+            mask: &mask,
+            flash_params: None,
+        };
+        self.layer
+            .forward_attention(xs, sight, &mut kv_cache, &mut ctx, 0)
+    }
+
+    fn modules(&self) -> &[inference_quant::TrackedModule] {
+        &self.modules
+    }
+}
+
+/// The first `partial_rotary_factor` of the frequencies over the whole head, and zeros, which rotate nothing;
+/// `factors` divides them.
+pub(crate) fn inv_freq(
+    rope: &RopeParameters,
+    head_dim: usize,
+    factors: Option<&[f32]>,
+) -> Vec<f32> {
+    let rotated = (rope.partial_rotary_factor.unwrap_or(1.0) * head_dim as f64) as usize / 2;
+    (0..head_dim / 2)
+        .map(|pair| {
+            if pair >= rotated {
+                return 0.0;
+            }
+            let freq = 1.0 / (rope.rope_theta as f32).powf((2 * pair) as f32 / head_dim as f32);
+            freq / factors.map_or(1.0, |factors| factors[pair])
+        })
+        .collect()
 }
 
 impl Model {
@@ -1017,12 +1437,6 @@ impl Model {
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
     ) -> Result<Self> {
-        if let Some(rope) = &cfg.rope_parameters
-            && !matches!(rope.rope_type.as_str(), "" | "default")
-        {
-            inference_tensor::bail!("LFM2 rope type `{}` is not supported", rope.rope_type);
-        }
-
         if let Some(quant_cfg) = &cfg.quantization_config {
             tracing::info!(
                 "Using {} quantization: {}.",
@@ -1033,6 +1447,7 @@ impl Model {
 
         let mapper = normal_loading_metadata.mapper;
         let dtype = vb_m.dtype();
+        let head_prefix = vb_lm_head.prefix();
         let embed_tokens = embedding_with_legacy_tied_uqff(
             cfg.vocab_size,
             cfg.hidden_size,
@@ -1059,32 +1474,44 @@ impl Model {
             )?
         };
 
-        let head_dim = cfg.head_dim();
         let layer_types = cfg.layer_types();
+        let rope_freqs = vb_m
+            .contains_tensor(ROPE_FREQS)
+            .then(|| vb_m.get_unchecked_dtype(ROPE_FREQS, DType::F32))
+            .transpose()?;
         let mut ropes = HashMap::new();
         for (layer_idx, layer_type) in layer_types.iter().enumerate() {
-            if !matches!(layer_type, LayerType::Attention) {
-                continue;
-            }
             let device = mapper
                 .device_for(layer_idx, false)
                 .unwrap_or(&normal_loading_metadata.real_device);
-            if let std::collections::hash_map::Entry::Vacant(entry) = ropes.entry(device.location())
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                ropes.entry((*layer_type, device.location()))
             {
-                entry.insert(Arc::new(RotaryEmbedding::new(
-                    cfg.rope_theta(),
-                    head_dim,
-                    cfg.max_position_embeddings,
+                entry.insert(cfg.rotary(
+                    *layer_type,
+                    rope_freqs.as_ref(),
                     device,
                     is_gptx,
-                    vb_m.dtype(),
-                )?));
+                    dtype,
+                )?);
             }
         }
 
+        let rebuild = Rebuild {
+            cfg: cfg.clone(),
+            vb_m: vb_m.clone(),
+            head_prefix,
+            is_gptx,
+            device_norm: Mutex::new(None),
+        };
         let vb_l = vb_m.pp("layers");
+        // a converter streaming the model builds each layer on its device, so the host load builds none
+        let built = match crate::decoder::layers_streamed() {
+            true => 0,
+            false => cfg.num_hidden_layers,
+        };
         let layers = NiceProgressBar::<_, 'b'>(
-            0..cfg.num_hidden_layers,
+            0..built,
             "Loading repeating layers",
             &normal_loading_metadata.multi_progress,
         )
@@ -1093,12 +1520,13 @@ impl Model {
             let device = mapper
                 .device_for(layer_idx, false)
                 .unwrap_or(&normal_loading_metadata.real_device);
-            let rotary_emb = ropes.get(&device.location()).cloned();
+            let rotary_emb = ropes
+                .get(&(layer_types[layer_idx], device.location()))
+                .cloned()
+                .flatten();
             let paged_attn = match (&attention_mechanism, layer_types[layer_idx]) {
-                (AttentionImplementation::PagedAttention, LayerType::Attention) => {
-                    Some(PagedAttention::new(device)?)
-                }
-                _ => None,
+                (AttentionImplementation::Eager, _) | (_, LayerType::Conv) => None,
+                (AttentionImplementation::PagedAttention, _) => Some(PagedAttention::new(device)?),
             };
             DecoderLayer::new(
                 cfg,
@@ -1116,7 +1544,7 @@ impl Model {
         let hybrid_layer_types = layer_types
             .iter()
             .map(|layer_type| match layer_type {
-                LayerType::Attention => HybridLayerType::Attention,
+                LayerType::Attention | LayerType::SlidingAttention => HybridLayerType::Attention,
                 LayerType::Conv => HybridLayerType::Recurrent,
             })
             .collect::<Vec<_>>();
@@ -1145,29 +1573,30 @@ impl Model {
             &layer_devices,
         )?));
 
+        let base = cfg.base_config();
+        let world_size = mapper.get_comm_for(0)?.world_size();
+        let base = ModelConfigMetadata {
+            num_kv_heads: (base.num_kv_heads / world_size).max(1),
+            num_attn_heads: base.num_attn_heads / world_size,
+            ..base
+        };
         Ok(Self {
             embed_tokens,
             layers,
+            sliding_window: base.sliding_window,
+            rope_freqs,
             layer_types,
             embedding_norm,
             lm_head,
             dtype,
             cache: EitherCache::Hybrid(cache),
             device: normal_loading_metadata.real_device,
-            cfg: ModelConfigMetadata {
-                max_seq_len: cfg.max_position_embeddings,
-                num_layers: cfg.num_hidden_layers,
-                hidden_size: cfg.hidden_size,
-                num_kv_heads: (cfg.num_key_value_heads / mapper.get_comm_for(0)?.world_size())
-                    .max(1),
-                num_attn_heads: cfg.num_attention_heads / mapper.get_comm_for(0)?.world_size(),
-                sliding_window: None,
-                k_head_dim: head_dim,
-                v_head_dim: head_dim,
-                kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
-            },
+            paged_cfg: Arc::new(cfg.paged_config(base.clone())),
+            cfg: base,
             mapper,
             max_seq_len: cfg.max_position_embeddings,
+            bidirectional_prompt: !cfg.is_causal,
+            rebuild,
         })
     }
 
@@ -1246,22 +1675,50 @@ impl Model {
         }
         let mut hybrid_cache = self.cache.hybrid();
 
-        let mask = if ctx.is_paged() {
-            CausalMasker.make_causal_mask(
-                input_ids,
-                &ForwardMaskCache::Paged(ctx.seqlen_offsets()),
-                x.dtype(),
-                &CausalMaskConfig::default(),
-            )?
-        } else {
-            CausalMasker.make_causal_mask(
-                input_ids,
-                &*hybrid_cache as &dyn PastKvLenCache,
-                x.dtype(),
-                &CausalMaskConfig::default(),
-            )?
+        let paged_offsets = ForwardMaskCache::Paged(ctx.seqlen_offsets());
+        let past = match ctx.is_paged() {
+            true => &paged_offsets as &dyn PastKvLenCache,
+            false => &*hybrid_cache,
         };
-        let mask = DeviceMappedMask::new(mask, &*self.mapper)?;
+        // later chunks attend through the paged cache, so only the first needs a mask
+        let masked = !ctx.is_paged() || ctx.is_first_prompt_chunk();
+        let mask = |sliding_window| {
+            let mask = match masked {
+                true => CausalMasker.make_causal_mask(
+                    input_ids,
+                    past,
+                    x.dtype(),
+                    &CausalMaskConfig {
+                        sliding_window,
+                        ..Default::default()
+                    },
+                )?,
+                false => AttentionMask::None,
+            };
+            DeviceMappedMask::new(mask, &*self.mapper)
+        };
+        let reads_ahead = self.bidirectional_prompt && x.dim(1)? > 1;
+        let full_mask = if reads_ahead {
+            // every row sees the whole prompt, which must then arrive in one pass with nothing cached before it
+            if !ctx.is_first_prompt_chunk() || ctx.seqlen_offsets().iter().any(|&past| past > 0) {
+                inference_tensor::bail!(
+                    "a bidirectional LFM3 prompt runs in one pass, without a cached prefix or chunks"
+                );
+            }
+            let tokens = x.dim(1)?;
+            let all = Tensor::zeros((tokens, tokens), x.dtype(), x.device())?;
+            DeviceMappedMask::new(AttentionMask::Custom(all), &*self.mapper)?
+        } else {
+            mask(None)?
+        };
+        let reading_ahead = reads_ahead.then(|| FlashParams {
+            causal: false,
+            ..ctx.flash_params().clone()
+        });
+        let sliding_mask = self
+            .sliding_window
+            .map(|window| mask(Some(window)))
+            .transpose()?;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             x = self.mapper.map(x, layer_idx)?;
@@ -1274,9 +1731,16 @@ impl Model {
                             "Hybrid cache layer {layer_idx} is not attention for LFM2"
                         );
                     };
+                    let (mask, flash_params) = match (&self.layer_types[layer_idx], &sliding_mask) {
+                        (LayerType::SlidingAttention, Some(mask)) => (mask, None),
+                        _ => (&full_mask, reading_ahead.as_ref()),
+                    };
                     x = layer.forward_attention(
                         &x,
-                        &mask.get(x.device()),
+                        Sight {
+                            mask: &mask.get(x.device()),
+                            flash_params,
+                        },
                         kv_cache,
                         ctx,
                         layer_idx,
@@ -1302,7 +1766,7 @@ impl Model {
                     let mut conv_state = pool.gather_conv_state(&indices)?;
                     let use_existing_state = recurrent_metadata.batch_kind()
                         == RecurrentBatchKind::Decode
-                        || !ctx.is_first_prompt_chunk();
+                        || !ctx.starts_sequences();
                     x = layer.forward_conv(
                         &x,
                         &mut conv_state,
@@ -1328,23 +1792,32 @@ impl Model {
         &*self.lm_head
     }
 
-    pub fn residual_tensors_m(&self, uvb_m: UnVarBuilder) -> Vec<(String, Tensor)> {
-        uvb_m.pp("embed_tokens").add(&self.embed_tokens);
+    fn add_norms(&self, uvb_m: &UnVarBuilder) {
         uvb_m.pp("embedding_norm").add(&self.embedding_norm);
+        if let Some(factors) = &self.rope_freqs {
+            uvb_m.add_tensor(ROPE_FREQS, factors.clone());
+        }
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let uvb_l = uvb_m.pp("layers").pp(layer_idx);
             uvb_l.pp("operator_norm").add(&layer.operator_norm);
             uvb_l.pp("ffn_norm").add(&layer.ffn_norm);
+            if let Some((operator, ffn)) = &layer.post_norms {
+                uvb_l.pp(POST_OPERATOR_NORM).add(operator);
+                uvb_l.pp(POST_FFN_NORM).add(ffn);
+            }
+        }
+    }
+
+    pub fn residual_tensors_m(&self, uvb_m: UnVarBuilder) -> Vec<(String, Tensor)> {
+        uvb_m.pp("embed_tokens").add(&self.embed_tokens);
+        self.add_norms(&uvb_m);
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let uvb_l = uvb_m.pp("layers").pp(layer_idx);
             match &layer.layer_impl {
                 LayerImpl::Attention(attn) => {
-                    uvb_l
-                        .pp("self_attn")
-                        .pp("q_layernorm")
-                        .add(&attn.q_layernorm);
-                    uvb_l
-                        .pp("self_attn")
-                        .pp("k_layernorm")
-                        .add(&attn.k_layernorm);
+                    let uvb_attn = uvb_l.pp("self_attn");
+                    uvb_attn.pp(attn.names.q_norm).add(&attn.q_layernorm);
+                    uvb_attn.pp(attn.names.k_norm).add(&attn.k_layernorm);
                 }
                 LayerImpl::Conv(conv) => {
                     uvb_l.pp("conv").pp("conv").add(&conv.conv);
@@ -1373,11 +1846,9 @@ impl IsqModel for Model {
         let uvb_m = uvb.pp("model");
 
         uvb_m.pp("embed_tokens").add(&self.embed_tokens);
-        uvb_m.pp("embedding_norm").add(&self.embedding_norm);
+        self.add_norms(&uvb_m);
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let uvb_l = uvb_m.pp("layers").pp(layer_idx);
-            uvb_l.pp("operator_norm").add(&layer.operator_norm);
-            uvb_l.pp("ffn_norm").add(&layer.ffn_norm);
 
             match &layer.layer_impl {
                 LayerImpl::Attention(attn) => {
@@ -1385,9 +1856,12 @@ impl IsqModel for Model {
                     uvb_attn.pp("q_proj").add(&attn.q_proj);
                     uvb_attn.pp("k_proj").add(&attn.k_proj);
                     uvb_attn.pp("v_proj").add(&attn.v_proj);
-                    uvb_attn.pp("out_proj").add(&attn.out_proj);
-                    uvb_attn.pp("q_layernorm").add(&attn.q_layernorm);
-                    uvb_attn.pp("k_layernorm").add(&attn.k_layernorm);
+                    uvb_attn.pp(attn.names.out_proj).add(&attn.out_proj);
+                    uvb_attn.pp(attn.names.q_norm).add(&attn.q_layernorm);
+                    uvb_attn.pp(attn.names.k_norm).add(&attn.k_layernorm);
+                    if let Some(gate) = &attn.gate {
+                        gate.add_projection(&uvb_attn);
+                    }
                 }
                 LayerImpl::Conv(conv) => {
                     let uvb_conv = uvb_l.pp("conv");
@@ -1432,6 +1906,10 @@ impl NormalModel for Model {
         &self.cache
     }
 
+    fn layer_stream(&self) -> Option<&dyn LayerStream> {
+        (!self.bidirectional_prompt).then_some(self as &dyn LayerStream)
+    }
+
     fn max_seq_len(&self) -> usize {
         self.max_seq_len
     }
@@ -1440,8 +1918,95 @@ impl NormalModel for Model {
         &self.cfg
     }
 
+    fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
+        self.paged_cfg.clone()
+    }
+
     fn supports_packed_prefill(&self) -> bool {
-        true
+        !self.bidirectional_prompt
+    }
+
+    fn bidirectional_prompt(&self) -> bool {
+        self.bidirectional_prompt
+    }
+}
+
+impl LayerStream for Model {
+    fn num_layers(&self) -> usize {
+        self.layer_types.len()
+    }
+
+    fn embed(&self, ids: &Tensor) -> Result<Tensor> {
+        Model::embed(self, ids)
+    }
+
+    fn build_layer(&self, layer: usize, device: &Device) -> Result<Box<dyn StreamedLayer>> {
+        let vb_m = &self.rebuild.vb_m;
+        let layer = self
+            .rebuild
+            .layer(layer, device, vb_m, self.rope_freqs.as_ref())?;
+        Ok(Box::new(layer))
+    }
+
+    fn build_layer_from(
+        &self,
+        layer: usize,
+        device: &Device,
+        weights: &ShardedVarBuilder,
+    ) -> Result<Box<dyn StreamedLayer>> {
+        let vb_m = weights.pp(self.rebuild.vb_m.prefix());
+        let layer = self
+            .rebuild
+            .layer(layer, device, &vb_m, self.rope_freqs.as_ref())?;
+        Ok(Box::new(layer))
+    }
+
+    fn embed_from(&self, ids: &[Tensor], weights: &ShardedVarBuilder) -> Result<Vec<Tensor>> {
+        let embed_tokens = self.rebuild.embed_tokens(weights)?;
+        ids.iter()
+            .map(|ids| embed_tokens.embedding_forward(ids, self.dtype))
+            .collect()
+    }
+
+    fn head_from(
+        &self,
+        device: &Device,
+        weights: &ShardedVarBuilder,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        let cfg = &self.rebuild.cfg;
+        let vb = weights.clone().set_device(device.clone());
+        if cfg.tie_word_embeddings() {
+            return self.rebuild.embed_tokens(&vb);
+        }
+        ReplicatedLayer::new(
+            cfg.hidden_size,
+            cfg.vocab_size,
+            &cfg.quantization_config,
+            false,
+            vb.pp(&self.rebuild.head_prefix),
+        )
+    }
+
+    fn final_norm(&self, xs: &Tensor) -> Result<Tensor> {
+        if self.device.same_device(xs.device()) {
+            return self.embedding_norm.forward(xs);
+        }
+        let Rebuild {
+            cfg,
+            vb_m,
+            device_norm,
+            ..
+        } = &self.rebuild;
+        let mut norm = device_norm.lock().expect("device norm poisoned");
+        if norm.is_none() {
+            let vb = vb_m.pp("embedding_norm").set_device(xs.device().clone());
+            *norm = Some(RmsNorm::new(cfg.hidden_size, cfg.norm_eps, vb)?);
+        }
+        norm.as_ref().expect("built above").forward(xs)
+    }
+
+    fn head(&self) -> Arc<dyn QuantMethod> {
+        self.lm_head.clone()
     }
 }
 

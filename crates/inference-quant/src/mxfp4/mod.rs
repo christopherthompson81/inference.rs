@@ -1237,6 +1237,7 @@ mod tests {
         [
             cuda_expert_gather_matches_the_dequantized_experts,
             cuda_expert_gather_small_shapes_and_3d_input_match_cpu,
+            cuda_expert_gathers_of_different_sizes_run_at_once,
         ]
     );
 
@@ -1371,6 +1372,60 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    // engines share the process, and the kernel's shared memory grows with the prompt
+    #[cfg(feature = "cuda")]
+    fn cuda_expert_gathers_of_different_sizes_run_at_once() -> Result<()> {
+        const EXPERTS: usize = 4;
+        const N: usize = 64;
+        const K: usize = 64;
+        const TOPK: usize = 4;
+        const SCALE: u8 = 124;
+        const LAUNCHES: usize = 64;
+        const ROUNDS: usize = 100;
+        if Device::new_cuda(0).is_err() {
+            return Ok(());
+        }
+        let gather = |tokens: usize| -> Result<()> {
+            let device = Device::new_cuda(0)?;
+            let blocks = (0..EXPERTS * N * K / 2)
+                .map(|i| (i * 37 % 251) as u8)
+                .collect::<Vec<_>>();
+            let scales = vec![SCALE; EXPERTS * N * K / MXFP4_BLOCK_SIZE];
+            let layer = MXFP4Layer::from_parts(
+                Tensor::from_vec(blocks, (EXPERTS, N, K / 2), &device)?,
+                Tensor::from_vec(scales, (EXPERTS, N, K / MXFP4_BLOCK_SIZE), &device)?,
+                None,
+            );
+            let x = (0..tokens * K)
+                .map(|i| (i * 29 % 31) as f32 / 31. - 0.5)
+                .collect::<Vec<_>>();
+            let x = Tensor::from_vec(x, (tokens, K), &device)?.to_dtype(DType::BF16)?;
+            let indices = (0..tokens * TOPK)
+                .map(|i| (i * 3 % EXPERTS) as u32)
+                .collect::<Vec<_>>();
+            let indices = Tensor::from_vec(indices, (tokens, TOPK), &device)?;
+            let run = || -> Result<f32> {
+                let mut out = layer.gather_forward(&x, &indices)?;
+                // launches back to back: waiting for each result would keep the threads from meeting
+                for _ in 1..LAUNCHES {
+                    out = layer.gather_forward(&x, &indices)?.maximum(&out)?;
+                }
+                out.to_dtype(DType::F32)?.sqr()?.sum_all()?.to_scalar()
+            };
+            let expected = run()?;
+            for round in 0..ROUNDS {
+                assert_eq!(run()?, expected, "{tokens} tokens, round {round}");
+            }
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            let threads = [32, 48].map(|tokens| scope.spawn(move || gather(tokens)));
+            threads
+                .into_iter()
+                .try_for_each(|thread| thread.join().expect("the outputs repeat"))
+        })
     }
 
     // MoE layers hand the experts over by the token, with the batch's dimensions or without

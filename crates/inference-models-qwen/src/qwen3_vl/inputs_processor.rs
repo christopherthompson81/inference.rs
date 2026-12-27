@@ -24,16 +24,13 @@ use crate::qwen_vl_inputs::{
 use crate::qwen2vl::inputs_processor::{
     PLACEHOLDER, VIDEO_PAD, VISION_END, VISION_START, replace_first_occurrence,
 };
-use crate::vision::{multimodal_layout::MropePositionSource, qwen2_vl::smart_resize};
+use crate::vision::{
+    multimodal_layout::MropePositionSource,
+    qwen2_vl::{VideoSizing, smart_resize, smart_resize_video},
+};
 
 pub struct Qwen3VLImageProcessor {
     max_edge: Option<u32>,
-}
-
-struct VideoSizing {
-    num_frames: usize,
-    min_pixels: usize,
-    max_pixels: usize,
 }
 
 impl Qwen3VLImageProcessor {
@@ -274,55 +271,6 @@ impl QwenVlSpec for Qwen3VLImageProcessor {
 qwen_vl_inputs_processor!(Qwen3VLImageProcessor);
 
 impl Qwen3VLImageProcessor {
-    // HF Qwen3VLVideoProcessor.smart_resize: the pixel budget spans t_bar*h_bar*w_bar across all frames.
-    fn smart_resize_video(
-        &self,
-        sizing: &VideoSizing,
-        height: usize,
-        width: usize,
-        factor: usize,
-        temporal_factor: usize,
-    ) -> inference_tensor::Result<(usize, usize)> {
-        let VideoSizing {
-            num_frames,
-            min_pixels,
-            max_pixels,
-        } = *sizing;
-        let (mut height, mut width) = (height, width);
-        if height < factor || width < factor {
-            let scale = (factor as f64 / height as f64).max(factor as f64 / width as f64);
-            height = (height as f64 * scale) as usize;
-            width = (width as f64 * scale) as usize;
-        }
-        if (height.max(width) as f64 / height.min(width) as f64) > 200.0 {
-            inference_tensor::bail!(
-                "absolute aspect ratio must be smaller than 200, got {:.2}",
-                height.max(width) as f64 / height.min(width) as f64
-            );
-        }
-
-        let mut h_bar = (height as f64 / factor as f64).round_ties_even() as usize * factor;
-        let mut w_bar = (width as f64 / factor as f64).round_ties_even() as usize * factor;
-        let t_bar = (num_frames as f64 / temporal_factor as f64)
-            .round_ties_even()
-            .max(1.0) as usize
-            * temporal_factor;
-
-        let volume = num_frames * height * width;
-        if t_bar * h_bar * w_bar > max_pixels {
-            let beta = (volume as f64 / max_pixels as f64).sqrt();
-            h_bar =
-                (((height as f64 / beta / factor as f64).floor() as usize) * factor).max(factor);
-            w_bar = (((width as f64 / beta / factor as f64).floor() as usize) * factor).max(factor);
-        } else if t_bar * h_bar * w_bar < min_pixels {
-            let beta = (min_pixels as f64 / volume as f64).sqrt();
-            h_bar = ((height as f64 * beta / factor as f64).ceil() as usize) * factor;
-            w_bar = ((width as f64 * beta / factor as f64).ceil() as usize) * factor;
-        }
-
-        Ok((h_bar, w_bar))
-    }
-
     // patches and t,h,w
     fn preprocess_inner(
         &self,
@@ -341,9 +289,7 @@ impl Qwen3VLImageProcessor {
         };
         let factor = layout.patch_size * layout.merge_size;
         let resize = |height, width| match video {
-            Some(sizing) => {
-                self.smart_resize_video(sizing, height, width, factor, layout.temporal_patch_size)
-            }
+            Some(sizing) => smart_resize_video((height, width), factor, sizing),
             None => smart_resize(
                 (height, width),
                 factor,
@@ -396,8 +342,8 @@ impl ImagePreProcessor for Qwen3VLImageProcessor {
                 let (w, h) = images[0].dimensions();
                 let sizing = VideoSizing {
                     num_frames: images.len(),
-                    min_pixels,
-                    max_pixels,
+                    temporal_patch: Self::temporal_patch_size(effective_config),
+                    pixels: min_pixels..=max_pixels,
                 };
                 patches.push(self.preprocess_inner(
                     images,
@@ -566,27 +512,6 @@ mod tests {
 
         let mut split = vec![(0, 2), (4, 6), (10, 12)];
         assert!(shift_video_pad_runs(&mut split, Some(&grid), 5).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn video_smart_resize_budgets_whole_video() -> inference_tensor::Result<()> {
-        let processor = Qwen3VLImageProcessor { max_edge: None };
-        let sizing = |num_frames| VideoSizing {
-            num_frames,
-            min_pixels: 4096,
-            max_pixels: 25165824,
-        };
-        // Within budget: dimensions snap to the factor without scaling.
-        assert_eq!(
-            processor.smart_resize_video(&sizing(16), 640, 480, 32, 2)?,
-            (640, 480)
-        );
-        // Over budget: t*h*w drives the downscale even though each frame fits the image budget.
-        assert_eq!(
-            processor.smart_resize_video(&sizing(64), 704, 1280, 32, 2)?,
-            (448, 832)
-        );
         Ok(())
     }
 

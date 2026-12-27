@@ -1685,6 +1685,12 @@ fn bind_root_tensors(
             "model.embedding_norm.weight",
             "token_embd_norm.weight",
         ),
+        NormalLoaderType::Lfm3 => bind(
+            archive,
+            bindings,
+            "model.embedding_norm.weight",
+            "output_norm.weight",
+        ),
         _ if archive.contains_tensor("output_norm.weight") => {
             bindings.insert(
                 "model.norm.weight",
@@ -1737,7 +1743,7 @@ fn bind_block_tensor(
         }
         "attn_norm" => Some(match loader {
             NormalLoaderType::Falcon if two_norms => format!("{p}.ln_mlp.{suffix}"),
-            NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe => {
+            NormalLoaderType::Lfm2 | NormalLoaderType::Lfm3 | NormalLoaderType::Lfm2Moe => {
                 format!("{p}.operator_norm.{suffix}")
             }
             _ => format!("{p}.input_layernorm.{suffix}"),
@@ -1750,7 +1756,7 @@ fn bind_block_tensor(
                 format!("{p}.pre_feedforward_layernorm.{suffix}")
             }
             NormalLoaderType::GLM4 => format!("{p}.post_attention_layernorm.{suffix}"),
-            NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe => {
+            NormalLoaderType::Lfm2 | NormalLoaderType::Lfm3 | NormalLoaderType::Lfm2Moe => {
                 format!("{p}.ffn_norm.{suffix}")
             }
             _ => format!("{p}.post_attention_layernorm.{suffix}"),
@@ -1763,10 +1769,12 @@ fn bind_block_tensor(
         }
         "post_attention_norm" => Some(match loader {
             NormalLoaderType::GLM4 => format!("{p}.post_self_attn_layernorm.{suffix}"),
+            NormalLoaderType::Lfm3 => format!("{p}.post_operator_norm.{suffix}"),
             _ => format!("{p}.post_attention_layernorm.{suffix}"),
         }),
         "post_ffw_norm" => Some(match loader {
             NormalLoaderType::GLM4 => format!("{p}.post_mlp_layernorm.{suffix}"),
+            NormalLoaderType::Lfm3 => format!("{p}.post_ffn_norm.{suffix}"),
             NormalLoaderType::Gemma2
             | NormalLoaderType::Olmo2
             | NormalLoaderType::Olmo3
@@ -1820,6 +1828,9 @@ fn bind_block_tensor(
             ) =>
         {
             Some(format!("{p}.self_attn.g_proj.{suffix}"))
+        }
+        "attn_gate" if matches!(loader, NormalLoaderType::Lfm3) => {
+            Some(format!("{p}.self_attn.gate_proj.{suffix}"))
         }
         "attn_gate" if matches!(loader, NormalLoaderType::Hy4) => {
             Some(format!("{p}.self_attn.linear_gate.{suffix}"))
@@ -2509,12 +2520,14 @@ fn dense_mlp_target(
             "down" => "down_proj",
             _ => return None,
         },
-        NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe => match projection {
-            "gate" => "w1",
-            "up" => "w3",
-            "down" => "w2",
-            _ => unreachable!(),
-        },
+        NormalLoaderType::Lfm2 | NormalLoaderType::Lfm3 | NormalLoaderType::Lfm2Moe => {
+            match projection {
+                "gate" => "w1",
+                "up" => "w3",
+                "down" => "w2",
+                _ => unreachable!(),
+            }
+        }
         _ => match projection {
             "gate" => "gate_proj",
             "up" => "up_proj",
@@ -2522,7 +2535,10 @@ fn dense_mlp_target(
             _ => unreachable!(),
         },
     };
-    let module = if matches!(loader, NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe) {
+    let module = if matches!(
+        loader,
+        NormalLoaderType::Lfm2 | NormalLoaderType::Lfm3 | NormalLoaderType::Lfm2Moe
+    ) {
         "feed_forward"
     } else {
         "mlp"

@@ -14,6 +14,8 @@ use super::{
 };
 
 const QUANTIZATION_VERSION: usize = 2;
+// what llama.cpp divides the frequency of a pair by to leave it unrotated
+const UNROTATED_FACTOR: f32 = 1e30;
 const CODELLAMA_VOCAB_SIZE: usize = 32_016;
 const GRANITE_SMALL_VOCAB_SIZE: usize = 49_152;
 const DEFAULT_SMOLLM3_NO_ROPE_INTERVAL: usize = 4;
@@ -735,6 +737,20 @@ pub(super) fn write_text_metadata(
     Ok(())
 }
 
+// RoPE factors that stop every pair of a head but the first `rotated`
+pub(super) fn partial_rope_freqs(rotated: usize, pairs: usize) -> Emitted {
+    let mut factors = vec![1.0; rotated];
+    factors.resize(pairs, UNROTATED_FACTOR);
+    Emitted {
+        name: "rope_freqs.weight".to_string(),
+        parts: Vec::new(),
+        concat_axis1: false,
+        op: ValueOp::Generated(factors),
+        shape: vec![pairs],
+        role_f32: true,
+    }
+}
+
 // `LlamaModel.generate_extra_tensors`: Llama 3 smooth-scaled RoPE frequency factors, in f32 as PyTorch computes them.
 pub(super) fn llama3_rope_freqs(hp: &Hparams) -> Result<Option<Emitted>> {
     llama3_rope_freqs_with_default(hp, 8.0)
@@ -1107,6 +1123,12 @@ pub(super) fn is_multimodal_tensor(source: &str) -> bool {
         "speech_encoder.",
         "ln_speech.",
         "speech_audio_adapter.",
+        "encoder.downsample.",
+        "encoder.lfm.",
+        "codebook_embedding.",
+        "depth_",
+        "depthformer.",
+        "mask_embedding",
     ];
     const SUBSTRINGS: &[&str] = &[
         "visual.",

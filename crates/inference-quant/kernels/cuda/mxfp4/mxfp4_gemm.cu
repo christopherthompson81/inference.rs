@@ -15,6 +15,8 @@
 #include <cuda_runtime.h>
 #include <stdio.h>
 
+#include "shared_memory.cuh"
+
 #define CUDA_CHECK(call)                                                       \
   do {                                                                         \
     cudaError_t err = call;                                                    \
@@ -886,9 +888,10 @@ extern "C" void launch_mxfp4_moe_grouped_gemm_f16(
   dim3 grid(CEILDIV(N, BN), num_experts);
   size_t smem = num_tokens * topk * sizeof(int);
 
-  CUDA_CHECK(cudaFuncSetAttribute(
-      mxfp4_gemm::mxfp4_moe_grouped_gemm_tiled<half, BM, BN, BK, TM, TN>,
-      cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+  CUDA_CHECK(raise_shared_memory_limit(
+      reinterpret_cast<const void *>(
+          mxfp4_gemm::mxfp4_moe_grouped_gemm_tiled<half, BM, BN, BK, TM, TN>),
+      smem));
 
   mxfp4_gemm::mxfp4_moe_grouped_gemm_tiled<half, BM, BN, BK, TM, TN>
       <<<grid, block, smem, stream>>>(
@@ -908,10 +911,11 @@ extern "C" void launch_mxfp4_moe_grouped_gemm_bf16(
   dim3 grid(CEILDIV(N, BN), num_experts);
   size_t smem = num_tokens * topk * sizeof(int);
 
-  CUDA_CHECK(cudaFuncSetAttribute(
-      mxfp4_gemm::mxfp4_moe_grouped_gemm_tiled<__nv_bfloat16, BM, BN, BK, TM,
-                                               TN>,
-      cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+  CUDA_CHECK(raise_shared_memory_limit(
+      reinterpret_cast<const void *>(
+          mxfp4_gemm::mxfp4_moe_grouped_gemm_tiled<__nv_bfloat16, BM, BN, BK, TM,
+                                               TN>),
+      smem));
 
   mxfp4_gemm::mxfp4_moe_grouped_gemm_tiled<__nv_bfloat16, BM, BN, BK, TM, TN>
       <<<grid, block, smem, stream>>>(

@@ -6,7 +6,7 @@ use inference_nn::loaders::NormalLoaderType;
 use super::{
     multimodal_binding_utils::{
         TensorInventory, bind_flattened_patch_embedding, bind_required_linear, bind_siglip_encoder,
-        validate_architecture, validate_projector,
+        under_language_model, validate_architecture, validate_projector,
     },
     normal_bindings::build_normal_bindings,
     normal_registry::CanonicalGgufArchitecture,
@@ -37,23 +37,10 @@ fn build_lfm2_vl_bindings_from_parts(
     inventory: &TensorInventory<'_>,
     text: GgufBindingMap,
 ) -> Result<GgufBindingMap> {
-    let mut bindings = rebase_lfm2_text_bindings(&text);
+    let mut bindings = under_language_model(&text);
     bind_lfm2_projector(inventory, &mut bindings)?;
     bind_lfm2_vision(inventory, &mut bindings)?;
     Ok(bindings)
-}
-
-fn rebase_lfm2_text_bindings(bindings: &GgufBindingMap) -> GgufBindingMap {
-    bindings
-        .iter()
-        .map(|(native, binding)| {
-            let native = native.strip_prefix("model.").map_or_else(
-                || native.to_string(),
-                |name| format!("model.language_model.{name}"),
-            );
-            (native, binding.clone())
-        })
-        .collect()
 }
 
 fn bind_lfm2_projector(

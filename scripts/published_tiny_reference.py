@@ -2914,6 +2914,49 @@ def with_unit_rows(checkpoint):
     return twin
 
 
+# the published pattern in five layers, so that both kinds of attention see rows older than the window; a small theta
+# turns a short prompt visibly
+LFM3 = IDS | {
+    "architectures": ["Lfm3ForCausalLM"],
+    "auto_map": {"AutoConfig": "configuration_lfm3.Lfm3Config", "AutoModel": "modeling_lfm3.Lfm3Model",
+                 "AutoModelForCausalLM": "modeling_lfm3.Lfm3ForCausalLM"},
+    "conv_L_cache": 7, "conv_bias": False, "dtype": "bfloat16", "head_dim": 16, "hidden_size": HIDDEN,
+    "intermediate_size": 96, "layer_types": ["conv", "sliding_attention", "full_attention", "conv", "sliding_attention"],
+    "max_position_embeddings": 512, "model_type": "lfm3", "norm_eps": 1e-05, "num_attention_heads": 4,
+    "num_hidden_layers": 5, "num_key_value_heads": 2,
+    "rope_parameters": {
+        "full_attention": {"partial_rotary_factor": 0.5, "rope_theta": 100.0, "rope_type": "default"},
+        "sliding_attention": {"rope_theta": 10000, "rope_type": "default"}},
+    "sliding_window": 8, "tie_word_embeddings": True, "use_cache": True, "use_sandwich_norm": True,
+}
+LFM3_NO_SANDWICH = LFM3 | {"use_sandwich_norm": False}
+
+
+def lfm3_weights(c):
+    hidden, ff, head = c["hidden_size"], c["intermediate_size"], c["head_dim"]
+    q, kv = c["num_attention_heads"], c["num_key_value_heads"]
+    # logits large enough to show a mistake
+    tensors = {"model.embed_tokens.weight": rand(VOCAB, hidden), "model.embedding_norm.weight": 12 * rand(hidden)}
+    norms = ["operator_norm", "ffn_norm"] + ["post_operator_norm", "post_ffn_norm"] * c["use_sandwich_norm"]
+    for layer, kind in enumerate(c["layer_types"]):
+        p = f"model.layers.{layer}"
+        tensors |= {f"{p}.{name}.weight": rand(hidden) for name in norms}
+        tensors |= {f"{p}.feed_forward.w1.weight": rand(ff, hidden), f"{p}.feed_forward.w2.weight": rand(hidden, ff),
+                    f"{p}.feed_forward.w3.weight": rand(ff, hidden)}
+        if kind == "conv":
+            tensors |= {f"{p}.conv.conv.weight": rand(hidden, 1, c["conv_L_cache"]),
+                        f"{p}.conv.in_proj.weight": rand(3 * hidden, hidden),
+                        f"{p}.conv.out_proj.weight": rand(hidden, hidden)}
+            continue
+        tensors |= {f"{p}.self_attn.q_proj.weight": rand(q * head, hidden),
+                    f"{p}.self_attn.k_proj.weight": rand(kv * head, hidden),
+                    f"{p}.self_attn.v_proj.weight": rand(kv * head, hidden),
+                    f"{p}.self_attn.o_proj.weight": rand(hidden, q * head),
+                    f"{p}.self_attn.gate_proj.weight": rand(q, hidden),
+                    f"{p}.self_attn.q_norm.weight": 3 * rand(head), f"{p}.self_attn.k_norm.weight": 3 * rand(head)}
+    return tensors
+
+
 CASES = {
     "chatglm": (CHATGLM, chatglm_weights, chatglm_model, "chatglm-bpe"),
     "chatglm4": (CHATGLM4, chatglm_weights, chatglm_model, "chatglm-bpe"),
@@ -2935,6 +2978,8 @@ CASES = {
     "refact": (REFACT, refact_weights, list_cache_model, "refact"),
     "baichuan": (BAICHUAN, baichuan_weights, list_cache_model, "llama-bpe"),
     "baichuan_13b": (BAICHUAN_13B, baichuan_weights, list_cache_model, "llama-bpe"),
+    "lfm3": (LFM3, lfm3_weights, remote_model, "lfm2"),
+    "lfm3_no_sandwich": (LFM3_NO_SANDWICH, lfm3_weights, remote_model, "lfm2"),
     "hy4": (HY4, hy4_weights, hy4_model, "hunyuan"),
     "maple": (MAPLE, maple_weights, maple_model, "qwen2"),
     "arcee": (ARCEE, llama_weights, transformers_model, "llama-bpe"),

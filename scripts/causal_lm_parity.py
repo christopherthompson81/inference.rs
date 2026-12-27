@@ -86,6 +86,8 @@ def ours(checkpoint: Path, ids: list[int], device: str, dtype: str, multimodal: 
         "temperature": 0.0,
         "ignore_eos": True,
         "logprobs": 1,
+        # the checkpoint's own default may penalize
+        "repetition_penalty": 1.0,
     }
     with ir.JsonEngine(json.dumps(spec)) as engine:
         scores, logits = engine.prompt_logits(json.dumps({"prompt": ids, "output": "logits"}))

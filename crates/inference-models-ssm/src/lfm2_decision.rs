@@ -18,7 +18,7 @@ use crate::{
     decision::{DecisionBlock, DecisionMedia, DecisionRows, select_markers},
     layers::{dense_embedding, layer_norm},
     lfm2_audio::tower::{AudioTower, NormedMlp},
-    lfm2_bidirectional::{LayerNames, LayerShape, Trunk},
+    lfm2_bidirectional::{CONV_TAPS, LayerNames, LayerShape, Trunk},
     lfm2_vl,
     media_inputs::{image_processor::ImagePreProcessor, preprocessor_config::PreProcessorConfig},
     model::{EmbeddingModel, IsqModel, NormalLoadingMetadata},
@@ -38,9 +38,11 @@ const TRUNK_NAMES: LayerNames = LayerNames {
     o: "attn_output",
     q_norm: "attn_q_norm",
     k_norm: "attn_k_norm",
+    head_gate: None,
     gate: "ffn_gate",
     up: "ffn_up",
     down: "ffn_down",
+    post_norms: None,
 };
 const QUESTION_TYPES: usize = 3;
 // the projector GGUF's tensors under LFM2-VL's names (`lfm2_vl_bindings`)
@@ -60,7 +62,7 @@ const AUDIO_PREEMPHASIS: f32 = 0.97;
 const AUDIO_MIN_SAMPLES: usize = AUDIO_SAMPLE_RATE as usize / 2;
 const AUDIO_MAX_SAMPLES: usize = 30 * AUDIO_SAMPLE_RATE as usize;
 // the residual block's modules, after the adapter's four
-const AUDIO_RESIDUAL: [usize; 3] = [4, 5, 6];
+const AUDIO_RESIDUAL: [&str; 3] = ["4", "5", "6"];
 /// The trunk and head sizes, from the GGUF's `lfm2.*` keys.
 #[derive(Clone, Debug, inference_json::FromJson, Serialize)]
 pub struct Config {
@@ -101,8 +103,12 @@ impl Config {
             width: self.hidden_size,
             heads: self.num_attention_heads,
             kv_heads: Some(self.num_key_value_heads[i]).filter(|&kv_heads| kv_heads > 0),
+            head_dim: self.hidden_size / self.num_attention_heads,
+            conv_taps: CONV_TAPS,
             intermediate_size: self.intermediate_sizes[i],
             rope_theta: self.rope_theta,
+            rotated: 1.0,
+            window: None,
             is_gptx: true,
             max_positions: self.max_position_embeddings,
             norm_eps: self.rms_norm_eps,

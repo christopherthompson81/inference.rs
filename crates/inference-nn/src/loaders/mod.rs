@@ -668,8 +668,24 @@ pub const AUDIO_DETOKENIZER_KEY: &str = "audio_detokenizer";
 /// Kyutai's Mimi, under the name its own repositories give it.
 pub const MIMI_FILE: &str = "tokenizer-e351c8d8-checkpoint125.safetensors";
 
-/// The detokenizer's folder where `dir` holds a whole one, else Mimi's file.
+/// The files of LFM3's codec, whose folder has the name of MiMo V2.5's.
+pub const LIQUID_CODEC_FILES: [&str; 2] = [AUDIO_CODEC_CONFIG_FILE, AUDIO_CODEC_WEIGHTS_FILE];
+const LIQUID_CODEC: &str = "liquid_codec";
+
+/// Whether `config_file` is that of LFM3's codec, which the model reads from its folder as `AUDIO_DETOKENIZER_FILES`.
+pub fn is_liquid_codec(config_file: &std::path::Path) -> bool {
+    let json = std::fs::read(config_file).unwrap_or_default();
+    serde_json::from_slice::<serde_json::Value>(&json)
+        .is_ok_and(|config| config["model_type"] == LIQUID_CODEC)
+}
+
+/// The folder of the detokenizer or of LFM3's codec where `dir` holds a whole one, else Mimi's file.
 pub fn audio_detokenizer_beside(dir: &std::path::Path) -> Option<PathBuf> {
+    if dir.join(AUDIO_CODEC_WEIGHTS_FILE).is_file()
+        && is_liquid_codec(&dir.join(AUDIO_CODEC_CONFIG_FILE))
+    {
+        return Some(dir.join(AUDIO_CODEC_KEY));
+    }
     if AUDIO_DETOKENIZER_FILES
         .iter()
         .all(|file| dir.join(file).is_file())
@@ -682,6 +698,7 @@ pub fn audio_detokenizer_beside(dir: &std::path::Path) -> Option<PathBuf> {
 /// The files of what `audio_detokenizer_beside` finds in `dir`, each with its path there.
 pub fn audio_detokenizer_files_beside(dir: &std::path::Path) -> Vec<(PathBuf, PathBuf)> {
     let files = match audio_detokenizer_beside(dir) {
+        Some(found) if found.ends_with(AUDIO_CODEC_KEY) => LIQUID_CODEC_FILES.to_vec(),
         Some(found) if found.is_dir() => AUDIO_DETOKENIZER_FILES.to_vec(),
         Some(_) => vec![MIMI_FILE],
         None => Vec::new(),

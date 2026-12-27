@@ -23,6 +23,8 @@
 #include <mma.h>
 #include <stdio.h>
 
+#include "shared_memory.cuh"
+
 using namespace nvcuda::wmma;
 
 #define CEILDIV(x, y) (((x) + (y) - 1) / (y))
@@ -576,9 +578,10 @@ extern "C" void launch_mxfp4_moe_grouped_gemm_wmma_f16(
   int token_list_bytes = ((num_tokens * topk * (int)sizeof(int)) + 15) & ~15;
   size_t smem = token_list_bytes + wmma_smem_bytes();
 
-  CUDA_CHECK(
-      cudaFuncSetAttribute(mxfp4_wmma::mxfp4_moe_grouped_gemm_wmma_kernel<half>,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+  CUDA_CHECK(raise_shared_memory_limit(
+      reinterpret_cast<const void *>(
+          mxfp4_wmma::mxfp4_moe_grouped_gemm_wmma_kernel<half>),
+      smem));
 
   mxfp4_wmma::mxfp4_moe_grouped_gemm_wmma_kernel<half>
       <<<grid, block, smem, stream>>>(
@@ -600,9 +603,10 @@ extern "C" void launch_mxfp4_moe_grouped_gemm_wmma_bf16(
   int token_list_bytes = ((num_tokens * topk * (int)sizeof(int)) + 15) & ~15;
   size_t smem = token_list_bytes + wmma_smem_bytes();
 
-  CUDA_CHECK(cudaFuncSetAttribute(
-      mxfp4_wmma::mxfp4_moe_grouped_gemm_wmma_kernel<__nv_bfloat16>,
-      cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+  CUDA_CHECK(raise_shared_memory_limit(
+      reinterpret_cast<const void *>(
+          mxfp4_wmma::mxfp4_moe_grouped_gemm_wmma_kernel<__nv_bfloat16>),
+      smem));
 
   mxfp4_wmma::mxfp4_moe_grouped_gemm_wmma_kernel<__nv_bfloat16>
       <<<grid, block, smem, stream>>>(

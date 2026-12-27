@@ -255,6 +255,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_lfm2,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Lfm3,
+        build: build_lfm3,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Lfm2Moe,
         build: build_lfm2_moe,
     },
@@ -774,6 +778,7 @@ fn loader_hint_from_config_object(
     match config_model_type(object)? {
         Some("mistral3") => Ok(Some(NormalLoaderType::Mistral)),
         Some("lfm2_vl") => Ok(Some(NormalLoaderType::Lfm2)),
+        Some("lfm3_vl" | "lfm3_omni") => Ok(Some(NormalLoaderType::Lfm3)),
         Some("qwen3_5" | "qwen3_5_text") => Ok(Some(NormalLoaderType::Qwen3_5)),
         Some("qwen3_5_moe" | "qwen3_5_moe_text") => Ok(Some(NormalLoaderType::Qwen3_5Moe)),
         _ => Ok(None),
@@ -784,6 +789,9 @@ fn normal_loader_from_architecture(architecture: &str) -> anyhow::Result<NormalL
     match architecture {
         "Mistral3ForConditionalGeneration" => return Ok(NormalLoaderType::Mistral),
         "Lfm2VlForConditionalGeneration" => return Ok(NormalLoaderType::Lfm2),
+        "Lfm3VlForConditionalGeneration" | "Lfm3OmniForConditionalGeneration" => {
+            return Ok(NormalLoaderType::Lfm3);
+        }
         "Qwen3_5ForConditionalGeneration" | "Qwen3_5ForCausalLM" => {
             return Ok(NormalLoaderType::Qwen3_5);
         }
@@ -805,6 +813,7 @@ fn normal_loader_from_architecture(architecture: &str) -> anyhow::Result<NormalL
 enum NestedTextConfig {
     Mistral3,
     Lfm2Vl,
+    Lfm3Vl,
     Qwen35,
     Qwen35Moe,
 }
@@ -821,6 +830,7 @@ impl ExternalConfigShape {
         match self {
             Self::Nested(NestedTextConfig::Mistral3) => NormalLoaderType::Mistral,
             Self::Nested(NestedTextConfig::Lfm2Vl) => NormalLoaderType::Lfm2,
+            Self::Nested(NestedTextConfig::Lfm3Vl) => NormalLoaderType::Lfm3,
             Self::Nested(NestedTextConfig::Qwen35) | Self::Qwen35Text => NormalLoaderType::Qwen3_5,
             Self::Nested(NestedTextConfig::Qwen35Moe) | Self::Qwen35MoeText => {
                 NormalLoaderType::Qwen3_5Moe
@@ -832,6 +842,7 @@ impl ExternalConfigShape {
         match self {
             Self::Nested(NestedTextConfig::Mistral3) => "Mistral3",
             Self::Nested(NestedTextConfig::Lfm2Vl) => "LFM2-VL",
+            Self::Nested(NestedTextConfig::Lfm3Vl) => "LFM3-VL or LFM3-Omni",
             Self::Nested(NestedTextConfig::Qwen35) | Self::Qwen35Text => "Qwen3.5",
             Self::Nested(NestedTextConfig::Qwen35Moe) | Self::Qwen35MoeText => "Qwen3.5 MoE",
         }
@@ -850,6 +861,13 @@ fn external_config_shape(
     }
     if architecture == Some("Lfm2VlForConditionalGeneration") || model_type == Some("lfm2_vl") {
         return Ok(Some(ExternalConfigShape::Nested(NestedTextConfig::Lfm2Vl)));
+    }
+    if matches!(
+        architecture,
+        Some("Lfm3VlForConditionalGeneration" | "Lfm3OmniForConditionalGeneration")
+    ) || matches!(model_type, Some("lfm3_vl" | "lfm3_omni"))
+    {
+        return Ok(Some(ExternalConfigShape::Nested(NestedTextConfig::Lfm3Vl)));
     }
     if architecture == Some("Qwen3_5ForConditionalGeneration") || model_type == Some("qwen3_5") {
         return Ok(Some(ExternalConfigShape::Nested(NestedTextConfig::Qwen35)));
@@ -5916,12 +5934,64 @@ fn build_lfm2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     build_lfm(metadata, false)
 }
 
+fn build_lfm3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let mut config = lfm_config(metadata, false)?;
+    let window = metadata.required_usize("attention.sliding_window")?;
+    let layer_count = transformer_block_count(metadata)?;
+    let sliding = metadata
+        .bool_array("attention.sliding_window_pattern", layer_count)?
+        .ok_or_else(|| {
+            NormalConfigSynthesisError::new(format!(
+                "Standalone LFM3 config requires `{}`",
+                metadata.key("attention.sliding_window_pattern")
+            ))
+        })?;
+    if let Some(layer_types) = config
+        .get_mut("layer_types")
+        .and_then(JsonValue::as_array_mut)
+    {
+        for (layer_type, sliding) in layer_types.iter_mut().zip(sliding) {
+            if sliding && *layer_type == "full_attention" {
+                *layer_type = json!("sliding_attention");
+            }
+        }
+    }
+    // `rope_freqs` keeps the unrotated part of the full-attention heads
+    let rope = |theta: f64| json!({ "rope_theta": theta, "rope_type": "default" });
+    let lfm3 = json!({
+        "model_type": "lfm3",
+        "architectures": ["Lfm3ForCausalLM"],
+        "head_dim": metadata.required_usize("rope.dimension_count")?,
+        "sliding_window": window,
+        "use_sandwich_norm": metadata.has_tensor_marker(".post_attention_norm."),
+        "rope_parameters": {
+            "full_attention": rope(metadata.rope_theta(None)?),
+            "sliding_attention": rope(metadata.required_f64("rope.freq_base_swa")?),
+        },
+    });
+    if let JsonValue::Object(lfm3) = lfm3 {
+        config.extend(lfm3);
+    }
+    // decision checkpoints whose full-attention layers see the whole prompt
+    if metadata.optional_bool("attention.causal")? == Some(false) {
+        config.insert("is_causal".into(), json!(false));
+    }
+    Ok(JsonValue::Object(config))
+}
+
 fn build_lfm2_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     build_lfm(metadata, true)
 }
 
 fn build_lfm(metadata: &MetadataView<'_>, is_moe: bool) -> SynthesisResult<JsonValue> {
     reject_unsupported_rope_scaling(metadata, "LFM2")?;
+    lfm_config(metadata, is_moe).map(JsonValue::Object)
+}
+
+fn lfm_config(
+    metadata: &MetadataView<'_>,
+    is_moe: bool,
+) -> SynthesisResult<JsonMap<String, JsonValue>> {
     let hidden_size = metadata.required_uniform_usize("embedding_length")?;
     let num_hidden_layers = transformer_block_count(metadata)?;
     let num_attention_heads = metadata.required_uniform_usize("attention.head_count")?;
@@ -6044,7 +6114,7 @@ fn build_lfm(metadata: &MetadataView<'_>, is_moe: bool) -> SynthesisResult<JsonV
         config.insert("routed_scaling_factor".into(), json!(1.0));
     }
 
-    Ok(JsonValue::Object(config))
+    Ok(config)
 }
 
 // llama.cpp's `inkling2_loop`: a loop over the core (fixed, or varloop's any count), attention heads alike on every layer
@@ -7259,8 +7329,33 @@ mod tests {
             }
         }
 
-        if matches!(loader, NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe) {
-            tensors.retain(|tensor| tensor != "output_norm.weight");
+        if matches!(loader, NormalLoaderType::Lfm3) {
+            insert_u32(&mut metadata, architecture, "attention.sliding_window", 32);
+            insert_u32(&mut metadata, architecture, "rope.dimension_count", 64);
+            insert_f32(&mut metadata, architecture, "rope.freq_base_swa", 10_000.0);
+            metadata.insert(
+                format!("{architecture}.attention.sliding_window_pattern"),
+                GgufValue::Array(
+                    [false, false, true, false]
+                        .into_iter()
+                        .map(GgufValue::Bool)
+                        .collect(),
+                ),
+            );
+            tensors.extend(
+                ["rope_freqs.weight", "blk.0.post_attention_norm.weight"]
+                    .into_iter()
+                    .map(str::to_string),
+            );
+        }
+
+        if matches!(
+            loader,
+            NormalLoaderType::Lfm2 | NormalLoaderType::Lfm3 | NormalLoaderType::Lfm2Moe
+        ) {
+            if !matches!(loader, NormalLoaderType::Lfm3) {
+                tensors.retain(|tensor| tensor != "output_norm.weight");
+            }
             insert_u32_array(
                 &mut metadata,
                 architecture,
@@ -7660,7 +7755,7 @@ mod tests {
                 config,
                 inference_models_qwen::qwen3_5::TextConfig::from_json,
             ),
-            NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe => {
+            NormalLoaderType::Lfm2 | NormalLoaderType::Lfm3 | NormalLoaderType::Lfm2Moe => {
                 assert_deserializes(loader, config, models::lfm2::Config::from_json)
             }
             NormalLoaderType::Inkling2Loop => {

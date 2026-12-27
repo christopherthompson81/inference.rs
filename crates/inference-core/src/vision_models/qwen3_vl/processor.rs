@@ -25,6 +25,7 @@ processor_factory!(Qwen3VLLoader, Qwen3VLMoELoader => |_, _, _, max_edge| {
         special_tokens: SPECIAL_TOKENS,
         template_action: MessagesAction::Keep,
         image_placeholder: image_placeholder(),
+        audio_placeholder: None,
         user_control_tokens: GROUNDING_TOKENS,
         prompt_prefix: "",
     })

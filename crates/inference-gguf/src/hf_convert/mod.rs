@@ -11,7 +11,7 @@ mod gemma;
 mod gpt;
 mod granite;
 mod inkling2;
-mod metadata;
+pub(crate) mod metadata;
 mod moe_decoders;
 mod nemochonk;
 mod nemotron_h;
@@ -26,6 +26,7 @@ mod text;
 pub(crate) mod vocab;
 
 pub use inkling2::metadata as inkling2_checkpoint_metadata;
+pub(crate) use moe_decoders::lfm2_feed_forward_width;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -765,6 +766,12 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         )),
         "Lfm2ForCausalLM" | "LFM2ForCausalLM" => {
             Some(Architecture::Decoder(moe_decoders::DecoderFamily::Lfm2))
+        }
+        "Lfm3ForCausalLM"
+        | "Lfm3VlForConditionalGeneration"
+        | "Lfm3AudioForConditionalGeneration"
+        | "Lfm3OmniForConditionalGeneration" => {
+            Some(Architecture::Decoder(moe_decoders::DecoderFamily::Lfm3))
         }
         "Lfm2MoeForCausalLM" => Some(Architecture::Decoder(moe_decoders::DecoderFamily::Lfm2Moe)),
         "ExaoneForCausalLM" => Some(Architecture::Decoder(moe_decoders::DecoderFamily::Exaone)),

@@ -376,7 +376,7 @@ async fn ling3_mtp_goes_by_the_checkpoint() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The files an ISQ load writes answer as that load did, their MTP heads drafting the same.
+/// The files an ISQ load writes answer as that load did, their MTP heads, where there are any, drafting the same.
 #[tokio::test]
 async fn uqff_reloads_with_its_heads() -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
@@ -389,12 +389,14 @@ async fn uqff_reloads_with_its_heads() -> anyhow::Result<()> {
         "mimo_v2",
         "mimo_v2_fp8",
         "ling3_flash",
+        "lfm3",
     ] {
         let golden = golden(name)?;
-        let mtp = golden.mtp.as_ref().expect("the fixture has MTP heads");
+        let mtp = golden.mtp.as_ref();
         let checkpoint = checkpoint(name, None)?;
         for device in devices() {
-            let drafts = device.map(|_| mtp.drafts);
+            let drafting = device.and(mtp);
+            let drafts = drafting.map(|mtp| mtp.drafts);
             let written = tempfile::tempdir()?;
             let builder = TextModelBuilder::new(checkpoint.path().to_string_lossy())
                 .with_isq(IsqType::Q8_0)
@@ -402,8 +404,8 @@ async fn uqff_reloads_with_its_heads() -> anyhow::Result<()> {
             let model: anyhow::Result<Model> = load!(builder, device, device.is_some(), drafts);
             let model = model?;
             let scored = prompt_logits(&model, &golden.prompt).await?;
-            let answer = match drafts {
-                Some(_) => Some(drafted_answer(&model, mtp).await?),
+            let answer = match drafting {
+                Some(mtp) => Some(drafted_answer(&model, mtp).await?),
                 None => None,
             };
             drop(model);
@@ -422,7 +424,7 @@ async fn uqff_reloads_with_its_heads() -> anyhow::Result<()> {
             let worst = max_abs_diff(&scored, &prompt_logits(&model, &golden.prompt).await?);
             let label = format!("{name} on {}", device.unwrap_or("cpu"));
             anyhow::ensure!(worst < CPU_TOL, "{label}: off by {worst:.3e}");
-            if let Some((answer, ..)) = answer {
+            if let (Some((answer, ..)), Some(mtp)) = (answer, drafting) {
                 let (reloaded, made, taken) = drafted_answer(&model, mtp).await?;
                 anyhow::ensure!(answer == reloaded, "{label}: {reloaded:?} for {answer:?}");
                 // the heads know this one answer
@@ -578,6 +580,7 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     let mut failures = Vec::new();
     for name in [
+        "lfm3",
         "cohere",
         "cohere2",
         "cohere2_moe",
@@ -780,6 +783,119 @@ async fn dots3() -> anyhow::Result<()> {
             json!({"index_topk": 24}),
             json!({"norm_topk_prob": false}),
         ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn lfm3() -> anyhow::Result<()> {
+    let rope = |full: Value, sliding: Value| json!({"rope_parameters": {"full_attention": full, "sliding_attention": sliding}});
+    let full = json!({"partial_rotary_factor": 0.5, "rope_theta": 100.0});
+    let sliding = json!({"rope_theta": 10_000.0});
+    let types = |sliding: &str, full: &str| json!({"layer_types": ["conv", sliding, full, "conv", sliding]});
+    check_published(Published {
+        name: "lfm3",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"sliding_window": 9}),
+            json!({"use_sandwich_norm": false}),
+            types("full_attention", "full_attention"),
+            types("sliding_attention", "sliding_attention"),
+            rope(json!({"rope_theta": 100.0}), sliding.clone()),
+            rope(full.clone(), full.clone()),
+            rope(
+                json!({"partial_rotary_factor": 0.5, "rope_theta": 10_000.0}),
+                sliding,
+            ),
+        ],
+    })
+    .await
+}
+
+#[derive(serde::Deserialize)]
+struct BothWays {
+    rows: Vec<usize>,
+    logits: Vec<Vec<f32>>,
+}
+
+/// The d1 decision models' reading: every row of the full attention sees the whole prompt, from either format, and a
+/// causal reading is far off (scripts/lfm3_d1_tiny_reference.py).
+#[tokio::test]
+async fn lfm3_reads_a_prompt_both_ways() -> anyhow::Result<()> {
+    const CPU_TOL: f32 = 1e-4;
+    const CUDA_TOL: f32 = 5e-3;
+    const VISIBLE: f32 = 0.5;
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let prompt = golden("lfm3")?.prompt;
+    let expected = std::fs::read_to_string(format!("{FIXTURES}/lfm3/both_ways.json"))?;
+    let expected: BothWays = serde_json::from_str(&expected)?;
+    let gguf = tempfile::tempdir()?;
+    let mut file = std::fs::File::open(Path::new(FIXTURES).join("lfm3").join(GGUF))?;
+    let content = gguf_file::Content::read(&mut file)?;
+    let one_way = gguf_file::Value::Bool(false);
+    let metadata = content.metadata.iter();
+    let metadata: Vec<_> = metadata
+        .map(|(key, value)| (key.as_str(), value))
+        .chain([("lfm3.attention.causal", &one_way)])
+        .collect();
+    let tensors = content.tensor_infos.keys();
+    let tensors = tensors
+        .map(|name| {
+            Ok((
+                name.as_str(),
+                content.tensor(&mut file, name, &Device::Cpu)?,
+            ))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let tensors: Vec<_> = tensors
+        .iter()
+        .map(|(name, tensor)| (*name, tensor))
+        .collect();
+    gguf_file::write(
+        &mut std::fs::File::create(gguf.path().join(GGUF))?,
+        &metadata,
+        &tensors,
+    )?;
+    let off = async |model: Model| -> anyhow::Result<f32> {
+        let logits = prompt_logits(&model, &prompt).await?;
+        let vocab = expected.logits[0].len();
+        let rows = expected.rows.iter().zip(&expected.logits);
+        Ok(rows
+            .map(|(row, expected)| max_abs_diff(&logits[row * vocab..][..vocab], expected))
+            .fold(0.0, f32::max))
+    };
+    let two_way = checkpoint("lfm3", Some(&json!({"is_causal": false})))?;
+    let causal = checkpoint("lfm3", None)?;
+    for device in devices() {
+        let tol = if device.is_some() { CUDA_TOL } else { CPU_TOL };
+        for paged in [false, true] {
+            for (format, model) in [
+                (
+                    "safetensors",
+                    load_safetensors(two_way.path(), device, paged).await?,
+                ),
+                ("gguf", load_gguf(gguf.path(), device, paged).await?),
+            ] {
+                let off = off(model).await?;
+                eprintln!("{format} {device:?} paged={paged}: {off}");
+                assert!(off < tol, "{format} {device:?} paged={paged}: {off}");
+            }
+        }
+        let off = off(load_safetensors(causal.path(), device, true).await?).await?;
+        assert!(off > VISIBLE, "a causal reading is off by {off}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lfm3_no_sandwich() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "lfm3_no_sandwich",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![json!({"sliding_window": 9})],
     })
     .await
 }

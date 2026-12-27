@@ -1441,6 +1441,7 @@ mod tests {
             MultimodalLoaderType::Mistral3,
             MultimodalLoaderType::Llama4,
             MultimodalLoaderType::Lfm2Vl,
+            MultimodalLoaderType::Lfm3Vl,
             MultimodalLoaderType::Gemma4,
             MultimodalLoaderType::MuseGlimmer,
         ] {

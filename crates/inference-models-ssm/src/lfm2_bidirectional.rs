@@ -1,6 +1,6 @@
 //! LFM2 read both ways: centred short convolutions and non-causal attention, the trunk under LiquidAI's encoders and
 //! embedders (`Lfm2BidirectionalModel`, `Lfm2BidirectionalForMaskedLM`) and under d1-omni's decision head. The same layers
-//! also read left to right for LFM2-Audio's speech.
+//! also read left to right for LFM2-Audio's speech, and LFM3's do in LFM3-Audio's.
 #![allow(clippy::cast_precision_loss)]
 
 use std::sync::Arc;
@@ -17,13 +17,13 @@ use crate::{
         RmsNorm, RotaryEmbedding, Sdpa, apply_rotary_preselected_qk,
         contains_tensor_or_weight_source, embedding,
     },
-    lfm2::{Config, LayerType},
+    lfm2::{Config, LayerType, POST_FFN_NORM, POST_OPERATOR_NORM, RopeParameters, inv_freq},
     model::{EmbeddingModel, IsqModel, NormalLoadingMetadata},
     utils::unvarbuilder::UnVarBuilder,
 };
 
-// the short convolutions' taps: the previous token, the token, the next one
-const CONV_TAPS: usize = 3;
+// the taps of the convolutions read both ways: the previous token, the token, the next one
+pub(crate) const CONV_TAPS: usize = 3;
 /// `Lfm2BidirectionalForMaskedLM` keeps the encoder under this; the encoder alone is published at the root.
 const MASKED_LM_PREFIX: &str = "lfm2";
 
@@ -40,9 +40,13 @@ pub(crate) struct LayerNames {
     pub o: &'static str,
     pub q_norm: &'static str,
     pub k_norm: &'static str,
+    /// the gate on each head
+    pub head_gate: Option<&'static str>,
     pub gate: &'static str,
     pub up: &'static str,
     pub down: &'static str,
+    /// the norms of what the mixer and the feed-forward give
+    pub post_norms: Option<[&'static str; 2]>,
 }
 
 pub(crate) const HF_NAMES: LayerNames = LayerNames {
@@ -56,18 +60,62 @@ pub(crate) const HF_NAMES: LayerNames = LayerNames {
     o: "self_attn.out_proj",
     q_norm: "self_attn.q_layernorm",
     k_norm: "self_attn.k_layernorm",
+    head_gate: None,
     gate: "feed_forward.w1",
     up: "feed_forward.w3",
     down: "feed_forward.w2",
+    post_norms: None,
 };
+
+pub(crate) const LFM3_NAMES: LayerNames = LayerNames {
+    o: "self_attn.o_proj",
+    q_norm: "self_attn.q_norm",
+    k_norm: "self_attn.k_norm",
+    head_gate: Some("self_attn.gate_proj"),
+    post_norms: Some([POST_OPERATOR_NORM, POST_FFN_NORM]),
+    ..HF_NAMES
+};
+/// LFM3 without its sandwich norms.
+pub(crate) const LFM3_PLAIN_NAMES: LayerNames = LayerNames {
+    post_norms: None,
+    ..LFM3_NAMES
+};
+
+impl LayerNames {
+    /// The modules of a layer of this shape, each with a weight and nothing else.
+    pub(crate) fn tensors(&self, shape: &LayerShape<'_>) -> Vec<String> {
+        let mixer = match shape.kv_heads {
+            Some(_) => [self.q, self.k, self.v, self.o, self.q_norm, self.k_norm]
+                .into_iter()
+                .chain(self.head_gate)
+                .map(String::from)
+                .collect(),
+            None => ["conv", "in_proj", "out_proj"]
+                .map(|name| format!("{}.{name}", self.conv))
+                .to_vec(),
+        };
+        [self.norm, self.ffn_norm, self.gate, self.up, self.down]
+            .into_iter()
+            .chain(self.post_norms.into_iter().flatten())
+            .map(String::from)
+            .chain(mixer)
+            .collect()
+    }
+}
 
 /// One trunk layer's sizes; no KV heads marks a short convolution.
 pub(crate) struct LayerShape<'a> {
     pub width: usize,
     pub heads: usize,
     pub kv_heads: Option<usize>,
+    pub head_dim: usize,
+    pub conv_taps: usize,
     pub intermediate_size: usize,
     pub rope_theta: f32,
+    /// the part of each head RoPE turns
+    pub rotated: f64,
+    /// how many tokens back attention reads, the token included, where the trunk is read left to right
+    pub window: Option<usize>,
     /// RoPE over the two halves of a head, not over adjacent pairs
     pub is_gptx: bool,
     pub max_positions: usize,
@@ -80,9 +128,15 @@ pub(crate) fn config_shapes(cfg: &Config) -> impl Iterator<Item = LayerShape<'_>
     cfg.layer_types().into_iter().map(|layer| LayerShape {
         width: cfg.hidden_size,
         heads: cfg.num_attention_heads,
-        kv_heads: (layer == LayerType::Attention).then_some(cfg.num_key_value_heads),
+        kv_heads: (layer != LayerType::Conv).then_some(cfg.num_key_value_heads),
+        head_dim: cfg.head_dim(),
+        conv_taps: cfg.conv_l_cache,
         intermediate_size: cfg.intermediate_size(),
-        rope_theta: cfg.rope_theta(),
+        rope_theta: cfg.layer_rope_theta(layer),
+        rotated: cfg.rotated(layer),
+        window: cfg
+            .sliding_window
+            .filter(|_| layer == LayerType::SlidingAttention),
         is_gptx: true,
         max_positions: cfg.max_position_embeddings,
         norm_eps: cfg.norm_eps,
@@ -143,28 +197,32 @@ impl ShortConv {
         self.out_proj.forward(&(part(1)? * y)?)
     }
 
-    /// The same taps over the two tokens before and the token.
+    /// The taps over the tokens before and the token.
     fn forward_causal(
         &self,
         xs: &Tensor,
         past: Option<LayerState>,
     ) -> Result<(Tensor, LayerState)> {
         let (b_sz, seq_len, width) = xs.dims3()?;
+        let before = self.conv.dim(D::Minus1)? - 1;
         let bcx = self.in_proj.forward(xs)?;
         let part = |i: usize| bcx.narrow(D::Minus1, i * width, width);
         let bx = (part(0)? * part(2)?)?;
         let past = match past {
             Some(LayerState::Conv(past)) => past,
-            _ => Tensor::zeros((b_sz, CONV_TAPS - 1, width), bx.dtype(), bx.device())?,
+            _ => Tensor::zeros((b_sz, before, width), bx.dtype(), bx.device())?,
         };
         let bx = Tensor::cat(&[&past, &bx], 1)?;
         let tap = |k: usize| {
             bx.narrow(1, k, seq_len)?
                 .broadcast_mul(&self.conv.narrow(D::Minus1, k, 1)?.flatten_all()?)
         };
-        let y = ((tap(0)? + tap(1)?)? + tap(2)?)?;
+        let mut y = tap(0)?;
+        for k in 1..=before {
+            y = (y + tap(k)?)?;
+        }
         let ys = self.out_proj.forward(&(part(1)? * y)?)?;
-        Ok((ys, LayerState::Conv(bx.narrow(1, seq_len, CONV_TAPS - 1)?)))
+        Ok((ys, LayerState::Conv(bx.narrow(1, seq_len, before)?)))
     }
 }
 
@@ -176,17 +234,19 @@ struct Attention {
     o: Arc<dyn QuantMethod>,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
+    head_gate: Option<Arc<dyn QuantMethod>>,
     rotary: Arc<RotaryEmbedding>,
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
     is_gptx: bool,
+    window: Option<usize>,
 }
 
 impl Attention {
     fn forward(&self, xs: &Tensor, mask: &AttentionMask) -> Result<Tensor> {
         let (q, k, v) = self.qkv(xs, 0)?;
-        self.attend(&q, &k, &v, mask)
+        self.attend(xs, [&q, &k, &v], mask)
     }
 
     /// Reads `past` and `xs`, `offset` tokens in; `window` is how many tokens back a token reads, itself included.
@@ -195,7 +255,6 @@ impl Attention {
         xs: &Tensor,
         past: Option<LayerState>,
         offset: usize,
-        window: Option<usize>,
     ) -> Result<(Tensor, LayerState)> {
         let (q, mut k, mut v) = self.qkv(xs, offset)?;
         if let Some(LayerState::Attention {
@@ -207,13 +266,13 @@ impl Attention {
             v = Tensor::cat(&[&past_v, &v], 2)?;
         }
         let (queries, keys) = (q.dim(2)?, k.dim(2)?);
-        let window = window.unwrap_or(usize::MAX);
+        let window = self.window.unwrap_or(usize::MAX);
         let mask = if queries == 1 && keys <= window {
             AttentionMask::None
         } else {
             AttentionMask::Custom(causal_mask(queries, keys, window, q.dtype(), q.device())?)
         };
-        let ys = self.attend(&q, &k, &v, &mask)?;
+        let ys = self.attend(xs, [&q, &k, &v], &mask)?;
         // the next token reads itself and what is kept
         let kept = keys.min(window - 1);
         let tail = |xs: &Tensor| xs.narrow(2, keys - kept, kept)?.contiguous();
@@ -250,7 +309,7 @@ impl Attention {
         Ok((q, k, v))
     }
 
-    fn attend(&self, q: &Tensor, k: &Tensor, v: &Tensor, mask: &AttentionMask) -> Result<Tensor> {
+    fn attend(&self, xs: &Tensor, [q, k, v]: [&Tensor; 3], mask: &AttentionMask) -> Result<Tensor> {
         let (b_sz, _, seq_len, _) = q.dims4()?;
         let params = SdpaParams {
             n_kv_groups: self.heads / self.kv_heads,
@@ -261,8 +320,12 @@ impl Attention {
             chunk: None,
         };
         let attn = Sdpa.run_attention(q, k, v, mask, Some(&FlashParams::empty(false)), &params)?;
-        self.o
-            .forward(&attn.transpose(1, 2)?.reshape((b_sz, seq_len, ()))?)
+        let mut attn = attn.transpose(1, 2)?;
+        if let Some(gate) = &self.head_gate {
+            let gate = inference_tensor::nn::ops::sigmoid(&gate.forward(xs)?)?;
+            attn = attn.broadcast_mul(&gate.unsqueeze(D::Minus1)?)?;
+        }
+        self.o.forward(&attn.reshape((b_sz, seq_len, ()))?)
     }
 }
 
@@ -309,6 +372,7 @@ pub(crate) struct TrunkLayer {
     gate: Arc<dyn QuantMethod>,
     up: Arc<dyn QuantMethod>,
     down: Arc<dyn QuantMethod>,
+    post_norms: Option<[RmsNorm; 2]>,
 }
 
 impl TrunkLayer {
@@ -321,7 +385,7 @@ impl TrunkLayer {
         rotary: impl FnOnce(&Device, DType) -> Result<Arc<RotaryEmbedding>>,
     ) -> Result<Self> {
         let width = shape.width;
-        let head_dim = width / shape.heads;
+        let head_dim = shape.head_dim;
         let linear = |i: usize, o: usize, vb: ShardedVarBuilder| {
             inference_quant::linear_no_bias(i, o, shape.quantization_config, vb)
         };
@@ -330,9 +394,9 @@ impl TrunkLayer {
             None => {
                 let kernel = norm_vb.pp(names.conv).pp("conv");
                 let conv = if names.conv_group_axis {
-                    kernel.get((width, 1, CONV_TAPS), "weight")?
+                    kernel.get((width, 1, shape.conv_taps), "weight")?
                 } else {
-                    kernel.get((width, CONV_TAPS), "weight")?
+                    kernel.get((width, shape.conv_taps), "weight")?
                 };
                 let vb = vb.pp(names.conv);
                 Mixer::Conv(ShortConv {
@@ -348,11 +412,16 @@ impl TrunkLayer {
                 o: linear(shape.heads * head_dim, width, vb.pp(names.o))?,
                 q_norm: norm(head_dim, names.q_norm)?,
                 k_norm: norm(head_dim, names.k_norm)?,
+                head_gate: names
+                    .head_gate
+                    .map(|name| linear(width, shape.heads, vb.pp(name)))
+                    .transpose()?,
                 rotary: rotary(norm_vb.device(), norm_vb.dtype())?,
                 heads: shape.heads,
                 kv_heads,
                 head_dim,
                 is_gptx: shape.is_gptx,
+                window: shape.window,
             }),
         };
         let ff = shape.intermediate_size;
@@ -363,6 +432,10 @@ impl TrunkLayer {
             gate: linear(width, ff, vb.pp(names.gate))?,
             up: linear(width, ff, vb.pp(names.up))?,
             down: linear(ff, width, vb.pp(names.down))?,
+            post_norms: match names.post_norms {
+                Some([mixed, fed]) => Some([norm(width, mixed)?, norm(width, fed)?]),
+                None => None,
+            },
         })
     }
 
@@ -372,7 +445,7 @@ impl TrunkLayer {
             Mixer::Conv(conv) => conv.forward(&normed, media_len)?,
             Mixer::Attention(attn) => attn.forward(&normed, mask)?,
         };
-        self.feed_forward((xs + mixed)?)
+        self.finish(xs, mixed)
     }
 
     fn forward_causal(
@@ -380,25 +453,35 @@ impl TrunkLayer {
         xs: &Tensor,
         past: Option<LayerState>,
         offset: usize,
-        window: Option<usize>,
     ) -> Result<(Tensor, LayerState)> {
         let normed = self.norm.forward(xs)?;
         let (mixed, state) = match &self.mixer {
             Mixer::Conv(conv) => conv.forward_causal(&normed, past)?,
-            Mixer::Attention(attn) => attn.forward_causal(&normed, past, offset, window)?,
+            Mixer::Attention(attn) => attn.forward_causal(&normed, past, offset)?,
         };
-        Ok((self.feed_forward((xs + mixed)?)?, state))
+        Ok((self.finish(xs, mixed)?, state))
     }
 
-    fn feed_forward(&self, xs: Tensor) -> Result<Tensor> {
+    // the rest of a layer whose mixer gave `mixed` for `xs`
+    fn finish(&self, xs: &Tensor, mixed: Tensor) -> Result<Tensor> {
+        let post = |i: usize, ys: Tensor| match &self.post_norms {
+            Some(norms) => norms[i].forward(&ys),
+            None => Ok(ys),
+        };
+        let xs = (xs + post(0, mixed)?)?;
         let normed = self.ffn_norm.forward(&xs)?;
         let gated = (self.gate.forward(&normed)?.silu()? * self.up.forward(&normed)?)?;
-        xs + self.down.forward(&gated)?
+        xs + post(1, self.down.forward(&gated)?)?
     }
 
     fn residual_tensors(&self, names: &LayerNames, uvb: &UnVarBuilder) {
         uvb.pp(names.norm).add(&self.norm);
         uvb.pp(names.ffn_norm).add(&self.ffn_norm);
+        if let (Some(names), Some(norms)) = (names.post_norms, &self.post_norms) {
+            for (name, norm) in names.into_iter().zip(norms) {
+                uvb.pp(name).add(norm);
+            }
+        }
         match &self.mixer {
             Mixer::Conv(conv) => uvb
                 .pp(names.conv)
@@ -434,18 +517,27 @@ impl Trunk {
         for (i, shape) in shapes.enumerate() {
             let vb = layers_vb.pp(i);
             let rotary = |device: &Device, dtype: DType| -> Result<Arc<RotaryEmbedding>> {
-                if let Some(rope) = ropes.get(&device.location()) {
+                let key = (
+                    device.location(),
+                    shape.rope_theta.to_bits(),
+                    shape.rotated.to_bits(),
+                );
+                if let Some(rope) = ropes.get(&key) {
                     return Ok(Arc::clone(rope));
                 }
-                let rope = Arc::new(RotaryEmbedding::new(
-                    shape.rope_theta,
-                    shape.width / shape.heads,
+                let rope = RopeParameters {
+                    rope_theta: shape.rope_theta.into(),
+                    rope_type: String::new(),
+                    partial_rotary_factor: Some(shape.rotated),
+                };
+                let rope = Arc::new(RotaryEmbedding::from_inv_freq(
+                    inv_freq(&rope, shape.head_dim, None),
                     shape.max_positions,
                     device,
                     shape.is_gptx,
                     dtype,
                 )?);
-                ropes.insert(device.location(), Arc::clone(&rope));
+                ropes.insert(key, Arc::clone(&rope));
                 Ok(rope)
             };
             layers.push(TrunkLayer::new(
@@ -488,20 +580,15 @@ impl Trunk {
         self.last_norm(xs)
     }
 
-    /// Reads `xs` after what `state` holds; `window` is how many tokens back attention reads, the token included.
-    pub(crate) fn forward_causal(
-        &self,
-        xs: Tensor,
-        state: &mut CausalState,
-        window: Option<usize>,
-    ) -> Result<Tensor> {
+    /// Reads `xs` after what `state` holds.
+    pub(crate) fn forward_causal(&self, xs: Tensor, state: &mut CausalState) -> Result<Tensor> {
         let seq_len = xs.dim(1)?;
         let mut past = std::mem::take(&mut state.layers).into_iter();
         let mut xs = xs;
         for (i, layer) in self.layers.iter().enumerate() {
             xs = self.mapper.map(xs, i)?;
             let kept;
-            (xs, kept) = layer.forward_causal(&xs, past.next(), state.offset, window)?;
+            (xs, kept) = layer.forward_causal(&xs, past.next(), state.offset)?;
             state.layers.push(kept);
         }
         state.offset += seq_len;
@@ -516,15 +603,19 @@ impl Trunk {
         }
     }
 
+    pub(crate) fn add_norm(&self, uvb: &UnVarBuilder) {
+        if let Some(norm) = &self.norm {
+            uvb.add(norm);
+        }
+    }
+
     pub(crate) fn residual_tensors(
         &self,
         names: &LayerNames,
         layers_uvb: &UnVarBuilder,
         norm_uvb: &UnVarBuilder,
     ) {
-        if let Some(norm) = &self.norm {
-            norm_uvb.add(norm);
-        }
+        self.add_norm(norm_uvb);
         for (i, layer) in self.layers.iter().enumerate() {
             layer.residual_tensors(names, &layers_uvb.pp(i));
         }

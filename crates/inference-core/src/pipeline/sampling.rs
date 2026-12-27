@@ -240,6 +240,9 @@ pub(crate) async fn finish_or_add_toks_to_seq(
     let include_special = seq.tool_call_state.is_some()
         || seq.needs_special_tokens()
         || (metadata.output_special_tokens && !stops);
+    let is_marker = (seq.multimodal.audio_reply.as_ref())
+        .is_some_and(|reply| reply.lock().is_marker(logprobs.token));
+    let include_special = include_special && !is_marker;
     let completion_bytes = tok_env
         .tok_trie()
         .decode_ext(&[logprobs.token], include_special);

@@ -330,20 +330,22 @@ async fn score_pointer(
     Ok((labels::pointer_scores(&rows, half, &markers), n_tokens))
 }
 
-/// A request's images and audio clips, decoded, in the order the prompt places them.
+/// A request's images and audio clips, decoded.
 #[derive(Default)]
 struct Media {
+    // how the request mixes them, which the prompt keeps
+    order: Vec<labels::MediaKind>,
     images: Vec<image::DynamicImage>,
     audios: Vec<inference_core::AudioInput>,
 }
 
 impl Media {
     fn is_empty(&self) -> bool {
-        self.images.is_empty() && self.audios.is_empty()
+        self.order.is_empty()
     }
 
     fn len(&self) -> usize {
-        self.images.len() + self.audios.len()
+        self.order.len()
     }
 }
 
@@ -370,11 +372,13 @@ async fn load_media(
             .await
             .map_err(|e| fail(e.to_string()))?;
         media.audios.push(audio);
+        media.order.push(labels::MediaKind::Audio);
     } else {
         let image = crate::util::parse_image_url(url, attachments)
             .await
             .map_err(|e| fail(e.to_string()))?;
         media.images.push(image);
+        media.order.push(labels::MediaKind::Image);
     }
     Ok(())
 }
@@ -486,7 +490,7 @@ pub(crate) async fn decide(
         false => request_state,
     };
     if profile.family.scores_markers() {
-        let Media { images, audios } = media;
+        let Media { images, audios, .. } = media;
         let media = with_media.then(|| Arc::new(DecisionMedia::new(images, audios)));
         let runs = join_all(questions.iter().map(|question| {
             score_markers(
@@ -511,11 +515,10 @@ pub(crate) async fn decide(
         }
         return Ok((answers, input_tokens));
     }
-    let placeholder = profile.image_placeholder.clone().unwrap_or_default();
     let shared = Prompt {
         state: &input_state,
         questions: &questions,
-        images: json!(vec![placeholder; media.images.len()]),
+        images: labels::media_placeholders(profile, &media.order),
     };
     if profile.family.joint() {
         let (scores, input_tokens) = match profile.family.joint_per_question() {
@@ -613,6 +616,29 @@ mod tests {
             "data:image/png;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(png)
         )
+    }
+
+    fn wav_url() -> String {
+        use base64::Engine as _;
+        let clip = inference_core::AudioInput {
+            samples: vec![0.0; 16],
+            sample_rate: 16_000,
+            channels: 1,
+        };
+        let wav = base64::engine::general_purpose::STANDARD.encode(clip.to_wav().unwrap());
+        format!("data:audio/wav;base64,{wav}")
+    }
+
+    // a decision model reads its media in the request's order, whatever their kinds
+    #[tokio::test]
+    async fn media_keep_the_order_of_the_request() {
+        use labels::MediaKind::{Audio, Image};
+        let request = request(json!("s"), vec![wav_url(), png_url(), wav_url()]);
+        let Ok((_, media)) = collect_media(&request, &MediaAttachments::default()).await else {
+            panic!("the media load");
+        };
+        assert_eq!(media.order, [Audio, Image, Audio]);
+        assert_eq!((media.images.len(), media.audios.len()), (1, 2));
     }
 
     fn request(state: Value, images: Vec<String>) -> DecisionRequest {

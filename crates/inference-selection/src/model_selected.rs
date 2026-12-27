@@ -98,10 +98,14 @@ impl SpeechGenerationSpec {
                 set(&mut sampling.top_k, self.top_k);
                 set(&mut sampling.top_p, self.top_p);
             }
-            SpeechGenerationConfig::Lfm2Audio { sampling } => {
-                set(&mut sampling.temperature, self.temperature);
-                set(&mut sampling.top_k, self.top_k);
-                set(&mut sampling.max_frames, self.max_tokens);
+            SpeechGenerationConfig::Lfm2Audio {
+                temperature,
+                top_k,
+                max_frames,
+            } => {
+                *temperature = self.temperature.or(*temperature);
+                *top_k = self.top_k.or(*top_k);
+                *max_frames = self.max_tokens.or(*max_frames);
             }
         }
         config

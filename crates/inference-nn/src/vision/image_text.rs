@@ -271,7 +271,9 @@ impl<A: LayerAttention, F: LayerFfn> MultimodalModel for ImageTextModel<A, F> {
         model_specific_args: Box<dyn Any>,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
-        let ImagePromptArgs { images, positions } = *model_specific_args
+        let ImagePromptArgs {
+            images, positions, ..
+        } = *model_specific_args
             .downcast()
             .expect("an image model's arguments are `ImagePromptArgs`");
         let mut embeds = self.text.embed(input_ids)?;

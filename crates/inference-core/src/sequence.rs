@@ -1374,7 +1374,10 @@ impl Sequence {
                 Some(eos_tok) => eos_tok.contains(&tok),
                 None => false,
             };
-        if is_eos && !required_tool_call_unsatisfied {
+        let speaks_on = is_eos
+            && (self.multimodal.audio_reply.as_ref())
+                .is_some_and(|reply| reply.lock().goes_on_after(tok));
+        if is_eos && !required_tool_call_unsatisfied && !speaks_on {
             Some(StopReason::Eos)
         } else if matches!(
             &*self.state.read().unwrap(),

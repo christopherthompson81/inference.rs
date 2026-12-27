@@ -728,6 +728,9 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `MultimodalLoaderType.NEMOTRON_OMNI` | `'nemotron_omni'` |
 | `MultimodalLoaderType.GRANITE_SPEECH` | `'granite_speech'` |
 | `MultimodalLoaderType.LFM2VL` | `'lfm2vl'` |
+| `MultimodalLoaderType.LFM3_VL` | `'lfm3_vl'` |
+| `MultimodalLoaderType.LFM3_AUDIO` | `'lfm3_audio'` |
+| `MultimodalLoaderType.LFM3_OMNI` | `'lfm3_omni'` |
 | `MultimodalLoaderType.LFM2_AUDIO` | `'lfm2_audio'` |
 | `MultimodalLoaderType.DEEPSEEK_V4_VL` | `'deepseek_v4_vl'` |
 | `MultimodalLoaderType.KIMI_K3_VL` | `'kimi_k3_vl'` |
@@ -877,6 +880,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.ERNIE4_5MOE` | `'ernie4.5moe'` |
 | `NormalLoaderType.OLMOE` | `'olmoe'` |
 | `NormalLoaderType.LFM2` | `'lfm2'` |
+| `NormalLoaderType.LFM3` | `'lfm3'` |
 | `NormalLoaderType.LFM2_MOE` | `'lfm2_moe'` |
 | `NormalLoaderType.INKLING2_LOOP` | `'inkling2_loop'` |
 | `NormalLoaderType.EXAONE` | `'exaone'` |

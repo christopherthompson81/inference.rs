@@ -2501,6 +2501,7 @@ dependencies = [
  "metrics-util",
  "rand 0.9.4",
  "rand_distr",
+ "rand_isaac",
  "regex",
  "safetensors",
  "schemars",

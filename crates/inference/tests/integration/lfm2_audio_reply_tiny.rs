@@ -43,7 +43,7 @@ const ADDED: [(u32, &str); 2] = [(267, TEXT_END), (268, FRAME_TOKEN)];
 pub const SAMPLES_PER_FRAME: usize = 1920;
 const RATE: u32 = 24_000;
 /// What the checkpoint has beside LFM2 and the encoder for a reply to be spoken.
-const SPEECH_TENSORS: [&str; 4] = [
+pub const SPEECH_TENSORS: [&str; 4] = [
     "audio_embedding.embedding.",
     "depth_linear.",
     "depthformer.",
@@ -51,9 +51,9 @@ const SPEECH_TENSORS: [&str; 4] = [
 ];
 /// Frames a stream turns into samples at a time.
 const STREAMED_FRAMES: usize = 12;
-/// Positions of paged cache asked for; the least there is, a MiB, holds six of these replies.
+/// Positions of paged cache asked for; the least there is, a MiB, holds about eighteen of these replies.
 const CROWDED_CONTEXT: usize = 320;
-const CROWD: u64 = 10;
+const CROWD: u64 = 26;
 const CROWDING_STEPS: usize = 120;
 /// Its runs of frames fill whole blocks of cache.
 const CROWDING: usize = 0;
@@ -78,6 +78,7 @@ struct Turn {
 #[derive(serde::Deserialize)]
 pub struct Reply {
     order: String,
+    seed: Option<u64>,
     turns: Vec<Turn>,
     prompt_tokens: usize,
     /// a letter for each token, frame and frame that ends the audio
@@ -128,8 +129,13 @@ pub fn replying_checkpoint(rows: &[Row]) -> anyhow::Result<tempfile::TempDir> {
         added.push(token);
     }
     std::fs::write(&tokenizer, json.to_string())?;
-    let weights = dir.path().join("model.safetensors");
-    let mut tensors = safetensors::load(&weights, &Device::Cpu)?;
+    with_rows(&dir.path().join("model.safetensors"), rows)?;
+    Ok(dir)
+}
+
+/// Sets `rows` of the tables in the file of `weights`.
+pub fn with_rows(weights: &Path, rows: &[Row]) -> anyhow::Result<()> {
+    let mut tensors = safetensors::load(weights, &Device::Cpu)?;
     for Row {
         tensor,
         row,
@@ -141,8 +147,8 @@ pub fn replying_checkpoint(rows: &[Row]) -> anyhow::Result<tempfile::TempDir> {
         let table = table.slice_assign(&[*row..row + 1, 0..table.dim(1)?], &values)?;
         tensors.insert(tensor.clone(), table);
     }
-    safetensors::save(&tensors, &weights)?;
-    Ok(dir)
+    safetensors::save(&tensors, weights)?;
+    Ok(())
 }
 
 pub fn clip(path: &Path) -> anyhow::Result<AudioInput> {
@@ -171,6 +177,10 @@ pub fn request(reply: &Reply, clip: &AudioInput) -> RequestBuilder {
                 }
             }
         });
+    let request = match reply.seed {
+        Some(seed) => request.set_sampler_seed(seed),
+        None => request,
+    };
     request
         .set_sampler_max_len(reply.steps.len())
         .with_audio_reply(ChatAudioParams {
@@ -297,18 +307,17 @@ pub async fn load(dir: &Path, device: &str, paged: Option<Option<usize>>) -> any
 async fn replies_are_what_the_published_code_says() -> anyhow::Result<()> {
     let replies = replies()?;
     let checkpoint = replying_checkpoint(&replies.rows)?;
-    assert_replies(checkpoint.path(), &replies).await
+    assert_replies(checkpoint.path(), &replies.replies, Some(&replies.written)).await
 }
 
 /// Answers every chat alone, streamed, and all at once, on each device and cache.
-pub async fn assert_replies(checkpoint: &Path, expected: &Replies) -> anyhow::Result<()> {
+pub async fn assert_replies(
+    checkpoint: &Path,
+    replies: &[Reply],
+    written: Option<&Chat>,
+) -> anyhow::Result<()> {
     // the default f16 cache rounds by more than the text's tolerance
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let Replies {
-        replies,
-        written: chat,
-        ..
-    } = expected;
     let clip = clip(&Path::new(FIXTURES).join("clip.wav"))?;
     let mut failures = Vec::new();
     let runs = devices()
@@ -345,7 +354,13 @@ pub async fn assert_replies(checkpoint: &Path, expected: &Replies) -> anyhow::Re
         }
         // every reply at once, beside chats that only write
         let spoken = futures::future::join_all(replies.iter().map(|r| off_by(&model, r, &clip)));
-        let (spoken, written) = futures::future::join(spoken, difference(&model, chat)).await;
+        let written = async {
+            match written {
+                Some(chat) => Some(difference(&model, chat).await),
+                None => None,
+            }
+        };
+        let (spoken, written) = futures::future::join(spoken, written).await;
         for (i, result) in spoken.into_iter().enumerate() {
             match result {
                 Ok((off, _)) if off < replies[i].tolerance(tol) => {}
@@ -356,7 +371,8 @@ pub async fn assert_replies(checkpoint: &Path, expected: &Replies) -> anyhow::Re
             }
         }
         match written {
-            Ok((off, _)) if off < text_tol => {}
+            None => {}
+            Some(Ok((off, _))) if off < text_tol => {}
             other => failures.push(format!("{label} text beside replies: {other:?}")),
         }
     }
@@ -365,11 +381,12 @@ pub async fn assert_replies(checkpoint: &Path, expected: &Replies) -> anyhow::Re
 }
 
 /// An ISQ load of `checkpoint` that writes a UQFF, and a load of the UQFF alone, answer `reply` in the same sound; `codec`
-/// are the files that turn frames into samples.
+/// are the files that turn frames into samples, and `speaks` how the names of the tensors that make frames begin.
 pub async fn assert_a_uqff_speaks(
     checkpoint: &Path,
     reply: &Reply,
     codec: &[&str],
+    speaks: &[&str],
 ) -> anyhow::Result<()> {
     let clip = clip(&Path::new(FIXTURES).join("clip.wav"))?;
     let uqff = tempfile::tempdir()?;
@@ -394,7 +411,9 @@ pub async fn assert_a_uqff_speaks(
     let stored = safetensors::load(checkpoint.join("model.safetensors"), &Device::Cpu)?;
     let kept = safetensors::load(uqff.path().join("residual.safetensors"), &Device::Cpu)?;
     for (name, tensor) in &stored {
-        if SPEECH_TENSORS.iter().any(|part| name.starts_with(part)) {
+        // LFM3-Audio stores each codebook's head again beside the table it is tied to
+        let again = name.ends_with(".to_logits.weight");
+        if !again && speaks.iter().any(|part| name.starts_with(part)) {
             let kept = kept
                 .get(name)
                 .ok_or_else(|| anyhow::anyhow!("no `{name}` in the UQFF"))?;
@@ -418,7 +437,13 @@ pub async fn assert_a_uqff_speaks(
 async fn a_uqff_keeps_what_speaks() -> anyhow::Result<()> {
     let Replies { rows, replies, .. } = replies()?;
     let checkpoint = replying_checkpoint(&rows)?;
-    assert_a_uqff_speaks(checkpoint.path(), &replies[0], &AUDIO_DETOKENIZER_FILES).await
+    assert_a_uqff_speaks(
+        checkpoint.path(),
+        &replies[0],
+        &AUDIO_DETOKENIZER_FILES,
+        &SPEECH_TENSORS,
+    )
+    .await
 }
 
 // the names of LiquidAI's `tokenizer` GGUF for its detokenizer's modules

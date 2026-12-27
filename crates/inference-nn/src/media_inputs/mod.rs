@@ -5,6 +5,7 @@ pub mod audio_reply;
 pub mod image_processor;
 pub mod image_prompt;
 pub mod media;
+pub mod patch_cells;
 pub mod preprocessor_config;
 pub mod processor;
 pub mod processor_config;

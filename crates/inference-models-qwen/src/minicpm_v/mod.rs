@@ -101,6 +101,7 @@ impl MultimodalModel for MiniCpmVModel {
         let ImagePromptArgs {
             mut images,
             positions,
+            ..
         } = *model_specific_args
             .downcast()
             .expect("an image model's arguments are `ImagePromptArgs`");

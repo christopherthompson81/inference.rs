@@ -36,6 +36,8 @@ mod internvl_bindings;
 mod janus_pro_bindings;
 pub mod lfm2_audio_bindings;
 pub mod lfm2_vl_bindings;
+pub mod lfm3_audio_bindings;
+pub mod lfm3_vl_bindings;
 mod lighton_ocr_bindings;
 pub mod ling3_vl_bindings;
 mod llama4_bindings;

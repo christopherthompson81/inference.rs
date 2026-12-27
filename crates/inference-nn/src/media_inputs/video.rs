@@ -23,6 +23,12 @@ pub enum VideoFrameSampling {
         min_frames: usize,
         max_frames: usize,
     },
+    /// As many as `Fps` gives, evenly from the first frame to the last, rounded (HF `Qwen3VLVideoProcessor`).
+    FpsEnds {
+        fps: f64,
+        min_frames: usize,
+        max_frames: usize,
+    },
     /// The first frame at or after each period of a target rate (HF `Glm4vVideoProcessor`); a video past `max_seconds`
     /// gives as many frames as one that long, spread over all of it.
     Periods { fps: f64, max_seconds: f64 },
@@ -101,6 +107,17 @@ impl VideoFrameSampling {
             } => {
                 let count = (seconds * fps) as usize;
                 sample_frame_indices(total_frames, count.max(min_frames).min(max_frames))
+            }
+            Self::FpsEnds {
+                fps,
+                min_frames,
+                max_frames,
+            } => {
+                let count = (total_frames as f64 / native_fps * fps) as usize;
+                let count = count.max(min_frames).min(max_frames).min(total_frames);
+                linspace(0.0, last as f64, count)
+                    .map(|i| i.round_ties_even() as usize)
+                    .collect()
             }
             Self::Periods { fps, max_seconds } if seconds <= max_seconds => {
                 let count = ((seconds * fps) as usize).max(1);
@@ -317,6 +334,22 @@ mod tests {
         assert_eq!(stepped.frame_indices(1, 24.0), [0]);
         assert_eq!(stepped.frame_indices(36_000, 30.0).len(), 600);
         assert_eq!(evenly_spaced_frames(6, 6), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn frames_of_a_rate_keep_both_ends() {
+        let ends = VideoFrameSampling::FpsEnds {
+            fps: 2.0,
+            min_frames: 4,
+            max_frames: 768,
+        };
+        assert_eq!(
+            ends.frame_indices(100, 24.0),
+            [0, 14, 28, 42, 57, 71, 85, 99]
+        );
+        assert_eq!(ends.frame_indices(10, 24.0), [0, 3, 6, 9]);
+        assert_eq!(ends.frame_indices(3, 24.0), [0, 1, 2]);
+        assert_eq!(ends.frame_indices(36_000, 30.0).len(), 768);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use inference_models_speech::{
 };
 use inference_nn::{
     device_map::DummyDeviceMapper,
-    loaders::{AUDIO_DETOKENIZER_KEY, MIMI_FILE, audio_detokenizer_beside},
+    loaders::{AUDIO_CODEC_KEY, AUDIO_DETOKENIZER_KEY, MIMI_FILE, audio_detokenizer_beside},
     prompt_text::{PromptPiece, encode_prompt_pieces},
 };
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
@@ -26,7 +26,14 @@ use tokenizers::Tokenizer;
 use crate::{
     layers::RmsNorm,
     lfm2,
-    lfm2_bidirectional::{CausalState, HF_NAMES, LayerShape, Trunk, config_shapes},
+    lfm2_bidirectional::{
+        CausalState, HF_NAMES, LFM3_NAMES, LFM3_PLAIN_NAMES, LayerNames, LayerShape, Trunk,
+        config_shapes,
+    },
+    lfm3_audio::{
+        self,
+        codec::{LiquidCodecConfig, MODEL_TYPE},
+    },
     utils::unvarbuilder::UnVarBuilder,
 };
 
@@ -36,7 +43,8 @@ const CONFIG: &str = "config.json";
 const WEIGHTS: &str = "model.safetensors";
 const TOKENIZER: &str = "tokenizer.json";
 const TEXT: &str = "lfm";
-pub(super) const SAMPLE_RATE: usize = 24_000;
+const CODE_EMBEDDINGS: &str = "audio_embedding.embedding";
+pub(crate) const SAMPLE_RATE: usize = 24_000;
 const HOP: usize = 320;
 /// The detokenizer's positions for a frame of codes.
 const UPSAMPLE: usize = 6;
@@ -52,7 +60,8 @@ const DEPTH_HEADS: usize = 32;
 const DEPTH_KV_HEADS: usize = 8;
 const DEPTH_ROPE_THETA: f32 = 1e6;
 const DEPTH_NORM_EPS: f64 = 1e-5;
-pub(super) const AUDIO_START: &str = "<|audio_start|>";
+pub(crate) const AUDIO_START: &str = "<|audio_start|>";
+pub(crate) const TEXT_END: &str = "<|text_end|>";
 const TURN_END: &str = "<|im_end|>";
 /// The voices the model was trained to speak in, as its system prompt names them.
 pub const VOICES: [&str; 4] = ["US male", "US female", "UK male", "UK female"];
@@ -85,21 +94,86 @@ impl SpeechConfig {
 /// Audio frames, a code per codebook each.
 pub type Frames = Vec<Vec<u32>>;
 
-fn trunk<'a>(
+pub(crate) fn trunk<'a>(
     shapes: impl Iterator<Item = LayerShape<'a>>,
+    names: &LayerNames,
     layers: &ShardedVarBuilder,
     norm: Option<ShardedVarBuilder>,
 ) -> Result<Trunk> {
     let mapper = Box::new(DummyDeviceMapper {
         nm_device: layers.device().clone(),
     });
-    Trunk::new(shapes, &HF_NAMES, layers, norm, mapper, false)
+    Trunk::new(shapes, names, layers, norm, mapper, false)
 }
 
-/// One codebook of the depthformer: its codes' embeddings, which are its head too.
-struct Codebook {
+/// The trunk under `stack`, and its layers' tensors as the checkpoint names them. The layers stay as they are stored, out
+/// of what ISQ and a UQFF count as the text model's.
+pub(crate) fn stored_trunk<'a>(
+    shapes: impl Fn() -> Box<dyn Iterator<Item = LayerShape<'a>> + 'a>,
+    names: &LayerNames,
+    stack: &ShardedVarBuilder,
+) -> Result<(Trunk, Vec<(String, Tensor)>)> {
+    let mut stored = Vec::new();
+    let mut tensors = HashMap::new();
+    for (i, shape) in shapes().enumerate() {
+        for name in names.tensors(&shape) {
+            let name = format!("{i}.{name}.weight");
+            let tensor = stack.pp("layers").get_unchecked(&name)?;
+            stored.push((format!("layers.{name}"), tensor.clone()));
+            tensors.insert(name, tensor);
+        }
+    }
+    let layers = ShardedSafeTensors::wrap(tensors, stack.dtype(), stack.device().clone());
+    let norm = Some(stack.pp("embedding_norm"));
+    Ok((trunk(shapes(), names, &layers, norm)?, stored))
+}
+
+/// One codebook of what spells a frame: its codes' embeddings, which are its head too.
+pub(crate) struct Codebook {
     codes: Tensor,
     norm: RmsNorm,
+}
+
+impl Codebook {
+    pub(crate) fn new(
+        (codes, dim): (usize, usize),
+        norm_eps: f64,
+        vb: &ShardedVarBuilder,
+    ) -> Result<Self> {
+        Ok(Self {
+            codes: vb.pp("embedding").get((codes, dim), "weight")?,
+            norm: RmsNorm::new(dim, norm_eps, vb.pp("embedding_norm"))?,
+        })
+    }
+
+    /// `code` as the next pass reads it, `(1, 1, dim)`.
+    pub(crate) fn embed(&self, code: u32) -> Result<Tensor> {
+        self.codes.narrow(0, code as usize, 1)?.unsqueeze(0)
+    }
+
+    /// The scores of the codes after `ys`, `(1, 1, dim)`, as `(1, codes)`.
+    pub(crate) fn logits(&self, ys: &Tensor) -> Result<Tensor> {
+        self.norm.forward(ys)?.squeeze(1)?.matmul(&self.codes.t()?)
+    }
+
+    pub(crate) fn residual_tensors(&self, uvb: &UnVarBuilder) {
+        uvb.pp("embedding").add_tensor("weight", self.codes.clone());
+        uvb.pp("embedding_norm").add(&self.norm);
+    }
+}
+
+/// What spells the frame after a hidden state of the text model.
+pub(crate) trait FrameSpeller: Send + Sync {
+    fn codebooks(&self) -> usize;
+    /// The frame's codes, `None` when it ends the audio. `before` are the frames of the same reply so far.
+    fn frame(
+        &self,
+        hidden: &Tensor,
+        before: &[Vec<u32>],
+        sampling: &Lfm2AudioSampling,
+        rng: &mut Isaac64Rng,
+    ) -> Result<Option<Vec<u32>>>;
+    fn residual_tensors(&self, uvb: &UnVarBuilder);
 }
 
 /// Spells a frame's codes one codebook at a time, each reading the ones before.
@@ -163,8 +237,12 @@ impl Depthformer {
             width: dim,
             heads: DEPTH_HEADS,
             kv_heads: Some(DEPTH_KV_HEADS),
+            head_dim,
+            conv_taps: 0,
             intermediate_size,
             rope_theta: DEPTH_ROPE_THETA,
+            rotated: 1.0,
+            window: None,
             is_gptx: false,
             max_positions: cfg.codebooks,
             norm_eps: DEPTH_NORM_EPS,
@@ -173,20 +251,26 @@ impl Depthformer {
         let layers = ShardedSafeTensors::wrap(tensors, vb.dtype(), vb.device().clone());
         let codebooks = (0..cfg.codebooks)
             .map(|i| {
-                let vb = vb.pp("depth_embeddings").pp(i);
-                Ok(Codebook {
-                    codes: vb.pp("embedding").get((CODES + 1, dim), "weight")?,
-                    norm: RmsNorm::new(dim, DEPTH_NORM_EPS, vb.pp("embedding_norm"))?,
-                })
+                Codebook::new(
+                    (CODES + 1, dim),
+                    DEPTH_NORM_EPS,
+                    &vb.pp("depth_embeddings").pp(i),
+                )
             })
             .collect::<Result<_>>()?;
         Ok(Self {
             from_text,
-            trunk: trunk(shapes, &layers, None)?,
+            trunk: trunk(shapes, &HF_NAMES, &layers, None)?,
             codebooks,
             dim,
             layers: stored,
         })
+    }
+}
+
+impl FrameSpeller for Depthformer {
+    fn codebooks(&self) -> usize {
+        self.codebooks.len()
     }
 
     fn residual_tensors(&self, uvb: &UnVarBuilder) {
@@ -195,17 +279,14 @@ impl Depthformer {
             .pp("layers")
             .extend(self.layers.clone());
         for (i, codebook) in self.codebooks.iter().enumerate() {
-            let uvb = uvb.pp("depth_embeddings").pp(i);
-            uvb.pp("embedding")
-                .add_tensor("weight", codebook.codes.clone());
-            uvb.pp("embedding_norm").add(&codebook.norm);
+            codebook.residual_tensors(&uvb.pp("depth_embeddings").pp(i));
         }
     }
 
-    /// The frame after LFM2's last hidden state, `(1, 1, width)`; none when it ends the audio.
     fn frame(
         &self,
         hidden: &Tensor,
+        _before: &[Vec<u32>],
         sampling: &Lfm2AudioSampling,
         rng: &mut Isaac64Rng,
     ) -> Result<Option<Vec<u32>>> {
@@ -221,12 +302,8 @@ impl Depthformer {
             if let Some(previous) = previous {
                 xs = (xs + previous)?;
             }
-            let ys = codebook
-                .norm
-                .forward(&self.trunk.forward_causal(xs, &mut state, None)?)?;
-            let mut logits = ys
-                .squeeze(1)?
-                .matmul(&codebook.codes.t()?)?
+            let mut logits = codebook
+                .logits(&self.trunk.forward_causal(xs, &mut state)?)?
                 .flatten_all()?
                 .to_dtype(DType::F32)?
                 .to_vec1::<f32>()?;
@@ -238,7 +315,7 @@ impl Depthformer {
             if code == AUDIO_END {
                 return Ok(None);
             }
-            previous = Some(codebook.codes.narrow(0, code as usize, 1)?.unsqueeze(0)?);
+            previous = Some(codebook.embed(code)?);
             frame.push(code);
         }
         Ok(Some(frame))
@@ -246,30 +323,43 @@ impl Depthformer {
 }
 
 /// Frames of codes to samples, in f32 as published.
-struct Detokenizer {
-    codes: Tensor,
-    trunk: Trunk,
-    head: Linear,
-    codebooks: usize,
-    window: usize,
-    n_fft: usize,
+pub(crate) struct Detokenizer {
+    /// a table of each codebook's codes, one after another; a frame's embedding is the mean of its rows
+    pub codes: Tensor,
+    pub trunk: Trunk,
+    pub head: Linear,
+    pub codebooks: usize,
+    pub n_fft: usize,
 }
 
 impl Detokenizer {
     fn new(json: &str, codebooks: usize, vb: &ShardedVarBuilder) -> anyhow::Result<Self> {
+        if let Some(codec) = liquid_codec(json)? {
+            anyhow::ensure!(
+                codec.n_q == codebooks,
+                "the model speaks {codebooks} codebooks and its codec {}",
+                codec.n_q
+            );
+            return codec.load(vb);
+        }
         let cfg: lfm2::Config = serde_json::from_str(json)?;
         let DetokenizerConfig {
             sliding_window,
             output_size,
         } = serde_json::from_str(json)?;
         let text = vb.pp(TEXT);
+        let shapes = config_shapes(&cfg).map(|shape| LayerShape {
+            window: Some(sliding_window),
+            ..shape
+        });
         Ok(Self {
             codes: vb
                 .pp("emb")
                 .pp("emb")
                 .get((codebooks * CODES, cfg.hidden_size), "weight")?,
             trunk: trunk(
-                config_shapes(&cfg),
+                shapes,
+                &HF_NAMES,
                 &text.pp("layers"),
                 Some(text.pp("embedding_norm")),
             )?,
@@ -278,7 +368,6 @@ impl Detokenizer {
                 Some(vb.pp("lin").get(output_size, "bias")?),
             ),
             codebooks,
-            window: sliding_window,
             // the head writes a log magnitude and an angle for each of n_fft / 2 + 1 bins
             n_fft: output_size - 2,
         })
@@ -286,7 +375,8 @@ impl Detokenizer {
 
     /// The spectrogram of the frames after those `state` has read: log magnitudes and angles by row, then position.
     fn spectra(&self, frames: &[Vec<u32>], state: &mut CausalState) -> Result<Vec<Vec<f32>>> {
-        let codes = codebook_rows(frames, CODES, self.codes.device())?;
+        let rows = self.codes.dim(0)? / self.codebooks;
+        let codes = codebook_rows(frames, rows, self.codes.device())?;
         let positions = frames.len() * UPSAMPLE;
         let xs = self
             .codes
@@ -296,7 +386,7 @@ impl Detokenizer {
             .unsqueeze(1)?
             .repeat((1, UPSAMPLE, 1))?
             .reshape((1, positions, ()))?;
-        let ys = self.trunk.forward_causal(xs, state, Some(self.window))?;
+        let ys = self.trunk.forward_causal(xs, state)?;
         self.head.forward(&ys)?.squeeze(0)?.t()?.to_vec2::<f32>()
     }
 }
@@ -346,24 +436,31 @@ impl SpectrumStream {
     }
 }
 
+/// LFM3's codec, where `json` is its config and not LFM2.5-Audio's detokenizer's. What it shares with that is fixed.
+fn liquid_codec(json: &str) -> anyhow::Result<Option<LiquidCodecConfig>> {
+    let config: serde_json::Value = serde_json::from_str(json)?;
+    if config["model_type"] != MODEL_TYPE {
+        return Ok(None);
+    }
+    let codec: LiquidCodecConfig = serde_json::from_str(json)?;
+    let timing = (
+        codec.stft_hop_length,
+        codec.stft_frame_stack,
+        codec.sampling_rate,
+    );
+    anyhow::ensure!(
+        timing == (HOP, UPSAMPLE, SAMPLE_RATE),
+        "a LiquidCodec of another hop, frame or rate: {timing:?}"
+    );
+    Ok(Some(codec))
+}
+
 /// The detokenizer's tensors under the names LiquidAI's folder has them by.
-fn detokenizer_tensors(cfg: &lfm2::Config) -> Vec<String> {
-    const CONV: &[&str] = &["conv.conv", "conv.in_proj", "conv.out_proj"];
-    const ATTENTION: &[&str] = &[
-        "self_attn.q_proj",
-        "self_attn.k_proj",
-        "self_attn.v_proj",
-        "self_attn.out_proj",
-        "self_attn.q_layernorm",
-        "self_attn.k_layernorm",
-    ];
-    const EVERY: &[&str] = &[
-        "operator_norm",
-        "ffn_norm",
-        "feed_forward.w1",
-        "feed_forward.w2",
-        "feed_forward.w3",
-    ];
+fn detokenizer_tensors(json: &str) -> anyhow::Result<Vec<String>> {
+    if let Some(codec) = liquid_codec(json)? {
+        return Ok(codec.tensors()?);
+    }
+    let cfg: lfm2::Config = serde_json::from_str(json)?;
     let mut names = [
         "emb.emb.weight",
         "lfm.embedding_norm.weight",
@@ -372,20 +469,11 @@ fn detokenizer_tensors(cfg: &lfm2::Config) -> Vec<String> {
     ]
     .map(String::from)
     .to_vec();
-    for (i, layer) in config_shapes(cfg).enumerate() {
-        let mixer = if layer.kv_heads.is_some() {
-            ATTENTION
-        } else {
-            CONV
-        };
-        names.extend(
-            EVERY
-                .iter()
-                .chain(mixer)
-                .map(|name| format!("lfm.layers.{i}.{name}.weight")),
-        );
+    for (i, layer) in config_shapes(&cfg).enumerate() {
+        let modules = HF_NAMES.tensors(&layer).into_iter();
+        names.extend(modules.map(|name| format!("lfm.layers.{i}.{name}.weight")));
     }
-    names
+    Ok(names)
 }
 
 /// What the runtime config's `AUDIO_DETOKENIZER_KEY` says of the codec.
@@ -415,13 +503,22 @@ impl CodecSource {
                 Ok(usize::try_from(std::fs::metadata(weights)?.len())?)
             }
             Self::Inline(json) => {
-                let cfg: lfm2::Config = serde_json::from_str(json)?;
-                let DetokenizerConfig { output_size, .. } = serde_json::from_str(json)?;
+                let (cfg, codes, output_size) = match liquid_codec(json)? {
+                    Some(codec) => (codec.decoder()?, codec.codes(), codec.output_size()),
+                    None => {
+                        let DetokenizerConfig { output_size, .. } = serde_json::from_str(json)?;
+                        (
+                            serde_json::from_str::<lfm2::Config>(json)?,
+                            CODES,
+                            output_size,
+                        )
+                    }
+                };
                 let h = cfg.hidden_size;
                 // q, k, v and o, or a convolution's 3h and h, and the feed-forward
                 let layer = 4 * h * h + 3 * h * cfg.intermediate_size();
                 let layers = config_shapes(&cfg).count() * layer;
-                let elems = (codebooks * CODES + output_size) * h + layers;
+                let elems = (codebooks * codes + output_size) * h + layers;
                 Ok(elems * DType::F32.size_in_bytes())
             }
         }
@@ -436,7 +533,7 @@ enum Codec {
 
 /// The samples of frames that arrive a few at a time: what the codec in use keeps of them.
 #[derive(Default)]
-pub(super) struct SampleStream {
+pub(crate) struct SampleStream {
     spectrum: SpectrumStream,
     mimi: mimi::DecoderStream,
 }
@@ -463,7 +560,7 @@ impl Codec {
             }
             CodecSource::Inline(json) => {
                 let from = vb.pp(AUDIO_DETOKENIZER_KEY).set_dtype(DType::F32);
-                let tensors = detokenizer_tensors(&serde_json::from_str(json)?)
+                let tensors = detokenizer_tensors(json)?
                     .into_iter()
                     .map(|name| from.get_unchecked(&name).map(|tensor| (name, tensor)))
                     .collect::<Result<Vec<_>>>()?;
@@ -520,9 +617,10 @@ fn weights(file: &Path, dtype: DType, device: &Device) -> Result<ShardedVarBuild
 }
 
 /// What speaks beside LFM2: the frame after a hidden state, the embedding LFM2 reads it back by, and its samples.
-pub(super) struct AudioOutput {
-    depthformer: Depthformer,
+pub(crate) struct AudioOutput {
+    speller: Box<dyn FrameSpeller>,
     codes: Tensor,
+    codes_name: &'static str,
     codec: Codec,
     /// the codec's tensors where the model's own weights hold them
     inline_codec: Vec<(String, Tensor)>,
@@ -534,109 +632,189 @@ impl AudioOutput {
         vb: &ShardedVarBuilder,
         codec: &CodecSource,
     ) -> anyhow::Result<Self> {
-        let codes = vb
-            .pp("audio_embedding")
-            .pp("embedding")
-            .get((cfg.codebooks * (CODES + 1), cfg.lfm.hidden_size), "weight")?;
-        let depthformer = Depthformer::new(cfg, vb)?;
-        let (codec, inline_codec) = Codec::new(codec, cfg.codebooks, vb)?;
+        let shape = (cfg.codebooks * (CODES + 1), cfg.lfm.hidden_size);
+        let codes = vb.pp(CODE_EMBEDDINGS).get(shape, "weight")?;
+        let speller = Box::new(Depthformer::new(cfg, vb)?);
+        Self::with(speller, (CODE_EMBEDDINGS, codes), vb, codec)
+    }
+
+    /// `codes` are the embeddings frames are read back by, a table of each codebook's codes and one that ends the audio.
+    pub(crate) fn with(
+        speller: Box<dyn FrameSpeller>,
+        (codes_name, codes): (&'static str, Tensor),
+        vb: &ShardedVarBuilder,
+        codec: &CodecSource,
+    ) -> anyhow::Result<Self> {
+        let (codec, inline_codec) = Codec::new(codec, speller.codebooks(), vb)?;
         Ok(Self {
-            depthformer,
+            speller,
             codes,
+            codes_name,
             codec,
             inline_codec,
         })
     }
 
+    /// The rows of each codebook in the table of embeddings.
+    fn rows(&self) -> usize {
+        self.codes.dims()[0] / self.speller.codebooks()
+    }
+
+    /// The code that ends the audio, its codebook's last.
+    fn end(&self) -> u32 {
+        u32::try_from(self.rows() - 1).expect("the tables fit u32")
+    }
+
+    /// Whether `frame` ended the audio.
+    pub(crate) fn ends_audio(&self, frame: &[u32]) -> bool {
+        frame[0] == self.end()
+    }
+
     /// The weights this was read from, but for a codec in files of its own.
-    pub(super) fn residual_tensors(&self, uvb: &UnVarBuilder) {
-        uvb.pp("audio_embedding")
-            .pp("embedding")
+    pub(crate) fn residual_tensors(&self, uvb: &UnVarBuilder) {
+        uvb.pp(self.codes_name)
             .add_tensor("weight", self.codes.clone());
-        self.depthformer.residual_tensors(uvb);
+        self.speller.residual_tensors(uvb);
         uvb.pp(AUDIO_DETOKENIZER_KEY)
             .extend(self.inline_codec.clone());
     }
 
-    /// The frame after LFM2's last hidden state, `(1, 1, width)`; one that ends the audio is `AUDIO_END` throughout.
-    pub(super) fn frame(
+    /// The frame after the last hidden state, `(1, 1, width)`; one that ends the audio is its code throughout.
+    pub(crate) fn frame(
         &self,
         hidden: &Tensor,
+        before: &[Vec<u32>],
         sampling: &Lfm2AudioSampling,
         rng: &mut Isaac64Rng,
     ) -> Result<Vec<u32>> {
-        let frame = self.depthformer.frame(hidden, sampling, rng)?;
-        Ok(frame.unwrap_or_else(|| vec![AUDIO_END; self.depthformer.codebooks.len()]))
+        let frame = self.speller.frame(hidden, before, sampling, rng)?;
+        Ok(frame.unwrap_or_else(|| vec![self.end(); self.speller.codebooks()]))
     }
 
     /// What LFM2 reads in place of a token's embedding, `(1, width)`.
-    pub(super) fn embed(&self, frame: &[u32]) -> Result<Tensor> {
-        let rows = codebook_rows(&[frame.to_vec()], CODES + 1, self.codes.device())?;
+    pub(crate) fn embed(&self, frame: &[u32]) -> Result<Tensor> {
+        let rows = codebook_rows(&[frame.to_vec()], self.rows(), self.codes.device())?;
         self.codes.index_select(&rows, 0)?.sum_keepdim(0)
     }
 
-    pub(super) fn push(&self, stream: &mut SampleStream, frames: &[Vec<u32>]) -> Result<Vec<f32>> {
+    pub(crate) fn push(&self, stream: &mut SampleStream, frames: &[Vec<u32>]) -> Result<Vec<f32>> {
         self.codec.push(stream, frames)
     }
 
-    pub(super) fn finish(&self, stream: SampleStream) -> Vec<f32> {
+    pub(crate) fn finish(&self, stream: SampleStream) -> Vec<f32> {
         self.codec.finish(stream)
     }
-}
-
-/// Whether `frame` ended the audio.
-pub(super) fn ends_audio(frame: &[u32]) -> bool {
-    frame[0] == AUDIO_END
 }
 
 /// Why `model` does not speak.
 pub fn needs_detokenizer(model: &dyn std::fmt::Display) -> String {
     format!(
-        "`{model}` has nothing that turns LFM2-Audio's frames into samples: neither `{AUDIO_DETOKENIZER_KEY}/` \
-         (LFM2.5-Audio) nor `{MIMI_FILE}` (LFM2-Audio)"
+        "`{model}` has nothing that turns its frames into samples: neither `{AUDIO_DETOKENIZER_KEY}/` (LFM2.5-Audio), \
+         `{MIMI_FILE}` (LFM2-Audio) nor `{AUDIO_CODEC_KEY}/` (LFM3)"
     )
 }
 
+/// How a family is asked to read aloud, and what its answer opens with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    Lfm2,
+    /// `opening` is written for it, so its answer is audio from the start
+    Lfm3 {
+        opening: &'static str,
+    },
+}
+
+const LFM3_OPENING: &str = "<|audio_start|>";
+// LFM3-Omni's template closes the thinking it turned off
+const LFM3_OMNI_OPENING: &str = "<think></think><|audio_start|>";
+
 pub struct Lfm2AudioSpeaker {
+    family: Family,
+    sampling: Lfm2AudioSampling,
     tokenizer: Tokenizer,
     tokens: Tensor,
     trunk: Trunk,
     output: AudioOutput,
     audio_start: u32,
-    turn_end: u32,
+    turn_ends: Vec<u32>,
     device: Device,
 }
 
 impl Lfm2AudioSpeaker {
     /// A checkpoint directory: the config, weights and tokenizer, and what `audio_detokenizer_beside` finds.
     pub fn load(dir: &Path, dtype: DType, device: &Device) -> anyhow::Result<Self> {
-        let cfg: SpeechConfig = serde_json::from_str(&std::fs::read_to_string(dir.join(CONFIG))?)?;
+        let config = std::fs::read_to_string(dir.join(CONFIG))?;
         let tokenizer = tokenizer_from_file(&dir.join(TOKENIZER))?;
+        let codec = audio_detokenizer_beside(dir)
+            .ok_or_else(|| anyhow::anyhow!("{}", needs_detokenizer(&dir.display())))?;
+        let vb = weights(&dir.join(WEIGHTS), dtype, device)?;
+        if lfm3_audio::config::hears(&serde_json::from_str(&config)?) {
+            let cfg = lfm3_audio::AudioConfig::from_json(&config)?;
+            let codec = serde_json::to_value(codec)?;
+            let output = lfm3_audio::reply::audio_output(&cfg, Some(codec), &vb)?;
+            let (Some(output), Some(speech)) = (output, &cfg.speech) else {
+                anyhow::bail!("`{}` has no depth decoder", dir.display());
+            };
+            let family = Family::Lfm3 {
+                opening: match cfg.names.depth.is_empty() {
+                    true => LFM3_OPENING,
+                    false => LFM3_OMNI_OPENING,
+                },
+            };
+            let sampling = speech.sampling;
+            let names = match cfg.text.use_sandwich_norm {
+                true => &LFM3_NAMES,
+                false => &LFM3_PLAIN_NAMES,
+            };
+            let text = (&cfg.text, names, vb.pp(cfg.names.text));
+            return Self::with(family, sampling, text, output, tokenizer);
+        }
+        let cfg: SpeechConfig = serde_json::from_str(&config)?;
+        let output = AudioOutput::new(&cfg, &vb, &CodecSource::Files(codec))?;
+        let sampling = Lfm2AudioSampling::default();
+        let text = (&cfg.lfm, &HF_NAMES, vb.pp(TEXT));
+        Self::with(Family::Lfm2, sampling, text, output, tokenizer)
+    }
+
+    fn with(
+        family: Family,
+        sampling: Lfm2AudioSampling,
+        (cfg, names, text): (&lfm2::Config, &LayerNames, ShardedVarBuilder),
+        output: AudioOutput,
+        tokenizer: Tokenizer,
+    ) -> anyhow::Result<Self> {
         let special = |token: &str| {
             tokenizer
                 .token_to_id(token)
                 .ok_or_else(|| anyhow::anyhow!("the tokenizer has no `{token}`"))
         };
-        let codec = audio_detokenizer_beside(dir)
-            .ok_or_else(|| anyhow::anyhow!("{}", needs_detokenizer(&dir.display())))?;
-        let vb = weights(&dir.join(WEIGHTS), dtype, device)?;
-        let text = vb.pp(TEXT);
-        let lfm = &cfg.lfm;
+        let turn_ends = match family {
+            Family::Lfm2 => vec![special(TURN_END)?],
+            Family::Lfm3 { .. } => vec![special(TURN_END)?, special(TEXT_END)?],
+        };
         Ok(Self {
+            family,
+            sampling,
             audio_start: special(AUDIO_START)?,
-            turn_end: special(TURN_END)?,
+            turn_ends,
             tokens: text
                 .pp("embed_tokens")
-                .get((lfm.vocab_size, lfm.hidden_size), "weight")?,
+                .get((cfg.vocab_size, cfg.hidden_size), "weight")?,
             trunk: trunk(
-                config_shapes(lfm),
+                config_shapes(cfg),
+                names,
                 &text.pp("layers"),
                 Some(text.pp("embedding_norm")),
             )?,
-            output: AudioOutput::new(&cfg, &vb, &CodecSource::Files(codec))?,
+            output,
             tokenizer,
-            device: device.clone(),
+            device: text.device().clone(),
         })
+    }
+
+    /// The sampling the model's publisher speaks it with.
+    pub fn sampling(&self) -> Lfm2AudioSampling {
+        self.sampling
     }
 
     pub fn device(&self) -> &Device {
@@ -660,7 +838,7 @@ impl Lfm2AudioSpeaker {
     }
 
     /// Checks a request's options without generating.
-    pub fn validate(options: &SpeechOptions) -> anyhow::Result<()> {
+    pub fn validate(&self, options: &SpeechOptions) -> anyhow::Result<()> {
         for (given, name) in [
             (options.phonemes.is_some(), "phonemes"),
             (options.instructions.is_some(), "instructions"),
@@ -668,25 +846,34 @@ impl Lfm2AudioSpeaker {
         ] {
             anyhow::ensure!(!given, "LFM2-Audio speaks text; it does not take `{name}`");
         }
-        Self::voice(options).map(|_| ())
+        match self.family {
+            Family::Lfm2 => Self::voice(options).map(|_| ()),
+            Family::Lfm3 { .. } => lfm3_audio::script::system(options).map(|_| ()),
+        }
     }
 
     /// The chat that asks for `text` to be spoken.
     pub fn prompt_ids(&self, text: &str, options: &SpeechOptions) -> anyhow::Result<Vec<u32>> {
-        let voice = Self::voice(options)?;
-        let before = format!(
-            "<|startoftext|><|im_start|>system\nPerform TTS. Use the {voice} voice.<|im_end|>\n\
-             <|im_start|>user\n"
-        );
+        let (system, opening) = match self.family {
+            Family::Lfm2 => {
+                let voice = Self::voice(options)?;
+                (format!("Perform TTS. Use the {voice} voice."), "")
+            }
+            Family::Lfm3 { opening } => (lfm3_audio::script::system(options)?, opening),
+        };
+        let before =
+            format!("<|startoftext|><|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n");
+        let after = format!("<|im_end|>\n<|im_start|>assistant\n{opening}");
         let pieces = [
             PromptPiece::Engine(&before),
             PromptPiece::Text(text),
-            PromptPiece::Engine("<|im_end|>\n<|im_start|>assistant\n"),
+            PromptPiece::Engine(&after),
         ];
         encode_prompt_pieces(&self.tokenizer, &pieces)
     }
 
-    /// The frames spoken after `prompt`: greedy text up to `<|audio_start|>`, then sampled audio, until the turn ends.
+    /// The frames spoken after `prompt`: greedy text up to `<|audio_start|>`, where `prompt` does not end with it, then
+    /// sampled audio, until the turn ends.
     pub fn frames(
         &self,
         prompt: &[u32],
@@ -701,13 +888,13 @@ impl Lfm2AudioSpeaker {
         let mut state = CausalState::default();
         let mut xs = embed(prompt)?;
         let mut frames = Frames::new();
-        let mut speaking = false;
+        let mut speaking = prompt.last() == Some(&self.audio_start);
         // text and frames both count, so a turn that never speaks ends too
         for _ in 0..=sampling.max_frames {
             let len = xs.dim(1)?;
             let hidden = self
                 .trunk
-                .forward_causal(xs, &mut state, None)?
+                .forward_causal(xs, &mut state)?
                 .narrow(1, len - 1, 1)?;
             if !speaking {
                 let token = hidden
@@ -715,16 +902,16 @@ impl Lfm2AudioSpeaker {
                     .matmul(&self.tokens.t()?)?
                     .argmax(D::Minus1)?
                     .to_vec1::<u32>()?[0];
-                if token == self.turn_end {
+                if self.turn_ends.contains(&token) {
                     break;
                 }
                 speaking = token == self.audio_start;
                 xs = embed(&[token])?;
                 continue;
             }
-            let frame = self.output.frame(&hidden, sampling, &mut rng)?;
+            let frame = self.output.frame(&hidden, &frames, sampling, &mut rng)?;
             xs = self.output.embed(&frame)?.unsqueeze(0)?;
-            speaking = !ends_audio(&frame);
+            speaking = !self.output.ends_audio(&frame);
             if speaking {
                 frames.push(frame);
             }

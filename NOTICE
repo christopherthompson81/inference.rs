@@ -15,3 +15,7 @@ Vendored and adapted code carries its upstream license beside it:
 - third_party/ directories in crates/inference-fattn, inference-nn, inference-quant,
   inference-paged-attn, inference-core, inference-xatlas and the others: each README.md records
   the upstream project, revision and license of the code vendored there
+
+Chat templates of LiquidAI's LFM3-VL-2B, LFM3-Audio-2B and LFM3-Omni-2B, Copyright Liquid AI, Inc., are kept unchanged
+in the test fixtures crates/inference/tests/fixtures/small_vlm_tiny/lfm3_vl, lfm3_audio and lfm3_omni (chat_template.jinja,
+and in the GGUFs converted from them), under the LFM Open License v1.0 (LICENSES/LFM-Open-License-v1.0.txt).

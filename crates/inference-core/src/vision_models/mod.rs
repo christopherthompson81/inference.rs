@@ -78,6 +78,8 @@ pub(crate) mod kimi_vl;
 pub(crate) mod lfm2_audio;
 #[cfg(feature = "models-ssm")]
 pub(crate) mod lfm2_vl;
+#[cfg(feature = "models-ssm")]
+pub(crate) mod lfm3_vl;
 #[cfg(feature = "models-qwen")]
 pub(crate) mod lighton_ocr;
 #[cfg(feature = "models-llama")]

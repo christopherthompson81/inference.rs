@@ -254,37 +254,9 @@ impl DeviceMappedModelLoader for Lfm2VlLoader {
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = Lfm2VlConfig::from_json(config)?;
-        let cfg = cfg.text_config;
-        let head_dim = cfg.head_dim();
-        let hidden = cfg.hidden_size;
-        let intermediate = cfg.intermediate_size();
-        let mut sizes = Vec::with_capacity(cfg.num_hidden_layers);
-
-        for layer_type in cfg.layer_types() {
-            let operator_norm = hidden;
-            let ffn_norm = hidden;
-            let feed_forward = 3 * hidden * intermediate / weight_pack_factor;
-            let operator = match layer_type {
-                crate::lfm2::LayerType::Attention => {
-                    let q_dim = cfg.num_attention_heads * head_dim;
-                    let kv_dim = cfg.num_key_value_heads * head_dim;
-                    let projections = (hidden * q_dim + hidden * kv_dim * 2 + q_dim * hidden)
-                        / weight_pack_factor;
-                    projections + 2 * head_dim
-                }
-                crate::lfm2::LayerType::Conv => {
-                    let projections = (hidden * 3 * hidden + hidden * hidden) / weight_pack_factor;
-                    let conv = hidden * cfg.conv_l_cache;
-                    let bias = if cfg.conv_bias { 5 * hidden } else { 0 };
-                    projections + conv + bias
-                }
-            };
-
-            sizes
-                .push((operator_norm + ffn_norm + operator + feed_forward) * dtype.size_in_bytes());
-        }
-
-        Ok(sizes)
+        Ok(cfg
+            .text_config
+            .layer_sizes_in_bytes(dtype, weight_pack_factor))
     }
     fn num_layers(&self, config: &str) -> Result<usize> {
         let cfg = Lfm2VlConfig::from_json(config)?;
@@ -296,18 +268,7 @@ impl DeviceMappedModelLoader for Lfm2VlLoader {
     }
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         let cfg = Lfm2VlConfig::from_json(config)?;
-        let tc = cfg.text_config;
-        let head_dim = tc.head_dim();
-        Ok(Box::new(ModelConfigMetadata {
-            max_seq_len: tc.max_position_embeddings,
-            num_layers: tc.num_hidden_layers,
-            hidden_size: tc.hidden_size,
-            num_kv_heads: tc.num_key_value_heads,
-            num_attn_heads: tc.num_attention_heads,
-            sliding_window: None,
-            k_head_dim: head_dim,
-            v_head_dim: head_dim,
-            kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
-        }))
+        let text = cfg.text_config;
+        Ok(Box::new(text.paged_config(text.base_config())))
     }
 }

@@ -1,0 +1,77 @@
+{
+ "image_processor": {
+  "do_convert_rgb": true,
+  "do_normalize": true,
+  "do_rescale": true,
+  "do_resize": true,
+  "image_mean": [
+   0.5,
+   0.5,
+   0.5
+  ],
+  "image_std": [
+   0.5,
+   0.5,
+   0.5
+  ],
+  "merge_size": 2,
+  "patch_size": 16,
+  "resample": 3,
+  "rescale_factor": 0.00392156862745098,
+  "temporal_patch_size": 2,
+  "image_processor_type": "Lfm3VlImageProcessor",
+  "size": {
+   "longest_edge": 16777216,
+   "shortest_edge": 65536
+  }
+ },
+ "processor_class": "Lfm3OmniProcessor",
+ "video_processor": {
+  "do_convert_rgb": true,
+  "do_normalize": true,
+  "do_rescale": true,
+  "do_resize": true,
+  "image_mean": [
+   0.5,
+   0.5,
+   0.5
+  ],
+  "image_std": [
+   0.5,
+   0.5,
+   0.5
+  ],
+  "merge_size": 2,
+  "patch_size": 16,
+  "resample": 3,
+  "rescale_factor": 0.00392156862745098,
+  "temporal_patch_size": 2,
+  "cap_pixels_per_frame": false,
+  "do_sample_frames": true,
+  "fps": 2.0,
+  "max_frames": 384,
+  "max_video_tokens": 768,
+  "min_frames": 4,
+  "return_metadata": false,
+  "size": {
+   "longest_edge": 25165824,
+   "shortest_edge": 4096
+  },
+  "video_processor_type": "Lfm3VlVideoProcessor"
+ },
+ "feature_extractor": {
+  "encoder_stride": 8,
+  "feature_size": 128,
+  "hop_length": 160,
+  "log_floor": -12.0,
+  "n_fft": 400,
+  "normalization_divisor": 4.0,
+  "normalization_offset": 4.0,
+  "padding_side": "right",
+  "padding_value": 0.0,
+  "return_attention_mask": true,
+  "sampling_rate": 16000,
+  "win_length": 400,
+  "feature_extractor_type": "Lfm3OmniFeatureExtractor"
+ }
+}

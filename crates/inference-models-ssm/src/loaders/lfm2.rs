@@ -1,6 +1,6 @@
 use super::*;
 
-/// `NormalLoader` for an LFM2 hybrid attention/short-conv model.
+/// `NormalLoader` for an LFM2 or LFM3 hybrid attention/short-conv model.
 pub struct Lfm2Loader;
 
 impl NormalModelLoader for Lfm2Loader {
@@ -45,7 +45,8 @@ impl IsqModelLoader for Lfm2Loader {
             r"layers\.(\d+)\.self_attn\.q_proj\.(weight|bias)$",
             r"layers\.(\d+)\.self_attn\.k_proj\.(weight|bias)$",
             r"layers\.(\d+)\.self_attn\.v_proj\.(weight|bias)$",
-            r"layers\.(\d+)\.self_attn\.out_proj\.(weight|bias)$",
+            r"layers\.(\d+)\.self_attn\.(out_proj|o_proj)\.(weight|bias)$",
+            r"layers\.(\d+)\.self_attn\.gate_proj\.weight$",
             r"layers\.(\d+)\.conv\.in_proj\.(weight|bias)$",
             r"layers\.(\d+)\.conv\.out_proj\.(weight|bias)$",
             r"layers\.(\d+)\.feed_forward\.w1\.(weight|bias)$",
@@ -102,66 +103,10 @@ impl DeviceMappedModelLoader for Lfm2Loader {
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
         let cfg = crate::lfm2::Config::from_json(config)?;
-        let head_dim = cfg.head_dim();
-        let hidden = cfg.hidden_size;
-        let intermediate = cfg.intermediate_size();
-        let mut sizes = Vec::with_capacity(cfg.num_hidden_layers);
-
-        for (layer_idx, layer_type) in cfg.layer_types().into_iter().enumerate() {
-            let operator_norm = hidden;
-            let ffn_norm = hidden;
-            let feed_forward = match cfg.feed_forward_type(layer_idx) {
-                crate::lfm2::FeedForwardType::Dense => {
-                    3 * hidden * intermediate / weight_pack_factor
-                }
-                crate::lfm2::FeedForwardType::Moe => {
-                    let gate = hidden * cfg.num_experts;
-                    let expert_bias = if cfg.use_expert_bias {
-                        cfg.num_experts
-                    } else {
-                        0
-                    };
-                    let experts = 3 * cfg.num_experts * hidden * cfg.moe_intermediate_size
-                        / weight_pack_factor;
-                    gate + expert_bias + experts
-                }
-            };
-            let operator = match layer_type {
-                crate::lfm2::LayerType::Attention => {
-                    let q_dim = cfg.num_attention_heads * head_dim;
-                    let kv_dim = cfg.num_key_value_heads * head_dim;
-                    let projections = (hidden * q_dim + hidden * kv_dim * 2 + q_dim * hidden)
-                        / weight_pack_factor;
-                    projections + 2 * head_dim
-                }
-                crate::lfm2::LayerType::Conv => {
-                    let projections = (hidden * 3 * hidden + hidden * hidden) / weight_pack_factor;
-                    let conv = hidden * cfg.conv_l_cache;
-                    let bias = if cfg.conv_bias { 5 * hidden } else { 0 };
-                    projections + conv + bias
-                }
-            };
-
-            sizes
-                .push((operator_norm + ffn_norm + operator + feed_forward) * dtype.size_in_bytes());
-        }
-        Ok(sizes)
+        Ok(cfg.layer_sizes_in_bytes(dtype, weight_pack_factor))
     }
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
         let cfg = crate::lfm2::Config::from_json(config)?;
-        let head_dim = cfg.head_dim();
-        let cfg = ModelConfigMetadata {
-            max_seq_len: cfg.max_position_embeddings,
-            num_layers: cfg.num_hidden_layers,
-            hidden_size: cfg.hidden_size,
-            num_kv_heads: cfg.num_key_value_heads,
-            num_attn_heads: cfg.num_attention_heads,
-            sliding_window: None,
-            k_head_dim: head_dim,
-            v_head_dim: head_dim,
-            kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
-        };
-
-        Ok(Box::new(cfg))
+        Ok(Box::new(cfg.paged_config(cfg.base_config())))
     }
 }
