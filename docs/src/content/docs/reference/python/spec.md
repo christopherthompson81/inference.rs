@@ -911,6 +911,14 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.BLOOM` | `'bloom'` |
 | `NormalLoaderType.MPT` | `'mpt'` |
 | `NormalLoaderType.REFACT` | `'refact'` |
+| `NormalLoaderType.FALCON` | `'falcon'` |
+| `NormalLoaderType.GPT_BIGCODE` | `'gpt_bigcode'` |
+| `NormalLoaderType.STABLELM` | `'stablelm'` |
+| `NormalLoaderType.XVERSE` | `'xverse'` |
+| `NormalLoaderType.ORION` | `'orion'` |
+| `NormalLoaderType.GROK` | `'grok'` |
+| `NormalLoaderType.MAINCODER` | `'maincoder'` |
+| `NormalLoaderType.CHATGLM` | `'chatglm'` |
 | `NormalLoaderType.BAICHUAN` | `'baichuan'` |
 | `NormalLoaderType.GPT_NEOX` | `'gpt_neox'` |
 | `NormalLoaderType.FLINT` | `'flint'` |

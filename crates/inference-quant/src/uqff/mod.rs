@@ -448,6 +448,16 @@ pub struct StoredPart {
 }
 
 impl StoredPart {
+    /// `module` by the name the checkpoint has it under.
+    pub const fn whole(module: &'static str, within: &'static str) -> Self {
+        Self {
+            module,
+            within,
+            index: 0,
+            of: 1,
+        }
+    }
+
     fn read(self, stored: &Tensor) -> Result<Tensor> {
         let rows = stored.dim(0)?;
         if !rows.is_multiple_of(self.of) {
@@ -706,7 +716,7 @@ impl ShardedVarBuilder {
         } else {
             return self.base.get_with_hints_dtype(expected, name, hints, dtype);
         };
-        let weight = hints.apply_to(&weight)?.contiguous()?;
+        // callers name the whole tensor's shape, whatever part of it they take
         if weight.shape() != &expected {
             return Err(inference_tensor::Error::UnexpectedShape {
                 msg: format!(
@@ -717,7 +727,7 @@ impl ShardedVarBuilder {
                 got: weight.shape().clone(),
             });
         }
-        Ok(weight)
+        hints.apply_to(&weight)?.contiguous()
     }
 
     /// Set the device of the VarBuilder.
@@ -829,7 +839,7 @@ mod tests {
         };
         let weight = layer
             .pp("c_fc")
-            .get_with_hints((2, 2), "weight", second)?
+            .get_with_hints((3, 2), "weight", second)?
             .to_vec2::<f32>()?;
         assert_eq!(weight, [[1., 4.], [2., 5.]]);
         assert!(layer.pp("c_fc").get((2, 3), "weight").is_err());
@@ -917,6 +927,25 @@ mod tests {
         assert!(attn(0).pp("v_proj").contains_tensor("weight"));
         assert!(!attn(1).pp("v_proj").contains_tensor("weight"));
         assert_eq!(attn(1).pp("k_proj").get((4, 2), "weight")?.dims(), [4, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_renamed_module_is_read_in_shards() -> Result<()> {
+        let stored = Tensor::arange(0f32, 8., &Device::Cpu)?.reshape((4, 2))?;
+        let backend = HashMap::from([("mlp.dense_h_to_4h.weight".to_string(), stored)]);
+        let vb = ShardedSafeTensors::wrap(backend, DType::F32, Device::Cpu)
+            .with_stored_parts(&[StoredPart::whole("gate_up_proj", "dense_h_to_4h")])
+            .pp("mlp")
+            .pp("gate_up_proj");
+        let up = Shard::Simple {
+            dim: 0,
+            rank: 1,
+            world_size: 2,
+        };
+        let read = vb.get_with_hints((4, 2), "weight", up)?;
+        assert_eq!(read.to_vec2::<f32>()?, [[4., 5.], [6., 7.]]);
+        assert!(vb.get_with_hints((2, 2), "weight", up).is_err());
         Ok(())
     }
 

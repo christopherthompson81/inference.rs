@@ -817,6 +817,17 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         }
         "GPT2LMHeadModel" => Some(Architecture::Gpt(gpt::GptFamily::Gpt2)),
         "RuGPT3XLForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::RuGpt3Xl)),
+        "FalconForCausalLM" | "RWForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Falcon)),
+        "GPTBigCodeForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::StarCoder)),
+        "CodeShellForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::CodeShell)),
+        "ChatGLMModel" | "ChatGLMForConditionalGeneration" => {
+            Some(Architecture::Gpt(gpt::GptFamily::ChatGlm))
+        }
+        "MaincoderForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Maincoder)),
+        "GrokForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Grok)),
+        "OrionForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Orion)),
+        "XverseForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Xverse)),
+        "StableLmForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::StableLm)),
         "BloomForCausalLM" | "BloomModel" => Some(Architecture::Gpt(gpt::GptFamily::Bloom)),
         "MPTForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Mpt)),
         "GPTRefactForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Refact)),

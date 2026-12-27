@@ -82,6 +82,10 @@ fn adjacent_rope() -> Value {
     json!({QK_ROPE_LAYOUT_CONFIG_KEY: "adjacent"})
 }
 
+fn half_split_rope() -> Value {
+    json!({QK_ROPE_LAYOUT_CONFIG_KEY: "half_split"})
+}
+
 /// The CPU, and the GPU where there is one.
 fn devices() -> Vec<Option<&'static str>> {
     let mut devices = vec![None];
@@ -540,7 +544,14 @@ async fn alibi_on_vulkan() -> anyhow::Result<()> {
         return Ok(());
     }
     let mut failures = Vec::new();
-    for name in ["bloom", "mpt", "refact", "baichuan_13b", "jais"] {
+    for name in [
+        "bloom",
+        "mpt",
+        "refact",
+        "baichuan_13b",
+        "falcon_rw",
+        "jais",
+    ] {
         let golden = golden(name)?;
         let dir = checkpoint(name, None)?;
         for paged in [false, true] {
@@ -583,6 +594,20 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "mpt",
         "mpt_learned",
         "refact",
+        "falcon",
+        "falcon_40b",
+        "falcon_11b",
+        "falcon_rw",
+        "starcoder",
+        "codeshell",
+        "orion",
+        "xverse",
+        "stablelm",
+        "stablelm_12b",
+        "chatglm",
+        "chatglm4",
+        "maincoder",
+        "grok",
         "baichuan",
         "baichuan_13b",
         "flint",
@@ -1185,6 +1210,211 @@ async fn refact() -> anyhow::Result<()> {
         paged: true,
         gguf_alone: true,
         wrong: vec![json!({"layer_norm_epsilon": 0.1})],
+    })
+    .await
+}
+
+/// One norm and one K/V head, the 7B's.
+#[tokio::test]
+async fn falcon() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "falcon",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_theta": 500.0}),
+            json!({"activation": "relu"}),
+            json!({"layer_norm_epsilon": 0.1}),
+        ],
+    })
+    .await
+}
+
+/// Grouped K/V, and a norm each for the attention and the feed-forward.
+#[tokio::test]
+async fn falcon_40b() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "falcon_40b",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"rope_theta": 500.0})],
+    })
+    .await
+}
+
+/// Falcon 2's: grouped K/V with one norm.
+#[tokio::test]
+async fn falcon_11b() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "falcon_11b",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"rope_theta": 10_000.0})],
+    })
+    .await
+}
+
+/// Sequential blocks with biases, and ALiBi scaled with the scores.
+#[tokio::test]
+async fn falcon_rw() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "falcon_rw",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![json!({"alibi": false}), json!({"bias": false})],
+    })
+    .await
+}
+
+/// A position table and one K/V head.
+#[tokio::test]
+async fn starcoder() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "starcoder",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"scale_attn_weights": false}),
+            json!({"activation_function": "relu"}),
+        ],
+    })
+    .await
+}
+
+/// RoPE and grouped K/V in StarCoder's blocks.
+#[tokio::test]
+async fn codeshell() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "codeshell",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_scaling": {"type": "linear", "factor": 4.0}}),
+        ],
+    })
+    .await
+}
+
+/// Llama's decoder with LayerNorms.
+#[tokio::test]
+async fn orion() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "orion",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rms_norm_eps": 0.1}),
+            json!({"rope_theta": 500.0}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn xverse() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "xverse",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"rope_theta": 500.0})],
+    })
+    .await
+}
+
+/// A quarter of each head rotated, and biases on q, k and v.
+#[tokio::test]
+async fn stablelm() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "stablelm",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"partial_rotary_factor": 1.0}),
+            json!({"use_qkv_bias": false}),
+        ],
+    })
+    .await
+}
+
+/// Norms of each head's queries and keys, and a feed-forward beside the attention.
+#[tokio::test]
+async fn stablelm_12b() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "stablelm_12b",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"partial_rotary_factor": 1.0}),
+            json!({"qk_layernorm": false}),
+        ],
+    })
+    .await
+}
+
+/// Half of each head rotated, q, k and v in one projection and the gate in the up projection.
+#[tokio::test]
+async fn chatglm() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "chatglm",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            half_split_rope(),
+            json!({"rope_ratio": 50.0}),
+            json!({"add_qkv_bias": false}),
+        ],
+    })
+    .await
+}
+
+/// GLM-4's, whose RoPE has another base.
+#[tokio::test]
+async fn chatglm4() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "chatglm4",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![half_split_rope(), json!({"rope_ratio": 1.0})],
+    })
+    .await
+}
+
+/// Queries and keys normed after the rotation.
+#[tokio::test]
+async fn maincoder() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "maincoder",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            half_split_rope(),
+            json!({"use_qk_norm": false}),
+            json!({"rope_theta": 500.0}),
+        ],
+    })
+    .await
+}
+
+/// Two GELU-gated experts a token, capped attention scores and a scale each for them, the embeddings and the logits.
+#[tokio::test]
+async fn grok() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "grok",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"attn_output_multiplier": 0.25}),
+            json!({"embedding_multiplier_scale": 4.0}),
+            json!({"output_multiplier_scale": 1.0}),
+            json!({"num_experts_per_tok": 1}),
+            json!({"hidden_act": "silu"}),
+        ],
     })
     .await
 }

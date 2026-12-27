@@ -636,6 +636,52 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("replit/replit-code-v1_5-3b")],
             },
+            Self::Falcon => ArchMetadata {
+                families: &["Falcon 1", "Falcon 2"],
+                modalities: m,
+                examples: &[ex!("tiiuae/falcon-7b"), ex!("tiiuae/falcon-11B")],
+            },
+            Self::BigCode => ArchMetadata {
+                families: &["StarCoder 1", "CodeShell"],
+                modalities: m,
+                examples: &[
+                    ex!("bigcode/tiny_starcoder_py"),
+                    ex!("WisdomShell/CodeShell-7B"),
+                ],
+            },
+            Self::StableLm => ArchMetadata {
+                families: &["StableLM"],
+                modalities: m,
+                examples: &[
+                    ex!("stabilityai/stablelm-2-1_6b"),
+                    ex!("stabilityai/stablelm-2-12b"),
+                ],
+            },
+            Self::Xverse => ArchMetadata {
+                families: &["XVERSE"],
+                modalities: m,
+                examples: &[ex!("xverse/XVERSE-7B-Chat"), ex!("xverse/XVERSE-13B-Chat")],
+            },
+            Self::Orion => ArchMetadata {
+                families: &["Orion"],
+                modalities: m,
+                examples: &[ex!("OrionStarAI/Orion-14B-Chat")],
+            },
+            Self::Grok => ArchMetadata {
+                families: &["Grok 1"],
+                modalities: m,
+                examples: &[ex!("keyfan/grok-1-hf")],
+            },
+            Self::Maincoder => ArchMetadata {
+                families: &["Maincoder"],
+                modalities: m,
+                examples: &[ex!("Maincode/Maincoder-1B")],
+            },
+            Self::ChatGlm => ArchMetadata {
+                families: &["ChatGLM 2 and 3", "GLM-4 9B (`THUDM/glm-4-9b-chat`)"],
+                modalities: m,
+                examples: &[ex!("THUDM/chatglm3-6b"), ex!("THUDM/glm-4-9b-chat")],
+            },
             Self::Refact => ArchMetadata {
                 families: &["Refact"],
                 modalities: m,

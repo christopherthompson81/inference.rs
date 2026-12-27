@@ -105,7 +105,7 @@ impl RefactConfig {
             of,
         };
         let vb = vb.with_stored_parts(&[
-            part("q_proj", "q", 0, 1),
+            StoredPart::whole("q_proj", "q"),
             part("k_proj", KEY_VALUE, 0, 2),
             part("v_proj", KEY_VALUE, 1, 2),
             part("gate_proj", GATE_UP, 0, 2),

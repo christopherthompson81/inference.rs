@@ -356,6 +356,17 @@ pub fn convert_gguf_metadata_to_hf_tokenizer(
     {
         props.pre = Some("llama-bpe".to_string());
     }
+    if props.scores.is_none()
+        && architecture
+            .and_then(|value| value.to_string().ok())
+            .is_some_and(|name| name == "xverse")
+    {
+        // the converter drops the merges, whose results the vocabulary holds in order, and the missing space prefix
+        #[allow(clippy::cast_precision_loss)]
+        let by_id = (0..props.tokens.len()).map(|id| -(id as f32));
+        props.scores = Some(by_id.collect());
+        props.add_space_prefix.get_or_insert(false);
+    }
     if props.pre.as_deref() == Some(SARVAM_PRE_TOKENIZER) {
         restore_escaped_spaces(&mut props.tokens);
     }
@@ -755,7 +766,7 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             ignore_merges: false,
             normalize_nfc: false,
         },
-        "qwen2" | "deepseek-r1-qwen" => BpePreTokenizerSpec {
+        "qwen2" | "deepseek-r1-qwen" | "stablelm2" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Qwen2,
             regexes: &[QWEN2_REGEX],
             ignore_merges: false,
@@ -816,12 +827,14 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             normalize_nfc: false,
         },
         // Granite 3.x / 4.1 convert as refact and EXAONE 3 as exaone: llama.cpp splits both exactly as starcoder
-        "starcoder" | "smollm" | "refact" | "exaone" | "mellum2" => BpePreTokenizerSpec {
-            kind: BpePreTokenizerKind::Starcoder,
-            regexes: &["\\p{N}", GPT2_REGEX],
-            ignore_merges: false,
-            normalize_nfc: false,
-        },
+        "starcoder" | "smollm" | "refact" | "codeshell" | "exaone" | "mellum2" => {
+            BpePreTokenizerSpec {
+                kind: BpePreTokenizerKind::Starcoder,
+                regexes: &["\\p{N}", GPT2_REGEX],
+                ignore_merges: false,
+                normalize_nfc: false,
+            }
+        }
         // Command R to Command A split as starcoder does, over composed characters
         "command-r" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Starcoder,
@@ -838,7 +851,8 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
         "glm4" | "chatglm-bpe" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Glm4,
             regexes: &[LLAMA3_REGEX],
-            ignore_merges: false,
+            // tiktoken's, which some tokens of the ChatGLM vocabulary have no other way to
+            ignore_merges: pre == "chatglm-bpe",
             normalize_nfc: false,
         },
         "deepseek-llm" => BpePreTokenizerSpec {
@@ -1134,7 +1148,9 @@ fn bpe_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
         pre_tokenizer.kind
     );
 
-    let (vocab, merges) = bpe_vocab_and_merges(p)?;
+    let (vocab, mut merges) = bpe_vocab_and_merges(p)?;
+    // a tiktoken token that no two others make, which the ChatGLM converter writes as more parts; a space is no byte's
+    merges.retain(|(_, right)| !right.contains(' '));
     let PropsGGUF { bos, eos, unk, .. } = *p;
 
     let mut bpe = BpeBuilder::new()
@@ -2104,6 +2120,8 @@ mod tests {
             ("starcoder", BpePreTokenizerKind::Starcoder, false, false, 2),
             ("smollm", BpePreTokenizerKind::Starcoder, false, false, 2),
             ("refact", BpePreTokenizerKind::Starcoder, false, false, 2),
+            ("codeshell", BpePreTokenizerKind::Starcoder, false, false, 2),
+            ("stablelm2", BpePreTokenizerKind::Qwen2, false, false, 1),
             ("command-r", BpePreTokenizerKind::Starcoder, false, true, 2),
             (
                 "cohere2moe",
@@ -2114,6 +2132,7 @@ mod tests {
             ),
             ("tiny_aya", BpePreTokenizerKind::Cohere2Moe, false, false, 2),
             ("glm4", BpePreTokenizerKind::Glm4, false, false, 1),
+            ("chatglm-bpe", BpePreTokenizerKind::Glm4, true, false, 1),
             (
                 "deepseek-llm",
                 BpePreTokenizerKind::DeepSeekLlm,
@@ -2302,6 +2321,21 @@ mod tests {
         Ok(())
     }
 
+    // tiktoken finds a token that no merge makes where it is the whole word, and nowhere else
+    #[test]
+    fn chatglm_merges_of_three_parts_are_whole_words_only() -> Result<()> {
+        let mut props = test_bpe_props(Some("chatglm-bpe"));
+        let tokens = ["<eos>", "a", "b", "c", "d", "abc"];
+        props.tokens = tokens.map(str::to_string).to_vec();
+        props.merges = Some(vec!["a b c".to_string()]);
+        let (tokenizer, _) = bpe_tokenizer(&props)?;
+        for (text, ids) in [("abc", &[5][..]), ("abcd", &[1, 2, 3, 4])] {
+            let encoding = tokenizer.encode_fast(text, false);
+            assert_eq!(encoding.map_err(anyhow::Error::msg)?.get_ids(), ids);
+        }
+        Ok(())
+    }
+
     #[test]
     fn dbrx_profile_keeps_three_digit_chunks() -> Result<()> {
         let mut props = test_bpe_props(Some("dbrx"));
@@ -2383,6 +2417,29 @@ mod tests {
             added_token_kind("gemma4", GGML_TOKEN_TYPE_USER_DEFINED),
             Some(AddedTokenKind::Special)
         );
+    }
+
+    // no scores and no merges: "bc" merges before "ab", which llama.cpp takes for being first in the text
+    #[test]
+    fn xverse_vocabularies_merge_in_their_order() -> Result<()> {
+        let tokens = [
+            "<sep>", "<s>", "</s>", "\u{2581}", "a", "b", "c", "bc", "ab",
+        ];
+        let string = |text: &str| Value::String(text.to_string());
+        let values = HashMap::from([
+            ("general.architecture".to_string(), string("xverse")),
+            ("tokenizer.ggml.model".to_string(), string("llama")),
+            (
+                "tokenizer.ggml.tokens".to_string(),
+                Value::Array(tokens.map(string).to_vec()),
+            ),
+            ("tokenizer.ggml.bos_token_id".to_string(), Value::U32(1)),
+            ("tokenizer.ggml.eos_token_id".to_string(), Value::U32(2)),
+        ]);
+        let tokenizer = convert_gguf_metadata_to_hf_tokenizer(&values)?.tokenizer;
+        let encoding = tokenizer.encode("abc", true).map_err(anyhow::Error::msg)?;
+        assert_eq!(encoding.get_tokens(), ["a", "bc"]);
+        Ok(())
     }
 
     // llama.cpp merges the best-scoring pair first: "bc" (-5) before "ab" (-6), where Unigram's best path is "ab" "c"
