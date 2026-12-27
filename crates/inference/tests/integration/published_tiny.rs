@@ -540,7 +540,14 @@ async fn alibi_on_vulkan() -> anyhow::Result<()> {
         return Ok(());
     }
     let mut failures = Vec::new();
-    for name in ["bloom", "mpt", "refact", "baichuan_13b", "jais"] {
+    for name in [
+        "bloom",
+        "mpt",
+        "refact",
+        "baichuan_13b",
+        "falcon_rw",
+        "jais",
+    ] {
         let golden = golden(name)?;
         let dir = checkpoint(name, None)?;
         for paged in [false, true] {
@@ -583,6 +590,12 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "mpt",
         "mpt_learned",
         "refact",
+        "falcon",
+        "falcon_40b",
+        "falcon_11b",
+        "falcon_rw",
+        "starcoder",
+        "codeshell",
         "baichuan",
         "baichuan_13b",
         "flint",
@@ -1185,6 +1198,89 @@ async fn refact() -> anyhow::Result<()> {
         paged: true,
         gguf_alone: true,
         wrong: vec![json!({"layer_norm_epsilon": 0.1})],
+    })
+    .await
+}
+
+/// One norm and one K/V head, the 7B's.
+#[tokio::test]
+async fn falcon() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "falcon",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_theta": 500.0}),
+            json!({"activation": "relu"}),
+            json!({"layer_norm_epsilon": 0.1}),
+        ],
+    })
+    .await
+}
+
+/// Grouped K/V, and a norm each for the attention and the feed-forward.
+#[tokio::test]
+async fn falcon_40b() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "falcon_40b",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"rope_theta": 500.0})],
+    })
+    .await
+}
+
+/// Falcon 2's: grouped K/V with one norm.
+#[tokio::test]
+async fn falcon_11b() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "falcon_11b",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"rope_theta": 10_000.0})],
+    })
+    .await
+}
+
+/// Sequential blocks with biases, and ALiBi scaled with the scores.
+#[tokio::test]
+async fn falcon_rw() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "falcon_rw",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![json!({"alibi": false}), json!({"bias": false})],
+    })
+    .await
+}
+
+/// A position table and one K/V head.
+#[tokio::test]
+async fn starcoder() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "starcoder",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"scale_attn_weights": false}),
+            json!({"activation_function": "relu"}),
+        ],
+    })
+    .await
+}
+
+/// RoPE and grouped K/V in StarCoder's blocks.
+#[tokio::test]
+async fn codeshell() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "codeshell",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_scaling": {"type": "linear", "factor": 4.0}}),
+        ],
     })
     .await
 }

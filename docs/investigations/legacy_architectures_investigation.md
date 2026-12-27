@@ -32,7 +32,7 @@ The rest of the list over them:
 | Bloom | LayerNorm, `QkvByKvHead`, ALiBi, plain GELU MLP | a LayerNorm of the embeddings with weights |
 | MPT | LayerNorm without bias, fused q/k/v, ALiBi, optional clip and q/k norm, no biases | - |
 | Falcon 1 | `QkvByKvHead` with one K/V head or groups, RoPE, parallel with one norm (7B) or two (40B) | - |
-| StarCoder 1 | GPT-2 with `num_kv_heads: 1` | - |
+| StarCoder 1 | GPT-2 with `num_kv_heads: 1`, its learned positions included | - |
 | Refact | RMS norm, one K/V head, ALiBi, gated MLP | - |
 | CodeShell | GPT-2's blocks, grouped K/V, RoPE in place of the table | - |
 | Baichuan 1 and 2 | Llama with a fused `W_pack`; the 13B has ALiBi, the 2's head has unit rows | - |
@@ -418,3 +418,99 @@ dev build of the CLI; f32 and bf16 twice, alternating.
 **Implication:** f32 costs a factor of four in decode and up to five in prompts, more than its bytes, since it leaves fattn for the
 gathered path. f16 runs at bf16's speed and at f32's accuracy here (Run 16: PPL 25.42 for 25.38, KLD 0.0016). The default stays f32, as
 Pythia's does; f16 as the default of both small models is a choice still to make.
+
+## Run 20 - 2026-12-27 00:48 to 01:21
+
+**Question:** do tiny checkpoints of the RoPE group score the same in their published code and in llama.cpp?
+
+**Command:** `published_tiny_reference.py --only <name>` for each fixture below, each with the model's own code from its repository
+(transformers' for Falcon, StarCoder and StableLM).
+
+**Finding:** the same greedy tokens everywhere. The largest difference of a logit, llama.cpp's f32 to the Python:
+
+| Fixture | Difference |
+| --- | --- |
+| falcon (7B), falcon_40b, falcon_11b | 0.0019, 0.0017, 0.0018 |
+| starcoder | 0.0014 |
+| orion, xverse | 4.7e-6, 4.2e-6 |
+| stablelm, stablelm_12b | 1.1e-5, 5.3e-6 |
+| chatglm (3), chatglm4 | 3.2e-6, 3.5e-6 |
+| maincoder | 9.8e-6 |
+| grok | 0.0009 |
+| falcon_rw, codeshell | Python alone |
+
+The thousandths are llama.cpp's half-precision GELU table, as with GPT-2. What did not go straight through:
+
+- StarCoder 1 has learned positions, not RoPE: GPT-2 with one K/V head. CodeShell has the same blocks with RoPE and grouped K/V.
+- Falcon-RW has ALiBi, two norms in sequence and biases. llama.cpp's `falcon` has none of these, so there is no GGUF of it.
+- transformers' eager Falcon adds the ALiBi bias twice, once in the mask. Its sdpa path and the published code add it once; the golden
+  is sdpa's.
+- llama.cpp writes no `output.weight` for CodeShell's tied head but asks for one when it loads, so what its converter writes today does not
+  load there. Older files hold the matrix as `output.weight` alone.
+- llama.cpp's converter takes Falcon 7B's K/V heads from `num_kv_heads`, which current transformers fills with the number of heads although
+  `multi_query` says one. The fixture is converted from a config that says 1.
+- XVERSE's converter writes a SentencePiece vocabulary with neither scores nor merges.
+- Grok's Python does not renormalize the two experts' weights and llama.cpp does. The norm after the experts removes the difference.
+- ChatGLM's Python counts positions by itself, and its cache changed layout between 3 and GLM-4: the first GLM-4 golden was wrong from
+  that and was made again.
+
+**Implication:** the goldens hold. Falcon and StarCoder come first.
+
+## Run 21 - 2026-12-27 01:40
+
+**Question:** do Falcon 1 and 2, StarCoder 1 and CodeShell score as their references, from safetensors and GGUF?
+
+**Command:** `scripts/local_ci.sh --lint`, then `--cuda` and `--tests` with `--filter` on `published_tiny::(falcon.*|starcoder|codeshell|
+bloom|gpt2)`, inference-gguf and the sizing and metadata tests.
+
+**Finding:** lint clean; 276 tests pass in each mode, our converter's files byte for byte llama.cpp's.
+
+**Implication:** two families, `falcon.rs` and `bigcode.rs`, and nothing new in the shared decoder. Next, whether the tests see mistakes, and
+real weights.
+
+## Run 22 - 2026-12-27 01:49 to 01:56
+
+**Question:** do real checkpoints score as in transformers and llama.cpp?
+
+**Command:** `scripts/causal_lm_parity.py` on tiny_starcoder_py and Falcon-RW 1B, CPU f32 and CUDA; `perplexity --kld-base-write` on the
+Q4_K_S files of a Falcon 7B chat model and of CodeShell 7B, 40 chunks of 512 tokens of this repository's text on the 3090, then
+`llama-perplexity --kl-divergence` against them.
+
+**Finding:** against transformers, the same 24 greedy tokens on the CPU:
+
+| Checkpoint | Run | KL (mean) | Largest difference | Same top token |
+| --- | --- | --- | --- | --- |
+| tiny_starcoder_py | CPU f32 | under 1e-8 | 0.0000 | 100% |
+| tiny_starcoder_py | CUDA f32 | 1.8e-7 | 0.007 | 100% |
+| tiny_starcoder_py | CUDA bf16 | 0.00023 | 0.18 | 100% |
+| Falcon-RW 1B | CPU f32 | 6.9e-6 | 0.080 | 100% |
+| Falcon-RW 1B, exact slopes there | CPU f32 | under 1e-7 | 0.0001 | 100% |
+| Falcon-RW 1B, exact slopes there | CUDA f32 | 3e-8 | 0.007 | 100% |
+| Falcon-RW 1B, exact slopes there | CUDA bf16 | 0.0018 | 0.58 | 91.8% |
+
+Falcon-RW's 0.080 was not ours: `build_alibi_tensor` rounds ALiBi's slopes and distances to bf16 whatever the model's dtype. With that line in
+f32 the difference is gone. We keep the exact ones.
+
+Against llama.cpp on CUDA:
+
+| File | PPL, ours | PPL, llama.cpp | KLD (mean) | KLD (median) |
+| --- | --- | --- | --- | --- |
+| Falcon 7B Q4_K_S | 12.81 | 12.82 | 0.0012 | 0.0008 |
+| CodeShell 7B Q4_K_S | 14.69 | 14.72 | 0.0006 | 0.0003 |
+
+The tokens are the same but for a written `\n` in the text, which `llama-tokenize -f` turns into a line break. The CodeShell file is one of the
+older ones, with `output.weight` alone, so it also checks that binding.
+
+**Implication:** all four load and score right, and none needs f32 by default: Falcon-RW's 0.0018 is a tenth of Bloom 560M's loss.
+
+## Run 23 - 2026-12-27 01:56
+
+**Question:** do the new tests see mistakes in what they cover, past the config edits each already checks?
+
+**Command:** `published_tiny::(falcon.*|starcoder|codeshell)` with three breaks at once: Falcon's fused q, k and v read as if in order, its two
+norms swapped in the GGUF bindings, StarCoder's position table left out.
+
+**Finding:** falcon_rw, falcon_11b and falcon_40b fail from safetensors, falcon_40b from the GGUF too, and starcoder everywhere. The 7B's test passes,
+as it should: with one K/V head the stored order is ours. CodeShell passes, being in order as well; its config edits cover its RoPE.
+
+**Implication:** Falcon, StarCoder and CodeShell are done. Falcon-RW is in `alibi_on_vulkan` too, which passes.

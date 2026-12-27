@@ -816,12 +816,14 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             normalize_nfc: false,
         },
         // Granite 3.x / 4.1 convert as refact and EXAONE 3 as exaone: llama.cpp splits both exactly as starcoder
-        "starcoder" | "smollm" | "refact" | "exaone" | "mellum2" => BpePreTokenizerSpec {
-            kind: BpePreTokenizerKind::Starcoder,
-            regexes: &["\\p{N}", GPT2_REGEX],
-            ignore_merges: false,
-            normalize_nfc: false,
-        },
+        "starcoder" | "smollm" | "refact" | "codeshell" | "exaone" | "mellum2" => {
+            BpePreTokenizerSpec {
+                kind: BpePreTokenizerKind::Starcoder,
+                regexes: &["\\p{N}", GPT2_REGEX],
+                ignore_merges: false,
+                normalize_nfc: false,
+            }
+        }
         // Command R to Command A split as starcoder does, over composed characters
         "command-r" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Starcoder,
@@ -2104,6 +2106,7 @@ mod tests {
             ("starcoder", BpePreTokenizerKind::Starcoder, false, false, 2),
             ("smollm", BpePreTokenizerKind::Starcoder, false, false, 2),
             ("refact", BpePreTokenizerKind::Starcoder, false, false, 2),
+            ("codeshell", BpePreTokenizerKind::Starcoder, false, false, 2),
             ("command-r", BpePreTokenizerKind::Starcoder, false, true, 2),
             (
                 "cohere2moe",

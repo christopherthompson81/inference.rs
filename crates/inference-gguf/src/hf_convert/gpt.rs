@@ -1,5 +1,5 @@
-//! GPT-2, ruGPT-3 XL, GPT-NeoX, Bloom, MPT, Refact and Baichuan HF-to-GGUF converters matching llama.cpp's
-//! `conversion/{gpt2,gptneox,bloom,mpt,refact,baichuan}.py`.
+//! GPT-2, ruGPT-3 XL, GPT-NeoX, Bloom, MPT, Refact, Baichuan, Falcon, StarCoder and CodeShell HF-to-GGUF converters
+//! matching llama.cpp's `conversion/{gpt2,gptneox,bloom,mpt,refact,baichuan,falcon,starcoder,codeshell}.py`.
 
 use anyhow::{Context, Result};
 use serde_json::Value as Json;
@@ -110,13 +110,26 @@ const BAICHUAN_BLOCK: [(&str, &str); 6] = [
     ("mlp.up_proj", "ffn_up"),
     ("mlp.down_proj", "ffn_down"),
 ];
+const FALCON_BLOCK: [(&str, &str); 7] = [
+    ("input_layernorm", "attn_norm"),
+    ("ln_mlp", "attn_norm"),
+    ("ln_attn", "attn_norm_2"),
+    ("self_attention.query_key_value", "attn_qkv"),
+    ("self_attention.dense", "attn_output"),
+    ("mlp.dense_h_to_4h", "ffn_up"),
+    ("mlp.dense_4h_to_h", "ffn_down"),
+];
+// whatever the config says of its length
+const FALCON_CONTEXT: usize = 2048;
+const DEFAULT_ROPE_THETA: f64 = 10_000.0;
 const REFACT_FFN_MULTIPLE: usize = 256;
 const MPT_NORM_EPS: f64 = 1e-5;
 const QKV: &str = "attn_qkv";
 const SEPARATE_QUERY: &str = "q_proj";
 const SEPARATE_KEY_VALUE: [&str; 2] = ["k_proj", "v_proj"];
 // buffers older checkpoints saved
-const BUFFERS: [&str; 6] = [
+const BUFFERS: [&str; 7] = [
+    "attn.rotary_emb.inv_freq",
     "attn.bias",
     "attn.masked_bias",
     "attention.bias",
@@ -134,6 +147,9 @@ pub(super) enum GptFamily {
     Mpt,
     Refact,
     Baichuan,
+    Falcon,
+    StarCoder,
+    CodeShell,
 }
 
 struct Names {
@@ -153,12 +169,15 @@ impl GptFamily {
             Self::Mpt => "mpt",
             Self::Refact => "refact",
             Self::Baichuan => "baichuan",
+            Self::Falcon => "falcon",
+            Self::StarCoder => "starcoder",
+            Self::CodeShell => "codeshell",
         }
     }
 
     fn names(self) -> Names {
         match self {
-            Self::Gpt2 => Names {
+            Self::Gpt2 | Self::StarCoder | Self::CodeShell => Names {
                 model: "transformer.",
                 layers: "h.",
                 root: &GPT2_ROOT,
@@ -181,6 +200,12 @@ impl GptFamily {
                 layers: "h.",
                 root: &BLOOM_ROOT,
                 block: &BLOOM_BLOCK,
+            },
+            Self::Falcon => Names {
+                model: "transformer.",
+                layers: "h.",
+                root: &BLOOM_ROOT,
+                block: &FALCON_BLOCK,
             },
             Self::Mpt => Names {
                 model: "transformer.",
@@ -227,6 +252,10 @@ pub(super) fn convert(
         }
         GptFamily::NeoX => neox_metadata(&hp, &mut w)?,
         GptFamily::Bloom => bloom_metadata(&hp, outtype, &mut w)?,
+        GptFamily::Falcon => falcon_metadata(&hp, outtype, &mut w)?,
+        GptFamily::StarCoder | GptFamily::CodeShell => {
+            bigcode_metadata(family, &hp, outtype, &mut w)?;
+        }
         GptFamily::Mpt => mpt_metadata(&hp, &mut w)?,
         GptFamily::Refact => refact_metadata(&hp, outtype, &mut w)?,
     }
@@ -330,6 +359,95 @@ fn bloom_metadata(hp: &Hparams, outtype: FloatType, w: &mut MetadataWriter) -> R
         float(hp, "layer_norm_epsilon")?,
     );
     w.u32("general.file_type", outtype.file_type() as usize)
+}
+
+/// K/V heads of a layout the GGUF can hold.
+fn falcon_kv_heads(hp: &Hparams) -> Result<usize> {
+    let set = |key, default| match hp.get(key) {
+        Some(Json::Bool(set)) => set,
+        _ => default,
+    };
+    anyhow::ensure!(
+        !set("alibi", false) && set("parallel_attn", true),
+        "Falcon's GGUF layout has no place for `alibi` or for blocks that are not parallel"
+    );
+    if set("new_decoder_architecture", false) {
+        let heads = hp.find_count(&["num_kv_heads", "n_head_kv"])?;
+        return heads.map_or_else(|| bloom_heads(hp), Ok);
+    }
+    match set("multi_query", true) {
+        true => Ok(1),
+        false => bloom_heads(hp),
+    }
+}
+
+fn falcon_metadata(hp: &Hparams, outtype: FloatType, w: &mut MetadataWriter) -> Result<()> {
+    let hidden = hp.count("hidden_size")?;
+    if let Some(inner) = hp.find_count(&["ffn_hidden_size"])? {
+        anyhow::ensure!(
+            inner == FFN_FACTOR * hidden,
+            "Falcon's GGUF layout has a feed-forward of {FFN_FACTOR} times {hidden}, the config {inner}"
+        );
+    }
+    w.string("general.architecture", "falcon");
+    w.string("general.type", "model");
+    w.u32("falcon.context_length", FALCON_CONTEXT)?;
+    w.string("falcon.tensor_data_layout", "jploski");
+    w.u32("falcon.embedding_length", hidden)?;
+    w.u32("falcon.feed_forward_length", FFN_FACTOR * hidden)?;
+    let blocks = hp.find_count(&["num_hidden_layers", "n_layer"])?;
+    let blocks = blocks.context("the config has no `num_hidden_layers`")?;
+    w.u32("falcon.block_count", blocks)?;
+    w.u32("falcon.attention.head_count", bloom_heads(hp)?)?;
+    w.u32("falcon.attention.head_count_kv", falcon_kv_heads(hp)?)?;
+    w.f32(
+        "falcon.attention.layer_norm_epsilon",
+        float(hp, "layer_norm_epsilon")?,
+    );
+    w.u32("general.file_type", outtype.file_type() as usize)?;
+    let theta = hp.float(&["rope_theta"]).unwrap_or(DEFAULT_ROPE_THETA);
+    w.f32("falcon.rope.freq_base", theta);
+    Ok(())
+}
+
+fn bigcode_metadata(
+    family: GptFamily,
+    hp: &Hparams,
+    outtype: FloatType,
+    w: &mut MetadataWriter,
+) -> Result<()> {
+    let arch = family.gguf_arch();
+    let hidden = hp.count("n_embd")?;
+    if let Some(inner) = hp.find_count(&["n_inner"])? {
+        anyhow::ensure!(
+            inner == FFN_FACTOR * hidden,
+            "the `{arch}` layout has a feed-forward of {FFN_FACTOR} times {hidden}, the config {inner}"
+        );
+    }
+    let codeshell = family == GptFamily::CodeShell;
+    w.string("general.architecture", arch);
+    w.string("general.type", "model");
+    w.u32(format!("{arch}.context_length"), hp.count("n_positions")?)?;
+    w.u32(format!("{arch}.embedding_length"), hidden)?;
+    w.u32(format!("{arch}.feed_forward_length"), FFN_FACTOR * hidden)?;
+    w.u32(format!("{arch}.block_count"), hp.count("n_layer")?)?;
+    w.u32(format!("{arch}.attention.head_count"), hp.count("n_head")?)?;
+    let kv_heads = match codeshell {
+        true => hp.count("num_query_groups")?,
+        false => 1,
+    };
+    w.u32(format!("{arch}.attention.head_count_kv"), kv_heads)?;
+    w.f32(
+        format!("{arch}.attention.layer_norm_epsilon"),
+        float(hp, "layer_norm_epsilon")?,
+    );
+    w.u32("general.file_type", outtype.file_type() as usize)?;
+    if codeshell {
+        w.f32("codeshell.rope.freq_base", DEFAULT_ROPE_THETA);
+        w.string("codeshell.rope.scaling.type", "linear");
+        w.f32("codeshell.rope.scaling.factor", 1.0);
+    }
+    Ok(())
 }
 
 fn bloom_width(hp: &Hparams) -> Result<usize> {
@@ -492,15 +610,19 @@ fn tensors(checkpoint: &Checkpoint, family: GptFamily, hp: &Hparams) -> Result<V
                     tensor.parts.push(Part::plain(&other));
                 }
             }
-            GptFamily::NeoX | GptFamily::Bloom if gguf == QKV => {
+            GptFamily::NeoX | GptFamily::Bloom | GptFamily::Falcon if gguf == QKV => {
                 let (heads, hidden) = match family {
-                    GptFamily::Bloom => (bloom_heads(hp)?, bloom_width(hp)?),
+                    GptFamily::Bloom | GptFamily::Falcon => (bloom_heads(hp)?, bloom_width(hp)?),
                     _ => (hp.count("num_attention_heads")?, hp.count("hidden_size")?),
                 };
                 let head_dim = hidden / heads;
+                let kv_heads = match family {
+                    GptFamily::Falcon => falcon_kv_heads(hp)?,
+                    _ => heads,
+                };
                 let op = PartOp::SplitQkvz {
-                    num_k_heads: heads,
-                    q_dim: head_dim,
+                    num_k_heads: kv_heads,
+                    q_dim: heads / kv_heads * head_dim,
                     k_dim: head_dim,
                     v_dim: head_dim,
                     z_dim: 0,

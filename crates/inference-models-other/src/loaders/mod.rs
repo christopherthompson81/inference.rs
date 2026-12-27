@@ -25,6 +25,7 @@ mod baichuan;
 mod bailing_moe;
 mod beam;
 mod bert;
+mod bigcode;
 mod bitnet;
 mod bloom;
 mod cohere;
@@ -33,6 +34,7 @@ mod ernie4_5;
 mod exaone;
 mod exaone4;
 mod exaone_moe;
+mod falcon;
 mod flint;
 mod gpt2;
 mod gpt_neox;
@@ -78,6 +80,7 @@ pub use baichuan::*;
 pub use bailing_moe::*;
 pub use beam::*;
 pub use bert::*;
+pub use bigcode::*;
 pub use bitnet::*;
 pub use bloom::*;
 pub use cohere::*;
@@ -86,6 +89,7 @@ pub use ernie4_5::*;
 pub use exaone::*;
 pub use exaone_moe::*;
 pub use exaone4::*;
+pub use falcon::*;
 pub use flint::*;
 pub use gpt_neox::*;
 pub use gpt_oss::*;
@@ -144,6 +148,8 @@ inference_nn::boxed_loaders!(
     GptNeoXLoader,
     MptLoader,
     RefactLoader,
+    BigCodeLoader,
+    FalconLoader,
     GptOssLoader,
     HunYuanDenseV1Loader,
     HunYuanMoEV1Loader,

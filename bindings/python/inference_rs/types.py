@@ -399,6 +399,8 @@ class NormalLoaderType(str, Enum):
     BLOOM = "bloom"
     MPT = "mpt"
     REFACT = "refact"
+    FALCON = "falcon"
+    GPT_BIGCODE = "gpt_bigcode"
     BAICHUAN = "baichuan"
     GPT_NEOX = "gpt_neox"
     FLINT = "flint"

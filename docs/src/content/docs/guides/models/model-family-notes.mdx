@@ -213,6 +213,14 @@ These load from safetensors, or from llama.cpp's GGUFs of them. All but Baichuan
 - Refact (`GPTRefactForCausalLM`, e.g. `refactai/Refact-1_6B-fim`), a code model that fills in the middle: use `/v1/completions`.
 - Baichuan 1 and 2 (`BaichuanForCausalLM`, e.g. `baichuan-inc/Baichuan2-7B-Chat`). Baichuan 2's output head is used with rows of unit length, as its own code does. A vocabulary other than Baichuan 1's 64000 tokens marks a Baichuan 2, and `norm_head` in the config overrides that.
 
+## Falcon 1 and 2, StarCoder 1 and CodeShell
+
+These load from safetensors, or from llama.cpp's GGUFs of them. The base models have no chat template: use `/v1/completions`.
+
+- Falcon 1 and 2 (`FalconForCausalLM`, or `RWForCausalLM` in older repositories, e.g. `tiiuae/falcon-7b`), and the Falcon-RW models, which have ALiBi in place of RoPE (`tiiuae/falcon-rw-1b`). A GGUF has no place for the Falcon-RW models, so they load from the original repository alone. Falcon 3 is a Llama.
+- StarCoder 1 and SantaCoder (`GPTBigCodeForCausalLM`, e.g. `bigcode/tiny_starcoder_py`), code models that fill in the middle. Their positions are a table, so a sequence stops at its context length. Without `multi_query` they are refused.
+- CodeShell (`CodeShellForCausalLM`, e.g. `WisdomShell/CodeShell-7B`). llama.cpp reads the output matrix from a tensor that its converter does not write for the published checkpoint, which ties it to the embeddings; both that GGUF and the ones that hold the matrix load here.
+
 ## T5
 
 T5 v1.0 and v1.1, FLAN-T5, mT5 and UMT5 (`T5ForConditionalGeneration`, `MT5ForConditionalGeneration`, `UMT5ForConditionalGeneration`, e.g. `google/flan-t5-small`) load through auto-detection, from safetensors or a PyTorch `.bin`, with `tokenizer.json` or the `spiece.model` some of them have alone. These are encoder-decoders: the prompt goes to the encoder and the reply is the decoder's. They have no chat template, so use `/v1/completions`. The usage counts one prompt token more than the text has, the decoder's start token.

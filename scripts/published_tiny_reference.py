@@ -619,8 +619,9 @@ def patch_sentencepiece_converters():
     from conversion.base import TextModel
     from conversion.internlm import InternLM2Model, InternLM3Model
     from conversion.minicpm import MiniCPM3Model, MiniCPMModel
+    from conversion.orion import OrionModel
 
-    for model in [BaichuanModel, InternLM2Model, InternLM3Model, MiniCPMModel, MiniCPM3Model]:
+    for model in [BaichuanModel, InternLM2Model, InternLM3Model, MiniCPMModel, MiniCPM3Model, OrionModel]:
         model.set_vocab = TextModel._set_vocab_gpt2
 
 
@@ -1397,7 +1398,7 @@ def patch_plamo_converter():
 
 
 # code written for transformers 4.5x: the masks' arguments, the caches and the names 5 dropped
-def masks_model(checkpoint):
+def masks_model(checkpoint, **overrides):
     import transformers.cache_utils as cache_utils
     import transformers.masking_utils as masking
     import transformers.utils
@@ -1419,7 +1420,7 @@ def masks_model(checkpoint):
     for name, mask in kept.items():
         setattr(masking, name, renamed(mask))
     restore_default_rope_init()
-    model = remote_model(checkpoint)
+    model = remote_model(checkpoint, **overrides)
     # its modules hold the wrappers now
     cache_utils.StaticCache = static
     for name, mask in kept.items():
@@ -2593,7 +2594,7 @@ def baichuan_weights(c):
 
 
 # transformers 4 code: their tied weights' names and the cache as a list
-def list_cache_model(checkpoint, **dropped):
+def list_cache_model(checkpoint, embeddings=None, **dropped):
     from transformers import AutoConfig
     from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
@@ -2603,8 +2604,269 @@ def list_cache_model(checkpoint, **dropped):
     model_class = get_class_from_dynamic_module(config.auto_map["AutoModelForCausalLM"], checkpoint)
     model_class._tied_weights_keys = None
     model = model_class(config)
-    model.load_state_dict(load_file(checkpoint / "model.safetensors"), strict=True)
+    weights = load_file(checkpoint / "model.safetensors")
+    if embeddings:
+        weights["lm_head.weight"] = weights[embeddings]
+    model.load_state_dict(weights, strict=True)
     return model.float().eval()
+
+
+FALCON = {
+    "alibi": False, "apply_residual_connection_post_layernorm": False, "architectures": ["FalconForCausalLM"],
+    "attention_dropout": 0.0, "bias": False, "bos_token_id": 0, "eos_token_id": 1, "hidden_dropout": 0.0,
+    "hidden_size": 48, "initializer_range": 0.02, "layer_norm_epsilon": 1e-05, "model_type": "falcon",
+    "multi_query": True, "new_decoder_architecture": False, "num_attention_heads": 3, "num_hidden_layers": 2,
+    "parallel_attn": True, "torch_dtype": "bfloat16", "use_cache": True, "vocab_size": VOCAB,
+}
+FALCON_40B = {key: value for key, value in FALCON.items() if key != "multi_query"} | {
+    "hidden_size": 64, "new_decoder_architecture": True, "num_attention_heads": 8, "num_kv_heads": 2}
+FALCON_11B = FALCON_40B | {
+    "activation": "gelu", "ff_factor": 4, "ffn_hidden_size": 256, "max_position_embeddings": 128,
+    "num_ln_in_parallel_attn": 1, "rope_theta": 500042.0, "tie_word_embeddings": True}
+FALCON_RW = FALCON | {"alibi": True, "bias": True, "multi_query": False, "num_attention_heads": 6, "parallel_attn": False}
+STARCODER = {
+    "activation_function": "gelu_pytorch_tanh", "architectures": ["GPTBigCodeForCausalLM"],
+    "attention_softmax_in_fp32": True, "attn_pdrop": 0.1, "bos_token_id": 0, "embd_pdrop": 0.1, "eos_token_id": 0,
+    "initializer_range": 0.02, "layer_norm_epsilon": 1e-05, "model_type": "gpt_bigcode", "multi_query": True,
+    "n_embd": 48, "n_head": 3, "n_inner": 192, "n_layer": 2, "n_positions": 128, "resid_pdrop": 0.1,
+    "scale_attention_softmax_in_fp32": True, "scale_attn_weights": True, "torch_dtype": "float32", "use_cache": True,
+    "vocab_size": VOCAB,
+}
+CODESHELL = {key: value for key, value in STARCODER.items() if key != "multi_query"} | {
+    "architectures": ["CodeShellForCausalLM"],
+    "auto_map": {"AutoConfig": "configuration_codeshell.CodeShellConfig",
+                 "AutoModelForCausalLM": "modeling_codeshell.CodeShellForCausalLM"},
+    "group_query_attention": True, "model_type": "kclgpt", "n_embd": 64, "n_head": 8, "n_inner": 256,
+    "num_query_groups": 2, "position_embedding_type": "rope", "rope_scaling": None, "torch_dtype": "bfloat16",
+}
+
+
+def falcon_weights(c):
+    hidden, heads = c["hidden_size"], c["num_attention_heads"]
+    grouped = c["new_decoder_architecture"]
+    kv = c["num_kv_heads"] if grouped else 1 if c["multi_query"] else heads
+    qkv, ff = hidden + 2 * kv * hidden // heads, 4 * hidden
+    names = (["input_layernorm"] if c.get("num_ln_in_parallel_attn") == 1 else ["ln_attn", "ln_mlp"]) if grouped else [
+        "input_layernorm"] + ["post_attention_layernorm"] * (not c["parallel_attn"])
+    tensors = {"transformer.word_embeddings.weight": rand(VOCAB, hidden)}
+    tensors |= biased({}, ["transformer.ln_f"], hidden)
+    for layer in range(c["num_hidden_layers"]):
+        p = f"transformer.h.{layer}"
+        shapes = {f"{p}.self_attention.query_key_value": ((qkv, hidden), qkv),
+                  f"{p}.self_attention.dense": ((hidden, hidden), hidden),
+                  f"{p}.mlp.dense_h_to_4h": ((ff, hidden), ff), f"{p}.mlp.dense_4h_to_h": ((hidden, ff), hidden)}
+        block = biased(shapes, [f"{p}.{name}" for name in names], hidden)
+        tensors |= {name: tensor for name, tensor in block.items()
+                    if c["bias"] or name.rpartition(".")[0] not in shapes or name.endswith(".weight")}
+    return tensors
+
+
+def bigcode_weights(c):
+    hidden, ff = c["n_embd"], c["n_inner"]
+    qkv = hidden + 2 * c.get("num_query_groups", 1) * hidden // c["n_head"]
+    tensors = {"transformer.wte.weight": rand(VOCAB, hidden)}
+    if "num_query_groups" not in c:
+        tensors["transformer.wpe.weight"] = rand(c["n_positions"], hidden)
+    tensors |= biased({}, ["transformer.ln_f"], hidden)
+    for layer in range(c["n_layer"]):
+        p = f"transformer.h.{layer}"
+        tensors |= biased({f"{p}.attn.c_attn": ((qkv, hidden), qkv), f"{p}.attn.c_proj": ((hidden, hidden), hidden),
+                           f"{p}.mlp.c_fc": ((ff, hidden), ff), f"{p}.mlp.c_proj": ((hidden, ff), hidden)},
+                          [f"{p}.ln_1", f"{p}.ln_2"], hidden)
+        if "num_query_groups" in c:
+            head = hidden // c["n_head"]
+            tensors[f"{p}.attn.rotary_emb.inv_freq"] = 1.0 / 10000 ** (torch.arange(0, head, 2).float() / head)
+    return tensors
+
+
+# transformers' eager Falcon adds ALiBi's bias twice, once in the mask; its other path and the published code add it once
+def falcon_model(checkpoint):
+    from transformers import AutoModelForCausalLM
+
+    model, info = AutoModelForCausalLM.from_pretrained(
+        checkpoint, dtype=torch.float32, attn_implementation="sdpa", output_loading_info=True)
+    assert not any(info.values()), info
+    return model.eval()
+
+
+def codeshell_model(checkpoint):
+    from transformers import PreTrainedModel
+
+    # gone from transformers 5
+    PreTrainedModel.get_head_mask = lambda _, head_mask, layers: [head_mask] * layers
+    return list_cache_model(checkpoint, "transformer.wte.weight", tie_word_embeddings=True, rope_scaling=None)
+
+
+ORION = IDS | {
+    "architectures": ["OrionForCausalLM"],
+    "auto_map": {"AutoConfig": "configuration_orion.OrionConfig", "AutoModelForCausalLM": "modeling_orion.OrionForCausalLM"},
+    "hidden_act": "silu", "hidden_size": 64, "initializer_range": 0.02, "intermediate_size": 96,
+    "max_position_embeddings": 128, "max_sequence_length": 128, "model_type": "orion", "num_attention_heads": 4,
+    "num_hidden_layers": 2, "num_key_value_heads": 4, "pretraining_tp": 1, "rms_norm_eps": 1e-05, "rope_scaling": None,
+    "rope_theta": 10000.0, "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True,
+}
+XVERSE = {
+    "architectures": ["XverseForCausalLM"],
+    "auto_map": {"AutoConfig": "configuration_xverse.XverseConfig",
+                 "AutoModelForCausalLM": "modeling_xverse.XverseForCausalLM"},
+    "bos_token_id": 0, "eos_token_id": 1, "hidden_act": "silu", "hidden_size": 64, "initializer_range": 0.02,
+    "intermediate_size": 96, "max_position_embeddings": 128, "max_tokenizer_truncation": 96, "model_type": "xverse",
+    "num_attention_heads": 4, "num_hidden_layers": 2, "pad_token_id": 2, "rms_norm_eps": 1e-06,
+    "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True,
+    # its converter asks the tokenizer for every one of them
+    "vocab_size": len(SPECIALS) + 256 + len(llama_cpp.MERGES),
+}
+STABLELM = {
+    "architectures": ["StableLmForCausalLM"], "bos_token_id": 0, "eos_token_id": 0, "hidden_act": "silu",
+    "hidden_size": 128, "initializer_range": 0.02, "intermediate_size": 96, "layer_norm_eps": 1e-05,
+    "max_position_embeddings": 128, "model_type": "stablelm", "num_attention_heads": 4, "num_hidden_layers": 2,
+    "num_key_value_heads": 4, "partial_rotary_factor": 0.25, "rope_theta": 10000, "tie_word_embeddings": False,
+    "torch_dtype": "bfloat16", "use_cache": True, "use_qkv_bias": True, "vocab_size": VOCAB,
+}
+STABLELM_12B = STABLELM | {
+    "num_key_value_heads": 2, "qk_layernorm": True, "rope_scaling": None, "rotary_scaling_factor": 1.0,
+    "use_norm_bias": False, "use_parallel_residual": True, "use_qkv_bias": False}
+
+
+def layer_normed_llama_weights(c):
+    hidden, ff, heads = c["hidden_size"], c["intermediate_size"], c["num_attention_heads"]
+    head, kv = hidden // heads, c.get("num_key_value_heads", heads)
+    names = ["input_layernorm"] + ["post_attention_layernorm"] * (not c.get("use_parallel_residual"))
+    tensors = {"model.embed_tokens.weight": rand(c["vocab_size"], hidden), "lm_head.weight": rand(c["vocab_size"], hidden)}
+    normed = ["model.norm"]
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        normed += [f"{p}.{name}" for name in names]
+        shapes = {"q": heads * head, "k": kv * head, "v": kv * head}
+        tensors |= {f"{p}.self_attn.{name}_proj.weight": rand(rows, hidden) for name, rows in shapes.items()}
+        if c.get("use_qkv_bias"):
+            tensors |= {f"{p}.self_attn.{name}_proj.bias": rand(rows) for name, rows in shapes.items()}
+        tensors |= {f"{p}.self_attn.o_proj.weight": rand(hidden, heads * head)}
+        tensors |= gated_mlp(f"{p}.mlp", hidden, ff)
+        if c.get("qk_layernorm"):
+            tensors |= {f"{p}.self_attn.{name}_layernorm.norms.{i}.weight": norm(head)
+                        for name, count in [("q", heads), ("k", kv)] for i in range(count)}
+    tensors |= {f"{name}.weight": norm(hidden) for name in normed}
+    if c["model_type"] == "xverse":
+        # a buffer its checkpoints keep
+        tensors |= {f"model.layers.{layer}.self_attn.rotary_emb.inv_freq": 1.0 / 10000 ** (torch.arange(0, head, 2) / head)
+                    for layer in range(c["num_hidden_layers"])}
+    else:
+        tensors |= {f"{name}.bias": rand(hidden) for name in normed}
+    return tensors
+
+
+CHATGLM = {
+    "add_bias_linear": False, "add_qkv_bias": True, "apply_query_key_layer_scaling": True,
+    "apply_residual_connection_post_layernorm": False, "architectures": ["ChatGLMModel"], "attention_dropout": 0.0,
+    "attention_softmax_in_fp32": True,
+    "auto_map": {"AutoConfig": "configuration_chatglm.ChatGLMConfig",
+                 "AutoModelForCausalLM": "modeling_chatglm.ChatGLMForConditionalGeneration"},
+    "bias_dropout_fusion": True, "eos_token_id": 1, "ffn_hidden_size": 96, "fp32_residual_connection": False,
+    "hidden_dropout": 0.0, "hidden_size": 64, "kv_channels": 16, "layernorm_epsilon": 1e-05, "model_type": "chatglm",
+    "multi_query_attention": True, "multi_query_group_num": 2, "num_attention_heads": 4, "num_layers": 2,
+    "original_rope": True, "pad_token_id": 2, "padded_vocab_size": len(SPECIALS) + 256 + len(llama_cpp.MERGES),
+    "post_layer_norm": True, "rmsnorm": True, "seq_length": 128, "tie_word_embeddings": False,
+    "torch_dtype": "bfloat16", "use_cache": True,
+}
+CHATGLM4 = CHATGLM | {"num_hidden_layers": 2, "rope_ratio": 500, "layernorm_epsilon": 1.5625e-07}
+MAINCODER = {
+    "architectures": ["MaincoderForCausalLM"], "attention_dropout": 0.0,
+    "auto_map": {"AutoConfig": "configuration_maincoder.MaincoderConfig",
+                 "AutoModelForCausalLM": "modelling_maincoder.MaincoderForCausalLM"},
+    "bos_token_id": None, "eos_token_id": 1, "head_dim": 24, "hidden_act": "silu", "hidden_size": 64,
+    "initializer_range": 0.02, "intermediate_size": 96, "intermediate_size_mlp": 96, "max_position_embeddings": 128,
+    "model_type": "maincoder", "num_attention_heads": 4, "num_hidden_layers": 2, "num_key_value_heads": 2,
+    "pad_token_id": 1, "rms_norm_eps": 1e-05, "rope_scaling": None, "rope_theta": 1000000.0, "tie_word_embeddings": True,
+    "torch_dtype": "bfloat16", "use_cache": True, "use_qk_norm": True, "vocab_size": VOCAB,
+}
+GROK = {
+    "architectures": ["GrokForCausalLM"], "attention_dropout": 0.0, "attn_output_multiplier": 0.3,
+    "auto_map": {"AutoConfig": "configuration_grok.GrokConfig", "AutoModelForCausalLM": "modeling_grok.GrokForCausalLM"},
+    "bos_token_id": 0, "embedding_multiplier_scale": 8.0, "eos_token_id": 1, "hidden_act": "gelu_new", "hidden_size": 64,
+    "initializer_range": 0.02, "intermediate_size": 48, "max_position_embeddings": 128, "model_type": "grok",
+    "num_attention_heads": 4, "num_experts_per_tok": 2, "num_hidden_layers": 2, "num_key_value_heads": 2,
+    "num_local_experts": 4, "output_multiplier_scale": 0.5773502691896257, "output_router_logits": False,
+    "pad_token_id": 0, "rms_norm_eps": 1e-05, "rope_theta": 10000.0, "router_aux_loss_coef": 0.02, "sliding_window": None,
+    "torch_dtype": "bfloat16", "use_cache": True, "vocab_size": VOCAB,
+}
+
+
+def chatglm_weights(c):
+    hidden, head, ff = c["hidden_size"], c["kv_channels"], c["ffn_hidden_size"]
+    qkv = head * (c["num_attention_heads"] + 2 * c["multi_query_group_num"])
+    tensors = {"transformer.embedding.word_embeddings.weight": rand(c["padded_vocab_size"], hidden),
+               "transformer.output_layer.weight": rand(c["padded_vocab_size"], hidden),
+               "transformer.rotary_pos_emb.inv_freq": 1.0 / 10000 ** (torch.arange(0, head // 2, 2) / (head // 2)),
+               "transformer.encoder.final_layernorm.weight": norm(hidden, BF16)}
+    for layer in range(c["num_layers"]):
+        p = f"transformer.encoder.layers.{layer}"
+        tensors |= {f"{p}.self_attention.query_key_value.weight": rand(qkv, hidden),
+                    f"{p}.self_attention.query_key_value.bias": rand(qkv),
+                    f"{p}.self_attention.dense.weight": rand(hidden, head * c["num_attention_heads"]),
+                    f"{p}.mlp.dense_h_to_4h.weight": rand(2 * ff, hidden), f"{p}.mlp.dense_4h_to_h.weight": rand(hidden, ff)}
+        tensors |= norms(p, hidden, PRE_NORMS)
+    return tensors
+
+
+def maincoder_weights(c):
+    hidden = c["hidden_size"]
+    tensors = model_ends(c)
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        tensors |= split_attention(f"{p}.self_attn", hidden, c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"])
+        tensors |= gated_mlp(f"{p}.feed_forward", hidden, c["intermediate_size_mlp"]) | norms(p, hidden, PRE_NORMS)
+    return tensors
+
+
+def grok_weights(c):
+    hidden, ff, heads = c["hidden_size"], c["intermediate_size"], c["num_attention_heads"]
+    head, kv = hidden // heads, c["num_key_value_heads"]
+    tensors = {"transformer.in_out_embed.weight": rand(VOCAB, hidden), "transformer.rms_norm.weight": norm(hidden, BF16)}
+    for layer in range(c["num_hidden_layers"]):
+        p = f"transformer.decoder_layer.{layer}"
+        tensors |= linears(f"{p}.multi_head_attention", {"query": (heads * head, hidden), "key": (kv * head, hidden),
+                                                         "value": (kv * head, hidden), "linear": (hidden, heads * head)})
+        tensors |= linears(p, {"router": (c["num_local_experts"], hidden)}, std=0.15)
+        for expert in range(c["num_local_experts"]):
+            tensors |= gated_mlp(f"{p}.moe.{expert}", hidden, ff, ("linear", "linear_v", "linear_1"))
+        tensors |= norms(p, hidden, ["rms_norm", "rms_norm_1", "rms_norm_2", "rms_norm_3"])
+    return tensors
+
+
+def grok_model(checkpoint):
+    import transformers.utils.import_utils
+    from transformers import DynamicCache
+
+    transformers.utils.import_utils.is_torch_fx_available = lambda: False
+    DynamicCache.from_legacy_cache = classmethod(lambda cls, cache: cache or cls())
+    DynamicCache.to_legacy_cache = lambda self: self
+    DynamicCache.get_usable_length = lambda self, _, layer=0: self.get_seq_length(layer)
+    return list_cache_model(checkpoint, "transformer.in_out_embed.weight", _attn_implementation="eager")
+
+
+# its stack does not count the tokens before a step's, which its own `generate` tells it
+def chatglm_model(checkpoint):
+    from transformers import PreTrainedConfig
+
+    # what transformers 5 dropped
+    PreTrainedConfig.max_length = 20
+    model = list_cache_model(checkpoint)
+
+    def step(input_ids, past_key_values, use_cache):
+        width = CHATGLM["multi_query_group_num"] * CHATGLM["kv_channels"]
+        before = past_key_values[0][0].numel() // width if past_key_values else 0
+        positions = torch.arange(before, before + input_ids.shape[1])[None]
+        return model(input_ids=input_ids, position_ids=positions, past_key_values=past_key_values, use_cache=use_cache)
+
+    return step
+
+
+def orion_model(checkpoint):
+    import transformers.utils
+
+    transformers.utils.is_flash_attn_available = lambda: False
+    return list_cache_model(checkpoint, rope_scaling=None)
 
 
 def mpt_model(checkpoint):
@@ -2617,14 +2879,25 @@ def mpt_model(checkpoint):
     return list_cache_model(checkpoint, tie_word_embeddings=True)
 
 
-# transformers' own MPT refuses the attention type, which the converter does not read
-def with_known_attention(checkpoint):
-    twin = checkpoint.parent / f"{checkpoint.name}_known_attention"
+# the checkpoint with another config for the converter
+def with_config(checkpoint, edit):
+    twin = checkpoint.parent / "edited" / checkpoint.name
     shutil.copytree(checkpoint, twin, dirs_exist_ok=True)
     config = json.loads((checkpoint / "config.json").read_text())
-    config["attn_config"]["attn_type"] = "multihead_attention"
+    edit(config)
     (twin / "config.json").write_text(json.dumps(config))
     return twin
+
+
+CONVERTED_CONFIGS = {
+    # transformers' own MPT refuses the attention type, which the converter does not read
+    "mpt": lambda config: config["attn_config"].update(attn_type="multihead_attention"),
+    # which transformers fills in with the number of heads and the converter then goes by
+    "falcon": lambda config: config.update(num_kv_heads=1),
+    # which the converter reads though it has `padded_vocab_size`
+    "chatglm": lambda config: config.update(vocab_size=config["padded_vocab_size"]),
+    "chatglm4": lambda config: config.update(vocab_size=config["padded_vocab_size"]),
+}
 
 
 # as llama.cpp's users are told to prepare Baichuan 2, whose head its converter leaves as it is
@@ -2638,6 +2911,20 @@ def with_unit_rows(checkpoint):
 
 
 CASES = {
+    "chatglm": (CHATGLM, chatglm_weights, chatglm_model, "chatglm-bpe"),
+    "chatglm4": (CHATGLM4, chatglm_weights, chatglm_model, "chatglm-bpe"),
+    "maincoder": (MAINCODER, maincoder_weights, lambda checkpoint: masks_model(checkpoint, rope_scaling=None), "qwen2"),
+    "grok": (GROK, grok_weights, grok_model, "llama-bpe"),
+    "orion": (ORION, layer_normed_llama_weights, orion_model, "llama-bpe"),
+    "xverse": (XVERSE, layer_normed_llama_weights, list_cache_model, "llama-bpe"),
+    "stablelm": (STABLELM, layer_normed_llama_weights, transformers_model, "stablelm2"),
+    "stablelm_12b": (STABLELM_12B, layer_normed_llama_weights, transformers_model, "stablelm2"),
+    "falcon": (FALCON, falcon_weights, falcon_model, "falcon"),
+    "falcon_40b": (FALCON_40B, falcon_weights, falcon_model, "falcon"),
+    "falcon_11b": (FALCON_11B, falcon_weights, falcon_model, "falcon"),
+    "falcon_rw": (FALCON_RW, falcon_weights, falcon_model, "gpt-2"),
+    "starcoder": (STARCODER, bigcode_weights, transformers_model, "starcoder"),
+    "codeshell": (CODESHELL, bigcode_weights, codeshell_model, "codeshell"),
     "bloom": (BLOOM, bloom_weights, transformers_model, "bloom"),
     "mpt": (MPT, mpt_weights, mpt_model, "mpt"),
     "mpt_learned": (MPT_LEARNED, mpt_weights, mpt_model, "mpt"),
@@ -2714,14 +3001,16 @@ CASES = {
 # and rotates the first `rope_head_dim` of K2 Horizon's heads by a rotation of that width, where its own code turns the
 # fastest pairs of a rotation of the whole head
 # and gives Refact RMS norms, where its own code has LayerNorms without a bias
-LLAMA_CPP_DIFFERS = {"bloom", "mpt", "refact", "gpt2", "rugpt3xl", "gpt_neox", "gpt_neox_sequential", "plamo3", "dots3", "smallthinker", "k2_horizon_moe"}
+LLAMA_CPP_DIFFERS = {"grok", "falcon", "falcon_40b", "falcon_11b", "starcoder", "bloom",
+                     "mpt", "refact", "gpt2", "rugpt3xl", "gpt_neox", "gpt_neox_sequential", "plamo3", "dots3",
+                     "smallthinker", "k2_horizon_moe"}
 # and reads GELU from a half-precision table, in its tanh form, which is not GPT-NeoX's or MPT's
 # its converter leaves Hy4's heads out, and it loads dots3-note's but does not run them
 LLAMA_CPP_DROPS_MTP = {"hy4", "dots3"}
 RAW_CONFIG = {"gpt_neox", "gpt_neox_sequential", "dots3", "step3p5", "mimo_v2_flash"}
 # whose seed is the first where no token's last chosen expert is this close to the next one: half-precision attention moves
 # the router's logits by about a tenth of it, and the other expert's answer is another answer
-CLEAR_ROUTES = {"cohere2_moe", "dots3", "afmoe", "kolibri", "flint", "mellum", "laguna", "laguna_m", "k2_horizon_moe",
+CLEAR_ROUTES = {"grok", "cohere2_moe", "dots3", "afmoe", "kolibri", "flint", "mellum", "laguna", "laguna_m", "k2_horizon_moe",
                 "k2_horizon_mova", "smallthinker", "smallthinker_4b", "grove_moe", "kolibri_fp8", "laguna_fp8", "qwen3_moe_fp8",
                 "qwen3_moe_modelopt_fp8",
                 "hy3", "hy4", "step3p5", "ling", "ling2", "sarvam_mla", "ling3", "ling3_flash", "ling3_fp8",
@@ -2738,9 +3027,11 @@ BF16_LINEARS_MOVE = 0.08
 # llama.cpp has neither PLaMo 2's window nor its local RoPE base, and stops on a graph this small
 # and writes over the 8192 image tokens of the published Chameleon vocabulary, whatever the file's size
 # and aborts on the q and k norms of an MPT model, which it reshapes out of the fused projection
+# and has no ALiBi for Falcon, whose first models have it
+# and refuses a CodeShell with a tied head, which is how it is published
 # and reads Command R+'s q and k norms only where there are 64 layers or more
-NO_GGUF = {"sarvam_mla"}
-PYTHON_ONLY = NO_GGUF | {"plamo2", "chameleon", "chameleon_swin", "cohere_plus", "mpt_learned"}
+NO_GGUF = {"sarvam_mla", "falcon_rw"}
+PYTHON_ONLY = NO_GGUF | {"plamo2", "chameleon", "chameleon_swin", "cohere_plus", "mpt_learned", "codeshell"}
 
 
 def hy3_mtp_blocks(checkpoint, model):
@@ -3049,14 +3340,17 @@ def main():
                 patch_mimo_converter(0 if name == "mimo_v2_flash" else MIMO_MTP_LAYERS)
             if name in RAW_CONFIG:
                 patch_config_loading()
-            if name.startswith(("internlm", "minicpm", "baichuan")):
+            if name.startswith(("internlm", "minicpm", "baichuan", "orion")):
                 patch_sentencepiece_converters()
             if name.startswith("baichuan"):
                 patch_baichuan_converter()
+            # what tells its converter there is a tokenizer beside the weights
+            if name == "grok":
+                (checkpoint / "chat_template.jinja").write_text("{{ messages[0].content }}")
             # what the converter multiplies in (muP scales, the norms of Ling's logits) takes a weight past bf16's digits
             if name not in NO_GGUF:
                 outtype = "f32" if name in ["jais", "ling"] else "auto" if name in FP8_GGUF else "bf16"
-                converted = with_known_attention(checkpoint) if name == "mpt" else checkpoint
+                converted = with_config(checkpoint, CONVERTED_CONFIGS[name]) if name in CONVERTED_CONFIGS else checkpoint
                 llama_cpp.convert(llama, converted, pre, gguf, outtype)
             tokens = logits = None
             source = "llama.cpp"

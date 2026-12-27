@@ -78,14 +78,14 @@ pub use inference_models_llama::loaders::{
 };
 #[cfg(feature = "models-other")]
 pub use inference_models_other::loaders::{
-    AfmoeLoader, BaichuanLoader, BailingMoeLoader, BailingMoeV2Loader, BeamLoader, BitNetLoader,
-    BloomLoader, Cohere2Loader, CohereLoader, Ernie4_5Loader, Ernie4_5MoeLoader, Exaone4Loader,
-    ExaoneLoader, ExaoneMoeLoader, FlintLoader, Gpt2Loader, GptNeoXLoader, GptOssLoader,
-    HunYuanDenseV1Loader, HunYuanMoEV1Loader, Hy3Loader, Jais2Loader, JaisLoader, K2HorizonLoader,
-    MapleLoader, MellumLoader, MimoV2Loader, Minimax01Loader, MinimaxM2Loader, MinimaxM3Loader,
-    MptLoader, Olmo2Loader, OlmoLoader, OlmoeLoader, Plamo3Loader, PlamoLoader, RefactLoader,
-    SarvamMoeLoader, SeedOssLoader, SmallThinkerLoader, Spark2_5Loader, Starcoder2Loader,
-    Step3p5Loader, T5Loader,
+    AfmoeLoader, BaichuanLoader, BailingMoeLoader, BailingMoeV2Loader, BeamLoader, BigCodeLoader,
+    BitNetLoader, BloomLoader, Cohere2Loader, CohereLoader, Ernie4_5Loader, Ernie4_5MoeLoader,
+    Exaone4Loader, ExaoneLoader, ExaoneMoeLoader, FalconLoader, FlintLoader, Gpt2Loader,
+    GptNeoXLoader, GptOssLoader, HunYuanDenseV1Loader, HunYuanMoEV1Loader, Hy3Loader, Jais2Loader,
+    JaisLoader, K2HorizonLoader, MapleLoader, MellumLoader, MimoV2Loader, Minimax01Loader,
+    MinimaxM2Loader, MinimaxM3Loader, MptLoader, Olmo2Loader, OlmoLoader, OlmoeLoader,
+    Plamo3Loader, PlamoLoader, RefactLoader, SarvamMoeLoader, SeedOssLoader, SmallThinkerLoader,
+    Spark2_5Loader, Starcoder2Loader, Step3p5Loader, T5Loader,
 };
 #[cfg(feature = "models-phi")]
 pub use inference_models_phi::loaders::{Phi2Loader, Phi3_5MoELoader, Phi3Loader};

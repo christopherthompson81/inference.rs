@@ -106,7 +106,7 @@ const REFACT_FUSED: [(&str, &str); 3] = [
 /// projection quantized but the routers and the embeddings.
 #[test]
 fn decoder_specs_account_for_their_checkpoints() {
-    let loaders: [(&str, &dyn NormalModelLoader); 18] = [
+    let loaders: [(&str, &dyn NormalModelLoader); 24] = [
         ("hy3", &Hy3Loader),
         ("step3p5", &Step3p5Loader),
         ("kolibri", &AfmoeLoader),
@@ -119,6 +119,12 @@ fn decoder_specs_account_for_their_checkpoints() {
         ("mpt", &MptLoader),
         ("mpt_learned", &MptLoader),
         ("refact", &RefactLoader),
+        ("falcon", &FalconLoader),
+        ("falcon_11b", &FalconLoader),
+        ("falcon_40b", &FalconLoader),
+        ("falcon_rw", &FalconLoader),
+        ("starcoder", &BigCodeLoader),
+        ("codeshell", &BigCodeLoader),
         ("baichuan", &BaichuanLoader),
         ("baichuan_13b", &BaichuanLoader),
         ("laguna", &AfmoeLoader),
@@ -143,10 +149,9 @@ fn decoder_specs_account_for_their_checkpoints() {
         let elems = |(_, tensor): (_, safetensors::tensor::TensorView<'_>)| {
             tensor.shape().iter().product::<usize>()
         };
-        // OpenAI's GPT-2 stores its causal masks
-        let weights = tensors
-            .iter()
-            .filter(|(name, _)| !name.ends_with(".attn.bias"));
+        // OpenAI's GPT-2 stores its causal masks, and older checkpoints their rotary frequencies
+        let buffer = |name: &str| name.ends_with(".attn.bias") || name.ends_with(".inv_freq");
+        let weights = tensors.iter().filter(|(name, _)| !buffer(name));
         let stored = weights.map(elems).sum::<usize>() * DType::F32.size_in_bytes();
         if sized != stored {
             wrong.push(format!("{name}: {sized} bytes for {stored}"));

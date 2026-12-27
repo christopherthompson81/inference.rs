@@ -379,6 +379,14 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_mpt,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Falcon,
+        build: build_falcon,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::BigCode,
+        build: build_bigcode,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Refact,
         build: build_refact,
     },
@@ -1934,6 +1942,40 @@ fn build_mpt(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 
 fn build_refact(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let (_, config) = layer_norm_fields(metadata)?;
+    Ok(JsonValue::Object(config))
+}
+
+// one written by llama.cpp holds none of the switches, only what they make of the tensors
+fn build_falcon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let norms = 1 + usize::from(metadata.has_tensor_marker("blk.0.attn_norm_2"));
+    Ok(json!({
+        "vocab_size": fields.vocab_size,
+        "hidden_size": fields.hidden_size,
+        "num_hidden_layers": fields.num_hidden_layers,
+        "num_attention_heads": fields.num_attention_heads,
+        "num_kv_heads": fields.num_key_value_heads,
+        "ffn_hidden_size": fields.intermediate_size,
+        "layer_norm_epsilon": fields.norm_epsilon,
+        "max_position_embeddings": fields.max_position_embeddings,
+        "new_decoder_architecture": true,
+        "num_ln_in_parallel_attn": norms,
+        "bias": metadata.has_tensor_marker("blk.0.attn_qkv.bias"),
+        "rope_theta": fields.rope_theta,
+        "rope_scaling": linear_or_yarn_scaling(metadata, "Falcon")?,
+        "tie_word_embeddings": fields.tie_word_embeddings,
+        "quantization_config": null,
+    }))
+}
+
+fn build_bigcode(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let (_, mut config) = layer_norm_fields(metadata)?;
+    if !metadata.has_tensor_marker("position_embd") {
+        let groups = config["num_key_value_heads"].clone();
+        config.insert("num_query_groups".into(), groups);
+        let scaling = linear_or_yarn_scaling(metadata, "CodeShell")?;
+        config.insert("rope_scaling".into(), scaling);
+    }
     Ok(JsonValue::Object(config))
 }
 
@@ -6469,11 +6511,11 @@ mod tests {
             apertus, arcee, chameleon, llada, llama, minicpm, mistral, mixtral, nanbeige, smollm3,
         };
         pub use inference_models_other::{
-            afmoe, baichuan, bailing_moe, beam, bitnet, bloom, cohere, ernie4_5, exaone,
-            exaone_moe, exaone4, flint, gpt_neox, gpt_oss, gpt2, hunyuan_v1_dense, hunyuan_v1_moe,
-            hy3, jais, jais2, k2_horizon, maple, mellum, mimo_v2, minimax_01, minimax_m2,
-            minimax_m3, mpt, olmo, plamo, plamo3, refact, seed_oss, smallthinker, spark2_5,
-            starcoder2, step3p5, t5,
+            afmoe, baichuan, bailing_moe, beam, bigcode, bitnet, bloom, cohere, ernie4_5, exaone,
+            exaone_moe, exaone4, falcon, flint, gpt_neox, gpt_oss, gpt2, hunyuan_v1_dense,
+            hunyuan_v1_moe, hy3, jais, jais2, k2_horizon, maple, mellum, mimo_v2, minimax_01,
+            minimax_m2, minimax_m3, mpt, olmo, plamo, plamo3, refact, seed_oss, smallthinker,
+            spark2_5, starcoder2, step3p5, t5,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -7560,6 +7602,12 @@ mod tests {
             }
             NormalLoaderType::Mpt => {
                 assert_deserializes(loader, config, models::mpt::MptConfig::from_json)
+            }
+            NormalLoaderType::Falcon => {
+                assert_deserializes(loader, config, models::falcon::FalconConfig::from_json)
+            }
+            NormalLoaderType::BigCode => {
+                assert_deserializes(loader, config, models::bigcode::BigCodeConfig::from_json)
             }
             NormalLoaderType::Refact => {
                 assert_deserializes(loader, config, models::refact::RefactConfig::from_json)

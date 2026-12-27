@@ -817,6 +817,9 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         }
         "GPT2LMHeadModel" => Some(Architecture::Gpt(gpt::GptFamily::Gpt2)),
         "RuGPT3XLForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::RuGpt3Xl)),
+        "FalconForCausalLM" | "RWForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Falcon)),
+        "GPTBigCodeForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::StarCoder)),
+        "CodeShellForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::CodeShell)),
         "BloomForCausalLM" | "BloomModel" => Some(Architecture::Gpt(gpt::GptFamily::Bloom)),
         "MPTForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Mpt)),
         "GPTRefactForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Refact)),

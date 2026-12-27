@@ -185,7 +185,7 @@ fn named_bindings(
         NormalLoaderType::Qwen => Some(QWEN1_RENAMES),
         NormalLoaderType::Exaone => Some(EXAONE_RENAMES),
         NormalLoaderType::Jais => Some(JAIS_RENAMES),
-        NormalLoaderType::Gpt2 => Some(GPT2_RENAMES),
+        NormalLoaderType::Gpt2 | NormalLoaderType::BigCode => Some(GPT2_RENAMES),
         _ => None,
     };
     if let Some(renames) = checkpoint_names {
@@ -203,7 +203,7 @@ fn named_bindings(
     let renames = match loader {
         NormalLoaderType::Apertus => Some(APERTUS_RENAMES),
         NormalLoaderType::GptNeoX => Some(GPT_NEOX_RENAMES),
-        NormalLoaderType::Bloom => Some(BLOOM_RENAMES),
+        NormalLoaderType::Bloom | NormalLoaderType::Falcon => Some(BLOOM_RENAMES),
         NormalLoaderType::Mpt => Some(MPT_RENAMES),
         NormalLoaderType::Refact => Some(REFACT_RENAMES),
         _ => None,
@@ -1598,6 +1598,11 @@ fn bind_root_tensors(
             bind(archive, bindings, &norm, &format!("token_embd_norm.{kind}"));
         }
     }
+    // older CodeShell files hold the tied matrix as the output alone
+    if matches!(loader, NormalLoaderType::BigCode) && !archive.contains_tensor("token_embd.weight")
+    {
+        bind(archive, bindings, embedding, "output.weight");
+    }
     bind(archive, bindings, "lm_head.weight", "output.weight");
     bind(archive, bindings, "lm_head.bias", "output.bias");
     if matches!(loader, NormalLoaderType::Hy4) {
@@ -1636,7 +1641,7 @@ fn bind_root_tensors(
                 "output_norm.bias",
             );
         }
-        NormalLoaderType::Gpt2 | NormalLoaderType::Mpt => {
+        NormalLoaderType::Gpt2 | NormalLoaderType::BigCode | NormalLoaderType::Mpt => {
             let table = "position_embd.weight";
             bind(archive, bindings, "model.wpe.weight", table);
             for kind in ["weight", "bias"] {
@@ -1694,8 +1699,14 @@ fn bind_block_tensor(
         }
         return Ok(());
     }
+    // the attention's norm is the second where a layer has two
+    let two_norms = archive.contains_tensor(&format!("blk.{layer}.attn_norm_2.weight"));
     let target = match role {
+        "attn_norm_2" if matches!(loader, NormalLoaderType::Falcon) => {
+            Some(format!("{p}.ln_attn.{suffix}"))
+        }
         "attn_norm" => Some(match loader {
+            NormalLoaderType::Falcon if two_norms => format!("{p}.ln_mlp.{suffix}"),
             NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe => {
                 format!("{p}.operator_norm.{suffix}")
             }
@@ -1746,6 +1757,8 @@ fn bind_block_tensor(
                     | NormalLoaderType::Gpt2
                     | NormalLoaderType::GptNeoX
                     | NormalLoaderType::Bloom
+                    | NormalLoaderType::Falcon
+                    | NormalLoaderType::BigCode
                     | NormalLoaderType::Mpt
                     | NormalLoaderType::Plamo3
                     | NormalLoaderType::MimoV2

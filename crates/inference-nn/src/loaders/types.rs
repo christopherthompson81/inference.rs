@@ -500,6 +500,20 @@ macro_rules! normal_loader_table {
                 loader: RefactLoader,
                 feature: "models-other",
             },
+            Falcon {
+                cli: "falcon",
+                hf: "FalconForCausalLM" | "RWForCausalLM",
+                model_type: "falcon" | "RefinedWeb" | "RefinedWebModel",
+                loader: FalconLoader,
+                feature: "models-other",
+            },
+            BigCode {
+                cli: "gpt_bigcode",
+                hf: "GPTBigCodeForCausalLM" | "CodeShellForCausalLM",
+                model_type: "gpt_bigcode" | "kclgpt" | "codeshell",
+                loader: BigCodeLoader,
+                feature: "models-other",
+            },
             Baichuan {
                 cli: "baichuan",
                 hf: "BaichuanForCausalLM" | "BaiChuanForCausalLM",

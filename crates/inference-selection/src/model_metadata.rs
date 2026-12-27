@@ -636,6 +636,19 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("replit/replit-code-v1_5-3b")],
             },
+            Self::Falcon => ArchMetadata {
+                families: &["Falcon 1", "Falcon 2"],
+                modalities: m,
+                examples: &[ex!("tiiuae/falcon-7b"), ex!("tiiuae/falcon-11B")],
+            },
+            Self::BigCode => ArchMetadata {
+                families: &["StarCoder 1", "CodeShell"],
+                modalities: m,
+                examples: &[
+                    ex!("bigcode/tiny_starcoder_py"),
+                    ex!("WisdomShell/CodeShell-7B"),
+                ],
+            },
             Self::Refact => ArchMetadata {
                 families: &["Refact"],
                 modalities: m,

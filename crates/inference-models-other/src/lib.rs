@@ -1,4 +1,4 @@
-//! Models from other families: BERT-family, Jina v3, ModernBERT, NeoBERT and Nomic BERT encoders; Baichuan, Bloom, MPT, Refact; MiniMax-Text-01/M1/M2/M3/M3-VL; ERNIE 4.5, EXAONE 3.x/4.0/K-EXAONE, Flint, GPT-2, GPT-NeoX, GPT-OSS, Hunyuan, Mellum 2, OLMo/OLMoE, PaddleOCR-VL, Seed-OSS, and StarCoder2.
+//! Models from other families: BERT-family, Jina v3, ModernBERT, NeoBERT and Nomic BERT encoders; Baichuan, Bloom, CodeShell, Falcon 1, MPT, Refact, StarCoder 1; MiniMax-Text-01/M1/M2/M3/M3-VL; ERNIE 4.5, EXAONE 3.x/4.0/K-EXAONE, Flint, GPT-2, GPT-NeoX, GPT-OSS, Hunyuan, Mellum 2, OLMo/OLMoE, PaddleOCR-VL, Seed-OSS, and StarCoder2.
 #![deny(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use inference_nn::serde_default_fn;
@@ -12,6 +12,7 @@ pub mod baichuan;
 pub mod bailing_moe;
 pub mod beam;
 pub mod bert;
+pub mod bigcode;
 pub mod bitnet;
 pub mod bloom;
 pub mod classifier;
@@ -22,6 +23,7 @@ mod ernie4_5_tests;
 pub mod exaone;
 pub mod exaone4;
 pub mod exaone_moe;
+pub mod falcon;
 pub mod flint;
 pub mod gpt2;
 pub mod gpt_neox;
@@ -89,6 +91,8 @@ inference_nn::json_config!(
     bloom::BloomConfig,
     mpt::MptConfig,
     refact::RefactConfig,
+    bigcode::BigCodeConfig,
+    falcon::FalconConfig,
     gpt_oss::Config,
     hunyuan_v1_dense::Config,
     hunyuan_v1_moe::Config,

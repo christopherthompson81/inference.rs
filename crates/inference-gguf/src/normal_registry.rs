@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 116;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 118;
 
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 112;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 115;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -106,6 +106,9 @@ pub enum CanonicalGgufArchitecture {
     Bloom,
     Mpt,
     Refact,
+    CodeShell,
+    StarCoder,
+    Falcon,
     Baichuan,
     Flint,
     Mellum,
@@ -225,6 +228,9 @@ impl CanonicalGgufArchitecture {
             Self::Bloom => "bloom",
             Self::Mpt => "mpt",
             Self::Refact => "refact",
+            Self::CodeShell => "codeshell",
+            Self::StarCoder => "starcoder",
+            Self::Falcon => "falcon",
             Self::Baichuan => "baichuan",
             Self::Flint => "flint",
             Self::Mellum => "mellum",
@@ -352,6 +358,9 @@ impl FromStr for CanonicalGgufArchitecture {
             "bloom" => Ok(Self::Bloom),
             "mpt" => Ok(Self::Mpt),
             "refact" => Ok(Self::Refact),
+            "codeshell" => Ok(Self::CodeShell),
+            "starcoder" => Ok(Self::StarCoder),
+            "falcon" => Ok(Self::Falcon),
             "baichuan" => Ok(Self::Baichuan),
             "flint" => Ok(Self::Flint),
             "mellum" => Ok(Self::Mellum),
@@ -830,6 +839,8 @@ const GPT2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Gpt2];
 const GPT_NEOX_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GptNeoX];
 const BLOOM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Bloom];
 const MPT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Mpt];
+const FALCON_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Falcon];
+const BIG_CODE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::BigCode];
 const REFACT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Refact];
 const BAICHUAN_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Baichuan];
 const FLINT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Flint];
@@ -1452,6 +1463,30 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
     GgufSchema {
         architecture: CanonicalGgufArchitecture::Mpt,
         compatible_loaders: MPT_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Falcon,
+        compatible_loaders: FALCON_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::StarCoder,
+        compatible_loaders: BIG_CODE_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::CodeShell,
+        compatible_loaders: BIG_CODE_LOADERS,
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: NO_REQUIREMENTS,
         required_tensors: NO_REQUIREMENTS,
@@ -2346,6 +2381,19 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
     NativeModelAdapter {
         loader: NormalLoaderType::Mpt,
         architectures: &[CanonicalGgufArchitecture::Mpt],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Falcon,
+        architectures: &[CanonicalGgufArchitecture::Falcon],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::BigCode,
+        architectures: &[
+            CanonicalGgufArchitecture::StarCoder,
+            CanonicalGgufArchitecture::CodeShell,
+        ],
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {
