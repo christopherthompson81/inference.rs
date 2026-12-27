@@ -165,6 +165,7 @@ async fn glm_moe_dsa_matches_llama_cpp() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn deepseek_v4_matches_llama_cpp() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(inference_tensor::quantized::CPU_EXACT_ENV, "1") };
     // the CUDA MXFP4 kernel quantizes activations to int8, which changes the tokens the sparse attention keeps
     check_on_cpu("deepseek_v4", "deepseek_v4").await?;
     check_everywhere("deepseek_v4", "deepseek_v4_bf16_experts").await

@@ -1279,6 +1279,28 @@ impl QTensor {
         self.storage.size_in_bytes()
     }
 
+    /// The floats of matrix `index` of this `(experts, rows, cols)` stack in host memory, `(rows, cols)`.
+    pub fn dequantize_expert(&self, index: usize) -> Result<Tensor> {
+        let (experts, rows, cols) = self.shape.dims3()?;
+        if index >= experts {
+            crate::bail!("expert {index} is out of range for {experts} experts");
+        }
+        let data = self.data()?;
+        let bytes = data.len() / experts;
+        let storage = QStorage::from_data(
+            Cow::Borrowed(&data[index * bytes..][..bytes]),
+            &Device::Cpu,
+            self.dtype(),
+        )?;
+        let floats = storage.dequantize(rows * cols)?;
+        Ok(crate::tensor::from_storage(
+            floats,
+            (rows, cols),
+            crate::op::BackpropOp::none(),
+            false,
+        ))
+    }
+
     pub fn data(&self) -> Result<Cow<'_, [u8]>> {
         self.storage.data()
     }

@@ -620,6 +620,7 @@ fn build_tiny_kimi_k3_mxfp4_pair() -> anyhow::Result<(tempfile::TempDir, tempfil
 
 #[tokio::test]
 async fn kimi_k3_tiny_compressed_tensors_mxfp4_cpu() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(inference_tensor::quantized::CPU_EXACT_ENV, "1") };
     unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
     let (mxfp4_dir, ref_dir) = build_tiny_kimi_k3_mxfp4_pair()?;
     let reference = load_hf_cpu(ref_dir.path(), false).await?;
@@ -678,6 +679,7 @@ async fn kimi_k3_tiny_compressed_tensors_mxfp4_cuda_paged() -> anyhow::Result<()
 #[cfg(feature = "vulkan")]
 #[tokio::test]
 async fn kimi_k3_tiny_compressed_tensors_mxfp4_vulkan_paged() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(inference_tensor::quantized::CPU_EXACT_ENV, "1") };
     if Device::new_vulkan(0).is_err() {
         eprintln!("SKIP kimi_k3_tiny_compressed_tensors_mxfp4_vulkan_paged: no Vulkan device");
         return Ok(());
