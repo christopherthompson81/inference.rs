@@ -634,7 +634,52 @@ pub(crate) unsafe fn vec_scalar_add_bf16(scalar: bf16, xs: *const bf16, ys: *mut
 
 #[cfg(test)]
 mod tests {
+    use half::bf16;
+
     use crate::{Device, Tensor};
+
+    // each bf16 kernel rounds as `half` does (ties included), over whole vectors and a tail
+    #[test]
+    fn bf16_kernels_round_to_nearest_even() {
+        const LEN: usize = 1 << 16;
+        const TAIL: usize = 5;
+        // every normal bf16 against factors and terms near it in size, so ties and carries both occur
+        let a: Vec<bf16> = (0..LEN + TAIL)
+            .map(|i| bf16::from_bits(i as u16))
+            .map(|v| if v.is_normal() { v } else { bf16::ONE })
+            .collect();
+        let b: Vec<bf16> = (0..a.len())
+            .map(|i| bf16::from_f32(a[i].to_f32() * ((i * 37 % 101) as f32 / 40.0 - 1.0)))
+            .collect();
+        let factors: Vec<bf16> = (0..a.len())
+            .map(|i| bf16::from_f32((i * 53 % 257) as f32 / 64.0 - 2.0))
+            .collect();
+        let scalar = bf16::from_f32(1.0078125);
+        let mut sums = vec![bf16::ZERO; a.len()];
+        let mut products = sums.clone();
+        let mut shifted = sums.clone();
+        // SAFETY: every slice holds `a.len()` values
+        unsafe {
+            super::vec_add_bf16(a.as_ptr(), b.as_ptr(), sums.as_mut_ptr(), a.len());
+            super::vec_mul_bf16(a.as_ptr(), factors.as_ptr(), products.as_mut_ptr(), a.len());
+            super::vec_scalar_add_bf16(scalar, a.as_ptr(), shifted.as_mut_ptr(), a.len());
+        }
+        let check = |got: bf16, want: bf16, what: &str, i: usize| {
+            // AVX-512 BF16 flushes subnormals to zero
+            if want.is_normal() {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "{what} {i}: {got} for {want}"
+                );
+            }
+        };
+        for i in 0..a.len() {
+            check(sums[i], a[i] + b[i], "sum", i);
+            check(products[i], a[i] * factors[i], "product", i);
+            check(shifted[i], a[i] + scalar, "scalar sum", i);
+        }
+    }
 
     // the in-place SiLU equals the op's over a length past one task with a short tail, and leaves a strided view alone
     #[test]

@@ -369,10 +369,10 @@ mod bfloat16 {
 
             unsafe fn vec_store(mem_addr: *mut bf16, a: Self::Unit) {
                 unsafe {
-                    // Extract top 16 bits of each f32 lane, which is the bf16 representation.
-                    let s = vreinterpretq_u32_f32(a);
-                    let h = vshrn_n_u32::<16>(s);
-                    vst1_u16(mem_addr as *mut u16, h);
+                    vst1_u16(
+                        mem_addr as *mut u16,
+                        vget_low_u16(super::super::narrow_bf16(a, a)),
+                    );
                 }
             }
         }
@@ -468,6 +468,38 @@ mod bfloat16 {
 }
 
 pub use bfloat16::CurrentCpuBF16;
+
+// f32 lanes to bf16, to nearest even as `half` rounds; a shift alone truncates, which shrinks every result
+#[cfg(target_feature = "bf16")]
+#[inline(always)]
+unsafe fn narrow_bf16(lo: float32x4_t, hi: float32x4_t) -> uint16x8_t {
+    unsafe {
+        let out: uint16x8_t;
+        std::arch::asm!(
+            "bfcvtn {out:v}.4h, {lo:v}.4s",
+            "bfcvtn2 {out:v}.8h, {hi:v}.4s",
+            lo = in(vreg) lo,
+            hi = in(vreg) hi,
+            out = out(vreg) out,
+            options(pure, nomem, nostack)
+        );
+        out
+    }
+}
+
+// a NaN's low half is zero here (its operands were bf16), so rounding never carries out of one
+#[cfg(not(target_feature = "bf16"))]
+#[inline(always)]
+unsafe fn narrow_bf16(lo: float32x4_t, hi: float32x4_t) -> uint16x8_t {
+    unsafe {
+        let (lo, hi) = (vreinterpretq_u16_f32(lo), vreinterpretq_u16_f32(hi));
+        let kept = vuzp2q_u16(lo, hi);
+        let odd = vandq_u16(kept, vdupq_n_u16(1));
+        let up = vcgtq_u16(vorrq_u16(vuzp1q_u16(lo, hi), odd), vdupq_n_u16(1 << 15));
+        // the mask is -1 where the lane rounds up
+        vsubq_u16(kept, up)
+    }
+}
 
 pub(crate) unsafe fn vec_dot_f32(a_row: *const f32, b_row: *const f32, c: *mut f32, k: usize) {
     unsafe {
@@ -599,9 +631,8 @@ pub(crate) unsafe fn vec_add_bf16(a_row: *const bf16, b_row: *const bf16, c: *mu
             let a_hi = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(a));
             let b_lo = vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(b)));
             let b_hi = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(b));
-            let lo = vshrn_n_u32::<16>(vreinterpretq_u32_f32(vaddq_f32(a_lo, b_lo)));
-            let hi = vshrn_n_u32::<16>(vreinterpretq_u32_f32(vaddq_f32(a_hi, b_hi)));
-            vst1q_u16(c.add(i) as *mut u16, vcombine_u16(lo, hi));
+            let sum = narrow_bf16(vaddq_f32(a_lo, b_lo), vaddq_f32(a_hi, b_hi));
+            vst1q_u16(c.add(i) as *mut u16, sum);
             i += 8;
         }
         for j in i..k {
@@ -642,9 +673,8 @@ pub(crate) unsafe fn vec_mul_bf16(a_row: *const bf16, b_row: *const bf16, c: *mu
             let a_hi = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(a));
             let b_lo = vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(b)));
             let b_hi = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(b));
-            let lo = vshrn_n_u32::<16>(vreinterpretq_u32_f32(vmulq_f32(a_lo, b_lo)));
-            let hi = vshrn_n_u32::<16>(vreinterpretq_u32_f32(vmulq_f32(a_hi, b_hi)));
-            vst1q_u16(c.add(i) as *mut u16, vcombine_u16(lo, hi));
+            let product = narrow_bf16(vmulq_f32(a_lo, b_lo), vmulq_f32(a_hi, b_hi));
+            vst1q_u16(c.add(i) as *mut u16, product);
             i += 8;
         }
         for j in i..k {
@@ -661,9 +691,8 @@ pub(crate) unsafe fn vec_scalar_add_bf16(scalar: bf16, xs: *const bf16, ys: *mut
             let x = vld1q_u16(xs.add(i) as *const u16);
             let x_lo = vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(x)));
             let x_hi = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(x));
-            let lo = vshrn_n_u32::<16>(vreinterpretq_u32_f32(vaddq_f32(x_lo, sv)));
-            let hi = vshrn_n_u32::<16>(vreinterpretq_u32_f32(vaddq_f32(x_hi, sv)));
-            vst1q_u16(ys.add(i) as *mut u16, vcombine_u16(lo, hi));
+            let sum = narrow_bf16(vaddq_f32(x_lo, sv), vaddq_f32(x_hi, sv));
+            vst1q_u16(ys.add(i) as *mut u16, sum);
             i += 8;
         }
         for j in i..k {
