@@ -1,5 +1,5 @@
 //! GPTAQ's statistics (Li et al., 2025): a linear's inputs in the quantized model against the full-precision model's,
-//! and how much of the correction fit to them holds on inputs it has not seen. [`super::gptq`] solves with them.
+//! and how much of the correction fit to them holds on inputs it has not seen. `gptq` solves with them.
 
 use inference_tensor::{DType, Device, Result, Tensor};
 
