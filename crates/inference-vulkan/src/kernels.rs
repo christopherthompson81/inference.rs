@@ -701,6 +701,7 @@ kernels! {
     asort_fill_bf16: ASORT_FILL, sort::SORT_FILL_BINDINGS, sort::SORT_FILL_PUSH_BYTES, 1;
     asort_fill_f16: ASORT_FILL, sort::SORT_FILL_BINDINGS, sort::SORT_FILL_PUSH_BYTES, 2;
     asort_fill_u32: ASORT_FILL, sort::SORT_FILL_BINDINGS, sort::SORT_FILL_PUSH_BYTES, 3;
+    conv_fold: CONV_FOLD, spatial::CONV_FOLD_BINDINGS, spatial::CONV_FOLD_PUSH_BYTES;
     conv_transpose_f32: CONV_TRANSPOSE, spatial::CONV_TRANSPOSE_BINDINGS, spatial::CONV_TRANSPOSE_PUSH_BYTES, 0;
     conv_transpose_bf16: CONV_TRANSPOSE, spatial::CONV_TRANSPOSE_BINDINGS, spatial::CONV_TRANSPOSE_PUSH_BYTES, 1;
     conv_transpose_f16: CONV_TRANSPOSE, spatial::CONV_TRANSPOSE_BINDINGS, spatial::CONV_TRANSPOSE_PUSH_BYTES, 2;
@@ -720,6 +721,7 @@ kernels! {
     conv2d_bf16: CONV2D_BF16, ops::BINDINGS, ops::CONV2D_PUSH_BYTES;
     conv2d_f16: CONV2D_BF16, ops::BINDINGS, ops::CONV2D_PUSH_BYTES, HALF_F16;
     im2col_bf16: IM2COL_BF16, ops::IM2COL_BINDINGS, ops::CONV2D_PUSH_BYTES;
+    im2col_b32: IM2COL_B32, ops::IM2COL_BINDINGS, ops::CONV2D_PUSH_BYTES;
     matmul_f32_dot: MATMUL_F32_DOT, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
     fp8_mat_vec: FP8_MAT_VEC, crate::fp8::FP8_MATVEC_BINDINGS, crate::fp8::FP8_MATVEC_PUSH_BYTES;
     fp8_mat_vec_bf16: FP8_MAT_VEC, crate::fp8::FP8_MATVEC_BINDINGS, crate::fp8::FP8_MATVEC_PUSH_BYTES, ACT_BF16;

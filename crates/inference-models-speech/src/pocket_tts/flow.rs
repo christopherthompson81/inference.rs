@@ -65,7 +65,6 @@ pub struct FlowHead {
     last_norm: LayerNorm,
     last_modulation: Linear,
     output: Linear,
-    device: Device,
 }
 
 fn modulate(xs: &Tensor, shift: &Tensor, scale: &Tensor) -> Result<Tensor> {
@@ -121,21 +120,34 @@ impl FlowHead {
             ),
             last_modulation: linear(width, 2 * width, true, &last.pp("adaLN_modulation").pp(1))?,
             output: linear(width, latent, true, &last.pp("linear"))?,
-            device: device.clone(),
         })
     }
 
-    // `times` are the ones the head's embeddings read
-    fn head(&self, state: &Tensor, times: &[f64], xs: &Tensor) -> Result<Tensor> {
+    /// What each of a frame's `steps` adds to the condition, the same for every frame; empty for a flow without times.
+    pub fn times(&self, steps: usize) -> Result<Vec<Tensor>> {
+        let Some((first, rest)) = self.times.split_first() else {
+            return Ok(Vec::new());
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let time = |step: usize| step as f64 / steps as f64;
+        (0..steps)
+            .map(|step| {
+                let sum = rest
+                    .iter()
+                    .try_fold(first.forward(time(step))?, |sum, next| {
+                        sum + next.forward(time(step + 1))?
+                    })?;
+                #[allow(clippy::cast_precision_loss)]
+                let count = self.times.len() as f64;
+                sum / count
+            })
+            .collect()
+    }
+
+    fn head(&self, state: &Tensor, time: Option<&Tensor>, xs: &Tensor) -> Result<Tensor> {
         let mut condition = self.condition.forward(state)?;
-        if !times.is_empty() {
-            let mut sum = Tensor::zeros(condition.shape(), condition.dtype(), &self.device)?;
-            for (embedding, &time) in self.times.iter().zip(times) {
-                sum = (sum + embedding.forward(time)?)?;
-            }
-            #[allow(clippy::cast_precision_loss)]
-            let count = times.len() as f64;
-            condition = (condition + (sum / count)?)?;
+        if let Some(time) = time {
+            condition = (condition + time)?;
         }
         let condition = condition.silu()?;
         let mut xs = self.input.forward(xs)?;
@@ -156,22 +168,17 @@ impl FlowHead {
         )?)
     }
 
-    /// The frame `noise` `(1, latent)` becomes in `steps`, given the language model's `state` `(1, width)`.
-    pub fn decode(&self, state: &Tensor, noise: &Tensor, steps: usize) -> Result<Tensor> {
+    /// The frame `noise` `(1, latent)` becomes, a step for each of `times`, given the language model's `state` `(1, width)`.
+    pub fn decode(&self, state: &Tensor, noise: &Tensor, times: &[Tensor]) -> Result<Tensor> {
         match self.kind {
-            Flow::Direct => self.head(state, &[], noise),
-            Flow::Residual => noise + self.head(state, &[], noise)?,
-            Flow::OneTime | Flow::TwoTimes => {
+            Flow::Direct => self.head(state, None, noise),
+            Flow::Residual => noise + self.head(state, None, noise)?,
+            Flow::OneTime | Flow::TwoTimes => times.iter().try_fold(noise.clone(), |xs, time| {
+                let velocity = self.head(state, Some(time), &xs)?;
                 #[allow(clippy::cast_precision_loss)]
-                let time = |step: usize| step as f64 / steps as f64;
-                (0..steps).try_fold(noise.clone(), |xs, step| {
-                    let times = [time(step), time(step + 1)];
-                    let velocity = self.head(state, &times[..self.times.len()], &xs)?;
-                    #[allow(clippy::cast_precision_loss)]
-                    let moved = (velocity / steps as f64)?;
-                    xs + moved
-                })
-            }
+                let moved = (velocity / times.len() as f64)?;
+                xs + moved
+            }),
         }
     }
 }

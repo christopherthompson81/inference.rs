@@ -8987,7 +8987,38 @@ mod tests {
         type Op = fn(&Tensor, &Tensor) -> Result<Tensor>;
         let Some(vk) = device() else { return Ok(()) };
         let r = |shape: &[usize]| Tensor::randn(0f32, 1.0, shape, &Device::Cpu);
-        let cases: [(&str, Tensor, Tensor, Op); 7] = [
+        let cases: [(&str, Tensor, Tensor, Op); 12] = [
+            // wide enough to run as matmuls
+            (
+                "conv_transpose1d folded",
+                r(&[2, 80, 33])?,
+                r(&[80, 20, 12])?,
+                |x, k| x.conv_transpose1d(k, 0, 0, 6, 1, 1),
+            ),
+            (
+                "conv_transpose1d folded, padded from a strided input",
+                r(&[2, 40, 70])?.t()?,
+                r(&[70, 18, 5])?,
+                |x, k| x.conv_transpose1d(k, 2, 1, 2, 1, 1),
+            ),
+            (
+                "conv1d unfolded",
+                r(&[2, 70, 50])?,
+                r(&[24, 70, 7])?,
+                |x, k| x.conv1d(k, 3, 2, 3, 1),
+            ),
+            (
+                "conv1d pointwise",
+                r(&[2, 50, 70])?.t()?,
+                r(&[24, 70, 1])?,
+                |x, k| x.conv1d(k, 0, 1, 1, 1),
+            ),
+            (
+                "conv2d unfolded",
+                r(&[2, 16, 13, 11])?.t()?,
+                r(&[20, 16, 3, 3])?,
+                |x, k| x.conv2d(k, 1, 2, 1, 1),
+            ),
             (
                 "conv_transpose1d",
                 r(&[2, 9, 5])?.t()?,

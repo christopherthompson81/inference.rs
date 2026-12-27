@@ -1,4 +1,5 @@
 use inference_tensor::nn::{LayerNorm, VarBuilder};
+use inference_tensor::vulkan::exact_f32_products;
 use inference_tensor::{D, DType, Device, Module, Result, Tensor};
 
 use super::backbone::HGNetV2Backbone;
@@ -222,7 +223,7 @@ impl PPDocLayoutV3 {
     }
 
     pub fn forward(&self, pixel_values: &Tensor, with_masks: bool) -> Result<RawOutputs> {
-        self.forward_inner(pixel_values, with_masks, None)
+        exact_f32_products(|| self.forward_inner(pixel_values, with_masks, None))
     }
 
     pub fn forward_with_intermediates(
@@ -230,7 +231,7 @@ impl PPDocLayoutV3 {
         pixel_values: &Tensor,
     ) -> Result<(RawOutputs, Intermediates)> {
         let mut inter = None;
-        let out = self.forward_inner(pixel_values, true, Some(&mut inter))?;
+        let out = exact_f32_products(|| self.forward_inner(pixel_values, true, Some(&mut inter)))?;
         Ok((out, inter.expect("intermediates recorded")))
     }
 
@@ -246,6 +247,7 @@ impl PPDocLayoutV3 {
             .broadcast_add(&self.gp_fill)
     }
 
+    // run under `exact_f32_products`: a box is where its mask passes a threshold, which f16 inputs move
     fn forward_inner(
         &self,
         pixel_values: &Tensor,

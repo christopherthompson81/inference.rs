@@ -1,0 +1,40 @@
+#version 450
+// An undilated 1D transposed convolution's output from its products: y (b, c_out * k_w, i_w), each input step's share of
+// the k_w outputs it reaches, overlapped and added into out (b, c_out, o_w).
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Y { float y[]; };
+layout(std430, binding = 1) writeonly buffer O { float o[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint batch;
+    uint c_out;
+    uint i_w;
+    uint k_w;
+    uint o_w;
+    uint stride;
+    uint pad;
+} pc;
+
+void main() {
+    uint i = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    if (i >= pc.batch * pc.c_out * pc.o_w) {
+        return;
+    }
+    uint at = i % pc.o_w + pc.pad;
+    uint co = (i / pc.o_w) % pc.c_out;
+    uint b = i / (pc.o_w * pc.c_out);
+    uint rows = (b * pc.c_out + co) * pc.k_w;
+    uint ix = at / pc.stride;
+    float sum = 0.0;
+    // the input steps that reach this output, back from the last
+    for (uint k = at % pc.stride; k < pc.k_w; k += pc.stride) {
+        if (ix < pc.i_w) {
+            sum += y[(rows + k) * pc.i_w + ix];
+        }
+        if (ix-- == 0) {
+            break;
+        }
+    }
+    o[i] = sum;
+}

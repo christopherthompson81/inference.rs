@@ -594,6 +594,7 @@ impl PocketTts {
         let mut frames = Vec::new();
         let mut end_at = None;
         let mut draws = vec![0f32; width];
+        let times = self.flow.times(sampling.steps)?;
         for frame in 0..most {
             let mut xs = self.input.forward(&last)?;
             if let Some(condition) = &self.condition {
@@ -616,7 +617,7 @@ impl PocketTts {
                 *x *= sampling.temperature.sqrt();
             }
             let start = Tensor::from_slice(&draws, (1, width), &self.device)?;
-            last = self.flow.decode(&state, &start, sampling.steps)?;
+            last = self.flow.decode(&state, &start, &times)?;
             frames.push(last.clone());
         }
         anyhow::ensure!(!frames.is_empty(), "no frames were asked for");
