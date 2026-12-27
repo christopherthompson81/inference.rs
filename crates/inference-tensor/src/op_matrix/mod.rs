@@ -293,6 +293,11 @@ impl Entry {
     }
 }
 
+/// Whether the CPU's gemm sums f16 products in f16 (an ARM CPU with FP16; f32 elsewhere, and on the exact path).
+pub fn cpu_gemm_sums_in_f16() -> bool {
+    crate::cpu::features::get().fp16 && !crate::quantized::cpu_exact()
+}
+
 fn tolerance(dtype: DType) -> f32 {
     match dtype {
         DType::BF16 => BF16_TOLERANCE,

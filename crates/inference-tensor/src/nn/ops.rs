@@ -22,6 +22,9 @@ use rayon::prelude::*;
 /// ```
 pub fn softmax<D: crate::shape::Dim>(xs: &Tensor, dim: D) -> Result<Tensor> {
     let dim = dim.to_index(xs.shape(), "softmax")?;
+    if xs.is_exact_half() {
+        return softmax(&xs.to_dtype(crate::DType::F32)?, dim)?.to_dtype(xs.dtype());
+    }
     let max = xs.max_keepdim(dim)?;
     let diff = xs.broadcast_sub(&max)?;
     let num = diff.exp()?;
@@ -31,6 +34,9 @@ pub fn softmax<D: crate::shape::Dim>(xs: &Tensor, dim: D) -> Result<Tensor> {
 
 pub fn log_softmax<D: crate::shape::Dim>(xs: &Tensor, d: D) -> Result<Tensor> {
     let d = d.to_index(xs.shape(), "log-softmax")?;
+    if xs.is_exact_half() {
+        return log_softmax(&xs.to_dtype(crate::DType::F32)?, d)?.to_dtype(xs.dtype());
+    }
     let max = xs.max_keepdim(d)?;
     let diff = xs.broadcast_sub(&max)?;
     let sum_exp = diff.exp()?.sum_keepdim(d)?;
@@ -355,6 +361,13 @@ impl crate::CustomOp1 for SoftmaxLastDim {
     }
 
     fn cpu_fwd(&self, storage: &CpuStorage, layout: &Layout) -> Result<(CpuStorage, Shape)> {
+        if let Some((xs, l)) = storage.widened_if_exact(layout) {
+            let (out, shape) = self.cpu_fwd(&xs, &l)?;
+            return Ok((
+                out.narrowed(crate::backend::BackendStorage::dtype(storage))?,
+                shape,
+            ));
+        }
         fn softmax<T: crate::WithDType + num_traits::Float>(
             src: &[T],
             layout: &Layout,
@@ -622,6 +635,12 @@ impl crate::CustomOp2 for RmsNorm {
     ) -> Result<(CpuStorage, Shape)> {
         use crate::backend::BackendStorage;
 
+        if let (Some((xs, l1)), Some((alpha, l2))) =
+            (s1.widened_if_exact(l1), s2.widened_if_exact(l2))
+        {
+            let (out, shape) = self.cpu_fwd(&xs, &l1, &alpha, &l2)?;
+            return Ok((out.narrowed(s1.dtype())?, shape));
+        }
         let eps = self.eps;
         fn inner<
             T: crate::WithDType

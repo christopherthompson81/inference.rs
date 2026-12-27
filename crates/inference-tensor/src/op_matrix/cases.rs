@@ -1,4 +1,5 @@
-use super::{Case, Inputs, check_gaps, sweep};
+use super::{Case, Inputs, check_gaps, cpu_gemm_sums_in_f16, sweep};
+use crate::quantized::{CPU_EXACT_ENV, cpu_exact};
 use crate::{D, DType, Device, Result, Tensor, nn::ops};
 
 // rows and an odd width past one workgroup's, and a row longer than one workgroup reduces in a pass
@@ -6,6 +7,21 @@ const ROWS: usize = 37;
 const WIDTH: usize = 129;
 const LONG_ROW: usize = 5000;
 const EPS: f32 = 1e-5;
+// F16 products summed in f16 (`cpu_gemm_sums_in_f16`): 1.5x the error an Apple M5 measures, which grows as the square
+// root of the depth summed (about 1.5e-4 sqrt(k), more on a short row)
+const F16_GEMM_LIMITS: &[(&str, f32)] = &[
+    ("cumsum_last", 4.7e-3),
+    ("matmul_7_rows", 5.4e-3),
+    ("matmul_130_rows", 6e-3),
+    ("matmul_odd_widths", 7.7e-3),
+    ("matmul_weight_transposed", 4.5e-3),
+    ("matmul_batched", 2.7e-3),
+    ("matmul_broadcast_batch", 2.4e-3),
+    ("conv1d", 2.1e-3),
+    ("conv1d_stride_dilation", 2.6e-3),
+    ("conv2d", 3.9e-3),
+    ("conv2d_stride", 3.8e-3),
+];
 
 fn x(i: &Inputs) -> Result<Tensor> {
     i.x(&[ROWS, WIDTH], 1)
@@ -290,6 +306,25 @@ fn gap_list(backend: &str) -> String {
 
 #[test]
 fn cpu_op_matrix_matches_its_gap_list() {
+    let mut cases = all();
+    if cpu_gemm_sums_in_f16() {
+        for (name, limit) in F16_GEMM_LIMITS {
+            let at = cases.iter().position(|c| c.name == *name);
+            let at = at.unwrap_or_else(|| panic!("no case {name}"));
+            cases[at] = cases[at].clone().with_dtype_tolerance(DType::F16, *limit);
+        }
+    }
+    check_gaps(&sweep(&Device::Cpu, &cases), &gap_list("cpu"));
+}
+
+#[test]
+fn exact_cpu_op_matrix_matches_its_gap_list() {
+    // SAFETY: nextest gives each test its own process
+    unsafe { std::env::set_var(CPU_EXACT_ENV, "1") };
+    assert!(
+        cpu_exact(),
+        "the switch was read before this test: run it alone"
+    );
     check_gaps(&sweep(&Device::Cpu, &all()), &gap_list("cpu"));
 }
 

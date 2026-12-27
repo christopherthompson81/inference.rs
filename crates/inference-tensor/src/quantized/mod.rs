@@ -1304,7 +1304,7 @@ impl QTensor {
     }
 }
 
-/// Set to run quantized weights on the CPU without rounding activations ([`cpu_exact`]).
+/// Set to run the CPU's reference path ([`cpu_exact`]).
 pub const CPU_EXACT_ENV: &str = "INFERENCE_CPU_EXACT";
 
 #[derive(Clone, Debug)]
@@ -1827,8 +1827,8 @@ impl crate::CustomOp1 for QTensor {
     }
 }
 
-/// Whether CPU matmuls take a quantized weight's floats and unrounded f32 activations ([`CPU_EXACT_ENV`]): slow,
-/// the reference the int8 kernels are measured against.
+/// Whether CPU matmuls take a quantized weight's floats and unrounded f32 activations, and 16-bit float ops that
+/// accumulate run in f32 and round once ([`CPU_EXACT_ENV`]): slow, the reference faster kernels are measured against.
 pub fn cpu_exact() -> bool {
     static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *EXACT.get_or_init(|| std::env::var(CPU_EXACT_ENV).is_ok_and(|v| !v.is_empty() && v != "0"))
