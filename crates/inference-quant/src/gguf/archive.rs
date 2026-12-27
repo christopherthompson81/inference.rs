@@ -30,6 +30,9 @@ const BLOCK_COUNT_SUFFIX: &str = ".block_count";
 const NEXTN_KEY: &str = ".nextn_";
 const BLOCK_TENSOR_PREFIX: &str = "blk.";
 const NEXTN_PREDICT_LAYERS_SUFFIX: &str = ".nextn_predict_layers";
+// a head file over a reduced vocabulary: its own LM head, and the target id of each row
+const OUTPUT_HEAD: &str = "output.weight";
+const D2T: &str = "d2t";
 const MAX_STRING_LENGTH: u64 = 1 << 30;
 const MAX_ARRAY_ELEMENTS: u64 = 1 << 30;
 // GGML stops at 4; ComfyUI-GGUF keeps a 3D conv at its 5-dim shape, and the cap only bounds a crafted header
@@ -589,7 +592,10 @@ impl AsRef<[u8]> for GgufTensorData<'_> {
     }
 }
 
-// A file holding only a built-in MTP head: `nextn` metadata and no split keys
+// a model's first block, which a file holding only its MTP head leaves out
+const FIRST_BLOCK: usize = 0;
+
+// A file holding only a built-in MTP head: `nextn` metadata, no split keys and no first block
 fn is_mtp_head(shard: &ParsedShard) -> bool {
     !shard.metadata.contains_key(SPLIT_NO)
         && !shard.metadata.contains_key(SPLIT_COUNT)
@@ -597,6 +603,15 @@ fn is_mtp_head(shard: &ParsedShard) -> bool {
             .metadata
             .keys()
             .any(|key| key.ends_with(NEXTN_PREDICT_LAYERS_SUFFIX))
+        && !shard
+            .tensors
+            .iter()
+            .any(|tensor| block_index(&tensor.name) == Some(FIRST_BLOCK))
+}
+
+fn block_index(name: &str) -> Option<usize> {
+    let (block, _) = name.strip_prefix(BLOCK_TENSOR_PREFIX)?.split_once('.')?;
+    block.parse().ok()
 }
 
 // A file holding only a model's n-gram table, which ik_llama.cpp takes as `--ngram-file`
@@ -747,9 +762,32 @@ impl GgufArchive {
         Ok(())
     }
 
+    // the first block of the MTP head this archive holds, if any
+    fn first_nextn_block(&self) -> Option<usize> {
+        let count = |suffix: &str| {
+            let (_, value) = self
+                .metadata
+                .iter()
+                .find(|(key, _)| key.ends_with(suffix))?;
+            usize::try_from(value.to_u32().ok()?).ok()
+        };
+        let nextn = count(NEXTN_PREDICT_LAYERS_SUFFIX).filter(|&layers| layers > 0)?;
+        count(BLOCK_COUNT_SUFFIX)?.checked_sub(nextn)
+    }
+
     // The head's block count (the model's blocks and its own) and `nextn` keys describe the model it extends; every
-    // other key it shares keeps the model's value (a head file repeats some, e.g. one layer's compress ratios).
-    fn merge_mtp_head(&mut self, head: Self) -> Result<()> {
+    // other key it shares keeps the model's value (a head file repeats some, e.g. one layer's compress ratios). Its
+    // block takes the place of a head the model ships.
+    fn merge_mtp_head(&mut self, mut head: Self) -> Result<()> {
+        let own_head = self.first_nextn_block();
+        // llama.cpp's name for a head's own LM head, which a file of the head alone stores as the model's
+        if head.tensors.contains_key(D2T)
+            && let Some(block) = head.first_nextn_block()
+            && let Some(mut lm_head) = head.tensors.remove(OUTPUT_HEAD)
+        {
+            lm_head.name = format!("{BLOCK_TENSOR_PREFIX}{block}.nextn.shared_head_head.weight");
+            head.tensors.insert(lm_head.name.clone(), lm_head);
+        }
         for (key, value) in &head.metadata {
             if key.starts_with(GENERAL_PREFIX) || key.starts_with(SPLIT_PREFIX) {
                 continue;
@@ -770,7 +808,10 @@ impl GgufArchive {
             ..
         } = head;
         for (name, mut tensor) in tensors {
-            if self.tensors.contains_key(&name) {
+            let replaces = own_head
+                .zip(block_index(&name))
+                .is_some_and(|(first, block)| block >= first);
+            if self.tensors.contains_key(&name) && !replaces {
                 // llama.cpp's `--mtp` export repeats what the head shares with the model (embeddings, final norm,
                 // lm_head) so it also runs as a standalone draft; the model's copy serves both
                 if !name.starts_with(BLOCK_TENSOR_PREFIX) {
@@ -2148,6 +2189,53 @@ pub(crate) mod tests {
         }
         assert!(GgufArchive::open([&model, &table, &table].map(|file| file.path())).is_err());
         assert!(GgufArchive::open([&model, &model].map(|file| file.path())).is_err());
+        Ok(())
+    }
+
+    // A head file whose own LM head covers a reduced vocabulary keeps it beside the model's, and its block takes the
+    // place of the head the model ships.
+    #[test]
+    fn a_reduced_mtp_head_file_replaces_the_models_head() -> Result<()> {
+        let tensor = |name, rows: u64| TestTensor {
+            name,
+            shape: vec![rows],
+            dtype: 0,
+            data: vec![0; usize::try_from(rows).expect("tiny") * size_of::<f32>()],
+            offset: None,
+        };
+        let mut metadata = base_metadata();
+        metadata.push(("qwen35.block_count", Value::U32(3)));
+        metadata.push(("qwen35.nextn_predict_layers", Value::U32(1)));
+        let shared = "blk.2.nextn.enorm.weight";
+        let model = write_test_gguf(
+            &metadata,
+            &[
+                tensor("blk.0.attn_norm.weight", 8),
+                tensor("blk.1.attn_norm.weight", 8),
+                tensor(shared, 8),
+                tensor(OUTPUT_HEAD, 8),
+            ],
+            DEFAULT_ALIGNMENT,
+        );
+        let head = write_test_gguf(
+            &metadata,
+            &[tensor(shared, 8), tensor(OUTPUT_HEAD, 4), tensor(D2T, 4)],
+            DEFAULT_ALIGNMENT,
+        );
+        let archive = GgufArchive::open([model.path(), head.path()])?;
+        let tensors = archive.tensors();
+        assert_eq!(tensors[shared].shard_index, 1);
+        assert_eq!(tensors[OUTPUT_HEAD].shape(), [8]);
+        let own = &tensors["blk.2.nextn.shared_head_head.weight"];
+        assert_eq!((own.shape(), own.shard_index), (&[4][..], 1));
+        assert!(tensors.contains_key(D2T));
+
+        let clash = write_test_gguf(
+            &metadata,
+            &[tensor("blk.1.attn_norm.weight", 8)],
+            DEFAULT_ALIGNMENT,
+        );
+        assert!(GgufArchive::open([model.path(), clash.path()]).is_err());
         Ok(())
     }
 

@@ -34,7 +34,8 @@ pub fn draft_target_ids(
     checked_ids(&ids, draft_vocab, target_vocab)
 }
 
-fn checked_ids(ids: &[i64], draft_vocab: usize, target_vocab: usize) -> Result<Vec<u32>> {
+/// `ids` as target ids, distinct and inside the target vocabulary.
+pub fn checked_ids(ids: &[i64], draft_vocab: usize, target_vocab: usize) -> Result<Vec<u32>> {
     if ids.len() != draft_vocab {
         inference_tensor::bail!(
             "the drafter's `{D2T}` has {} entries for a {draft_vocab}-token draft vocabulary",

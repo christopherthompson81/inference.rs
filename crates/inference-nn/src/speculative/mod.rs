@@ -15,7 +15,7 @@ pub use config::{
     MtpDraftSamplingMethod, MtpRuntimeConfig, SpeculativeConfig, config_carries_drafter,
     is_drafter_architecture,
 };
-pub use draft_vocab::draft_target_ids;
+pub use draft_vocab::{checked_ids, draft_target_ids};
 pub use logging::{SpeculativeAttachInfo, SpeculativeAttachKind};
 pub use policy::{
     AUTO_DEPTHS, AUTO_EXTRA_DEPTH_GRAPH_MAX_BATCH, AUTO_MAX_DEPTH, SpeculativeBatchObservation,

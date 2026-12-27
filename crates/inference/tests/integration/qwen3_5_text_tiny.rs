@@ -97,7 +97,7 @@ fn tiny_qwen3_5_text_with(
     recording::record_checkpoint_seeded_by_name(
         &files,
         NUM_LAYERS + usize::from(mtp),
-        &[],
+        &["mtp.d2t"],
         |vb, metadata| {
             Qwen3_5TextModel::new(
                 &cfg,
@@ -434,6 +434,81 @@ async fn hybrid_builtin_mtp_replays_verify_graphs() -> anyhow::Result<()> {
         .sum();
     assert!(drafts > 0, "MTP never drafted");
     decode_graphs::assert_traces(&rounds, &GRAPH_TRACES);
+    Ok(())
+}
+
+// target ids a head's rows are listed at: a scramble of the whole vocabulary, as the published tables' rank order is
+const DRAFT_ID_STRIDE: usize = 5;
+
+// two opposite rows this large answer every step with one of them, so an untrained head's drafts are taken too
+const LOUD_IDS: [usize; 2] = [70, 71];
+const LOUD_ROW: f64 = 10.0;
+
+/// Rewrites `checkpoint`'s LM head with two loud rows; `reduced` gives the MTP head its own copy of it, the rows
+/// scrambled, with their target ids.
+fn write_heads(checkpoint: &Path, reduced: bool) -> anyhow::Result<()> {
+    use inference_tensor::{DType, Device, Tensor, safetensors};
+    const HEAD: &str = "lm_head.weight";
+    let ids = (0..VOCAB)
+        .map(|row| i32::try_from(row * DRAFT_ID_STRIDE % VOCAB))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ids = Tensor::new(ids.as_slice(), &Device::Cpu)?;
+    for entry in std::fs::read_dir(checkpoint)? {
+        let file = entry?.path();
+        if file.extension().is_none_or(|ext| ext != "safetensors") {
+            continue;
+        }
+        let mut tensors = safetensors::load(&file, &Device::Cpu)?;
+        if let Some(head) = tensors.get(HEAD) {
+            let [up, down] = LOUD_IDS;
+            let loud = Tensor::ones((1, HIDDEN), head.dtype(), &Device::Cpu)?;
+            let head = head
+                .slice_assign(&[up..up + 1, 0..HIDDEN], &(&loud * LOUD_ROW)?)?
+                .slice_assign(&[down..down + 1, 0..HIDDEN], &(&loud * -LOUD_ROW)?)?;
+            if reduced {
+                let rows = head.index_select(&ids.to_dtype(DType::U32)?, 0)?;
+                tensors.insert(format!("mtp.{HEAD}"), rows);
+                tensors.insert("mtp.d2t".to_string(), ids.clone());
+            }
+            tensors.insert(HEAD.to_string(), head);
+            safetensors::save(&tensors, &file)?;
+            return Ok(());
+        }
+    }
+    anyhow::bail!("the checkpoint has no `{HEAD}`")
+}
+
+// The head drafting through an LM head of its own in another row order drafts what it does through the model's.
+#[tokio::test]
+async fn an_mtp_head_with_its_own_vocabulary_drafts_as_with_the_models() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    let checkpoint = tiny_qwen3_5_text(GRAPH_HEAD_DIM, true)?;
+    let mut runs = Vec::new();
+    for reduced in [false, true] {
+        write_heads(checkpoint.path(), reduced)?;
+        let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+            .with_dtype(ModelDType::BF16)
+            .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+            .with_builtin_mtp(Some(MTP_N_PREDICT))
+            .build()
+            .await?;
+        let rounds = decode_graphs::rounds(&model, GRAPH_MAX_LEN).await?;
+        let stats = model.speculative_stats()?.data;
+        let accepted = stats.iter().map(|m| m.draft_tokens_accepted).sum::<usize>();
+        anyhow::ensure!(
+            accepted > 0,
+            "nothing accepted, reduced {reduced}: {stats:?}"
+        );
+        let ids = rounds
+            .iter()
+            .flatten()
+            .map(|trace| trace.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        runs.push((ids, accepted));
+    }
+    assert_eq!(runs[0], runs[1], "(tokens, accepted) of each head");
     Ok(())
 }
 

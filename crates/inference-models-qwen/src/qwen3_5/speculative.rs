@@ -835,19 +835,22 @@ impl SpeculativeTargetMixin for Qwen3_5TextModel {
         self.mtp_primary_depth
             .store(default_n_predict.min(n_predict), Ordering::Relaxed);
         self.set_store_spec_hidden(true);
+        let own_head = self.mtp.as_ref().and_then(|mtp| mtp.draft_head());
         // The promoted (sensitive) lm_head is read once per draft; a base-type copy makes the
         // drafter cheaper without touching what the target verifies with
         if let Some(ty) = config.draft_lm_head_isq {
-            let head = self.lm_head().clone().apply_isq(
-                Some(ty),
-                self.device.clone(),
-                &std::sync::atomic::AtomicUsize::new(0),
-                None,
-                inference_quant::QuantizeOntoGuard::new(),
-            )?;
+            let head = own_head
+                .unwrap_or_else(|| self.lm_head().clone())
+                .apply_isq(
+                    Some(ty),
+                    self.device.clone(),
+                    &std::sync::atomic::AtomicUsize::new(0),
+                    None,
+                    inference_quant::QuantizeOntoGuard::new(),
+                )?;
             *self.draft_lm_head.lock().expect("draft lm_head poisoned") = Some(head);
         } else {
-            *self.draft_lm_head.lock().expect("draft lm_head poisoned") = None;
+            *self.draft_lm_head.lock().expect("draft lm_head poisoned") = own_head;
         }
         if let Some(head) = inference_drafters::draft_head::clustered_draft_head(
             &self.draft_lm_head(),

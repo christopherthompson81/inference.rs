@@ -117,6 +117,10 @@ inference serve --format gguf -m <dir> \
   --mtp
 ```
 
+A Qwen3.5 or Qwen3.8 head file may score a reduced vocabulary: its own `output.weight` over the kept tokens and a `d2t`
+table of the target's ids for them. Such a file also replaces the head of a model that has one, and drafts can only
+name the kept tokens; the target still verifies with its whole vocabulary.
+
 Qwen3.8-Flash-Next's head drafts from the target's hyper-connection streams before the final mixer, through one QSA
 and MoE block with its own mixer. Its DFlash 2 drafter taps the mean of the four streams.
 

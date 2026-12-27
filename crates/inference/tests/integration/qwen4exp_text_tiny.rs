@@ -253,7 +253,7 @@ fn tiny_flash_next_shaped(
     recording::record_checkpoint_seeded_with_shapes(
         &files,
         NUM_LAYERS,
-        &[],
+        &["mtp.d2t"],
         shapes,
         |vb, metadata| {
             Qwen3_5TextModel::new(

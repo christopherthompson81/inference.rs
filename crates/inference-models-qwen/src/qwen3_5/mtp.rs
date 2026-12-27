@@ -75,6 +75,44 @@ pub struct Qwen3_5MtpHead {
     kv_layer_idx: usize,
     device: Device,
     dtype: DType,
+    // its own LM head over a reduced vocabulary, on checkpoints that ship one
+    draft_head: Option<Arc<dyn QuantMethod>>,
+}
+
+// the head's own LM head and the target id of each of its rows
+const LM_HEAD: &str = "lm_head";
+const TARGET_IDS: &str = "d2t";
+
+fn load_draft_head(
+    vb_quant: &ShardedVarBuilder,
+    vb_plain: &ShardedVarBuilder,
+    cfg: &TextConfig,
+) -> Result<Option<Arc<dyn QuantMethod>>> {
+    if !vb_plain.contains_tensor(TARGET_IDS) {
+        return Ok(None);
+    }
+    // read on the host: the tables are I32 or I64, and CUDA has no cast between the two
+    let ids = vb_plain
+        .clone()
+        .set_device(Device::Cpu)
+        .get_unchecked_dtype(TARGET_IDS, DType::I64)?
+        .to_dtype(DType::I64)?
+        .to_vec1::<i64>()?;
+    let ids = inference_nn::speculative::checked_ids(&ids, ids.len(), cfg.vocab_size)?;
+    tracing::info!(
+        "The MTP head drafts over {} of {} tokens",
+        ids.len(),
+        cfg.vocab_size
+    );
+    let head = ReplicatedLayer::new(
+        cfg.hidden_size,
+        ids.len(),
+        &cfg.quantization_config,
+        false,
+        vb_quant.pp(LM_HEAD),
+    )?;
+    let head = inference_quant::ReducedHead::new(head, &ids, cfg.vocab_size)?;
+    Ok(Some(Arc::new(head)))
 }
 
 impl Qwen3_5MtpHead {
@@ -282,7 +320,9 @@ impl Qwen3_5MtpHead {
             ),
         };
 
+        let draft_head = load_draft_head(&vb_quant, &vb_plain, cfg)?;
         Ok(Self {
+            draft_head,
             pre_fc_norm_embedding,
             pre_fc_norm_hidden,
             input,
@@ -295,6 +335,10 @@ impl Qwen3_5MtpHead {
             device,
             dtype: vb.dtype(),
         })
+    }
+
+    pub fn draft_head(&self) -> Option<Arc<dyn QuantMethod>> {
+        self.draft_head.clone()
     }
 
     pub fn device(&self) -> &Device {

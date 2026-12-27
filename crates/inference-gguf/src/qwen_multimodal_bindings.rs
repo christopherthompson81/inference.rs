@@ -489,6 +489,14 @@ fn bind_mtp_layers(
         "mtp.fc.weight",
         format!("{source}.eh_proj.weight"),
     );
+    // a head drafting over a reduced vocabulary of its own
+    bind(
+        inventory,
+        bindings,
+        "mtp.lm_head.weight",
+        format!("{source}.shared_head_head.weight"),
+    );
+    bind(inventory, bindings, "mtp.d2t", "d2t");
     for (target, role) in [
         ("mtp.pre_fc_norm_embedding.weight", "enorm.weight"),
         ("mtp.pre_fc_norm_hidden.weight", "hnorm.weight"),
@@ -2125,6 +2133,8 @@ mod tests {
             ("blk.1.nextn.enorm.weight", &[8]),
             ("blk.1.nextn.hnorm.weight", &[8]),
             ("blk.1.nextn.shared_head_norm.weight", &[8]),
+            ("blk.1.nextn.shared_head_head.weight", &[4, 8]),
+            ("d2t", &[4]),
         ]);
         let mut bindings = GgufBindingMap::new();
         bind_mtp_layers(
@@ -2141,6 +2151,8 @@ mod tests {
             ),
             ("mtp.layers.0.mlp.gate_proj.weight", "blk.1.ffn_gate.weight"),
             ("mtp.fc.weight", "blk.1.nextn.eh_proj.weight"),
+            ("mtp.lm_head.weight", "blk.1.nextn.shared_head_head.weight"),
+            ("mtp.d2t", "d2t"),
         ] {
             assert!(
                 matches!(bindings.get(target), Some(GgufTensorBinding::Tensor(actual)) if actual == source),

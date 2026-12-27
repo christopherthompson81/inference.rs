@@ -233,3 +233,74 @@ Command: `scripts/local_ci.sh --tests`, `--cuda` and `--vulkan`, filtered to `ba
 `detected_tiny`, then to the modules with drafters and `inference-drafters`.
 
 Finding: all pass: 13 and 219 on the CPU, 19 and 229 with CUDA, 3 and 17 on Vulkan.
+
+## Run 12 - 2026-12-27 06:50
+
+Question: does an MTP head with its own reduced LM head (`d2t`) load and draft for Qwen3.5-family targets?
+
+Weights: the only public files found are GGUF heads for Qwen3.8-27B (`qwen35`): a block 64, `output.weight` of 32,768
+rows in NVFP4 and an I32 `d2t`. None was found in safetensors, nor any for the MoE, which shares the code but was not
+run with one.
+
+Findings, each a fault of the first version:
+
+- An I32 table was refused where I64 was asked for. The new tiny test failed on it.
+- On the GPU a GGUF's I32 table then failed with `named symbol not found`: CUDA has no I32 to I64 cast. The table is now
+  read on the host. The tiny test reads safetensors, so only the real file showed this.
+- A model that carries its own head was itself taken for a head file (`nextn` metadata was the only sign), which left
+  no model: `at least one GGUF file is required`. A head file is now one without a first block. The unit test had hidden
+  this by giving its model split keys; it no longer does.
+- The tiny test compared acceptance of an untrained head, which was 0 of 51 both ways. Its LM head now has two loud
+  opposite rows, so drafts are taken, and the test asserts that they are.
+- llama.cpp 525dba565 refuses the published file: its NVFP4 `output.weight` lacks `output.scale`. We read it as scale 1,
+  which cannot change a greedy draft.
+
+## Run 13 - 2026-12-27 06:57
+
+Question: is the reduced head's acceptance llama.cpp's, and what does it gain over the full head?
+
+Command: `inference serve --format gguf -f "MODEL;HEAD" --mtp --mtp-n-predict N --pa-context-len 8192 --max-seqs 1`,
+greedy, 384 tokens, one run per cell; llama.cpp with `--spec-type draft-mtp -md HEAD --spec-draft-n-max 3`, on a copy
+of the head with `output.scale` of 1 added.
+
+Tokens per second, with accepted drafts per step in brackets, on a mostly IQ4_KS Qwen3.8-27B:
+
+| head | drafts | code | prose | chat | math |
+|---|---|---|---|---|---|
+| none | - | 46.4 | 46.4 | 46.3 | 46.2 |
+| the model's | 2 | 97.4 (1.74) | 73.2 (1.08) | 85.3 (1.41) | 105.4 (1.94) |
+| 32K file | 2 | 96.1 (1.49) | 77.4 (1.03) | 87.5 (1.28) | 111.1 (1.85) |
+| the model's | 3 | 113.1 (2.42) | 68.6 (1.11) | 92.0 (1.82) | 123.5 (2.72) |
+| 32K file | 3 | 114.6 (2.10) | 75.2 (1.05) | 96.2 (1.63) | 134.8 (2.61) |
+
+VRAM after the run, desktop included: 16,045 MiB plain, 16,669 with the model's head and 16,701 with the file, 3 drafts.
+
+The same head and an IQ4_XS model, 3 drafts, in both engines:
+
+| engine | | code | prose | chat | math |
+|---|---|---|---|---|---|
+| ours | accepted/proposed | 255/384 | 206/528 | 233/450 | 277/315 |
+| llama.cpp | accepted/proposed | 254/385 | 198/552 | 235/443 | 278/315 |
+| ours | tok/s | 88.9 | 64.0 | 75.2 | 108.8 |
+| llama.cpp | tok/s | 100.7 | 71.0 | 87.8 | 122.2 |
+
+Acceptance agrees. The reduced head loses a few drafts and gains 1 to 10% in speed at 3 drafts. We are 10 to 14%
+slower than llama.cpp on this pair; plain decode of this file was not timed, so where that comes from is open.
+
+## Run 14 - 2026-12-27 06:59
+
+Question: do the new tests fail when what they cover is broken?
+
+| broken on purpose | test that failed |
+|---|---|
+| logits gathered from the wrong rows | `logits_land_on_their_target_ids` |
+| the model's own head block kept | `a_reduced_mtp_head_file_replaces_the_models_head` |
+| a model with a head taken for a head file | `a_reduced_mtp_head_file_replaces_the_models_head` |
+| `d2t` not bound from a GGUF | `qwen35_nextn_block_binds_the_built_in_mtp_head` |
+| draft ids used as target ids | `an_mtp_head_with_its_own_vocabulary_drafts_as_with_the_models` |
+
+## Run 15 - 2026-12-27 07:05
+
+Question: do the tests that walk many models, and every drafter's, still pass? Same commands as run 11.
+
+Finding: all pass: 13 and 220 on the CPU, 19 and 230 with CUDA, 3 and 17 on Vulkan.
