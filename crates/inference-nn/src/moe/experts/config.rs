@@ -78,12 +78,18 @@ impl ExpertProjNames {
         up: "w1",
         down: "w2",
     };
+    pub const GROK: Self = Self {
+        gate: "linear",
+        up: "linear_v",
+        down: "linear_1",
+    };
     /// Every naming family any model uses; source-weight probing tries each.
-    pub const KNOWN: [Self; 4] = [
+    pub const KNOWN: [Self; 5] = [
         Self::DEFAULT,
         Self::MIXTRAL,
         Self::BARE,
         Self::UNGATED_MISTRAL,
+        Self::GROK,
     ];
 }
 

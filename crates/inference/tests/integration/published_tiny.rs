@@ -82,6 +82,10 @@ fn adjacent_rope() -> Value {
     json!({QK_ROPE_LAYOUT_CONFIG_KEY: "adjacent"})
 }
 
+fn half_split_rope() -> Value {
+    json!({QK_ROPE_LAYOUT_CONFIG_KEY: "half_split"})
+}
+
 /// The CPU, and the GPU where there is one.
 fn devices() -> Vec<Option<&'static str>> {
     let mut devices = vec![None];
@@ -600,6 +604,10 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "xverse",
         "stablelm",
         "stablelm_12b",
+        "chatglm",
+        "chatglm4",
+        "maincoder",
+        "grok",
         "baichuan",
         "baichuan_13b",
         "flint",
@@ -1343,6 +1351,69 @@ async fn stablelm_12b() -> anyhow::Result<()> {
             adjacent_rope(),
             json!({"partial_rotary_factor": 1.0}),
             json!({"qk_layernorm": false}),
+        ],
+    })
+    .await
+}
+
+/// Half of each head rotated, q, k and v in one projection and the gate in the up projection.
+#[tokio::test]
+async fn chatglm() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "chatglm",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            half_split_rope(),
+            json!({"rope_ratio": 50.0}),
+            json!({"add_qkv_bias": false}),
+        ],
+    })
+    .await
+}
+
+/// GLM-4's, whose RoPE has another base.
+#[tokio::test]
+async fn chatglm4() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "chatglm4",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![half_split_rope(), json!({"rope_ratio": 1.0})],
+    })
+    .await
+}
+
+/// Queries and keys normed after the rotation.
+#[tokio::test]
+async fn maincoder() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "maincoder",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            half_split_rope(),
+            json!({"use_qk_norm": false}),
+            json!({"rope_theta": 500.0}),
+        ],
+    })
+    .await
+}
+
+/// Two GELU-gated experts a token, capped attention scores and a scale each for them, the embeddings and the logits.
+#[tokio::test]
+async fn grok() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "grok",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"attn_output_multiplier": 0.25}),
+            json!({"embedding_multiplier_scale": 4.0}),
+            json!({"output_multiplier_scale": 1.0}),
+            json!({"num_experts_per_tok": 1}),
+            json!({"hidden_act": "silu"}),
         ],
     })
     .await

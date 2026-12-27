@@ -28,6 +28,7 @@ mod bert;
 mod bigcode;
 mod bitnet;
 mod bloom;
+mod chatglm;
 mod cohere;
 mod cohere_vision;
 mod ernie4_5;
@@ -39,6 +40,7 @@ mod flint;
 mod gpt2;
 mod gpt_neox;
 mod gpt_oss;
+mod grok;
 mod hunyuan_v1_dense;
 mod hunyuan_v1_moe;
 mod hunyuan_vl;
@@ -46,6 +48,7 @@ mod hy3;
 mod jais;
 mod jais2;
 mod k2_horizon;
+mod maincoder;
 mod maple;
 mod mellum;
 mod mimo_v2;
@@ -86,6 +89,7 @@ pub use bert::*;
 pub use bigcode::*;
 pub use bitnet::*;
 pub use bloom::*;
+pub use chatglm::*;
 pub use cohere::*;
 pub use cohere_vision::*;
 pub use ernie4_5::*;
@@ -97,6 +101,7 @@ pub use flint::*;
 pub use gpt_neox::*;
 pub use gpt_oss::*;
 pub use gpt2::*;
+pub use grok::*;
 pub use hunyuan_v1_dense::*;
 pub use hunyuan_v1_moe::*;
 pub use hunyuan_vl::*;
@@ -104,6 +109,7 @@ pub use hy3::*;
 pub use jais::*;
 pub use jais2::*;
 pub use k2_horizon::*;
+pub use maincoder::*;
 pub use maple::*;
 pub use mellum::*;
 pub use mimo_v2::*;
@@ -154,6 +160,9 @@ inference_nn::boxed_loaders!(
     GptNeoXLoader,
     MptLoader,
     RefactLoader,
+    ChatGlmLoader,
+    MaincoderLoader,
+    GrokLoader,
     OrionLoader,
     XverseLoader,
     StableLmLoader,

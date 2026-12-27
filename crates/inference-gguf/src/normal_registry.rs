@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 121;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 124;
 
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 118;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 121;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -106,6 +106,9 @@ pub enum CanonicalGgufArchitecture {
     Bloom,
     Mpt,
     Refact,
+    ChatGlm,
+    Maincoder,
+    Grok,
     Orion,
     Xverse,
     StableLm,
@@ -231,6 +234,9 @@ impl CanonicalGgufArchitecture {
             Self::Bloom => "bloom",
             Self::Mpt => "mpt",
             Self::Refact => "refact",
+            Self::ChatGlm => "chatglm",
+            Self::Maincoder => "maincoder",
+            Self::Grok => "grok",
             Self::Orion => "orion",
             Self::Xverse => "xverse",
             Self::StableLm => "stablelm",
@@ -364,6 +370,9 @@ impl FromStr for CanonicalGgufArchitecture {
             "bloom" => Ok(Self::Bloom),
             "mpt" => Ok(Self::Mpt),
             "refact" => Ok(Self::Refact),
+            "chatglm" => Ok(Self::ChatGlm),
+            "maincoder" => Ok(Self::Maincoder),
+            "grok" => Ok(Self::Grok),
             "orion" => Ok(Self::Orion),
             "xverse" => Ok(Self::Xverse),
             "stablelm" => Ok(Self::StableLm),
@@ -853,6 +862,9 @@ const BIG_CODE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::BigCode];
 const STABLE_LM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::StableLm];
 const XVERSE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Xverse];
 const ORION_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Orion];
+const GROK_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Grok];
+const MAINCODER_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Maincoder];
+const CHAT_GLM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::ChatGlm];
 const REFACT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Refact];
 const BAICHUAN_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Baichuan];
 const FLINT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Flint];
@@ -1524,6 +1536,30 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         architecture: CanonicalGgufArchitecture::Orion,
         compatible_loaders: ORION_LOADERS,
         rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Grok,
+        compatible_loaders: GROK_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: MOE_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Maincoder,
+        compatible_loaders: MAINCODER_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::ChatGlm,
+        compatible_loaders: CHAT_GLM_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
         required_metadata: NO_REQUIREMENTS,
         required_tensors: NO_REQUIREMENTS,
         unsupported_metadata: NO_REQUIREMENTS,
@@ -2448,6 +2484,21 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {
+        loader: NormalLoaderType::Grok,
+        architectures: &[CanonicalGgufArchitecture::Grok],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Maincoder,
+        architectures: &[CanonicalGgufArchitecture::Maincoder],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::ChatGlm,
+        architectures: &[CanonicalGgufArchitecture::ChatGlm],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
         loader: NormalLoaderType::Refact,
         architectures: &[CanonicalGgufArchitecture::Refact],
         layouts: &[GgufLayout::Direct],
@@ -3109,6 +3160,8 @@ mod tests {
             CanonicalGgufArchitecture::GraniteHybrid,
             CanonicalGgufArchitecture::GraniteSwa,
             CanonicalGgufArchitecture::Olmo,
+            CanonicalGgufArchitecture::ChatGlm,
+            CanonicalGgufArchitecture::Maincoder,
             CanonicalGgufArchitecture::Xverse,
             CanonicalGgufArchitecture::Ernie45,
             CanonicalGgufArchitecture::Ernie45Moe,

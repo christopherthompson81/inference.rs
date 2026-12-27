@@ -1,4 +1,4 @@
-//! Models from other families: BERT-family, Jina v3, ModernBERT, NeoBERT and Nomic BERT encoders; Baichuan, Bloom, CodeShell, Falcon 1, MPT, Orion, Refact, StableLM, StarCoder 1, XVERSE; MiniMax-Text-01/M1/M2/M3/M3-VL; ERNIE 4.5, EXAONE 3.x/4.0/K-EXAONE, Flint, GPT-2, GPT-NeoX, GPT-OSS, Hunyuan, Mellum 2, OLMo/OLMoE, PaddleOCR-VL, Seed-OSS, and StarCoder2.
+//! Models from other families: BERT-family, Jina v3, ModernBERT, NeoBERT and Nomic BERT encoders; Baichuan, ChatGLM, Bloom, CodeShell, Falcon 1, MPT, Orion, Refact, StableLM, StarCoder 1, XVERSE; MiniMax-Text-01/M1/M2/M3/M3-VL; ERNIE 4.5, EXAONE 3.x/4.0/K-EXAONE, Flint, GPT-2, GPT-NeoX, GPT-OSS, Hunyuan, Mellum 2, OLMo/OLMoE, PaddleOCR-VL, Seed-OSS, and StarCoder2.
 #![deny(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use inference_nn::serde_default_fn;
@@ -15,6 +15,7 @@ pub mod bert;
 pub mod bigcode;
 pub mod bitnet;
 pub mod bloom;
+pub mod chatglm;
 pub mod classifier;
 pub mod cohere;
 pub mod ernie4_5;
@@ -28,6 +29,7 @@ pub mod flint;
 pub mod gpt2;
 pub mod gpt_neox;
 pub mod gpt_oss;
+pub mod grok;
 #[cfg(test)]
 mod hunyuan_dense_tests;
 mod hunyuan_rope;
@@ -40,6 +42,7 @@ pub mod jais2;
 pub mod jina_v3;
 pub mod k2_horizon;
 pub mod loaders;
+pub mod maincoder;
 pub mod maple;
 pub mod mellum;
 pub mod mimo_v2;
@@ -93,6 +96,9 @@ inference_nn::json_config!(
     bloom::BloomConfig,
     mpt::MptConfig,
     refact::RefactConfig,
+    chatglm::ChatGlmConfig,
+    maincoder::MaincoderConfig,
+    grok::GrokConfig,
     stablelm::OrionConfig,
     xverse::XverseConfig,
     stablelm::StableLmConfig,

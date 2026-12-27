@@ -535,6 +535,27 @@ macro_rules! normal_loader_table {
                 loader: OrionLoader,
                 feature: "models-other",
             },
+            Grok {
+                cli: "grok",
+                hf: "GrokForCausalLM",
+                model_type: "grok",
+                loader: GrokLoader,
+                feature: "models-other",
+            },
+            Maincoder {
+                cli: "maincoder",
+                hf: "MaincoderForCausalLM",
+                model_type: "maincoder",
+                loader: MaincoderLoader,
+                feature: "models-other",
+            },
+            ChatGlm {
+                cli: "chatglm",
+                hf: "ChatGLMModel" | "ChatGLMForConditionalGeneration",
+                model_type: "chatglm",
+                loader: ChatGlmLoader,
+                feature: "models-other",
+            },
             Baichuan {
                 cli: "baichuan",
                 hf: "BaichuanForCausalLM" | "BaiChuanForCausalLM",

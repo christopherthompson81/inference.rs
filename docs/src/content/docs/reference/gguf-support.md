@@ -78,6 +78,9 @@ Fine-tunes and model sizes within a family use the same entry.
 | Orion | `orion` |
 | XVERSE | `xverse` |
 | StableLM 3B and StableLM 2 | `stablelm` |
+| ChatGLM 2 and 3, and GLM-4 9B of 2024 | `chatglm` |
+| Maincoder | `maincoder` |
+| Grok 1 | `grok` |
 | Flint | `flint` |
 | Mellum 2 | `mellum` |
 | InternLM 2 and 2.5 | `internlm2` |

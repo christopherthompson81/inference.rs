@@ -820,6 +820,11 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "FalconForCausalLM" | "RWForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Falcon)),
         "GPTBigCodeForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::StarCoder)),
         "CodeShellForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::CodeShell)),
+        "ChatGLMModel" | "ChatGLMForConditionalGeneration" => {
+            Some(Architecture::Gpt(gpt::GptFamily::ChatGlm))
+        }
+        "MaincoderForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Maincoder)),
+        "GrokForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Grok)),
         "OrionForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Orion)),
         "XverseForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::Xverse)),
         "StableLmForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::StableLm)),

@@ -399,6 +399,18 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_orion,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Grok,
+        build: build_grok,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Maincoder,
+        build: build_maincoder,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::ChatGlm,
+        build: build_chatglm,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Refact,
         build: build_refact,
     },
@@ -2018,6 +2030,84 @@ fn build_orion(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let eps = config.remove("layer_norm_eps");
     config.insert("rms_norm_eps".into(), json!(eps));
     Ok(JsonValue::Object(config))
+}
+
+const GROK_SCALES: [(&str, &str, f64); 3] = [
+    (
+        "attention.output_scale",
+        "attn_output_multiplier",
+        0.088_388_347_648_318_45,
+    ),
+    (
+        "embedding_scale",
+        "embedding_multiplier_scale",
+        78.383_671_769_061_69,
+    ),
+    (
+        "logit_scale",
+        "output_multiplier_scale",
+        0.577_350_269_189_625_7,
+    ),
+];
+
+fn build_grok(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    if metadata.has_tensor_marker("blk.0.ffn_up.") {
+        return Err(NormalConfigSynthesisError::new(
+            "Grok 2's dense MLP beside its experts is not implemented",
+        ));
+    }
+    let mut config = fields.rms_json();
+    config.insert("hidden_act".into(), json!("gelu_new"));
+    let experts = metadata.required_usize("expert_count")?;
+    config.insert("num_local_experts".into(), json!(experts));
+    let used = metadata.required_usize("expert_used_count")?;
+    config.insert("num_experts_per_tok".into(), json!(used));
+    // older files leave Grok 1's scales out
+    for (key, field, published) in GROK_SCALES {
+        let scale = metadata.optional_f64(key)?.unwrap_or(published);
+        config.insert(field.into(), json!(scale));
+    }
+    Ok(JsonValue::Object(config))
+}
+
+fn build_maincoder(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    let mut config = fields.rms_json();
+    config.insert("hidden_act".into(), json!("silu"));
+    config.insert("head_dim".into(), json!(fields.head_dim));
+    config.insert("rope_scaling".into(), llama_rope_scaling(metadata)?);
+    Ok(JsonValue::Object(config))
+}
+
+fn build_chatglm(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    reject_unsupported_rope_scaling(metadata, "ChatGLM")?;
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let rotated = metadata.required_usize("rope.dimension_count")?;
+    if 2 * rotated != fields.head_dim {
+        return Err(NormalConfigSynthesisError::new(format!(
+            "ChatGLM rotates half of a head's {} dimensions, not {rotated}",
+            fields.head_dim
+        )));
+    }
+    let bias = ["blk.0.attn_qkv.bias", "blk.0.attn_q.bias"];
+    Ok(json!({
+        "padded_vocab_size": fields.vocab_size,
+        "hidden_size": fields.hidden_size,
+        "ffn_hidden_size": fields.intermediate_size,
+        "num_layers": fields.num_hidden_layers,
+        "num_attention_heads": fields.num_attention_heads,
+        "kv_channels": fields.head_dim,
+        "multi_query_group_num": fields.num_key_value_heads,
+        "layernorm_epsilon": fields.norm_epsilon,
+        "seq_length": fields.max_position_embeddings,
+        "rope_ratio": fields.rope_theta / DEFAULT_ROPE_THETA,
+        "add_qkv_bias": bias.iter().any(|name| metadata.has_tensor_marker(name)),
+        "tie_word_embeddings": fields.tie_word_embeddings,
+        "quantization_config": null,
+    }))
 }
 
 // the layers by which llama.cpp tells the 13Bs, whose files say nothing of ALiBi
@@ -6552,11 +6642,11 @@ mod tests {
             apertus, arcee, chameleon, llada, llama, minicpm, mistral, mixtral, nanbeige, smollm3,
         };
         pub use inference_models_other::{
-            afmoe, baichuan, bailing_moe, beam, bigcode, bitnet, bloom, cohere, ernie4_5, exaone,
-            exaone_moe, exaone4, falcon, flint, gpt_neox, gpt_oss, gpt2, hunyuan_v1_dense,
-            hunyuan_v1_moe, hy3, jais, jais2, k2_horizon, maple, mellum, mimo_v2, minimax_01,
-            minimax_m2, minimax_m3, mpt, olmo, plamo, plamo3, refact, seed_oss, smallthinker,
-            spark2_5, stablelm, starcoder2, step3p5, t5, xverse,
+            afmoe, baichuan, bailing_moe, beam, bigcode, bitnet, bloom, chatglm, cohere, ernie4_5,
+            exaone, exaone_moe, exaone4, falcon, flint, gpt_neox, gpt_oss, gpt2, grok,
+            hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2, k2_horizon, maincoder, maple,
+            mellum, mimo_v2, minimax_01, minimax_m2, minimax_m3, mpt, olmo, plamo, plamo3, refact,
+            seed_oss, smallthinker, spark2_5, stablelm, starcoder2, step3p5, t5, xverse,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -6637,6 +6727,7 @@ mod tests {
         matches!(
             loader,
             NormalLoaderType::Mixtral
+                | NormalLoaderType::Grok
                 | NormalLoaderType::Phi3_5MoE
                 | NormalLoaderType::DeepSeekV2
                 | NormalLoaderType::Mistral4
@@ -6752,6 +6843,9 @@ mod tests {
             loader
         {
             insert_f32(&mut metadata, architecture, "logit_scale", 0.25);
+        }
+        if matches!(loader, NormalLoaderType::ChatGlm) {
+            insert_u32(&mut metadata, architecture, "rope.dimension_count", 32);
         }
         if matches!(loader, NormalLoaderType::MiniCpm3) {
             insert_u32(&mut metadata, architecture, "rope.dimension_count", 32);
@@ -7658,6 +7752,17 @@ mod tests {
             }
             NormalLoaderType::Orion => {
                 assert_deserializes(loader, config, models::stablelm::OrionConfig::from_json)
+            }
+            NormalLoaderType::Grok => {
+                assert_deserializes(loader, config, models::grok::GrokConfig::from_json)
+            }
+            NormalLoaderType::Maincoder => assert_deserializes(
+                loader,
+                config,
+                models::maincoder::MaincoderConfig::from_json,
+            ),
+            NormalLoaderType::ChatGlm => {
+                assert_deserializes(loader, config, models::chatglm::ChatGlmConfig::from_json)
             }
             NormalLoaderType::Refact => {
                 assert_deserializes(loader, config, models::refact::RefactConfig::from_json)

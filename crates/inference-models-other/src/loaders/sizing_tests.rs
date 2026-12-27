@@ -96,7 +96,19 @@ const FIXTURES: &str = concat!(
     "/../inference/tests/fixtures/published_tiny"
 );
 
-const REFACT_FUSED: [(&str, &str); 3] = [
+// what a module loads its part of a stored tensor as
+const LOADED_AS: [(&str, &str); 8] = [
+    ("dense_h_to_4h.", "gate_up_proj."),
+    ("dense_4h_to_h.", "down_proj."),
+    (
+        "multi_head_attention.query.",
+        "multi_head_attention.q_proj.",
+    ),
+    ("multi_head_attention.key.", "multi_head_attention.k_proj."),
+    (
+        "multi_head_attention.value.",
+        "multi_head_attention.v_proj.",
+    ),
     ("attn.q.", "attn.q_proj."),
     ("attn.kv.", "attn.k_proj."),
     ("mlp.gate_up_proj.", "mlp.gate_proj."),
@@ -106,7 +118,7 @@ const REFACT_FUSED: [(&str, &str); 3] = [
 /// projection quantized but the routers and the embeddings.
 #[test]
 fn decoder_specs_account_for_their_checkpoints() {
-    let loaders: [(&str, &dyn NormalModelLoader); 28] = [
+    let loaders: [(&str, &dyn NormalModelLoader); 32] = [
         ("hy3", &Hy3Loader),
         ("step3p5", &Step3p5Loader),
         ("kolibri", &AfmoeLoader),
@@ -129,6 +141,10 @@ fn decoder_specs_account_for_their_checkpoints() {
         ("xverse", &XverseLoader),
         ("stablelm", &StableLmLoader),
         ("stablelm_12b", &StableLmLoader),
+        ("chatglm", &ChatGlmLoader),
+        ("chatglm4", &ChatGlmLoader),
+        ("maincoder", &MaincoderLoader),
+        ("grok", &GrokLoader),
         ("baichuan", &BaichuanLoader),
         ("baichuan_13b", &BaichuanLoader),
         ("laguna", &AfmoeLoader),
@@ -166,6 +182,7 @@ fn decoder_specs_account_for_their_checkpoints() {
         for (tensor, view) in tensors.iter().filter(|(name, _)| !name.ends_with(".bias")) {
             let kept = [
                 "embed_in",
+                "in_out_embed",
                 "embedding",
                 "embed_positions",
                 "embed_tokens",
@@ -181,10 +198,10 @@ fn decoder_specs_account_for_their_checkpoints() {
             ];
             let wanted = view.shape().len() > 1
                 && (tensor.contains(".experts.") || !kept.iter().any(|part| tensor.contains(part)));
-            // what a module loads its part of a fused tensor as
-            let module = REFACT_FUSED
+            let renames = matches!(name, "refact" | "chatglm" | "chatglm4" | "grok");
+            let module = LOADED_AS
                 .iter()
-                .find(|(stored, _)| name == "refact" && tensor.contains(stored))
+                .find(|(stored, _)| renames && tensor.contains(stored))
                 .map(|(stored, module)| tensor.replace(stored, module));
             let module = module.as_deref().unwrap_or(tensor);
             if quantized.iter().any(|regex| regex.is_match(module)) != wanted {

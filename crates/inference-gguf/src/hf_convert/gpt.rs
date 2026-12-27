@@ -1,5 +1,6 @@
 //! HF-to-GGUF converters of the older decoders, matching llama.cpp's
-//! `conversion/{gpt2,gptneox,bloom,mpt,refact,baichuan,falcon,starcoder,codeshell,orion,xverse,stablelm}.py`.
+//! `conversion/{gpt2,gptneox,bloom,mpt,refact,baichuan,falcon,starcoder,codeshell,orion,xverse,stablelm,chatglm,maincoder,
+//! grok}.py`.
 
 use anyhow::{Context, Result};
 use serde_json::Value as Json;
@@ -103,6 +104,57 @@ const BAICHUAN_ROOT: [(&str, &str); 3] = [
     ("norm", "output_norm"),
     ("lm_head", "output"),
 ];
+const CHATGLM_ROOT: [(&str, &str); 3] = [
+    ("embedding.word_embeddings", "token_embd"),
+    ("encoder.final_layernorm", "output_norm"),
+    ("output_layer", "output"),
+];
+const CHATGLM_BLOCK: [(&str, &str); 6] = [
+    ("input_layernorm", "attn_norm"),
+    ("post_attention_layernorm", "ffn_norm"),
+    ("self_attention.query_key_value", "attn_qkv"),
+    ("self_attention.dense", "attn_output"),
+    // its gate too
+    ("mlp.dense_h_to_4h", "ffn_up"),
+    ("mlp.dense_4h_to_h", "ffn_down"),
+];
+const MAINCODER_BLOCK: [(&str, &str); 11] = [
+    ("input_layernorm", "attn_norm"),
+    ("post_attention_layernorm", "ffn_norm"),
+    ("self_attn.q_proj", ATTN_Q),
+    ("self_attn.k_proj", ATTN_K),
+    ("self_attn.v_proj", "attn_v"),
+    ("self_attn.o_proj", "attn_output"),
+    ("self_attn.q_norm", "attn_q_norm"),
+    ("self_attn.k_norm", "attn_k_norm"),
+    ("feed_forward.gate_proj", "ffn_gate"),
+    ("feed_forward.up_proj", "ffn_up"),
+    ("feed_forward.down_proj", "ffn_down"),
+];
+const GROK_ROOT: [(&str, &str); 3] = [
+    ("in_out_embed", "token_embd"),
+    ("rms_norm", "output_norm"),
+    ("lm_head", "output"),
+];
+const GROK_BLOCK: [(&str, &str); 9] = [
+    ("rms_norm", "attn_norm"),
+    ("rms_norm_1", "attn_output_norm"),
+    ("rms_norm_2", "ffn_norm"),
+    ("rms_norm_3", "layer_output_norm"),
+    ("multi_head_attention.query", ATTN_Q),
+    ("multi_head_attention.key", ATTN_K),
+    ("multi_head_attention.value", "attn_v"),
+    ("multi_head_attention.linear", "attn_output"),
+    ("router", "ffn_gate_inp"),
+];
+const GROK_EXPERTS: [(&str, &str); 3] = [
+    ("linear", "ffn_gate_exps"),
+    ("linear_1", "ffn_down_exps"),
+    ("linear_v", "ffn_up_exps"),
+];
+const GROK_SOFTCAP: f64 = 30.0;
+const CHATGLM_ROTATED_FRACTION: usize = 2;
+const CHATGLM_BUFFER: &str = "rotary_pos_emb.inv_freq";
 const STABLELM_BLOCK: [(&str, &str); 9] = [
     ("input_layernorm", "attn_norm"),
     ("post_attention_layernorm", "ffn_norm"),
@@ -173,6 +225,9 @@ pub(super) enum GptFamily {
     Orion,
     Xverse,
     StableLm,
+    ChatGlm,
+    Maincoder,
+    Grok,
 }
 
 struct Names {
@@ -198,6 +253,9 @@ impl GptFamily {
             Self::Orion => "orion",
             Self::Xverse => "xverse",
             Self::StableLm => "stablelm",
+            Self::ChatGlm => "chatglm",
+            Self::Maincoder => "maincoder",
+            Self::Grok => "grok",
         }
     }
 
@@ -245,6 +303,24 @@ impl GptFamily {
                 root: &REFACT_ROOT,
                 block: &REFACT_BLOCK,
             },
+            Self::ChatGlm => Names {
+                model: "transformer.",
+                layers: "encoder.layers.",
+                root: &CHATGLM_ROOT,
+                block: &CHATGLM_BLOCK,
+            },
+            Self::Maincoder => Names {
+                model: "model.",
+                layers: "layers.",
+                root: &BAICHUAN_ROOT,
+                block: &MAINCODER_BLOCK,
+            },
+            Self::Grok => Names {
+                model: "transformer.",
+                layers: "decoder_layer.",
+                root: &GROK_ROOT,
+                block: &GROK_BLOCK,
+            },
             Self::Orion | Self::Xverse | Self::StableLm => Names {
                 model: "model.",
                 layers: "layers.",
@@ -271,7 +347,11 @@ pub(super) fn convert(
     let mut w = MetadataWriter::default();
     match family {
         GptFamily::Gpt2 => gpt2_metadata(&hp, outtype, &mut w)?,
-        GptFamily::RuGpt3Xl | GptFamily::Baichuan | GptFamily::Xverse => {
+        GptFamily::RuGpt3Xl
+        | GptFamily::Baichuan
+        | GptFamily::Xverse
+        | GptFamily::Maincoder
+        | GptFamily::Grok => {
             let blocks = hp.count("num_hidden_layers")?;
             write_text_metadata(
                 family.gguf_arch(),
@@ -284,6 +364,7 @@ pub(super) fn convert(
         }
         GptFamily::Orion => orion_metadata(&hp, outtype, &mut w)?,
         GptFamily::StableLm => stablelm_metadata(&hp, outtype, &mut w)?,
+        GptFamily::ChatGlm => chatglm_metadata(&hp, outtype, &mut w)?,
         GptFamily::NeoX => neox_metadata(&hp, &mut w)?,
         GptFamily::Bloom => bloom_metadata(&hp, outtype, &mut w)?,
         GptFamily::Falcon => falcon_metadata(&hp, outtype, &mut w)?,
@@ -299,11 +380,30 @@ pub(super) fn convert(
         let head_dim = hp.count("hidden_size")? / hp.count("num_attention_heads")?;
         w.u32(format!("{arch}.rope.dimension_count"), head_dim)?;
     }
+    match family {
+        GptFamily::Maincoder => {
+            w.u32("maincoder.rope.dimension_count", hp.count("head_dim")?)?;
+        }
+        GptFamily::Grok => {
+            w.f32("grok.attn_logit_softcapping", GROK_SOFTCAP);
+            w.f32("grok.router_logit_softcapping", GROK_SOFTCAP);
+            for (key, field) in [
+                ("attention.output_scale", "attn_output_multiplier"),
+                ("embedding_scale", "embedding_multiplier_scale"),
+                ("logit_scale", "output_multiplier_scale"),
+            ] {
+                w.f32(format!("grok.{key}"), float(&hp, field)?);
+            }
+        }
+        _ => {}
+    }
     w.u32("general.quantization_version", QUANTIZATION_VERSION)?;
-    let vocab_size = hp.find_count(&["vocab_size"])?;
+    let vocab_size = hp.find_count(&["padded_vocab_size", "vocab_size"])?;
     let pre = options.tokenizer_pre.as_deref();
     if family == GptFamily::Xverse {
         vocab::write_xverse_vocab(&checkpoint.dir, vocab_size, &mut w)?;
+    } else if family == GptFamily::ChatGlm {
+        vocab::write_chatglm_vocab(&checkpoint.dir, vocab_size, pre, &mut w)?;
     } else {
         vocab::write_auto_vocab(&checkpoint.dir, vocab_size, pre, &mut w)?;
     }
@@ -551,6 +651,59 @@ fn stablelm_metadata(hp: &Hparams, outtype: FloatType, w: &mut MetadataWriter) -
     Ok(())
 }
 
+fn chatglm_metadata(hp: &Hparams, outtype: FloatType, w: &mut MetadataWriter) -> Result<()> {
+    let (hidden, heads) = (hp.count("hidden_size")?, hp.count("num_attention_heads")?);
+    w.string("general.architecture", "chatglm");
+    w.string("general.type", "model");
+    w.u32("chatglm.context_length", hp.count("seq_length")?)?;
+    w.u32("chatglm.embedding_length", hidden)?;
+    w.u32("chatglm.feed_forward_length", hp.count("ffn_hidden_size")?)?;
+    w.u32("chatglm.block_count", hp.count("num_layers")?)?;
+    w.u32("chatglm.attention.head_count", heads)?;
+    w.u32(
+        "chatglm.attention.head_count_kv",
+        hp.count("multi_query_group_num")?,
+    )?;
+    w.f32(
+        "chatglm.attention.layer_norm_rms_epsilon",
+        float(hp, "layernorm_epsilon")?,
+    );
+    w.u32("general.file_type", outtype.file_type() as usize)?;
+    let rotated = hidden / heads / CHATGLM_ROTATED_FRACTION;
+    w.u32("chatglm.rope.dimension_count", rotated)?;
+    w.bool("tokenizer.ggml.add_bos_token", false);
+    let ratio = hp.float(&["rope_ratio"]).unwrap_or(1.0);
+    w.f32("chatglm.rope.freq_base", DEFAULT_ROPE_THETA * ratio);
+    Ok(())
+}
+
+// a projection of every expert in one tensor
+fn grok_experts(checkpoint: &Checkpoint, source: &str, module: &str) -> Result<Option<Emitted>> {
+    let (Some((before, after)), Some(expert)) =
+        (source.split_once(".moe."), module.strip_prefix("moe."))
+    else {
+        return Ok(None);
+    };
+    let (index, projection) = expert.split_once('.').context("an expert with no number")?;
+    // the first stands for them all
+    if index != "0" {
+        return Ok(None);
+    }
+    let gguf = GROK_EXPERTS.iter().find(|(from, _)| *from == projection);
+    let (_, gguf) = gguf.with_context(|| format!("can not map tensor `{source}`"))?;
+    let (_, layer) = before.rsplit_once('.').context("experts with no layer")?;
+    let rest = after.trim_start_matches('0');
+    let stored = |expert: usize| format!("{before}.moe.{expert}{rest}");
+    let experts = (0..)
+        .map(stored)
+        .take_while(|name| checkpoint.shape(name).is_ok());
+    let parts: Vec<_> = experts.map(Part::plain).collect();
+    let mut tensor = emitted(checkpoint, source, format!("blk.{layer}.{gguf}.weight"))?;
+    tensor.shape.insert(0, parts.len());
+    tensor.parts = parts;
+    Ok(Some(tensor))
+}
+
 fn bloom_width(hp: &Hparams) -> Result<usize> {
     let width = hp.find_count(&["hidden_size", "n_embed"])?;
     width.context("the config has no `hidden_size`")
@@ -659,6 +812,9 @@ fn tensors(checkpoint: &Checkpoint, family: GptFamily, hp: &Hparams) -> Result<V
             anyhow::Ok(*gguf)
         };
         let Some(block) = name.strip_prefix(names.layers) else {
+            if name == CHATGLM_BUFFER {
+                continue;
+            }
             let gguf = mapped(names.root, module)?;
             out.push(emitted(checkpoint, source, format!("{gguf}.{kind}"))?);
             continue;
@@ -694,6 +850,10 @@ fn tensors(checkpoint: &Checkpoint, family: GptFamily, hp: &Hparams) -> Result<V
                 .map(|head| Part::plain(format!("{stored}.{head}.{kind}")))
                 .collect();
             out.push(tensor);
+            continue;
+        }
+        if module.starts_with("moe.") {
+            out.extend(grok_experts(checkpoint, source, module)?);
             continue;
         }
         let parts = fused_parts(family, module, hp)?;
@@ -772,7 +932,7 @@ fn emitted(checkpoint: &Checkpoint, source: &str, name: String) -> Result<Emitte
         concat_axis1: false,
         op: ValueOp::None,
         shape: checkpoint.shape(source)?.to_vec(),
-        role_f32: name.starts_with("position_embd"),
+        role_f32: name.starts_with("position_embd") || name.ends_with("ffn_gate_inp.weight"),
         name,
     })
 }

@@ -448,6 +448,16 @@ pub struct StoredPart {
 }
 
 impl StoredPart {
+    /// `module` by the name the checkpoint has it under.
+    pub const fn whole(module: &'static str, within: &'static str) -> Self {
+        Self {
+            module,
+            within,
+            index: 0,
+            of: 1,
+        }
+    }
+
     fn read(self, stored: &Tensor) -> Result<Tensor> {
         let rows = stored.dim(0)?;
         if !rows.is_multiple_of(self.of) {

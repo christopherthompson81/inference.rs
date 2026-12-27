@@ -916,6 +916,9 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.STABLELM` | `'stablelm'` |
 | `NormalLoaderType.XVERSE` | `'xverse'` |
 | `NormalLoaderType.ORION` | `'orion'` |
+| `NormalLoaderType.GROK` | `'grok'` |
+| `NormalLoaderType.MAINCODER` | `'maincoder'` |
+| `NormalLoaderType.CHATGLM` | `'chatglm'` |
 | `NormalLoaderType.BAICHUAN` | `'baichuan'` |
 | `NormalLoaderType.GPT_NEOX` | `'gpt_neox'` |
 | `NormalLoaderType.FLINT` | `'flint'` |

@@ -502,6 +502,8 @@ pub struct DecoderSpec {
     /// The eps of every norm, whatever its [`NormKind`].
     pub rms_norm_eps: f64,
     pub rope: RopeKind,
+    /// The checkpoint's queries and keys rotate in adjacent pairs, not as two halves.
+    pub adjacent_rope: bool,
     pub max_position_embeddings: usize,
     pub qkv_bias: bool,
     /// q, k and v clamped to `[-clip, clip]` after their projections (OLMo 1).

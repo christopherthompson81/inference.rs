@@ -667,6 +667,21 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("OrionStarAI/Orion-14B-Chat")],
             },
+            Self::Grok => ArchMetadata {
+                families: &["Grok 1"],
+                modalities: m,
+                examples: &[ex!("keyfan/grok-1-hf")],
+            },
+            Self::Maincoder => ArchMetadata {
+                families: &["Maincoder"],
+                modalities: m,
+                examples: &[ex!("Maincode/Maincoder-1B")],
+            },
+            Self::ChatGlm => ArchMetadata {
+                families: &["ChatGLM 2 and 3", "GLM-4 9B (`THUDM/glm-4-9b-chat`)"],
+                modalities: m,
+                examples: &[ex!("THUDM/chatglm3-6b"), ex!("THUDM/glm-4-9b-chat")],
+            },
             Self::Refact => ArchMetadata {
                 families: &["Refact"],
                 modalities: m,

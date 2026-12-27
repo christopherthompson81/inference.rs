@@ -52,6 +52,10 @@ macro_rules! decoder_loader {
                 )?))
             }
 
+            fn is_gptx(&self, config: &str) -> anyhow::Result<bool> {
+                Ok(!Self::spec(config)?.adjacent_rope)
+            }
+
             fn supports_paged_attention_on(
                 &self,
                 config: &str,
@@ -162,7 +166,10 @@ fn head(spec: &DecoderSpec) -> &'static str {
 fn mlp_projections(spec: &DecoderSpec) -> String {
     match spec.mlp {
         MlpKind::Plain { projections, .. } => projections.each_ref().map(|to| to.name).join("|"),
-        _ => any_of(spec.module_names.mlp),
+        MlpKind::MergedGateUp | MlpKind::FusedGateUp => {
+            format!("gate_up_proj|{}", spec.module_names.mlp.down)
+        }
+        MlpKind::Gated => any_of(spec.module_names.mlp),
     }
 }
 

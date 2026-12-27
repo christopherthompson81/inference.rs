@@ -1428,6 +1428,10 @@ def masks_model(checkpoint, **overrides):
     return model
 
 
+def maincoder_model(checkpoint):
+    return masks_model(checkpoint, rope_scaling=None)
+
+
 def linears(prefix, shapes, std=llama_cpp.STD):
     return {f"{prefix}.{name}.weight": rand(*shape, std=std) for name, shape in shapes.items()}
 
@@ -2913,7 +2917,7 @@ def with_unit_rows(checkpoint):
 CASES = {
     "chatglm": (CHATGLM, chatglm_weights, chatglm_model, "chatglm-bpe"),
     "chatglm4": (CHATGLM4, chatglm_weights, chatglm_model, "chatglm-bpe"),
-    "maincoder": (MAINCODER, maincoder_weights, lambda checkpoint: masks_model(checkpoint, rope_scaling=None), "qwen2"),
+    "maincoder": (MAINCODER, maincoder_weights, maincoder_model, "qwen2"),
     "grok": (GROK, grok_weights, grok_model, "llama-bpe"),
     "orion": (ORION, layer_normed_llama_weights, orion_model, "llama-bpe"),
     "xverse": (XVERSE, layer_normed_llama_weights, list_cache_model, "llama-bpe"),
@@ -3346,7 +3350,8 @@ def main():
                 patch_baichuan_converter()
             # what tells its converter there is a tokenizer beside the weights
             if name == "grok":
-                (checkpoint / "chat_template.jinja").write_text("{{ messages[0].content }}")
+                for beside in (checkpoint, out):
+                    (beside / "chat_template.jinja").write_text("{{ messages[0].content }}")
             # what the converter multiplies in (muP scales, the norms of Ling's logits) takes a weight past bf16's digits
             if name not in NO_GGUF:
                 outtype = "f32" if name in ["jais", "ling"] else "auto" if name in FP8_GGUF else "bf16"

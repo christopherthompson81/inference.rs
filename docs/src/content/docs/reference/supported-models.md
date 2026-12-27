@@ -127,6 +127,9 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `StableLmForCausalLM` | StableLM | <details><summary><code>stabilityai/stablelm-2-1_6b</code>, <code>stabilityai/stablelm-2-12b</code></summary><code>inference run -m stabilityai/stablelm-2-1_6b</code><br><code>inference run -m stabilityai/stablelm-2-12b</code></details> |
 | `XverseForCausalLM` | XVERSE | <details><summary><code>xverse/XVERSE-7B-Chat</code>, <code>xverse/XVERSE-13B-Chat</code></summary><code>inference run -m xverse/XVERSE-7B-Chat</code><br><code>inference run -m xverse/XVERSE-13B-Chat</code></details> |
 | `OrionForCausalLM` | Orion | <details><summary><code>OrionStarAI/Orion-14B-Chat</code></summary><code>inference run -m OrionStarAI/Orion-14B-Chat</code></details> |
+| `GrokForCausalLM` | Grok 1 | <details><summary><code>keyfan/grok-1-hf</code></summary><code>inference run -m keyfan/grok-1-hf</code></details> |
+| `MaincoderForCausalLM` | Maincoder | <details><summary><code>Maincode/Maincoder-1B</code></summary><code>inference run -m Maincode/Maincoder-1B</code></details> |
+| `ChatGLMModel` | ChatGLM 2 and 3, GLM-4 9B (`THUDM/glm-4-9b-chat`) | <details><summary><code>THUDM/chatglm3-6b</code>, <code>THUDM/glm-4-9b-chat</code></summary><code>inference run -m THUDM/chatglm3-6b</code><br><code>inference run -m THUDM/glm-4-9b-chat</code></details> |
 | `BaichuanForCausalLM` | Baichuan 1, Baichuan 2 | <details><summary><code>baichuan-inc/Baichuan2-7B-Chat</code></summary><code>inference run -m baichuan-inc/Baichuan2-7B-Chat</code></details> |
 | `GPTNeoXForCausalLM` | GPT-NeoX, Pythia | <details><summary><code>EleutherAI/pythia-160m</code></summary><code>inference run -m EleutherAI/pythia-160m</code></details> |
 | `FlintForCausalLM` | Flint | <details><summary><code>RecursiveSI/flint</code></summary><code>inference run -m RecursiveSI/flint</code></details> |

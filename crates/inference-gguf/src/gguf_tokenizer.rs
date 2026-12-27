@@ -851,7 +851,8 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
         "glm4" | "chatglm-bpe" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Glm4,
             regexes: &[LLAMA3_REGEX],
-            ignore_merges: false,
+            // tiktoken's, which some tokens of the ChatGLM vocabulary have no other way to
+            ignore_merges: pre == "chatglm-bpe",
             normalize_nfc: false,
         },
         "deepseek-llm" => BpePreTokenizerSpec {
@@ -1147,7 +1148,9 @@ fn bpe_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
         pre_tokenizer.kind
     );
 
-    let (vocab, merges) = bpe_vocab_and_merges(p)?;
+    let (vocab, mut merges) = bpe_vocab_and_merges(p)?;
+    // a tiktoken token that no two others make, which the ChatGLM converter writes as more parts; a space is no byte's
+    merges.retain(|(_, right)| !right.contains(' '));
     let PropsGGUF { bos, eos, unk, .. } = *p;
 
     let mut bpe = BpeBuilder::new()
@@ -2129,6 +2132,7 @@ mod tests {
             ),
             ("tiny_aya", BpePreTokenizerKind::Cohere2Moe, false, false, 2),
             ("glm4", BpePreTokenizerKind::Glm4, false, false, 1),
+            ("chatglm-bpe", BpePreTokenizerKind::Glm4, true, false, 1),
             (
                 "deepseek-llm",
                 BpePreTokenizerKind::DeepSeekLlm,
@@ -2314,6 +2318,21 @@ mod tests {
         props.add_bos = true;
         assert_eq!(ids(&props, true)?, [4, 3]);
         assert_eq!(ids(&props, false)?, [3]);
+        Ok(())
+    }
+
+    // tiktoken finds a token that no merge makes where it is the whole word, and nowhere else
+    #[test]
+    fn chatglm_merges_of_three_parts_are_whole_words_only() -> Result<()> {
+        let mut props = test_bpe_props(Some("chatglm-bpe"));
+        let tokens = ["<eos>", "a", "b", "c", "d", "abc"];
+        props.tokens = tokens.map(str::to_string).to_vec();
+        props.merges = Some(vec!["a b c".to_string()]);
+        let (tokenizer, _) = bpe_tokenizer(&props)?;
+        for (text, ids) in [("abc", &[5][..]), ("abcd", &[1, 2, 3, 4])] {
+            let encoding = tokenizer.encode_fast(text, false);
+            assert_eq!(encoding.map_err(anyhow::Error::msg)?.get_ids(), ids);
+        }
         Ok(())
     }
 

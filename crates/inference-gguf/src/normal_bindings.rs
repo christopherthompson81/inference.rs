@@ -205,6 +205,9 @@ fn named_bindings(
         NormalLoaderType::GptNeoX => Some(GPT_NEOX_RENAMES),
         NormalLoaderType::Bloom | NormalLoaderType::Falcon => Some(BLOOM_RENAMES),
         NormalLoaderType::Mpt => Some(MPT_RENAMES),
+        NormalLoaderType::ChatGlm => Some(CHATGLM_RENAMES),
+        NormalLoaderType::Grok => Some(GROK_RENAMES),
+        NormalLoaderType::Maincoder => Some(MAINCODER_RENAMES),
         NormalLoaderType::Refact => Some(REFACT_RENAMES),
         _ => None,
     };
@@ -1482,6 +1485,33 @@ const MPT_RENAMES: &[(&str, &str)] = &[
     (".mlp.", ".ffn."),
 ];
 
+const CHATGLM_RENAMES: &[(&str, &str)] = &[
+    (
+        "model.embed_tokens.",
+        "transformer.embedding.word_embeddings.",
+    ),
+    ("lm_head.", "transformer.output_layer."),
+    ("model.norm.", "transformer.encoder.final_layernorm."),
+    ("model.layers.", "transformer.encoder.layers."),
+    (".self_attn.qkv_proj.", ".self_attention.query_key_value."),
+    (".self_attn.o_proj.", ".self_attention.dense."),
+    (".self_attn.", ".self_attention."),
+];
+
+const GROK_RENAMES: &[(&str, &str)] = &[
+    ("model.embed_tokens.", "transformer.in_out_embed."),
+    ("model.norm.", "transformer.rms_norm."),
+    ("model.layers.", "transformer.decoder_layer."),
+    (".input_layernorm.", ".rms_norm."),
+    (".post_attention_layernorm.", ".rms_norm_1."),
+    (".pre_feedforward_layernorm.", ".rms_norm_2."),
+    (".post_feedforward_layernorm.", ".rms_norm_3."),
+    (".self_attn.o_proj.", ".multi_head_attention.linear."),
+    (".self_attn.", ".multi_head_attention."),
+];
+
+const MAINCODER_RENAMES: &[(&str, &str)] = &[(".mlp.", ".feed_forward.")];
+
 const REFACT_RENAMES: &[(&str, &str)] = &[
     ("model.embed_tokens.", "transformer.wte."),
     ("model.norm.", "ln_f."),
@@ -1713,7 +1743,10 @@ fn bind_block_tensor(
             _ => format!("{p}.input_layernorm.{suffix}"),
         }),
         "ffn_norm" => Some(match loader {
-            NormalLoaderType::Gemma2 | NormalLoaderType::Plamo3 | NormalLoaderType::Beam => {
+            NormalLoaderType::Gemma2
+            | NormalLoaderType::Plamo3
+            | NormalLoaderType::Beam
+            | NormalLoaderType::Grok => {
                 format!("{p}.pre_feedforward_layernorm.{suffix}")
             }
             NormalLoaderType::GLM4 => format!("{p}.post_attention_layernorm.{suffix}"),
@@ -1722,6 +1755,12 @@ fn bind_block_tensor(
             }
             _ => format!("{p}.post_attention_layernorm.{suffix}"),
         }),
+        "attn_output_norm" if matches!(loader, NormalLoaderType::Grok) => {
+            Some(format!("{p}.post_attention_layernorm.{suffix}"))
+        }
+        "layer_output_norm" if matches!(loader, NormalLoaderType::Grok) => {
+            Some(format!("{p}.post_feedforward_layernorm.{suffix}"))
+        }
         "post_attention_norm" => Some(match loader {
             NormalLoaderType::GLM4 => format!("{p}.post_self_attn_layernorm.{suffix}"),
             _ => format!("{p}.post_attention_layernorm.{suffix}"),
@@ -1733,7 +1772,8 @@ fn bind_block_tensor(
             | NormalLoaderType::Olmo3
             | NormalLoaderType::Exaone4
             | NormalLoaderType::Plamo3
-            | NormalLoaderType::Beam => {
+            | NormalLoaderType::Beam
+            | NormalLoaderType::Grok => {
                 format!("{p}.post_feedforward_layernorm.{suffix}")
             }
             _ => return Ok(()),
@@ -1759,6 +1799,7 @@ fn bind_block_tensor(
                     | NormalLoaderType::Bloom
                     | NormalLoaderType::Falcon
                     | NormalLoaderType::BigCode
+                    | NormalLoaderType::ChatGlm
                     | NormalLoaderType::Mpt
                     | NormalLoaderType::Plamo3
                     | NormalLoaderType::MimoV2
@@ -2460,13 +2501,14 @@ fn dense_mlp_target(
             "down" => "c_proj",
             _ => return None,
         },
-        NormalLoaderType::Phi3 | NormalLoaderType::GLM4 | NormalLoaderType::Plamo3 => {
-            match projection {
-                "up" => "gate_up_proj",
-                "down" => "down_proj",
-                _ => return None,
-            }
-        }
+        NormalLoaderType::Phi3
+        | NormalLoaderType::GLM4
+        | NormalLoaderType::ChatGlm
+        | NormalLoaderType::Plamo3 => match projection {
+            "up" => "gate_up_proj",
+            "down" => "down_proj",
+            _ => return None,
+        },
         NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe => match projection {
             "gate" => "w1",
             "up" => "w3",
@@ -2503,6 +2545,7 @@ fn router_target(loader: &NormalLoaderType, p: &str, suffix: &str) -> String {
             format!("{p}.feed_forward.gate.{suffix}")
         }
         NormalLoaderType::GptOss => format!("{p}.mlp.router.{suffix}"),
+        NormalLoaderType::Grok => format!("{p}.router.{suffix}"),
         NormalLoaderType::Hy3 => format!("{p}.mlp.router.gate.{suffix}"),
         NormalLoaderType::Step3p5 => format!("{p}.moe.gate.{suffix}"),
         _ => format!("{p}.mlp.gate.{suffix}"),
@@ -2510,7 +2553,7 @@ fn router_target(loader: &NormalLoaderType, p: &str, suffix: &str) -> String {
 }
 
 fn expert_target(loader: &NormalLoaderType, p: &str, projection: &str, suffix: &str) -> String {
-    if matches!(loader, NormalLoaderType::Step3p5) {
+    if matches!(loader, NormalLoaderType::Step3p5 | NormalLoaderType::Grok) {
         return format!("{p}.moe.{projection}_proj.{suffix}");
     }
     let module = match loader {

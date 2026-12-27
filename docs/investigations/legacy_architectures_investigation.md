@@ -597,3 +597,55 @@ biases, and XVERSE's GGUF rotated in halves.
 **Finding:** falcon, codeshell, orion, xverse and stablelm_12b fail. stablelm passes, no break reaching it.
 
 **Implication:** StableLM's own break goes with the next batch's.
+
+## Run 27 - 2026-12-27 02:43
+
+**Question:** do ChatGLM 3, GLM-4 9B, Maincoder and Grok 1 score as their references, from safetensors and GGUF?
+
+**Command:** as Run 21, with `published_tiny::(chatglm.*|maincoder|grok|...)`.
+
+**Finding:** every score matches, from both files. Two of 287 failed, on what surrounds them: our converter wrote Grok's router in bf16, where
+llama.cpp keeps every `ffn_gate_inp` in f32, and the metadata tests had no fixture for a rotated half or for Grok's experts. llama.cpp's Grok
+converter also wants a `chat_template.jinja`, which is now with the fixture. After those, all 287 pass in both (02:51).
+
+**Implication:** `DecoderSpec::adjacent_rope` is the one new switch: ChatGLM and Maincoder rotate adjacent pairs in their own checkpoints. Next, real
+weights.
+
+## Run 28 - 2026-12-27 02:51 to 03:03
+
+**Question:** do real checkpoints of them score and tokenize as in the published code and llama.cpp? Grok 1 has none small enough.
+
+**Command:** `scripts/causal_lm_parity.py --remote-code maincoder_model` on Maincoder 1B; Run 22's comparison on the Q4_K_S files of ChatGLM3 6B and
+GLM-4 9B Chat; both files' tokens against the published `tokenizer.model` and `tokenizer.json`; one chat turn with each.
+
+**Finding:** Maincoder, with the published code's 24 greedy tokens each time:
+
+| Run | KL (mean) | Largest difference | Same top token |
+| --- | --- | --- | --- |
+| CPU f32 | 9e-9 | 0.0000 | 100% |
+| CUDA f32 | 4.6e-7 | 0.079 | 100% |
+| CUDA bf16 | 0.00025 | 0.43 | 97.8% |
+
+The GLM-4 file did not load: "Token `...` out of vocabulary". 1072 of its 151073 merges have three to seven parts, which the ChatGLM converter writes for
+a tiktoken token that no two others make. tiktoken finds such a token only as a whole word, so we now drop those merges and look whole words up
+first, as the model's `tokenizer.json` does (`ignore_merges`). Then:
+
+| File | PPL, ours | PPL, llama.cpp | KLD (mean) | KLD (median) | Tokens unlike the published tokenizer's |
+| --- | --- | --- | --- | --- | --- |
+| ChatGLM3 6B Q4_K_S | 24.21 | 24.42 | 0.0013 | 0.0006 | 0 of 20480 |
+| GLM-4 9B Chat Q4_K_S | 13.30 | 13.33 | 0.0008 | 0.0005 | 0 of 19968 |
+
+Both answer a question and stop.
+
+**Implication:** done, in bf16 by default. Not checked: ChatGLM and Maincoder's GGUF conversions of real checkpoints, and a real Grok.
+
+## Run 29 - 2026-12-27 02:54
+
+**Question:** do these tests see mistakes, and StableLM's, which Run 26 left?
+
+**Command:** `published_tiny::(chatglm.*|maincoder|grok|stablelm)` with four breaks at once: ChatGLM rotated in halves, Maincoder's queries and keys
+normed before the rotation, Grok's attention scores uncapped, and all of StableLM's heads rotated.
+
+**Finding:** all five fail.
+
+**Implication:** the group is done, but for Maion-coder, left out as the table says.
