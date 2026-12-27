@@ -648,6 +648,14 @@ macro_rules! normal_loader_table {
                 loader: MellumLoader,
                 feature: "models-other",
             },
+            Aion {
+                cli: "aion",
+                // Relic-Y2K's `model_type` is Qwen3's
+                hf: "AionInstructForCausalLM" | "Y2kSwaForCausalLM" | "RelicForCausalLM",
+                model_type: "aion_instruct",
+                loader: AionLoader,
+                feature: "models-other",
+            },
             K2Horizon {
                 cli: "k2_horizon",
                 hf: "K2HorizonForCausalLM",

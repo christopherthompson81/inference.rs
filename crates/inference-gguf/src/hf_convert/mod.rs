@@ -856,6 +856,9 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "GPTNeoXForCausalLM" => Some(Architecture::Gpt(gpt::GptFamily::NeoX)),
         "FlintForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Flint)),
         "MellumForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Mellum)),
+        "AionInstructForCausalLM" | "Y2kSwaForCausalLM" | "RelicForCausalLM" => {
+            Some(Architecture::Gated(gated_decoders::GatedFamily::Aion))
+        }
         "LagunaForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Laguna)),
         "BailingMoeV3ForCausalLM" | "BailingMoeV3VLForConditionalGeneration" => {
             Some(Architecture::Gated(gated_decoders::GatedFamily::Ling3))

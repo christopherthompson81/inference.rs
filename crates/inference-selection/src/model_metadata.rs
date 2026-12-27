@@ -757,6 +757,14 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("JetBrains/Mellum2-12B-A2.5B-Instruct")],
             },
+            Self::Aion => ArchMetadata {
+                families: &["Aion 1.0", "Relic-Y2K"],
+                modalities: m,
+                examples: &[
+                    ex!("microsoft/Aion-1.0-Instruct-2.3B"),
+                    ex!("GeneralReasoning/Relic-Y2K-20B-Chat"),
+                ],
+            },
             Self::K2Horizon => ArchMetadata {
                 families: &["K2 Horizon"],
                 modalities: m,

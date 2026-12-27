@@ -1,4 +1,4 @@
-//! Configs of AFMoE, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE, Flint, Mellum 2, Spark 2.5 and Ling
+//! Configs of AFMoE, Aion, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE, Flint, Mellum 2, Spark 2.5 and Ling
 //! from their GGUFs' metadata.
 
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
@@ -413,6 +413,33 @@ pub(super) fn build_flint(metadata: &MetadataView<'_>) -> SynthesisResult<JsonVa
             (
                 "router_expert_bias",
                 json!(metadata.has_tensor_marker(".exp_probs_b.")),
+            ),
+        ],
+    );
+    Ok(JsonValue::Object(config))
+}
+
+pub(super) fn build_aion(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let head_dim = fields.head_dim;
+    require_full_rotary(metadata, head_dim)?;
+    let Some(slides) = metadata.sliding_pattern(fields.num_hidden_layers)? else {
+        return error("Aion needs the sliding window pattern of its layers".to_string());
+    };
+    let full_scaling = linear_or_yarn_scaling(metadata, "Aion")?;
+    let mut config = fields.rms_json();
+    extend(
+        &mut config,
+        [
+            ("hidden_act", json!("silu")),
+            ("head_dim", json!(head_dim)),
+            ("layer_types", json!(layer_type_names(slides))),
+            (
+                "rope_parameters",
+                json!({
+                    "full_attention": layer_rope(metadata, "", head_dim, full_scaling)?,
+                    "sliding_attention": layer_rope(metadata, "_swa", head_dim, JsonValue::Null)?,
+                }),
             ),
         ],
     );

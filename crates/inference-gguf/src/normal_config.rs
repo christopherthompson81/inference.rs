@@ -1,8 +1,8 @@
 mod routed_decoders;
 
 use self::routed_decoders::{
-    build_afmoe_family, build_bailing_moe, build_bailing_moe_v3, build_flint, build_grovemoe,
-    build_k2_horizon, build_mellum, build_smallthinker, build_spark2_5,
+    build_afmoe_family, build_aion, build_bailing_moe, build_bailing_moe_v3, build_flint,
+    build_grovemoe, build_k2_horizon, build_mellum, build_smallthinker, build_spark2_5,
 };
 use super::normal_registry::{
     CanonicalGgufArchitecture, GGUF_LOADER_COUNT, GgufDescriptor, schema_for,
@@ -465,6 +465,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     NormalConfigBuilder {
         loader: NormalLoaderType::Mellum,
         build: build_mellum,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Aion,
+        build: build_aion,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::K2Horizon,
@@ -7202,12 +7206,12 @@ mod tests {
             apertus, arcee, chameleon, llada, llama, minicpm, mistral, mixtral, nanbeige, smollm3,
         };
         pub use inference_models_other::{
-            afmoe, arctic, baichuan, bailing_moe, beam, bigcode, bitnet, bloom, chatglm, cohere,
-            dbrx, deci, ernie4_5, exaone, exaone_moe, exaone4, falcon, flint, gpt_neox, gpt_oss,
-            gpt2, grok, hrm_text, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2, k2_horizon,
-            maincoder, maple, mellum, mimo_v2, minimax_01, minimax_m2, minimax_m3, mpt, nemotron,
-            olmo, openelm, plamo, plamo3, refact, seed_oss, smallthinker, spark2_5, stablelm,
-            starcoder2, step3p5, t5, talkie, xverse,
+            afmoe, aion, arctic, baichuan, bailing_moe, beam, bigcode, bitnet, bloom, chatglm,
+            cohere, dbrx, deci, ernie4_5, exaone, exaone_moe, exaone4, falcon, flint, gpt_neox,
+            gpt_oss, gpt2, grok, hrm_text, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2,
+            k2_horizon, maincoder, maple, mellum, mimo_v2, minimax_01, minimax_m2, minimax_m3, mpt,
+            nemotron, olmo, openelm, plamo, plamo3, refact, seed_oss, smallthinker, spark2_5,
+            stablelm, starcoder2, step3p5, t5, talkie, xverse,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -7477,7 +7481,7 @@ mod tests {
             );
         }
 
-        if matches!(loader, NormalLoaderType::Afmoe) {
+        if matches!(loader, NormalLoaderType::Afmoe | NormalLoaderType::Aion) {
             insert_u32(&mut metadata, architecture, "attention.sliding_window", 512);
             insert_u32(
                 &mut metadata,
@@ -8435,6 +8439,9 @@ mod tests {
             }
             NormalLoaderType::Mellum => {
                 assert_deserializes(loader, config, models::mellum::MellumConfig::from_json)
+            }
+            NormalLoaderType::Aion => {
+                assert_deserializes(loader, config, models::aion::AionConfig::from_json)
             }
             NormalLoaderType::K2Horizon => assert_deserializes(
                 loader,
