@@ -174,6 +174,9 @@ impl BackendStorage for MetalStorage {
             .with_size_for(el, self.dtype)
             .with_label("affine")
             .build()?;
+        if el == 0 {
+            return Ok(Self::new(buffer, device, el, dtype));
+        }
         let encoder = self.device.command_encoder()?;
         let src = buffer_o(&self.buffer, layout, dtype);
         if layout.is_contiguous() {
@@ -238,6 +241,9 @@ impl BackendStorage for MetalStorage {
             .with_size_for(el, self.dtype)
             .with_label("powf")
             .build()?;
+        if el == 0 {
+            return Ok(Self::new(buffer, device, el, dtype));
+        }
         let encoder = self.device.command_encoder()?;
         let src = buffer_o(&self.buffer, layout, dtype);
         if layout.is_contiguous() {
@@ -294,6 +300,9 @@ impl BackendStorage for MetalStorage {
             .with_size_for(el, self.dtype)
             .with_label("elu")
             .build()?;
+        if el == 0 {
+            return Ok(Self::new(buffer, device, el, dtype));
+        }
         let encoder = self.device.command_encoder()?;
         let src = buffer_o(&self.buffer, layout, self.dtype);
         if layout.is_contiguous() {
@@ -495,6 +504,9 @@ impl BackendStorage for MetalStorage {
             let dtype = self_.dtype;
             let shape = l.shape();
             let el_count = shape.elem_count();
+            if el_count == 0 {
+                return Ok(());
+            }
             let encoder = device.command_encoder()?;
             let dst = buffer_o(&self_.buffer, l, self_.dtype);
 
@@ -584,6 +596,9 @@ impl BackendStorage for MetalStorage {
             .with_size_for(el_count, dtype)
             .with_label("to_dtype")
             .build()?;
+        if el_count == 0 {
+            return Ok(Self::new(buffer, device.clone(), el_count, dtype));
+        }
         let encoder = device.command_encoder()?;
         let src = buffer_o(&self.buffer, layout, self.dtype);
         if layout.is_contiguous() {
@@ -706,6 +721,9 @@ impl BackendStorage for MetalStorage {
             .with_size_for(el_count, dtype)
             .with_label(B::KERNEL)
             .build()?;
+        if el_count == 0 {
+            return Ok(Self::new(buffer, device.clone(), el_count, dtype));
+        }
         let encoder = device.command_encoder()?;
         let src = buffer_o(&self.buffer, layout, self.dtype);
 
@@ -899,6 +917,9 @@ impl BackendStorage for MetalStorage {
                 t.dtype(),
                 f.dtype()
             );
+        }
+        if el == 0 {
+            return Ok(Self::new(buffer, device, el, dtype));
         }
         let name = match (self.dtype, t.dtype()) {
             (DType::U8, DType::F32) => "where_u8_f32",
@@ -1514,6 +1535,9 @@ impl BackendStorage for MetalStorage {
             (DType::I64, DType::I64) => "gather_i64_i64",
             (left, right) => crate::bail!("Metal gather {left:?} {right:?} not implemented"),
         };
+        if dst_el == 0 {
+            return Ok(Self::new(buffer, device.clone(), dst_el, dtype));
+        }
         let encoder = self.device.command_encoder()?;
         let src = buffer_o(&self.buffer, src_l, dtype);
         let ids = buffer_o(&ids.buffer, ids_l, ids.dtype);
@@ -1562,6 +1586,9 @@ impl BackendStorage for MetalStorage {
                 got: ids.dtype(),
             })?,
         };
+        if src_l.shape().elem_count() == 0 {
+            return Ok(());
+        }
         let encoder = self.device.command_encoder()?;
         let dst = buffer_o(&self.buffer, l, self.dtype);
         let src = buffer_o(&src.buffer, src_l, src.dtype);
@@ -1611,6 +1638,9 @@ impl BackendStorage for MetalStorage {
                 got: ids.dtype(),
             })?,
         };
+        if src_l.shape().elem_count() == 0 {
+            return Ok(());
+        }
         let encoder = self.device.command_encoder()?;
         let dst = buffer_o(&self.buffer, l, self.dtype);
         let src = buffer_o(&src.buffer, src_l, src.dtype);
@@ -1672,6 +1702,9 @@ impl BackendStorage for MetalStorage {
                 crate::bail!("Metal contiguous index_select {left:?} {right:?} not implemented")
             }
         };
+        if dst_el == 0 {
+            return Ok(Self::new(buffer, device.clone(), dst_el, dtype));
+        }
         let encoder = self.device.command_encoder()?;
         let src = buffer_o(&self.buffer, src_l, dtype);
         let ids = buffer_o(&ids.buffer, ids_l, ids.dtype);
@@ -1736,6 +1769,9 @@ impl BackendStorage for MetalStorage {
                 got: ids.dtype(),
             })?,
         };
+        if src_l.shape().elem_count() == 0 {
+            return Ok(acc);
+        }
         let encoder = self.device.command_encoder()?;
         let src = buffer_o(&src.buffer, src_l, src.dtype);
         let ids = buffer_o(&ids.buffer, ids_l, ids.dtype);
@@ -1849,7 +1885,7 @@ impl BackendStorage for MetalStorage {
                 DType::I32 => candle_metal_kernels::copy2d::I32,
                 DType::I16 => candle_metal_kernels::copy2d::I16,
                 DType::U32 => candle_metal_kernels::copy2d::U32,
-                DType::U8 => candle_metal_kernels::copy2d::U8,
+                DType::U8 | DType::F8E4M3 => candle_metal_kernels::copy2d::U8,
                 dtype => crate::bail!("Metal copy2d {dtype:?} not implemented"),
             };
             let encoder = self.device.command_encoder()?;
@@ -2055,14 +2091,17 @@ impl MetalStorage {
         let device = self.device();
         let shape = lhs_l.shape();
         let el_count = shape.elem_count();
-        let encoder = device.command_encoder()?;
-        let lhs = buffer_o(&self.buffer, lhs_l, self.dtype);
-        let rhs = buffer_o(&rhs.buffer, rhs_l, rhs.dtype);
-
         let dtype = match op {
             "eq" | "ne" | "le" | "lt" | "ge" | "gt" => DType::U8,
             _ => self.dtype,
         };
+        if el_count == 0 {
+            return device.zeros_impl(shape, dtype);
+        }
+        let encoder = device.command_encoder()?;
+        let lhs = buffer_o(&self.buffer, lhs_l, self.dtype);
+        let rhs = buffer_o(&rhs.buffer, rhs_l, rhs.dtype);
+
         let lhs_is_scalar = lhs_l.is_scalar_like();
         let rhs_is_scalar = rhs_l.is_scalar_like();
         let lhs_contiguous = lhs_l.is_contiguous();
@@ -2622,6 +2661,45 @@ mod tests {
             let got = (min.to_scalar::<f32>()?, max.to_scalar::<f32>()?);
             assert_eq!(got, (want, want), "step {step}");
         }
+        Ok(())
+    }
+
+    // the kernels divide by the element count to size a thread group
+    #[test]
+    fn ops_on_empty_tensors_return_empty_ones() -> Result<()> {
+        let device = Device::new_metal(0)?;
+        let rows = Tensor::zeros((4, 0), DType::F32, &device)?;
+        let columns = Tensor::zeros((2, 0, 3), DType::F32, &device)?.transpose(0, 2)?;
+        for empty in [&rows, &columns] {
+            let mask = empty.ne(empty)?;
+            for out in [
+                empty.affine(2.0, 1.0)?,
+                empty.powf(2.0)?,
+                empty.elu(1.0)?,
+                empty.exp()?,
+                (empty + empty)?,
+                empty.to_dtype(DType::F16)?,
+                mask.where_cond(empty, empty)?,
+                empty.zeros_like()?,
+            ] {
+                assert_eq!(out.dims(), empty.dims());
+            }
+        }
+        let ids = Tensor::new(&[3u32, 1], &device)?;
+        assert_eq!(rows.index_select(&ids, 0)?.dims(), [2, 0]);
+        let ids = Tensor::zeros((4, 0), DType::U32, &device)?;
+        let full = Tensor::ones((4, 5), DType::F32, &device)?;
+        assert_eq!(full.gather(&ids, 1)?.dims(), [4, 0]);
+        let kept = [
+            full.scatter(&ids, &rows, 1)?,
+            full.scatter_add(&ids, &rows, 1)?,
+            full.index_add(&ids.get(0)?, &rows, 1)?,
+        ];
+        for out in kept {
+            assert_eq!(out.to_vec2::<f32>()?, full.to_vec2::<f32>()?);
+        }
+        rows.slice_set(&Tensor::zeros((1, 0), DType::F32, &device)?, 0, 2)?;
+        rows.zero_set()?;
         Ok(())
     }
 

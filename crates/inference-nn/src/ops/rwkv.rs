@@ -68,7 +68,7 @@ fn rwkv7_wkv_cpu(wkv: Wkv7<'_>, state: &Tensor) -> Result<Tensor> {
             }
         }
     });
-    state.inplace_op1(&WriteState(&s))?;
+    write_state(state, &s)?;
     Tensor::from_vec(y, (batch, seq, heads, n), wkv.r.device())
 }
 
@@ -208,7 +208,7 @@ pub fn rwkv6_time_mix(tm: TimeMix6<'_>, state: &Tensor) -> Result<Tensor> {
             }
         }
     });
-    state.inplace_op1(&WriteState(&s))?;
+    write_state(state, &s)?;
     Tensor::from_vec(y, (batch, seq, h), tm.r.device())?.to_dtype(tm.r.dtype())
 }
 
@@ -420,7 +420,7 @@ pub fn qrwkv6_time_mix(tm: TimeMixQrwkv6<'_>, state: &Tensor) -> Result<Tensor> 
             }
         }
     });
-    state.inplace_op1(&WriteState(&s))?;
+    write_state(state, &s)?;
     Tensor::from_vec(y, (batch, seq, h), tm.r.device())?.to_dtype(tm.r.dtype())
 }
 
@@ -450,7 +450,15 @@ fn vulkan_time_mix(
 pub(crate) const STATE_WRITE: &str = "rwkv7-state-write";
 
 // copies the advanced state back into the caller's tensor
-pub(crate) struct WriteState<'a>(pub(crate) &'a [f32]);
+pub(crate) fn write_state(state: &Tensor, advanced: &[f32]) -> Result<()> {
+    if state.device().is_metal() {
+        let advanced = Tensor::from_slice(advanced, state.shape(), state.device())?;
+        return state.slice_set(&advanced, 0, 0);
+    }
+    state.inplace_op1(&WriteState(advanced))
+}
+
+struct WriteState<'a>(&'a [f32]);
 
 impl inference_tensor::InplaceOp1 for WriteState<'_> {
     fn name(&self) -> &'static str {

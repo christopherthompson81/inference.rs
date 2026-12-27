@@ -291,15 +291,11 @@ impl CustomOp2 for Fp8BlockwiseDequantize {
     ) -> Result<(inference_tensor::MetalStorage, inference_tensor::Shape)> {
         use inference_tensor::backend::BackendStorage;
 
-        if weight_l.start_offset() != 0
-            || !weight_l.is_contiguous()
-            || weight_s.dtype() != DType::F8E4M3
-        {
-            inference_tensor::bail!("Expected f8e4m3 weight to have start offset 0, continuous");
+        if !weight_l.is_contiguous() || weight_s.dtype() != DType::F8E4M3 {
+            inference_tensor::bail!("Expected a contiguous f8e4m3 weight");
         }
-        if scale_l.start_offset() != 0 || !scale_l.is_contiguous() || scale_s.dtype() != DType::F32
-        {
-            inference_tensor::bail!("Expected f32 scales to have start offset 0, continuous");
+        if !scale_l.is_contiguous() || scale_s.dtype() != DType::F32 {
+            inference_tensor::bail!("Expected contiguous f32 scales");
         }
         if weight_l.dims().len() != 2 {
             inference_tensor::bail!("Expected weight to be rank 2");
@@ -330,8 +326,11 @@ impl CustomOp2 for Fp8BlockwiseDequantize {
             &encoder,
             crate::metal_kernels::Kernels::global(),
             self.out_ty,
-            weight_s.buffer(),
-            scale_s.buffer(),
+            (weight_s.buffer(), weight_l.start_offset()),
+            (
+                scale_s.buffer(),
+                scale_l.start_offset() * DType::F32.size_in_bytes(),
+            ),
             &output,
             weight_height,
             weight_width,
@@ -2447,6 +2446,26 @@ mod tests {
                 vec![6., 6., 6., 7., 7., 7., 8.],
             ]
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_dequantizes_one_expert_of_a_stack() -> Result<()> {
+        let on = |device: &Device| -> Result<Vec<Vec<f32>>> {
+            let experts = [1f32, 2., 3.].map(|value| {
+                Tensor::full(value, (5, 7), &Device::Cpu)?
+                    .to_dtype(DType::F8E4M3)?
+                    .to_device(device)
+            });
+            let weight = Tensor::stack(&experts.into_iter().collect::<Result<Vec<_>>>()?, 0)?;
+            let scales = Tensor::arange(0f32, 27f32, &Device::Cpu)?
+                .reshape((3, 3, 3))?
+                .to_device(device)?;
+            ops::fp8_blockwise_dequantize(&weight.get(1)?, &scales.get(1)?, vec![2, 3], DType::F32)?
+                .to_vec2()
+        };
+        assert_eq!(on(&Device::new_metal(0)?)?, on(&Device::Cpu)?);
         Ok(())
     }
 
