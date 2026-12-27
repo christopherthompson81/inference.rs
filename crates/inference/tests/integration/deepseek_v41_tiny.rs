@@ -862,6 +862,19 @@ async fn dspark_drafts() -> anyhow::Result<()> {
     .await
 }
 
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn dspark_drafts_on_metal() -> anyhow::Result<()> {
+    crate::deepseek_v4_published_tiny::dspark_changes_nothing(
+        "metal:0",
+        &TINY.weights()?,
+        ["embed", "head"],
+        |weights| build(&TINY, weights, INDEX_TOPK),
+        CPU_TOL,
+    )
+    .await
+}
+
 /// Two images, the second shrunk to the most tokens one may take.
 #[tokio::test]
 async fn images_match_the_published_code() -> anyhow::Result<()> {

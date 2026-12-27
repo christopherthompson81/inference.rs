@@ -57,6 +57,12 @@ mod tiny_drafter;
 #[path = "../support/traces.rs"]
 mod traces;
 
+// where a build has paged attention, which drafting needs
+const DRAFTING_DEVICE: &str = if cfg!(feature = "cuda") {
+    "cuda:0"
+} else {
+    "cpu"
+};
 const COUNT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 const COUNT_POLLS: usize = 500;
 /// The fixtures without a vision tower.
@@ -887,10 +893,9 @@ async fn dots3_note_drafts_change_no_answer() -> anyhow::Result<()> {
 
 /// Refused drafts leave MiniCPM-V's recurrent layers as plain decoding does, over prompts with and without images, for
 /// a drafter that keeps a window of its context and one that keeps all of it in the target's paged cache.
-#[tokio::test]
-async fn minicpmv_answers_the_same_with_refused_drafts() -> anyhow::Result<()> {
+async fn minicpmv_refused_drafts_on(device: &str) -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let cuda = cfg!(feature = "cuda");
+    let cuda = device == "cuda:0";
     if cuda && Device::new_cuda(0).is_err() {
         return Ok(());
     }
@@ -927,10 +932,7 @@ async fn minicpmv_answers_the_same_with_refused_drafts() -> anyhow::Result<()> {
                 let builder = MultimodalModelBuilder::new(checkpoint.path().to_string_lossy())
                     .with_dtype(*dtype)
                     .with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
-                Ok(match cuda {
-                    true => builder.with_device("cuda:0"),
-                    false => builder.with_force_cpu(),
-                })
+                Ok(builder.with_device(device))
             };
             let plain = builder()?.build().await?;
             let drafting = builder()?
@@ -950,6 +952,17 @@ async fn minicpmv_answers_the_same_with_refused_drafts() -> anyhow::Result<()> {
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
+}
+
+#[tokio::test]
+async fn minicpmv_answers_the_same_with_refused_drafts() -> anyhow::Result<()> {
+    minicpmv_refused_drafts_on(DRAFTING_DEVICE).await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn minicpmv_answers_the_same_with_refused_drafts_on_metal() -> anyhow::Result<()> {
+    minicpmv_refused_drafts_on("metal:0").await
 }
 
 /// Adds an MTP head to the checkpoint in `dir`: one that knows what follows each token of the answers.
@@ -1032,10 +1045,9 @@ fn add_mtp_head(dir: &Path, text: &serde_json::Value, chats: &[Chat]) -> anyhow:
 }
 
 /// An MTP head beside MiniCPM-V's weights, as in checkpoints with Qwen3.5's own put back, changes no answer.
-#[tokio::test]
-async fn minicpmv_answers_the_same_with_its_mtp_head() -> anyhow::Result<()> {
+async fn minicpmv_mtp_head_on(device: &str) -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let cuda = cfg!(feature = "cuda");
+    let cuda = device == "cuda:0";
     if cuda && Device::new_cuda(0).is_err() {
         return Ok(());
     }
@@ -1057,10 +1069,7 @@ async fn minicpmv_answers_the_same_with_its_mtp_head() -> anyhow::Result<()> {
             let builder = MultimodalModelBuilder::new(checkpoint.path().to_string_lossy())
                 .with_dtype(ModelDType::F32)
                 .with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
-            Ok(match cuda {
-                true => builder.with_device("cuda:0"),
-                false => builder.with_force_cpu(),
-            })
+            Ok(builder.with_device(device))
         };
         let plain = builder()?.build().await?;
         let drafting = builder()?
@@ -1075,6 +1084,17 @@ async fn minicpmv_answers_the_same_with_its_mtp_head() -> anyhow::Result<()> {
         anyhow::ensure!(taken > 0, "{name}: no draft was taken");
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn minicpmv_answers_the_same_with_its_mtp_head() -> anyhow::Result<()> {
+    minicpmv_mtp_head_on(DRAFTING_DEVICE).await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn minicpmv_answers_the_same_with_its_mtp_head_on_metal() -> anyhow::Result<()> {
+    minicpmv_mtp_head_on("metal:0").await
 }
 
 async fn refused_drafts_change_nothing(
@@ -1131,10 +1151,9 @@ async fn drafts_change_nothing(
 
 /// HunyuanVL answers the same with a DFlash drafter, over its image positions, from the checkpoint and the GGUF pair:
 /// one whose drafts are mostly refused, and one that repeats the token two of the answers repeat.
-#[tokio::test]
-async fn hunyuan_vl_answers_the_same_with_a_drafter() -> anyhow::Result<()> {
+async fn hunyuan_vl_drafter_on(device: &str) -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let cuda = cfg!(feature = "cuda");
+    let cuda = device == "cuda:0";
     if cuda && Device::new_cuda(0).is_err() {
         return Ok(());
     }
@@ -1194,10 +1213,7 @@ async fn hunyuan_vl_answers_the_same_with_a_drafter() -> anyhow::Result<()> {
                         let mut builder = $builder
                             .with_dtype(ModelDType::F32)
                             .with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
-                        builder = match cuda {
-                            true => builder.with_device("cuda:0"),
-                            false => builder.with_force_cpu(),
-                        };
+                        builder = builder.with_device(device);
                         if let Some(drafter) = drafter {
                             builder = builder.with_mtp_model(drafter, Some(MINICPM_DRAFTS));
                         }
@@ -1235,12 +1251,22 @@ async fn hunyuan_vl_answers_the_same_with_a_drafter() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn hunyuan_vl_answers_the_same_with_a_drafter() -> anyhow::Result<()> {
+    hunyuan_vl_drafter_on(DRAFTING_DEVICE).await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn hunyuan_vl_answers_the_same_with_a_drafter_on_metal() -> anyhow::Result<()> {
+    hunyuan_vl_drafter_on("metal:0").await
+}
+
 /// Ling's MTP layer learned to draft these answers from the published positions, rows and columns for an image's tokens,
 /// and to miss by the tokens' indices.
-#[tokio::test]
-async fn ling3_vl_drafts_after_images() -> anyhow::Result<()> {
+async fn ling3_vl_drafts_after_images_on(device: &str) -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let cuda = cfg!(feature = "cuda");
+    let cuda = device == "cuda:0";
     if cuda && Device::new_cuda(0).is_err() {
         return Ok(());
     }
@@ -1257,10 +1283,7 @@ async fn ling3_vl_drafts_after_images() -> anyhow::Result<()> {
                     .with_dtype(ModelDType::F32)
                     .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
                     .with_builtin_mtp(Some(1));
-                builder = match cuda {
-                    true => builder.with_device("cuda:0"),
-                    false => builder.with_force_cpu(),
-                };
+                builder = builder.with_device(device);
                 if let Some(tokens) = chunk {
                     builder = builder.with_max_prefill_chunk_tokens(tokens);
                 }
@@ -1310,6 +1333,17 @@ async fn ling3_vl_drafts_after_images() -> anyhow::Result<()> {
         anyhow::ensure!(taken == made, "{label} together: {taken} of {made}");
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn ling3_vl_drafts_after_images() -> anyhow::Result<()> {
+    ling3_vl_drafts_after_images_on(DRAFTING_DEVICE).await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn ling3_vl_drafts_after_images_on_metal() -> anyhow::Result<()> {
+    ling3_vl_drafts_after_images_on("metal:0").await
 }
 
 #[tokio::test]

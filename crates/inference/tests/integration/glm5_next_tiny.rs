@@ -471,22 +471,29 @@ async fn glm5_next_tiny_mtp_selects_keys_through_its_indexer() -> anyhow::Result
     check_mtp_indexer(dir.path(), &mtp, device, &CROSSING_PROMPT).await
 }
 
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn glm5_next_tiny_mtp_selects_keys_through_its_indexer_on_metal() -> anyhow::Result<()> {
+    let dir = build_tiny_glm5_next(true)?;
+    let mtp = format!("model.language_model.layers.{LAYERS}");
+    check_mtp_indexer(dir.path(), &mtp, Some("metal:0"), &CROSSING_PROMPT).await
+}
+
 // CUDA builds have no PagedAttention on the CPU, which MTP requires.
 #[cfg(not(all(feature = "cuda", target_family = "unix")))]
-#[tokio::test]
-async fn glm5_next_tiny_mtp_cpu_hf_and_gguf() -> anyhow::Result<()> {
+async fn mtp_hf_and_gguf_on(device: &str) -> anyhow::Result<()> {
     let dir = build_tiny_glm5_next(true)?;
     let gguf_dir = convert_to_gguf(dir.path()).await?;
 
     let hf_plain = TextModelBuilder::new(dir.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
-        .with_force_cpu()
+        .with_device(device)
         .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
         .build()
         .await?;
     let hf_mtp = TextModelBuilder::new(dir.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
-        .with_force_cpu()
+        .with_device(device)
         .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
         .with_builtin_mtp(Some(MTP_N_PREDICT))
         .build()
@@ -494,19 +501,19 @@ async fn glm5_next_tiny_mtp_cpu_hf_and_gguf() -> anyhow::Result<()> {
     let plain_dec = greedy_decode(&hf_plain, &CROSSING_PROMPT, 8).await?;
     let mtp_dec = greedy_decode(&hf_mtp, &CROSSING_PROMPT, 8).await?;
     anyhow::ensure!(total_drafts(&hf_mtp)? > 0, "HF MTP head never drafted");
-    assert_decode_close("cpu hf mtp vs target", &plain_dec, &mtp_dec, F16_KV_TOL)?;
+    assert_decode_close("hf mtp vs target", &plain_dec, &mtp_dec, F16_KV_TOL)?;
 
     let gguf_plain = GgufModelBuilder::new(gguf_dir.path().to_string_lossy(), vec![CONVERTED_GGUF])
         .with_tok_model_id(dir.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
-        .with_force_cpu()
+        .with_device(device)
         .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
         .build()
         .await?;
     let gguf_mtp = GgufModelBuilder::new(gguf_dir.path().to_string_lossy(), vec![CONVERTED_GGUF])
         .with_tok_model_id(dir.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
-        .with_force_cpu()
+        .with_device(device)
         .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
         .with_builtin_mtp(Some(MTP_N_PREDICT))
         .build()
@@ -515,13 +522,25 @@ async fn glm5_next_tiny_mtp_cpu_hf_and_gguf() -> anyhow::Result<()> {
     let gguf_mtp_dec = greedy_decode(&gguf_mtp, &CROSSING_PROMPT, 8).await?;
     anyhow::ensure!(total_drafts(&gguf_mtp)? > 0, "GGUF MTP head never drafted");
     assert_decode_close(
-        "cpu gguf mtp vs target",
+        "gguf mtp vs target",
         &gguf_plain_dec,
         &gguf_mtp_dec,
         F16_KV_TOL,
     )?;
-    assert_decode_close("cpu gguf mtp vs hf", &plain_dec, &gguf_mtp_dec, F16_KV_TOL)?;
+    assert_decode_close("gguf mtp vs hf", &plain_dec, &gguf_mtp_dec, F16_KV_TOL)?;
     Ok(())
+}
+
+#[cfg(not(all(feature = "cuda", target_family = "unix")))]
+#[tokio::test]
+async fn glm5_next_tiny_mtp_cpu_hf_and_gguf() -> anyhow::Result<()> {
+    mtp_hf_and_gguf_on("cpu").await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn glm5_next_tiny_mtp_metal_hf_and_gguf() -> anyhow::Result<()> {
+    mtp_hf_and_gguf_on("metal:0").await
 }
 
 #[cfg(feature = "cuda")]

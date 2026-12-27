@@ -282,12 +282,8 @@ fn same_answer(
 
 /// Ling's KDA layers go back to the last row kept: whatever is refused, a drafted answer is the plain one, alone and in
 /// a batch. The prompts are the one its MTP layer knows, one draft more than it learned at a time, and others.
-#[tokio::test]
-async fn ling3_answers_the_same_with_refused_drafts() -> anyhow::Result<()> {
+async fn ling3_refused_drafts_on(device: Option<&str>) -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let Some(device) = paged_device() else {
-        return Ok(());
-    };
     let golden = golden("ling3_flash")?;
     let mtp = golden.mtp.expect("the fixture has MTP heads");
     let steps = mtp.tokens.len();
@@ -299,7 +295,11 @@ async fn ling3_answers_the_same_with_refused_drafts() -> anyhow::Result<()> {
     ];
     let dir = checkpoint("ling3_flash", None)?;
     let gguf = Path::new(FIXTURES).join("ling3_flash");
-    let tol = if device.is_some() { CUDA_TOL } else { CPU_TOL };
+    let tol = if device == Some("cuda:0") {
+        CUDA_TOL
+    } else {
+        CPU_TOL
+    };
     for format in ["safetensors", "gguf"] {
         let load = async |drafts: Option<usize>| match format {
             "gguf" => load_gguf_drafting(&gguf, device, true, drafts).await,
@@ -355,13 +355,23 @@ async fn ling3_answers_the_same_with_refused_drafts() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Ling 3.2's configs do not name the MTP layer their checkpoints have, and Ling-3.0-tiny-int4's names one it has not.
 #[tokio::test]
-async fn ling3_mtp_goes_by_the_checkpoint() -> anyhow::Result<()> {
+async fn ling3_answers_the_same_with_refused_drafts() -> anyhow::Result<()> {
+    match paged_device() {
+        Some(device) => ling3_refused_drafts_on(device).await,
+        None => Ok(()),
+    }
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn ling3_answers_the_same_with_refused_drafts_on_metal() -> anyhow::Result<()> {
+    ling3_refused_drafts_on(Some("metal:0")).await
+}
+
+/// Ling 3.2's configs do not name the MTP layer their checkpoints have, and Ling-3.0-tiny-int4's names one it has not.
+async fn ling3_mtp_by_the_checkpoint_on(device: Option<&str>) -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let Some(device) = paged_device() else {
-        return Ok(());
-    };
     let mtp = golden("ling3_flash")?.mtp;
     let mtp = mtp.expect("the fixture has MTP heads");
     let unnamed = json!({"num_nextn_predict_layers": null});
@@ -378,6 +388,20 @@ async fn ling3_mtp_goes_by_the_checkpoint() -> anyhow::Result<()> {
         load_safetensors(dir.path(), device, true).await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn ling3_mtp_goes_by_the_checkpoint() -> anyhow::Result<()> {
+    match paged_device() {
+        Some(device) => ling3_mtp_by_the_checkpoint_on(device).await,
+        None => Ok(()),
+    }
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn ling3_mtp_goes_by_the_checkpoint_on_metal() -> anyhow::Result<()> {
+    ling3_mtp_by_the_checkpoint_on(Some("metal:0")).await
 }
 
 /// The files an ISQ load writes answer as that load did, their MTP heads, where there are any, drafting the same.

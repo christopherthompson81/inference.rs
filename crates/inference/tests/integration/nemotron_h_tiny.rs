@@ -488,15 +488,18 @@ async fn an_mtp_head_drafts_on_vulkan_without_changing_greedy_output() -> anyhow
 #[cfg(feature = "metal")]
 #[tokio::test]
 async fn an_mtp_head_drafts_on_metal_without_changing_greedy_output() -> anyhow::Result<()> {
-    drafting_keeps_greedy_output(
-        |b| b,
-        &|b| b.with_builtin_mtp(Some(MTP_N_PREDICT)),
-        Shape::BASE,
-        ModelDType::F32,
-        None,
-        METAL_LOGPROB_TOLERANCE,
-    )
-    .await
+    for shape in [Shape::BASE, Shape::PUZZLE] {
+        drafting_keeps_greedy_output(
+            |b| b,
+            &|b| b.with_builtin_mtp(Some(MTP_N_PREDICT)),
+            shape,
+            ModelDType::F32,
+            None,
+            METAL_LOGPROB_TOLERANCE,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "metal")]

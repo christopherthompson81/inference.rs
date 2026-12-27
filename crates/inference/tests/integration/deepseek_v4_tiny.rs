@@ -576,8 +576,7 @@ fn build_tiny_deepseek_v4_with_mtp(index_topk: usize) -> anyhow::Result<tempfile
 }
 
 #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
-#[tokio::test]
-async fn deepseek_v4_tiny_mtp_hf_and_gguf_match_non_mtp() -> anyhow::Result<()> {
+async fn mtp_hf_and_gguf_match_non_mtp_on(device: &str) -> anyhow::Result<()> {
     unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
     let hf_dir = build_tiny_deepseek_v4_with_mtp(SPARSE_TOPK)?;
     let gguf_dir = tempfile::tempdir()?;
@@ -585,13 +584,13 @@ async fn deepseek_v4_tiny_mtp_hf_and_gguf_match_non_mtp() -> anyhow::Result<()> 
 
     let non_mtp = TextModelBuilder::new(hf_dir.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
-        .with_force_cpu()
+        .with_device(device)
         .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
         .build()
         .await?;
     let hf_mtp = TextModelBuilder::new(hf_dir.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
-        .with_force_cpu()
+        .with_device(device)
         .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
         .with_builtin_mtp(Some(2))
         .build()
@@ -602,7 +601,7 @@ async fn deepseek_v4_tiny_mtp_hf_and_gguf_match_non_mtp() -> anyhow::Result<()> 
     )
     .with_tok_model_id(hf_dir.path().to_string_lossy())
     .with_dtype(ModelDType::F32)
-    .with_force_cpu()
+    .with_device(device)
     .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
     .with_builtin_mtp(Some(2))
     .build()
@@ -617,6 +616,18 @@ async fn deepseek_v4_tiny_mtp_hf_and_gguf_match_non_mtp() -> anyhow::Result<()> 
     assert_decode_close("HF MTP vs non-MTP", &base, &hf_out, 1e-4)?;
     assert_decode_close("GGUF MTP vs non-MTP", &base, &gguf_out, 1e-4)?;
     Ok(())
+}
+
+#[cfg(not(any(feature = "cuda", feature = "vulkan")))]
+#[tokio::test]
+async fn deepseek_v4_tiny_mtp_hf_and_gguf_match_non_mtp() -> anyhow::Result<()> {
+    mtp_hf_and_gguf_match_non_mtp_on("cpu").await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn deepseek_v4_tiny_mtp_hf_and_gguf_match_non_mtp_on_metal() -> anyhow::Result<()> {
+    mtp_hf_and_gguf_match_non_mtp_on("metal:0").await
 }
 
 #[test]

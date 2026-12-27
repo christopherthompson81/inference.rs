@@ -945,6 +945,12 @@ async fn published_mtp_layer_drafts() -> anyhow::Result<()> {
     drafts_change_nothing_on("cpu", CPU_TOL).await
 }
 
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn published_mtp_layer_drafts_on_metal() -> anyhow::Result<()> {
+    drafts_change_nothing_on("metal:0", CPU_TOL).await
+}
+
 #[cfg(feature = "cuda")]
 #[tokio::test]
 async fn published_mtp_layer_drafts_cuda() -> anyhow::Result<()> {
@@ -1386,6 +1392,12 @@ pub(crate) async fn dspark_changes_nothing(
 async fn dspark_drafts() -> anyhow::Result<()> {
     exact_cpu();
     dspark_changes_nothing_on("cpu", CPU_TOL).await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn dspark_drafts_on_metal() -> anyhow::Result<()> {
+    dspark_changes_nothing_on("metal:0", CPU_TOL).await
 }
 
 #[cfg(feature = "cuda")]
