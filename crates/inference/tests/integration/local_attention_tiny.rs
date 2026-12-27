@@ -64,9 +64,14 @@ const LLAMA4_IMAGE_TOKENS: [&str; 6] = [
 ];
 const LLAMA4_VOCAB: usize = VOCAB + LLAMA4_IMAGE_TOKENS.len();
 const ON_GPU: bool = cfg!(any(feature = "cuda", feature = "metal"));
+// f16 rounds finer than bf16, so another kernel's rounding flips fewer of the random weights' near ties
+const DTYPE: ModelDType = ModelDType::F16;
 const LOGPROB_TOLERANCE: f32 = 0.5;
 // A gap the rounding drift above could close.
 const TIE_MARGIN: f32 = LOGPROB_TOLERANCE;
+// Metal's f32 drifts 0.034 from the CPU's, whose KV cache is f16; losing Llama 4's temperature tuning moves it 0.15
+#[cfg(feature = "metal")]
+const F32_LOGPROB_TOLERANCE: f32 = 0.1;
 // Decode steps matched across the prompts: several windows and chunk edges.
 const MIN_AGREED: usize = 3 * WINDOW;
 
@@ -337,17 +342,15 @@ async fn gpt_oss(dir: &Path, run: Run) -> anyhow::Result<Model> {
 }
 
 async fn gpt_oss_on(dir: &Path, run: Run, device: Option<&str>) -> anyhow::Result<Model> {
-    // f16 rounds finer than bf16, so another kernel's rounding flips fewer of the random weights' near ties
-    let mut builder = TextModelBuilder::new(dir.to_string_lossy()).with_dtype(ModelDType::F16);
+    let mut builder = TextModelBuilder::new(dir.to_string_lossy()).with_dtype(DTYPE);
     if let Some(device) = device {
         builder = builder.with_device(device);
     }
     Ok(configure!(builder, run).build().await?)
 }
 
-async fn llama4(dir: &Path, run: Run) -> anyhow::Result<Model> {
-    // its random weights overflow f16
-    let builder = MultimodalModelBuilder::new(dir.to_string_lossy()).with_dtype(ModelDType::BF16);
+async fn llama4(dir: &Path, run: Run, dtype: ModelDType) -> anyhow::Result<Model> {
+    let builder = MultimodalModelBuilder::new(dir.to_string_lossy()).with_dtype(dtype);
     Ok(configure!(builder, run).build().await?)
 }
 
@@ -683,13 +686,31 @@ async fn a_gemma4_assistant_drafter_keeps_paged_output() -> anyhow::Result<()> {
 #[tokio::test]
 async fn llama4_decodes_alike_on_cpu_and_gpu() -> anyhow::Result<()> {
     let checkpoint = tiny_llama4()?;
-    let cpu = traces(&llama4(checkpoint.path(), Run::Cpu).await?, Run::Cpu).await?;
-    let again = traces(&llama4(checkpoint.path(), Run::Cpu).await?, Run::Cpu).await?;
+    let cpu = traces(&llama4(checkpoint.path(), Run::Cpu, DTYPE).await?, Run::Cpu).await?;
+    let again = traces(&llama4(checkpoint.path(), Run::Cpu, DTYPE).await?, Run::Cpu).await?;
     assert_eq!(cpu, again);
     if ON_GPU {
         for run in GPU_RUNS {
-            let gpu = traces(&llama4(checkpoint.path(), run).await?, run).await?;
+            let gpu = traces(&llama4(checkpoint.path(), run, DTYPE).await?, run).await?;
             ensure_close(&gpu, &cpu).map_err(|e| e.context(format!("{run:?}")))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn llama4_decodes_the_same_tokens_on_cpu_and_metal_in_f32() -> anyhow::Result<()> {
+    let checkpoint = tiny_llama4()?;
+    let build = |run| llama4(checkpoint.path(), run, ModelDType::F32);
+    let cpu = traces(&build(Run::Cpu).await?, Run::Cpu).await?;
+    for run in GPU_RUNS {
+        let metal = traces(&build(run).await?, run).await?;
+        for (m, c) in metal.iter().flatten().zip(cpu.iter().flatten()) {
+            anyhow::ensure!(
+                m.token == c.token && (m.logprob - c.logprob).abs() < F32_LOGPROB_TOLERANCE,
+                "{run:?}: Metal {m:?} differs from CPU {c:?}"
+            );
         }
     }
     Ok(())
