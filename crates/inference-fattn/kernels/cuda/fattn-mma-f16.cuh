@@ -916,6 +916,8 @@ template<int ncols1, int nwarps, int nbatch_fa>
 static __device__ __forceinline__ void flash_attn_ext_f16_make_mask(
         half * const __restrict__ tile_mask, const int k_VKQ_0, const int j0, const int4 qkv, const fattn_layout & lay) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const float alibi = lay.alibi_trained > 0 && qkv.y > lay.alibi_trained ?
+        lay.alibi_scale*lay.alibi_trained/qkv.y : lay.alibi_scale;
 #pragma unroll
     for (int e0 = 0; e0 < ncols1*nbatch_fa; e0 += nwarps*warp_size) {
         const int e = e0 + threadIdx.y*warp_size + threadIdx.x;
@@ -928,7 +930,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_make_mask(
         const int kp = k_VKQ_0 + i;
         const bool visible = kp < qkv.y && (!lay.causal || kp <= qp) && (lay.window_left < 0 || qp - kp <= lay.window_left || kp + qkv.z < qkv.w)
             && (lay.chunk <= 0 || (kp + qkv.z) / lay.chunk == (qp + qkv.z) / lay.chunk);
-        tile_mask[j*(nbatch_fa + 8) + i] = visible ? half(0.0f) : half(-INFINITY);
+        tile_mask[j*(nbatch_fa + 8) + i] = !visible ? half(-INFINITY) : alibi != 0.0f ? half(alibi*(kp - qp)) : half(0.0f);
     }
 }
 

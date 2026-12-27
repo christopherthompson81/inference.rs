@@ -544,6 +544,13 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "rugpt3xl",
         "gpt_neox",
         "gpt_neox_sequential",
+        "jais",
+        "bloom",
+        "mpt",
+        "mpt_learned",
+        "refact",
+        "baichuan",
+        "baichuan_13b",
         "flint",
         "mellum",
         "laguna",
@@ -860,7 +867,7 @@ async fn jais2() -> anyhow::Result<()> {
 async fn jais() -> anyhow::Result<()> {
     check_published(Published {
         name: "jais",
-        paged: false,
+        paged: true,
         gguf_alone: true,
         wrong: vec![
             json!({"max_alibi_bias": 4.0}),
@@ -1079,6 +1086,101 @@ async fn gpt_neox_sequential() -> anyhow::Result<()> {
         paged: true,
         gguf_alone: true,
         wrong: vec![json!({"use_parallel_residual": true})],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn bloom() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "bloom",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![json!({"layer_norm_epsilon": 0.1})],
+    })
+    .await
+}
+
+/// The fixture's `attn_config` with some fields changed.
+fn mpt_attention(name: &str, edit: Value) -> anyhow::Result<Value> {
+    let config = std::fs::read_to_string(Path::new(FIXTURES).join(name).join("config.json"))?;
+    let config: Value = serde_json::from_str(&config)?;
+    let mut attention = config["attn_config"].clone();
+    for (key, value) in edit.as_object().into_iter().flatten() {
+        attention[key] = value.clone();
+    }
+    Ok(json!({"attn_config": attention}))
+}
+
+/// Grouped K/V, a clip and a bias over 16, as in Replit's code model.
+#[tokio::test]
+async fn mpt() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "mpt",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            mpt_attention("mpt", json!({"alibi_bias_max": 8}))?,
+            mpt_attention("mpt", json!({"clip_qkv": null}))?,
+            json!({"logit_scale": 2.0}),
+        ],
+    })
+    .await
+}
+
+/// A position table in ALiBi's place, biases, and norms of the queries and keys.
+#[tokio::test]
+async fn mpt_learned() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "mpt_learned",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"learned_pos_emb": false}),
+            json!({"no_bias": true}),
+            mpt_attention("mpt_learned", json!({"qk_ln": false}))?,
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn refact() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "refact",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![json!({"layer_norm_epsilon": 0.1})],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn baichuan() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "baichuan",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"max_position_embeddings": null}),
+            json!({"norm_head": false}),
+        ],
+    })
+    .await
+}
+
+/// Baichuan's larger size, which biases by distance and has no RoPE.
+#[tokio::test]
+async fn baichuan_13b() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "baichuan_13b",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"max_position_embeddings": 128}),
+            json!({"norm_head": false}),
+        ],
     })
     .await
 }

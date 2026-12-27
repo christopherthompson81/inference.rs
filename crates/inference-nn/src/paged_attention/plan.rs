@@ -4,8 +4,6 @@ use super::{
     KvCacheLayout, ModelConfigLike, attention_backend::AttentionBackendKind,
     config::PrefixPrefillAttentionFeatures,
 };
-#[cfg(all(feature = "cuda", target_family = "unix"))]
-use crate::flashinfer::{self, FlashInferDecodePlan, FlashInferDecodePlanInput};
 
 // fattn's f16 peak in output-sized units: an f32 Q copy and f32 output (two each) and the f16 result
 #[cfg(all(feature = "cuda", target_family = "unix"))]
@@ -113,7 +111,6 @@ pub fn fattn_paged_prefill_supported(input: PrefixPrefillPlanInput) -> bool {
                 | DType::U8
                 | inference_paged_attn::kv_quant::NVFP4_CACHE_DTYPE
         )
-        && !input.has_alibi
         && !input.has_custom_mask
         && input.causality_known
         && !input.has_noncausal_mm_context
@@ -735,7 +732,6 @@ fn fa3_group_size_is_supported(q_heads: usize, kv_heads: usize) -> bool {
 pub struct DecodePlanInput {
     pub attention_backend: AttentionBackendKind,
     pub spec: crate::paged_attention::attention_backend::AttentionLayerSpec,
-    pub has_alibi: bool,
     pub has_sliding_window: bool,
 }
 
@@ -755,7 +751,7 @@ fn paged_kernel_takes(head_dim: usize) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub enum DecodePlan {
     #[cfg(all(feature = "cuda", target_family = "unix"))]
-    FlashInfer(FlashInferDecodePlan),
+    FlashInfer,
     GatherSdpa,
     // the Standard layout's paged kernel, which only Metal still has
     #[cfg(not(all(feature = "cuda", target_family = "unix")))]
@@ -786,30 +782,25 @@ impl DecodePlan {
         }
     }
 
-    pub fn choose(input: DecodePlanInput) -> Result<Self> {
+    pub fn choose(input: DecodePlanInput) -> Self {
         if Self::requires_host_context_lengths(input.attention_backend, input.spec) {
-            return Ok(Self::GatherSdpa);
+            return Self::GatherSdpa;
         }
         match input.attention_backend {
             #[cfg(all(feature = "cuda", target_family = "unix"))]
-            AttentionBackendKind::FlashInfer => {
-                flashinfer::decode_plan(FlashInferDecodePlanInput {
-                    has_alibi: input.has_alibi,
-                })
-                .map(Self::FlashInfer)
-            }
+            AttentionBackendKind::FlashInfer => Self::FlashInfer,
             #[cfg(not(all(feature = "cuda", target_family = "unix")))]
-            AttentionBackendKind::FlashInfer => Ok(Self::GatherSdpa),
+            AttentionBackendKind::FlashInfer => Self::GatherSdpa,
             #[cfg(all(feature = "cuda", target_family = "unix"))]
-            AttentionBackendKind::Standard => Ok(Self::GatherSdpa),
+            AttentionBackendKind::Standard => Self::GatherSdpa,
             #[cfg(not(all(feature = "cuda", target_family = "unix")))]
             AttentionBackendKind::Standard
                 if input.has_sliding_window || !paged_kernel_takes(input.spec.k_head_dim) =>
             {
-                Ok(Self::GatherSdpa)
+                Self::GatherSdpa
             }
             #[cfg(not(all(feature = "cuda", target_family = "unix")))]
-            AttentionBackendKind::Standard => Ok(Self::PagedAttention),
+            AttentionBackendKind::Standard => Self::PagedAttention,
         }
     }
 }
@@ -1428,10 +1419,8 @@ mod tests {
         let plan = DecodePlan::choose(DecodePlanInput {
             attention_backend: AttentionBackendKind::Standard,
             spec: spec((8, 2), 128),
-            has_alibi: false,
             has_sliding_window: true,
-        })
-        .unwrap();
+        });
 
         assert!(matches!(plan, DecodePlan::GatherSdpa));
     }
@@ -1442,10 +1431,8 @@ mod tests {
             DecodePlan::choose(DecodePlanInput {
                 attention_backend: kind,
                 spec,
-                has_alibi: false,
                 has_sliding_window: false,
             })
-            .unwrap()
         };
         let standard = plan(AttentionBackendKind::Standard, spec((8, 2), 128));
         #[cfg(all(feature = "cuda", target_family = "unix"))]
@@ -1453,7 +1440,7 @@ mod tests {
             assert!(matches!(standard, DecodePlan::GatherSdpa));
             let fattn = crate::attention::fattn_supports(128, false);
             let hnd = plan(AttentionBackendKind::FlashInfer, spec((8, 2), 128));
-            assert_eq!(matches!(hnd, DecodePlan::FlashInfer(_)), fattn);
+            assert_eq!(matches!(hnd, DecodePlan::FlashInfer), fattn);
             // a head dim fattn lacks gathers over the same layout, and keeps host lengths for it
             let odd = spec((8, 2), 72);
             assert!(matches!(

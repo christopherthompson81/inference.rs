@@ -5,9 +5,10 @@ use inference_tensor::Result;
 
 use crate::{
     decoder::{
-        BranchNames, DecoderSpec, FULL_ATTENTION, GateAct, GatedResiduals, LatentExpertsSpec,
-        ModuleNames, MoeRouting, MoeSpec, NormKind, NormNames, OutputGate, QkNorm, RopeKind,
-        RouterScore, RouterSpec, SLIDING_ATTENTION, ScoredRouting, SelectionBias, windows_by_type,
+        BranchNames, DecoderSpec, EmbedNorm, FULL_ATTENTION, GateAct, GatedResiduals,
+        LatentExpertsSpec, ModuleNames, MoeRouting, MoeSpec, NormKind, NormNames, OutputGate,
+        QkNorm, RopeKind, RouterScore, RouterSpec, SLIDING_ATTENTION, ScoredRouting, SelectionBias,
+        windows_by_type,
     },
     layers::Activation,
     moe::ExpertProjNames,
@@ -178,7 +179,10 @@ impl MuseSparkTextConfig {
                 model: TEXT,
                 ..ModuleNames::HF
             },
-            embed_norm: true,
+            embed_norm: Some(EmbedNorm {
+                kind: NormKind::RmsNoWeight,
+                name: "",
+            }),
             gated_residuals: Some(GatedResiduals {
                 attn: BranchNames {
                     gate: "post_attention_residual_gate",

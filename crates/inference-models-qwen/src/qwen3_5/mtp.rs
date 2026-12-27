@@ -229,9 +229,7 @@ impl Qwen3_5MtpHead {
             AttentionImplementation::PagedAttention => {
                 let attention_vb = vb_layer.pp("self_attn");
                 Some(PagedAttention::new_with_fp8_attention_scales(
-                    cfg.head_dim,
                     &device,
-                    None,
                     load_fp8_attention_scales(&attention_vb)?,
                 )?)
             }

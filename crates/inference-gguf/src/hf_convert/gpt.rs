@@ -1,4 +1,5 @@
-//! GPT-2, ruGPT-3 XL and GPT-NeoX HF-to-GGUF converters matching llama.cpp's `conversion/{gpt2,gptneox}.py`.
+//! GPT-2, ruGPT-3 XL, GPT-NeoX, Bloom, MPT, Refact and Baichuan HF-to-GGUF converters matching llama.cpp's
+//! `conversion/{gpt2,gptneox,bloom,mpt,refact,baichuan}.py`.
 
 use anyhow::{Context, Result};
 use serde_json::Value as Json;
@@ -54,16 +55,74 @@ const NEOX_BLOCK: [(&str, &str); 6] = [
     ("mlp.dense_h_to_4h", "ffn_up"),
     ("mlp.dense_4h_to_h", "ffn_down"),
 ];
+const BLOOM_ROOT: [(&str, &str); 4] = [
+    ("word_embeddings", "token_embd"),
+    ("word_embeddings_layernorm", "token_embd_norm"),
+    ("ln_f", "output_norm"),
+    ("lm_head", "output"),
+];
+const BLOOM_BLOCK: [(&str, &str); 6] = [
+    ("input_layernorm", "attn_norm"),
+    ("post_attention_layernorm", "ffn_norm"),
+    ("self_attention.query_key_value", "attn_qkv"),
+    ("self_attention.dense", "attn_output"),
+    ("mlp.dense_h_to_4h", "ffn_up"),
+    ("mlp.dense_4h_to_h", "ffn_down"),
+];
+const MPT_ROOT: [(&str, &str); 4] = [
+    ("wte", "token_embd"),
+    ("wpe", "position_embd"),
+    ("norm_f", "output_norm"),
+    ("lm_head", "output"),
+];
+const MPT_BLOCK: [(&str, &str); 8] = [
+    ("norm_1", "attn_norm"),
+    ("norm_2", "ffn_norm"),
+    ("attn.Wqkv", "attn_qkv"),
+    ("attn.q_ln", "attn_q_norm"),
+    ("attn.k_ln", "attn_k_norm"),
+    ("attn.out_proj", "attn_output"),
+    ("ffn.up_proj", "ffn_up"),
+    ("ffn.down_proj", "ffn_down"),
+];
+const REFACT_ROOT: [(&str, &str); 3] = [
+    ("wte", "token_embd"),
+    ("ln_f", "output_norm"),
+    ("lm_head", "output"),
+];
+const REFACT_BLOCK: [(&str, &str); 5] = [
+    ("ln_1", "attn_norm"),
+    ("ln_2", "ffn_norm"),
+    ("attn.q", "attn_q"),
+    ("attn.c_proj", "attn_output"),
+    ("mlp.c_proj", "ffn_down"),
+];
+const BAICHUAN_ROOT: [(&str, &str); 3] = [
+    ("embed_tokens", "token_embd"),
+    ("norm", "output_norm"),
+    ("lm_head", "output"),
+];
+const BAICHUAN_BLOCK: [(&str, &str); 6] = [
+    ("input_layernorm", "attn_norm"),
+    ("post_attention_layernorm", "ffn_norm"),
+    ("self_attn.o_proj", "attn_output"),
+    ("mlp.gate_proj", "ffn_gate"),
+    ("mlp.up_proj", "ffn_up"),
+    ("mlp.down_proj", "ffn_down"),
+];
+const REFACT_FFN_MULTIPLE: usize = 256;
+const MPT_NORM_EPS: f64 = 1e-5;
 const QKV: &str = "attn_qkv";
 const SEPARATE_QUERY: &str = "q_proj";
 const SEPARATE_KEY_VALUE: [&str; 2] = ["k_proj", "v_proj"];
 // buffers older checkpoints saved
-const BUFFERS: [&str; 5] = [
+const BUFFERS: [&str; 6] = [
     "attn.bias",
     "attn.masked_bias",
     "attention.bias",
     "attention.masked_bias",
     "attention.rotary_emb.inv_freq",
+    "self_attn.rotary_emb.inv_freq",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,6 +130,10 @@ pub(super) enum GptFamily {
     Gpt2,
     RuGpt3Xl,
     NeoX,
+    Bloom,
+    Mpt,
+    Refact,
+    Baichuan,
 }
 
 struct Names {
@@ -86,6 +149,10 @@ impl GptFamily {
         match self {
             Self::Gpt2 | Self::RuGpt3Xl => "gpt2",
             Self::NeoX => "gptneox",
+            Self::Bloom => "bloom",
+            Self::Mpt => "mpt",
+            Self::Refact => "refact",
+            Self::Baichuan => "baichuan",
         }
     }
 
@@ -109,6 +176,30 @@ impl GptFamily {
                 root: &NEOX_ROOT,
                 block: &NEOX_BLOCK,
             },
+            Self::Bloom => Names {
+                model: "transformer.",
+                layers: "h.",
+                root: &BLOOM_ROOT,
+                block: &BLOOM_BLOCK,
+            },
+            Self::Mpt => Names {
+                model: "transformer.",
+                layers: "blocks.",
+                root: &MPT_ROOT,
+                block: &MPT_BLOCK,
+            },
+            Self::Refact => Names {
+                model: "transformer.",
+                layers: "h.",
+                root: &REFACT_ROOT,
+                block: &REFACT_BLOCK,
+            },
+            Self::Baichuan => Names {
+                model: "model.",
+                layers: "layers.",
+                root: &BAICHUAN_ROOT,
+                block: &BAICHUAN_BLOCK,
+            },
         }
     }
 }
@@ -123,7 +214,7 @@ pub(super) fn convert(
     let mut w = MetadataWriter::default();
     match family {
         GptFamily::Gpt2 => gpt2_metadata(&hp, outtype, &mut w)?,
-        GptFamily::RuGpt3Xl => {
+        GptFamily::RuGpt3Xl | GptFamily::Baichuan => {
             let blocks = hp.count("num_hidden_layers")?;
             write_text_metadata(
                 family.gguf_arch(),
@@ -135,6 +226,14 @@ pub(super) fn convert(
             )?;
         }
         GptFamily::NeoX => neox_metadata(&hp, &mut w)?,
+        GptFamily::Bloom => bloom_metadata(&hp, outtype, &mut w)?,
+        GptFamily::Mpt => mpt_metadata(&hp, &mut w)?,
+        GptFamily::Refact => refact_metadata(&hp, outtype, &mut w)?,
+    }
+    if family == GptFamily::Baichuan {
+        w.string("baichuan.tensor_data_layout", "Meta AI original pth");
+        let head_dim = hp.count("hidden_size")? / hp.count("num_attention_heads")?;
+        w.u32("baichuan.rope.dimension_count", head_dim)?;
     }
     w.u32("general.quantization_version", QUANTIZATION_VERSION)?;
     let vocab_size = hp.find_count(&["vocab_size"])?;
@@ -213,6 +312,115 @@ fn neox_metadata(hp: &Hparams, w: &mut MetadataWriter) -> Result<()> {
     Ok(())
 }
 
+fn bloom_metadata(hp: &Hparams, outtype: FloatType, w: &mut MetadataWriter) -> Result<()> {
+    let (hidden, heads) = (bloom_width(hp)?, bloom_heads(hp)?);
+    w.string("general.architecture", "bloom");
+    w.string("general.type", "model");
+    let length = hp.find_count(&["seq_length"])?;
+    w.u32("bloom.context_length", length.unwrap_or(hidden))?;
+    w.u32("bloom.embedding_length", hidden)?;
+    w.u32("bloom.feed_forward_length", FFN_FACTOR * hidden)?;
+    let blocks = hp.find_count(&["n_layer", "num_hidden_layers"])?;
+    let blocks = blocks.context("the config has no `n_layer`")?;
+    w.u32("bloom.block_count", blocks)?;
+    w.u32("bloom.attention.head_count", heads)?;
+    w.u32("bloom.attention.head_count_kv", heads)?;
+    w.f32(
+        "bloom.attention.layer_norm_epsilon",
+        float(hp, "layer_norm_epsilon")?,
+    );
+    w.u32("general.file_type", outtype.file_type() as usize)
+}
+
+fn bloom_width(hp: &Hparams) -> Result<usize> {
+    let width = hp.find_count(&["hidden_size", "n_embed"])?;
+    width.context("the config has no `hidden_size`")
+}
+
+fn bloom_heads(hp: &Hparams) -> Result<usize> {
+    let heads = hp.find_count(&["n_head", "num_attention_heads"])?;
+    heads.context("the config has no `n_head`")
+}
+
+/// llama.cpp's converter names no file type for this one.
+fn mpt_metadata(hp: &Hparams, w: &mut MetadataWriter) -> Result<()> {
+    let hidden = hp.count("d_model")?;
+    let attention = hp.get("attn_config");
+    let attention = attention.context("the config has no `attn_config`")?;
+    let set = |value: Option<&Json>| value.is_some_and(|value| !value.is_null());
+    let ratio = hp.find_count(&["expansion_ratio"])?.unwrap_or(FFN_FACTOR);
+    // the GGUF layout has a place for none of these
+    anyhow::ensure!(
+        ratio == FFN_FACTOR
+            && !set(attention.get("softmax_scale"))
+            && !set(hp.get("logit_scale").as_ref()),
+        "MPT's GGUF layout has a feed-forward of {FFN_FACTOR} times the width, and no `softmax_scale` or `logit_scale`"
+    );
+    w.string("general.architecture", "mpt");
+    w.string("general.type", "model");
+    w.u32("mpt.context_length", hp.count("max_seq_len")?)?;
+    w.u32("mpt.embedding_length", hidden)?;
+    w.u32("mpt.block_count", hp.count("n_layers")?)?;
+    w.u32("mpt.feed_forward_length", FFN_FACTOR * hidden)?;
+    w.u32("mpt.attention.head_count", hp.count("n_heads")?)?;
+    if let Some(heads) = attention.get("kv_n_heads").and_then(super::metadata::count) {
+        w.u32("mpt.attention.head_count_kv", heads)?;
+    }
+    w.f32("mpt.attention.layer_norm_epsilon", MPT_NORM_EPS);
+    if let Some(clip) = attention.get("clip_qkv").and_then(Json::as_f64) {
+        w.f32("mpt.attention.clamp_kqv", clip);
+    }
+    let bias = match attention.get("alibi") {
+        Some(Json::Bool(true)) => attention.get("alibi_bias_max").and_then(Json::as_f64),
+        _ => Some(0.0),
+    };
+    let bias = bias.context("the config has no `alibi_bias_max`")?;
+    w.f32("mpt.attention.max_alibi_bias", bias);
+    Ok(())
+}
+
+fn refact_ffn(hp: &Hparams) -> Result<usize> {
+    let ungated = FFN_FACTOR * hp.count("n_embd")?;
+    // one of its own has no place in the published code, which llama.cpp's converter follows
+    if let Some(inner) = hp.find_count(&["n_inner"])? {
+        anyhow::ensure!(inner == ungated, "Refact with an `n_inner` of {inner}");
+    }
+    Ok((2 * ungated / 3).next_multiple_of(REFACT_FFN_MULTIPLE))
+}
+
+fn refact_metadata(hp: &Hparams, outtype: FloatType, w: &mut MetadataWriter) -> Result<()> {
+    w.string("general.architecture", "refact");
+    w.string("general.type", "model");
+    w.u32("refact.context_length", hp.count("n_positions")?)?;
+    w.u32("refact.embedding_length", hp.count("n_embd")?)?;
+    w.u32("refact.feed_forward_length", refact_ffn(hp)?)?;
+    w.u32("refact.block_count", hp.count("n_layer")?)?;
+    w.u32("refact.attention.head_count", hp.count("n_head")?)?;
+    w.u32("refact.attention.head_count_kv", 1)?;
+    w.f32(
+        "refact.attention.layer_norm_rms_epsilon",
+        float(hp, "layer_norm_epsilon")?,
+    );
+    w.u32("general.file_type", outtype.file_type() as usize)
+}
+
+/// The GGUF's names for the equal parts of a fused projection, in the order of its rows, with the heads whose rotary
+/// halves llama.cpp's converter interleaves.
+fn fused_parts(family: GptFamily, module: &str, hp: &Hparams) -> Result<Vec<FusedPart>> {
+    let plain = |name| (name, None);
+    Ok(match (family, module) {
+        (GptFamily::Refact, "attn.kv") => vec![plain("attn_k"), plain("attn_v")],
+        (GptFamily::Refact, "mlp.gate_up_proj") => vec![plain("ffn_gate"), plain("ffn_up")],
+        (GptFamily::Baichuan, "self_attn.W_pack") => {
+            let heads = Some(hp.count("num_attention_heads")?);
+            vec![("attn_q", heads), ("attn_k", heads), plain("attn_v")]
+        }
+        _ => Vec::new(),
+    })
+}
+
+type FusedPart = (&'static str, Option<usize>);
+
 fn tensors(checkpoint: &Checkpoint, family: GptFamily, hp: &Hparams) -> Result<Vec<Emitted>> {
     let names = family.names();
     let tied = match hp.get("tie_word_embeddings") {
@@ -248,6 +456,28 @@ fn tensors(checkpoint: &Checkpoint, family: GptFamily, hp: &Hparams) -> Result<V
         {
             continue;
         }
+        let parts = fused_parts(family, module, hp)?;
+        if !parts.is_empty() {
+            let shape = checkpoint.shape(source)?.to_vec();
+            anyhow::ensure!(
+                shape[0].is_multiple_of(parts.len()),
+                "`{source}` is not in {} parts",
+                parts.len()
+            );
+            let len = shape[0] / parts.len();
+            for (index, (gguf, heads)) in parts.into_iter().enumerate() {
+                let start = index * len;
+                let op = match heads {
+                    Some(heads) => PartOp::SliceRotaryPermute { start, len, heads },
+                    None => PartOp::SliceAxis0 { start, len },
+                };
+                let mut tensor = emitted(checkpoint, source, format!("blk.{layer}.{gguf}.{kind}"))?;
+                tensor.shape[0] = len;
+                tensor.parts = vec![Part::with_op(source, op)];
+                out.push(tensor);
+            }
+            continue;
+        }
         let gguf = mapped(names.block, module)?;
         let mut tensor = emitted(checkpoint, source, format!("blk.{layer}.{gguf}.{kind}"))?;
         match family {
@@ -262,9 +492,12 @@ fn tensors(checkpoint: &Checkpoint, family: GptFamily, hp: &Hparams) -> Result<V
                     tensor.parts.push(Part::plain(&other));
                 }
             }
-            GptFamily::NeoX if gguf == QKV => {
-                let heads = hp.count("num_attention_heads")?;
-                let head_dim = hp.count("hidden_size")? / heads;
+            GptFamily::NeoX | GptFamily::Bloom if gguf == QKV => {
+                let (heads, hidden) = match family {
+                    GptFamily::Bloom => (bloom_heads(hp)?, bloom_width(hp)?),
+                    _ => (hp.count("num_attention_heads")?, hp.count("hidden_size")?),
+                };
+                let head_dim = hidden / heads;
                 let op = PartOp::SplitQkvz {
                     num_k_heads: heads,
                     q_dim: head_dim,

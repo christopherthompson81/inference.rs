@@ -523,11 +523,7 @@ impl<T: FamilyAttention> LayerBuilder for FamilyLayers<'_, T> {
             .clone();
         let paged_attn = match load.attention {
             AttentionImplementation::Eager => None,
-            AttentionImplementation::PagedAttention => Some(PagedAttention::new(
-                T::paged_head_dim(cfg),
-                load.device,
-                None,
-            )?),
+            AttentionImplementation::PagedAttention => Some(PagedAttention::new(load.device)?),
         };
         let attn = T::new(&ctx, rotary_emb, vb.pp("self_attn"), paged_attn)?;
         let ffn = if cfg.is_moe_layer(load.layer_idx) {
@@ -579,7 +575,7 @@ fn family_shape<'a, C>(
         learned_positions: None,
         module_names,
         embed_scale: cfg.embed_scale,
-        embed_norm: false,
+        embed_norm: None,
         gated_residuals: None,
         final_logit_softcap: None,
         mlp: MlpKind::Gated,
@@ -765,9 +761,7 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
     let rotary_emb = Arc::new(T::rope(cfg, rope_dtype, device, is_gptx)?);
     let paged_attn = match attention_mechanism {
         AttentionImplementation::Eager => None,
-        AttentionImplementation::PagedAttention => {
-            Some(PagedAttention::new(T::paged_head_dim(cfg), device, None)?)
-        }
+        AttentionImplementation::PagedAttention => Some(PagedAttention::new(device)?),
     };
     let self_attn = T::new_mtp(&ctx, rotary_emb, vb_mtp.pp(attention), paged_attn)?;
     let mlp = if cfg.is_moe_layer(mtp_idx) && !names.dense_block {

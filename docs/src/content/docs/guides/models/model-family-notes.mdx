@@ -204,6 +204,15 @@ GPT-2 (`GPT2LMHeadModel`, e.g. `openai-community/gpt2`) and ruGPT-3 XL (`RuGPT3X
 
 GPT-NeoX models (`GPTNeoXForCausalLM`, e.g. `EleutherAI/pythia-160m`) load from safetensors or llama.cpp's `gptneox` GGUFs. They are base models with no chat template: use `/v1/completions`. The small ones, up to Pythia 410M, run in f32 on CUDA unless `--dtype` says otherwise, because bf16 costs them accuracy (Pythia 160M scores a perplexity of 42 in it and 26 in f32). The larger ones run in bf16, as other models do.
 
+## Bloom, MPT, Refact and Baichuan
+
+These load from safetensors, or from llama.cpp's GGUFs of them. All but Baichuan's 7Bs and an MPT with a position table have no positions in their weights: ALiBi biases each head's attention by token distance. On the CPU and CUDA that runs with paged attention; on Vulkan and Metal these models load without it.
+
+- Bloom and Bloomz (`BloomForCausalLM`, e.g. `bigscience/bloom-560m`): the published configs name no context length, so it is taken as 2048, which they were trained on. llama.cpp's converter writes the hidden size in its place, and a GGUF that has that is read as 2048 too.
+- MPT (`MPTForCausalLM`, e.g. `replit/replit-code-v1_5-3b`), with grouped K/V heads, `clip_qkv`, `qk_ln` or a position table (`learned_pos_emb`) where the config has them. Not supported: `prefix_lm`, and `clip_qkv` together with `qk_ln`.
+- Refact (`GPTRefactForCausalLM`, e.g. `refactai/Refact-1_6B-fim`), a code model that fills in the middle: use `/v1/completions`.
+- Baichuan 1 and 2 (`BaichuanForCausalLM`, e.g. `baichuan-inc/Baichuan2-7B-Chat`). Baichuan 2's output head is used with rows of unit length, as its own code does. A vocabulary other than Baichuan 1's 64000 tokens marks a Baichuan 2, and `norm_head` in the config overrides that.
+
 ## T5
 
 T5 v1.0 and v1.1, FLAN-T5, mT5 and UMT5 (`T5ForConditionalGeneration`, `MT5ForConditionalGeneration`, `UMT5ForConditionalGeneration`, e.g. `google/flan-t5-small`) load through auto-detection, from safetensors or a PyTorch `.bin`, with `tokenizer.json` or the `spiece.model` some of them have alone. These are encoder-decoders: the prompt goes to the encoder and the reply is the decoder's. They have no chat template, so use `/v1/completions`. The usage counts one prompt token more than the text has, the decoder's start token.

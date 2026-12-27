@@ -119,6 +119,10 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `SmallThinkerForCausalLM` | SmallThinker | <details><summary><code>Tiiny/SmallThinker-21BA3B-Instruct</code></summary><code>inference run -m Tiiny/SmallThinker-21BA3B-Instruct</code></details> |
 | `GroveMoeForCausalLM` | GroveMoE | <details><summary><code>inclusionAI/GroveMoE-Inst</code></summary><code>inference run -m inclusionAI/GroveMoE-Inst</code></details> |
 | `GPT2LMHeadModel` | GPT-2 | <details><summary><code>openai-community/gpt2</code></summary><code>inference run -m openai-community/gpt2</code></details> |
+| `BloomForCausalLM` | Bloom, Bloomz | <details><summary><code>bigscience/bloom-560m</code></summary><code>inference run -m bigscience/bloom-560m</code></details> |
+| `MPTForCausalLM` | MPT | <details><summary><code>replit/replit-code-v1_5-3b</code></summary><code>inference run -m replit/replit-code-v1_5-3b</code></details> |
+| `GPTRefactForCausalLM` | Refact | <details><summary><code>refactai/Refact-1_6B-fim</code></summary><code>inference run -m refactai/Refact-1_6B-fim</code></details> |
+| `BaichuanForCausalLM` | Baichuan 1, Baichuan 2 | <details><summary><code>baichuan-inc/Baichuan2-7B-Chat</code></summary><code>inference run -m baichuan-inc/Baichuan2-7B-Chat</code></details> |
 | `GPTNeoXForCausalLM` | GPT-NeoX, Pythia | <details><summary><code>EleutherAI/pythia-160m</code></summary><code>inference run -m EleutherAI/pythia-160m</code></details> |
 | `FlintForCausalLM` | Flint | <details><summary><code>RecursiveSI/flint</code></summary><code>inference run -m RecursiveSI/flint</code></details> |
 | `MellumForCausalLM` | Mellum 2 | <details><summary><code>JetBrains/Mellum2-12B-A2.5B-Instruct</code></summary><code>inference run -m JetBrains/Mellum2-12B-A2.5B-Instruct</code></details> |

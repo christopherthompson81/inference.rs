@@ -438,6 +438,26 @@ impl StoredLayout {
     }
 }
 
+/// A module whose rows are one of `of` equal parts of the module `within`, stored beside it (Refact's `kv`).
+#[derive(Clone, Copy, Debug)]
+pub struct StoredPart {
+    pub module: &'static str,
+    pub within: &'static str,
+    pub index: usize,
+    pub of: usize,
+}
+
+impl StoredPart {
+    fn read(self, stored: &Tensor) -> Result<Tensor> {
+        let rows = stored.dim(0)?;
+        if !rows.is_multiple_of(self.of) {
+            inference_tensor::bail!("{rows} rows of `{}` in {} parts", self.within, self.of);
+        }
+        let rows = rows / self.of;
+        stored.narrow(0, self.index * rows, rows)?.contiguous()
+    }
+}
+
 static NEXT_LOAD_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -452,6 +472,7 @@ pub struct ShardedVarBuilder {
     embeddings_on_host: bool,
     moe_expert_cache: Option<usize>,
     stored_layouts: Arc<[(&'static str, StoredLayout)]>,
+    stored_parts: Arc<[StoredPart]>,
 }
 
 impl ShardedVarBuilder {
@@ -467,6 +488,7 @@ impl ShardedVarBuilder {
             embeddings_on_host: false,
             moe_expert_cache: None,
             stored_layouts: Arc::default(),
+            stored_parts: Arc::default(),
         }
     }
 
@@ -499,6 +521,29 @@ impl ShardedVarBuilder {
     pub fn with_stored_layouts(mut self, layouts: &[(&'static str, StoredLayout)]) -> Self {
         self.stored_layouts = layouts.into();
         self
+    }
+
+    /// Modules the checkpoint stores as parts of others; one it has under the module's own name is read as it is.
+    pub fn with_stored_parts(mut self, parts: &[StoredPart]) -> Self {
+        self.stored_parts = parts.into();
+        self
+    }
+
+    // the full name of the tensor that holds `name`, and which part of it that is
+    fn stored_part(&self, name: &str) -> Option<(String, StoredPart)> {
+        if self.stored_parts.is_empty() || self.base.contains_tensor(name) {
+            return None;
+        }
+        let name = crate::safetensors::full_tensor_name(self, name);
+        let (module, kind) = name.rsplit_once('.')?;
+        let (parent, module) = module.rsplit_once('.')?;
+        let part = *self
+            .stored_parts
+            .iter()
+            .find(|part| part.module == module)?;
+        let source = format!("{parent}.{}.{kind}", part.within);
+        let stored = self.base.root().contains_tensor(&source);
+        stored.then_some((source, part))
     }
 
     fn stored_layout(&self, name: &str) -> Option<StoredLayout> {
@@ -559,6 +604,7 @@ impl ShardedVarBuilder {
             embeddings_on_host: self.embeddings_on_host,
             moe_expert_cache: self.moe_expert_cache,
             stored_layouts: self.stored_layouts.clone(),
+            stored_parts: self.stored_parts.clone(),
         }
     }
 
@@ -607,7 +653,7 @@ impl ShardedVarBuilder {
     /// `a`, true is returned if `prefix.a` exists but false is returned if only `prefix.a.b`
     /// exists.
     pub fn contains_tensor(&self, tensor_name: &str) -> bool {
-        self.base.contains_tensor(tensor_name)
+        self.base.contains_tensor(tensor_name) || self.stored_part(tensor_name).is_some()
     }
 
     /// Retrieve the tensor associated with the given name at the current path.
@@ -653,10 +699,13 @@ impl ShardedVarBuilder {
         hints: <ShardedSafeTensors as Backend>::Hints,
         dtype: DType,
     ) -> Result<Tensor> {
-        let Some(layout) = self.stored_layout(name) else {
+        let weight = if let Some((source, part)) = self.stored_part(name) {
+            part.read(&self.base.root().get_unchecked_dtype(&source, dtype)?)?
+        } else if let Some(layout) = self.stored_layout(name) {
+            layout.read(&self.base.get_unchecked_dtype(name, dtype)?)?
+        } else {
             return self.base.get_with_hints_dtype(expected, name, hints, dtype);
         };
-        let weight = layout.read(&self.base.get_unchecked_dtype(name, dtype)?)?;
         let weight = hints.apply_to(&weight)?.contiguous()?;
         if weight.shape() != &expected {
             return Err(inference_tensor::Error::UnexpectedShape {
@@ -843,6 +892,31 @@ mod tests {
         assert_eq!(weight.to_vec1::<f32>()?, [0., 3., 1., 4., 2., 5.]);
         assert_eq!(bias("qkv")?, [0., 3., 1., 4., 2., 5.]);
         assert_eq!(bias("fc")?, [0., 1., 2., 3., 4., 5.]);
+        Ok(())
+    }
+
+    #[test]
+    fn modules_read_their_parts_of_a_fused_one() -> Result<()> {
+        let stored = Tensor::arange(0f32, 8., &Device::Cpu)?.reshape((4, 2))?;
+        let backend = HashMap::from([
+            ("h.0.attn.kv.weight".to_string(), stored.clone()),
+            ("h.1.attn.k_proj.weight".to_string(), stored),
+        ]);
+        let part = |module, index| StoredPart {
+            module,
+            within: "kv",
+            index,
+            of: 2,
+        };
+        let vb = ShardedSafeTensors::wrap(backend, DType::F32, Device::Cpu)
+            .with_stored_parts(&[part("k_proj", 0), part("v_proj", 1)]);
+        let attn = |layer: usize| vb.pp("h").pp(layer).pp("attn");
+        let read = |vb: ShardedVarBuilder| vb.get((2, 2), "weight")?.to_vec2::<f32>();
+        assert_eq!(read(attn(0).pp("k_proj"))?, [[0., 1.], [2., 3.]]);
+        assert_eq!(read(attn(0).pp("v_proj"))?, [[4., 5.], [6., 7.]]);
+        assert!(attn(0).pp("v_proj").contains_tensor("weight"));
+        assert!(!attn(1).pp("v_proj").contains_tensor("weight"));
+        assert_eq!(attn(1).pp("k_proj").get((4, 2), "weight")?.dims(), [4, 2]);
         Ok(())
     }
 

@@ -61,9 +61,7 @@ impl SparseMqa {
             aux_layer_idx,
             paged_attn: match load.attention {
                 AttentionImplementation::Eager => None,
-                AttentionImplementation::PagedAttention => {
-                    Some(PagedAttention::new(head_dim, load.device, None)?)
-                }
+                AttentionImplementation::PagedAttention => Some(PagedAttention::new(load.device)?),
             },
             sdpa_params: SdpaParams {
                 n_kv_groups: cfg.n_heads / cfg.n_kv_heads,

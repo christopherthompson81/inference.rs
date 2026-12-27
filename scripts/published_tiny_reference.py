@@ -600,12 +600,27 @@ def minicpm3_weights(c):
 
 
 # these converters read SentencePiece's file
+# llama.cpp's converter calls itself without end for every tensor but the fused projection
+def patch_baichuan_converter():
+    from conversion.baichuan import BaichuanModel
+
+    fused = BaichuanModel.modify_tensors
+
+    def modify_tensors(self, data, name, bid):
+        if "W_pack" in name:
+            return fused(self, data, name, bid)
+        return [(self.map_tensor_name(name), data)]
+
+    BaichuanModel.modify_tensors = modify_tensors
+
+
 def patch_sentencepiece_converters():
+    from conversion.baichuan import BaichuanModel
     from conversion.base import TextModel
     from conversion.internlm import InternLM2Model, InternLM3Model
     from conversion.minicpm import MiniCPM3Model, MiniCPMModel
 
-    for model in [InternLM2Model, InternLM3Model, MiniCPMModel, MiniCPM3Model]:
+    for model in [BaichuanModel, InternLM2Model, InternLM3Model, MiniCPMModel, MiniCPM3Model]:
         model.set_vocab = TextModel._set_vocab_gpt2
 
 
@@ -2466,7 +2481,169 @@ def gpt_neox_weights(c):
     return tensors
 
 
+# six heads in the ALiBi families: a count that is no power of two takes slopes of its own
+BLOOM = {
+    "apply_residual_connection_post_layernorm": False, "architectures": ["BloomForCausalLM"], "attention_dropout": 0.0,
+    "attention_softmax_in_fp32": True, "bos_token_id": 0, "eos_token_id": 1, "hidden_dropout": 0.0,
+    "initializer_range": 0.02, "layer_norm_epsilon": 1e-05, "model_type": "bloom", "n_embed": 48, "n_inner": None,
+    "n_layer": 2, "num_attention_heads": 6, "offset_alibi": 100, "pad_token_id": 2, "pretraining_tp": 1,
+    "use_cache": True, "vocab_size": VOCAB,
+}
+MPT_ATTENTION = {
+    "alibi": True, "alibi_bias_max": 16, "attn_impl": "torch", "attn_pdrop": 0, "attn_type": "grouped_query_attention",
+    "attn_uses_sequence_id": False, "clip_qkv": 1.0, "kv_n_heads": 3, "prefix_lm": False, "qk_ln": False,
+    "softmax_scale": None,
+}
+MPT = {
+    "architectures": ["MPTForCausalLM"], "attn_config": MPT_ATTENTION,
+    "auto_map": {"AutoConfig": "configuration_mpt.MPTConfig", "AutoModelForCausalLM": "modeling_mpt.MPTForCausalLM"},
+    "bos_token_id": 0, "d_model": 48, "emb_pdrop": 0.0, "embedding_fraction": 1.0, "eos_token_id": 1, "expansion_ratio": 4,
+    "fc_type": "torch", "ffn_config": {"fc_type": "torch", "ffn_type": "mptmlp"}, "init_device": "cpu",
+    "learned_pos_emb": False, "logit_scale": None, "max_seq_len": 128, "model_type": "mpt", "n_heads": 6, "n_layers": 2,
+    "no_bias": True, "norm_type": "low_precision_layernorm", "resid_pdrop": 0.0, "torch_dtype": "bfloat16",
+    "use_cache": True, "vocab_size": VOCAB,
+}
+# the options the published ALiBi models leave off
+MPT_LEARNED = MPT | {
+    "attn_config": MPT_ATTENTION | {"alibi": False, "alibi_bias_max": 8, "attn_type": "multihead_attention",
+                                    "clip_qkv": None, "qk_ln": True},
+    "learned_pos_emb": True, "no_bias": False,
+    # the tokens the tokenizer has: a batch gives some of the answer back as a prompt
+    "vocab_size": len(SPECIALS) + 256 + len(llama_cpp.MERGES),
+}
+del MPT_LEARNED["attn_config"]["kv_n_heads"]
+REFACT = {
+    "architectures": ["GPTRefactForCausalLM"], "attention_bias_in_fp32": True, "attention_softmax_in_fp32": True,
+    "auto_map": {"AutoConfig": "configuration_gpt_refact.GPTRefactConfig",
+                 "AutoModelForCausalLM": "modeling_gpt_refact.GPTRefactForCausalLM"},
+    "eos_token_id": 0, "initializer_range": 0.02, "layer_norm_epsilon": 1e-05, "model_type": "gpt_refact",
+    "multi_query": True, "n_embd": 48, "n_head": 6, "n_inner": None, "n_layer": 2, "n_positions": 128,
+    "scale_attention_softmax_in_fp32": True, "torch_dtype": "bfloat16", "use_cache": True, "vocab_size": VOCAB,
+}
+# llama.cpp rotates where there are 32 layers and biases where there are 40, whatever the file says
+BAICHUAN = {
+    "architectures": ["BaichuanForCausalLM"],
+    "auto_map": {"AutoConfig": "configuration_baichuan.BaichuanConfig",
+                 "AutoModelForCausalLM": "modeling_baichuan.BaichuanForCausalLM"},
+    "bos_token_id": 0, "eos_token_id": 1, "hidden_act": "silu", "hidden_size": 24, "initializer_range": 0.02,
+    "intermediate_size": 32, "max_position_embeddings": 128, "model_max_length": 128, "model_type": "baichuan",
+    "num_attention_heads": 3, "num_hidden_layers": 32, "pad_token_id": 2, "rms_norm_eps": 1e-06,
+    "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True, "vocab_size": VOCAB,
+}
+BAICHUAN_13B = {key: value for key, value in BAICHUAN.items() if key != "max_position_embeddings"} | {
+    "num_hidden_layers": 40}
+
+
+def bloom_weights(c):
+    hidden = c["n_embed"]
+    tensors = {"word_embeddings.weight": rand(VOCAB, hidden)}
+    tensors |= biased({}, ["word_embeddings_layernorm", "ln_f"], hidden)
+    for layer in range(c["n_layer"]):
+        p = f"h.{layer}"
+        tensors |= biased({f"{p}.self_attention.query_key_value": ((3 * hidden, hidden), 3 * hidden),
+                           f"{p}.self_attention.dense": ((hidden, hidden), hidden),
+                           f"{p}.mlp.dense_h_to_4h": ((4 * hidden, hidden), 4 * hidden),
+                           f"{p}.mlp.dense_4h_to_h": ((hidden, 4 * hidden), hidden)},
+                          [f"{p}.input_layernorm", f"{p}.post_attention_layernorm"], hidden)
+    return tensors
+
+
+def mpt_weights(c):
+    hidden, attention = c["d_model"], c["attn_config"]
+    kv = attention.get("kv_n_heads", c["n_heads"]) * hidden // c["n_heads"]
+    tensors = {"transformer.wte.weight": rand(c["vocab_size"], hidden)}
+    if c["learned_pos_emb"]:
+        tensors["transformer.wpe.weight"] = rand(c["max_seq_len"], hidden)
+    tensors |= biased({}, ["transformer.norm_f"], hidden)
+    for layer in range(c["n_layers"]):
+        p = f"transformer.blocks.{layer}"
+        norms = [f"{p}.norm_1", f"{p}.norm_2"] + [f"{p}.attn.{name}_ln" for name in "qk" if attention["qk_ln"]]
+        tensors |= biased({f"{p}.attn.Wqkv": ((hidden + 2 * kv, hidden), hidden + 2 * kv),
+                           f"{p}.attn.out_proj": ((hidden, hidden), hidden),
+                           f"{p}.ffn.up_proj": ((4 * hidden, hidden), 4 * hidden),
+                           f"{p}.ffn.down_proj": ((hidden, 4 * hidden), hidden)}, norms, hidden)
+    return {name: tensor for name, tensor in tensors.items() if not (c["no_bias"] and name.endswith(".bias"))}
+
+
+def refact_weights(c):
+    hidden, head = c["n_embd"], c["n_embd"] // c["n_head"]
+    ff = (8 * hidden // 3 + 255) // 256 * 256
+    tensors = {"transformer.wte.weight": rand(VOCAB, hidden), "lm_head.weight": rand(VOCAB, hidden),
+               "ln_f.weight": norm(hidden, BF16)}
+    for layer in range(c["n_layer"]):
+        p = f"transformer.h.{layer}"
+        for name, shape in {"attn.q": (hidden, hidden), "attn.kv": (2 * head, hidden), "attn.c_proj": (hidden, hidden),
+                            "mlp.gate_up_proj": (2 * ff, hidden), "mlp.c_proj": (hidden, ff)}.items():
+            tensors[f"{p}.{name}.weight"] = rand(*shape)
+        tensors |= {f"{p}.{name}.weight": norm(hidden, BF16) for name in ["ln_1", "ln_2"]}
+    return tensors
+
+
+def baichuan_weights(c):
+    hidden, ff = c["hidden_size"], c["intermediate_size"]
+    tensors = {"model.embed_tokens.weight": rand(VOCAB, hidden), "lm_head.weight": rand(VOCAB, hidden),
+               "model.norm.weight": norm(hidden, BF16)}
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        for name, shape in {"self_attn.W_pack": (3 * hidden, hidden), "self_attn.o_proj": (hidden, hidden),
+                            "mlp.gate_proj": (ff, hidden), "mlp.up_proj": (ff, hidden), "mlp.down_proj": (hidden, ff)}.items():
+            tensors[f"{p}.{name}.weight"] = rand(*shape)
+        tensors |= {f"{p}.{name}.weight": norm(hidden, BF16) for name in ["input_layernorm", "post_attention_layernorm"]}
+    return tensors
+
+
+# transformers 4 code: their tied weights' names and the cache as a list
+def list_cache_model(checkpoint, **dropped):
+    from transformers import AutoConfig
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    config = AutoConfig.from_pretrained(checkpoint, trust_remote_code=True)
+    for name, value in dropped.items():
+        setattr(config, name, value)
+    model_class = get_class_from_dynamic_module(config.auto_map["AutoModelForCausalLM"], checkpoint)
+    model_class._tied_weights_keys = None
+    model = model_class(config)
+    model.load_state_dict(load_file(checkpoint / "model.safetensors"), strict=True)
+    return model.float().eval()
+
+
+def mpt_model(checkpoint):
+    import transformers.models.bloom.modeling_bloom as bloom
+    import transformers.models.opt.modeling_opt as opt
+
+    # for a conversion to prefix LMs, which nothing here uses
+    for module in [bloom, opt]:
+        module._expand_mask = module._make_causal_mask = None
+    return list_cache_model(checkpoint, tie_word_embeddings=True)
+
+
+# transformers' own MPT refuses the attention type, which the converter does not read
+def with_known_attention(checkpoint):
+    twin = checkpoint.parent / f"{checkpoint.name}_known_attention"
+    shutil.copytree(checkpoint, twin, dirs_exist_ok=True)
+    config = json.loads((checkpoint / "config.json").read_text())
+    config["attn_config"]["attn_type"] = "multihead_attention"
+    (twin / "config.json").write_text(json.dumps(config))
+    return twin
+
+
+# as llama.cpp's users are told to prepare Baichuan 2, whose head its converter leaves as it is
+def with_unit_rows(checkpoint):
+    twin = checkpoint.parent / f"{checkpoint.name}_unit_rows"
+    shutil.copytree(checkpoint, twin, dirs_exist_ok=True)
+    tensors = load_file(checkpoint / "model.safetensors")
+    tensors["lm_head.weight"] = torch.nn.functional.normalize(tensors["lm_head.weight"].float())
+    save_file(tensors, twin / "model.safetensors", metadata={"format": "pt"})
+    return twin
+
+
 CASES = {
+    "bloom": (BLOOM, bloom_weights, transformers_model, "bloom"),
+    "mpt": (MPT, mpt_weights, mpt_model, "mpt"),
+    "mpt_learned": (MPT_LEARNED, mpt_weights, mpt_model, "mpt"),
+    "refact": (REFACT, refact_weights, list_cache_model, "refact"),
+    "baichuan": (BAICHUAN, baichuan_weights, list_cache_model, "llama-bpe"),
+    "baichuan_13b": (BAICHUAN_13B, baichuan_weights, list_cache_model, "llama-bpe"),
     "hy4": (HY4, hy4_weights, hy4_model, "hunyuan"),
     "maple": (MAPLE, maple_weights, maple_model, "qwen2"),
     "arcee": (ARCEE, llama_weights, transformers_model, "llama-bpe"),
@@ -2536,8 +2713,9 @@ CASES = {
 # and gives SmallThinker a window of 4096 whatever the file says
 # and rotates the first `rope_head_dim` of K2 Horizon's heads by a rotation of that width, where its own code turns the
 # fastest pairs of a rotation of the whole head
-LLAMA_CPP_DIFFERS = {"gpt2", "rugpt3xl", "gpt_neox", "gpt_neox_sequential", "plamo3", "dots3", "smallthinker", "k2_horizon_moe"}
-# and reads GELU from a half-precision table, in its tanh form, which is not GPT-NeoX's
+# and gives Refact RMS norms, where its own code has LayerNorms without a bias
+LLAMA_CPP_DIFFERS = {"bloom", "mpt", "refact", "gpt2", "rugpt3xl", "gpt_neox", "gpt_neox_sequential", "plamo3", "dots3", "smallthinker", "k2_horizon_moe"}
+# and reads GELU from a half-precision table, in its tanh form, which is not GPT-NeoX's or MPT's
 # its converter leaves Hy4's heads out, and it loads dots3-note's but does not run them
 LLAMA_CPP_DROPS_MTP = {"hy4", "dots3"}
 RAW_CONFIG = {"gpt_neox", "gpt_neox_sequential", "dots3", "step3p5", "mimo_v2_flash"}
@@ -2559,9 +2737,10 @@ SELECTION_MARGIN = 0.005
 BF16_LINEARS_MOVE = 0.08
 # llama.cpp has neither PLaMo 2's window nor its local RoPE base, and stops on a graph this small
 # and writes over the 8192 image tokens of the published Chameleon vocabulary, whatever the file's size
+# and aborts on the q and k norms of an MPT model, which it reshapes out of the fused projection
 # and reads Command R+'s q and k norms only where there are 64 layers or more
 NO_GGUF = {"sarvam_mla"}
-PYTHON_ONLY = NO_GGUF | {"plamo2", "chameleon", "chameleon_swin", "cohere_plus"}
+PYTHON_ONLY = NO_GGUF | {"plamo2", "chameleon", "chameleon_swin", "cohere_plus", "mpt_learned"}
 
 
 def hy3_mtp_blocks(checkpoint, model):
@@ -2870,16 +3049,23 @@ def main():
                 patch_mimo_converter(0 if name == "mimo_v2_flash" else MIMO_MTP_LAYERS)
             if name in RAW_CONFIG:
                 patch_config_loading()
-            if name.startswith(("internlm", "minicpm")):
+            if name.startswith(("internlm", "minicpm", "baichuan")):
                 patch_sentencepiece_converters()
+            if name.startswith("baichuan"):
+                patch_baichuan_converter()
             # what the converter multiplies in (muP scales, the norms of Ling's logits) takes a weight past bf16's digits
             if name not in NO_GGUF:
                 outtype = "f32" if name in ["jais", "ling"] else "auto" if name in FP8_GGUF else "bf16"
-                llama_cpp.convert(llama, checkpoint, pre, gguf, outtype)
+                converted = with_known_attention(checkpoint) if name == "mpt" else checkpoint
+                llama_cpp.convert(llama, converted, pre, gguf, outtype)
             tokens = logits = None
             source = "llama.cpp"
             if name not in PYTHON_ONLY:
-                wide = llama_cpp.retype(gguf, work / f"{name}.f32.gguf", llama_cpp.ROUNDED_TYPES, "F32")
+                run = gguf
+                if name.startswith("baichuan"):
+                    run = work / "unit_rows.gguf"
+                    llama_cpp.convert(llama, with_unit_rows(checkpoint), pre, run, "f32")
+                wide = llama_cpp.retype(run, work / f"{name}.f32.gguf", llama_cpp.ROUNDED_TYPES, "F32")
                 _, tokens, logits = llama_cpp.run(program, wide, prompt)
             if python_model:
                 python_tokens, python_logits = greedy(python_model(checkpoint), prompt)

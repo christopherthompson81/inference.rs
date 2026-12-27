@@ -170,5 +170,3 @@ impl JaisConfig {
         }
     }
 }
-
-pub type JaisModel = crate::decoder::CausalLm;

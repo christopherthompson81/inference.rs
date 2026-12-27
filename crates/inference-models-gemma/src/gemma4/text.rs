@@ -1831,14 +1831,7 @@ impl TextModel {
                 .clone();
             let paged_attn = match &attention_mechanism {
                 AttentionImplementation::Eager => None,
-                AttentionImplementation::PagedAttention => {
-                    let hd = if is_sliding!(layer_idx, cfg) {
-                        cfg.head_dim
-                    } else {
-                        cfg.global_head_dim
-                    };
-                    Some(PagedAttention::new(hd, device, None)?)
-                }
+                AttentionImplementation::PagedAttention => Some(PagedAttention::new(device)?),
             };
             let comm = mapper.get_comm_for(layer_idx)?;
             let kv_shared_layer_index = kv_shared_layer_index(cfg, layer_idx)?;

@@ -203,6 +203,9 @@ fn named_bindings(
     let renames = match loader {
         NormalLoaderType::Apertus => Some(APERTUS_RENAMES),
         NormalLoaderType::GptNeoX => Some(GPT_NEOX_RENAMES),
+        NormalLoaderType::Bloom => Some(BLOOM_RENAMES),
+        NormalLoaderType::Mpt => Some(MPT_RENAMES),
+        NormalLoaderType::Refact => Some(REFACT_RENAMES),
         _ => None,
     };
     if let Some(renames) = renames {
@@ -1451,6 +1454,45 @@ const GPT_NEOX_RENAMES: &[(&str, &str)] = &[
     (".mlp.down_proj.", ".mlp.dense_4h_to_h."),
 ];
 
+const BLOOM_RENAMES: &[(&str, &str)] = &[
+    ("model.embed_tokens.", "transformer.word_embeddings."),
+    (
+        "model.embed_norm.",
+        "transformer.word_embeddings_layernorm.",
+    ),
+    ("model.norm.", "transformer.ln_f."),
+    ("model.layers.", "transformer.h."),
+    (".self_attn.qkv_proj.", ".self_attention.query_key_value."),
+    (".self_attn.o_proj.", ".self_attention.dense."),
+    (".mlp.up_proj.", ".mlp.dense_h_to_4h."),
+    (".mlp.down_proj.", ".mlp.dense_4h_to_h."),
+];
+
+const MPT_RENAMES: &[(&str, &str)] = &[
+    ("model.embed_tokens.", "transformer.wte."),
+    ("model.wpe.", "transformer.wpe."),
+    ("model.norm.", "transformer.norm_f."),
+    ("model.layers.", "transformer.blocks."),
+    (".input_layernorm.", ".norm_1."),
+    (".post_attention_layernorm.", ".norm_2."),
+    (".self_attn.qkv_proj.", ".attn.Wqkv."),
+    (".self_attn.o_proj.", ".attn.out_proj."),
+    (".self_attn.q_norm.", ".attn.q_ln."),
+    (".self_attn.k_norm.", ".attn.k_ln."),
+    (".mlp.", ".ffn."),
+];
+
+const REFACT_RENAMES: &[(&str, &str)] = &[
+    ("model.embed_tokens.", "transformer.wte."),
+    ("model.norm.", "ln_f."),
+    ("model.layers.", "transformer.h."),
+    (".input_layernorm.", ".ln_1."),
+    (".post_attention_layernorm.", ".ln_2."),
+    (".self_attn.o_proj.", ".attn.c_proj."),
+    (".self_attn.", ".attn."),
+    (".mlp.down_proj.", ".mlp.c_proj."),
+];
+
 // as the checkpoint's SwiGLU applies SiLU to `c_fc2`
 const JAIS_RENAMES: &[(&str, &str)] = &[
     (".input_layernorm.", ".ln_1."),
@@ -1550,6 +1592,12 @@ fn bind_root_tensors(
         "model.rope_factors_short.weight",
         "rope_factors_short.weight",
     );
+    if matches!(loader, NormalLoaderType::Bloom) {
+        for kind in ["weight", "bias"] {
+            let norm = format!("model.embed_norm.{kind}");
+            bind(archive, bindings, &norm, &format!("token_embd_norm.{kind}"));
+        }
+    }
     bind(archive, bindings, "lm_head.weight", "output.weight");
     bind(archive, bindings, "lm_head.bias", "output.bias");
     if matches!(loader, NormalLoaderType::Hy4) {
@@ -1588,7 +1636,7 @@ fn bind_root_tensors(
                 "output_norm.bias",
             );
         }
-        NormalLoaderType::Gpt2 => {
+        NormalLoaderType::Gpt2 | NormalLoaderType::Mpt => {
             let table = "position_embd.weight";
             bind(archive, bindings, "model.wpe.weight", table);
             for kind in ["weight", "bias"] {
@@ -1697,6 +1745,8 @@ fn bind_block_tensor(
                     | NormalLoaderType::Jais
                     | NormalLoaderType::Gpt2
                     | NormalLoaderType::GptNeoX
+                    | NormalLoaderType::Bloom
+                    | NormalLoaderType::Mpt
                     | NormalLoaderType::Plamo3
                     | NormalLoaderType::MimoV2
             ) =>

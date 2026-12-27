@@ -871,7 +871,6 @@ impl TextModel {
             cfg.rms_norm_eps,
             mapper.set_nm_device(vb_m.pp("norm"), false),
         )?;
-        let head_dim = cfg.hidden_size / cfg.num_attention_heads;
         let ropes = crate::device_map::per_layer_device(
             &*mapper,
             cfg.num_hidden_layers,
@@ -896,9 +895,7 @@ impl TextModel {
                 .clone();
             let paged_attn = match &attention_mechanism {
                 AttentionImplementation::Eager => None,
-                AttentionImplementation::PagedAttention => {
-                    Some(PagedAttention::new(head_dim, device, None)?)
-                }
+                AttentionImplementation::PagedAttention => Some(PagedAttention::new(device)?),
             };
             let comm = mapper.get_comm_for(i)?;
             Block::new(

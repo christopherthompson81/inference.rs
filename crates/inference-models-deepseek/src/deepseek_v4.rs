@@ -2622,9 +2622,7 @@ impl DeepseekV4Layer {
         )?;
         let paged_attn = match attention {
             AttentionImplementation::Eager => None,
-            AttentionImplementation::PagedAttention => {
-                Some(PagedAttention::new(cfg.head_dim, &device, None)?)
-            }
+            AttentionImplementation::PagedAttention => Some(PagedAttention::new(&device)?),
         };
         let self_attn = DeepseekV4Attention::load(
             cfg,

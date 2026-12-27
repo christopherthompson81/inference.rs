@@ -1,4 +1,4 @@
-//! Models from other families: BERT-family, Jina v3, ModernBERT, NeoBERT and Nomic BERT encoders; MiniMax-Text-01/M1/M2/M3/M3-VL; ERNIE 4.5, EXAONE 3.x/4.0/K-EXAONE, Flint, GPT-2, GPT-NeoX, GPT-OSS, Hunyuan, Mellum 2, OLMo/OLMoE, PaddleOCR-VL, Seed-OSS, and StarCoder2.
+//! Models from other families: BERT-family, Jina v3, ModernBERT, NeoBERT and Nomic BERT encoders; Baichuan, Bloom, MPT, Refact; MiniMax-Text-01/M1/M2/M3/M3-VL; ERNIE 4.5, EXAONE 3.x/4.0/K-EXAONE, Flint, GPT-2, GPT-NeoX, GPT-OSS, Hunyuan, Mellum 2, OLMo/OLMoE, PaddleOCR-VL, Seed-OSS, and StarCoder2.
 #![deny(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use inference_nn::serde_default_fn;
@@ -8,10 +8,12 @@ use inference_nn::{
 };
 
 pub mod afmoe;
+pub mod baichuan;
 pub mod bailing_moe;
 pub mod beam;
 pub mod bert;
 pub mod bitnet;
+pub mod bloom;
 pub mod classifier;
 pub mod cohere;
 pub mod ernie4_5;
@@ -46,6 +48,7 @@ pub mod minimax_m3;
 pub mod minimax_m3_vl;
 pub mod modern_bert;
 pub mod modern_bert_decision;
+pub mod mpt;
 pub mod neo_bert;
 pub mod nomic_bert;
 pub mod olmo;
@@ -54,6 +57,7 @@ pub mod paddleocr_vl;
 mod paddleocr_vl_tests;
 pub mod plamo;
 pub mod plamo3;
+pub mod refact;
 mod rope_encoder;
 pub mod seed_oss;
 pub mod smallthinker;
@@ -81,6 +85,10 @@ inference_nn::json_config!(
     flint::FlintConfig,
     gpt2::Gpt2Config,
     gpt_neox::GptNeoXConfig,
+    baichuan::BaichuanConfig,
+    bloom::BloomConfig,
+    mpt::MptConfig,
+    refact::RefactConfig,
     gpt_oss::Config,
     hunyuan_v1_dense::Config,
     hunyuan_v1_moe::Config,

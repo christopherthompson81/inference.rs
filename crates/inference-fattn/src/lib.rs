@@ -44,6 +44,17 @@ pub struct FattnOptions {
     /// Each query sees only keys in its own chunk of this many absolute positions (Llama 4's chunked attention);
     /// positions count from 0 at a sequence's first row, or as `PagedKv::full_lens` places it. Excludes `mask`.
     pub chunk: Option<usize>,
+    /// Excludes `mask`; without `causal` a key after the query is biased up as far as one before it is biased down.
+    pub alibi: Option<Alibi>,
+}
+
+/// A bias of `-slope * scale * distance` on each head's scores, its slope llama.cpp's `get_alibi_slope`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Alibi {
+    pub max_bias: f32,
+    pub scale: f32,
+    /// A sequence of more keys than this shrinks its distances to this many.
+    pub trained: Option<usize>,
 }
 
 /// Per-tensor scales of an fp8 K/V cache, in (0, 146]: dequantized values must stay inside f16's range.
