@@ -26,6 +26,8 @@
 #include <numeric>
 #include <type_traits>
 
+#include "shared_memory.cuh"
+
 namespace inference_radix_topk {
 
 constexpr uint32_t kBlockThreads = 1024;
@@ -521,9 +523,8 @@ inline cudaError_t launch_vec(const T *input, float *packed_output, int nrows,
                               cudaStream_t stream, bool *launched) {
   *launched = false;
   auto kernel = ranked_radix_select<T, VecSize>;
-  cudaError_t status = cudaFuncSetAttribute(
-      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-      static_cast<int>(smem_size));
+  cudaError_t status = raise_shared_memory_limit(
+      reinterpret_cast<const void *>(kernel), smem_size);
   if (status != cudaSuccess) {
     return status;
   }
