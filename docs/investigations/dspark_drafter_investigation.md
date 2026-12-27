@@ -115,3 +115,121 @@ graphs on the full-attention path, and every draft attends the drafter's whole c
 
 Implication: DSpark is supported for Qwen3.5/3.8 targets. Left for later: a paged cache for full-attention drafters
 (graphs, memory accounting), the confidence cutoff, the speculators format, Qwen3 dense targets.
+
+## Run 4 - 2026-12-27 03:20
+
+Question: which published DSpark drafters do we refuse, and what can each be checked against?
+
+Command: read the configs and tensor names of the drafters Hugging Face lists for `dspark`, and the loaders of vLLM and
+llama.cpp (525dba565).
+
+| drafter | what we lack | reference |
+|---|---|---|
+| CohereLabs, North-Mini-Code 1.0 | recurrent head (`rnn`), own `lm_head` over 32,000 tokens with `d2t`, RoPE over adjacent pairs, no Q/K norms | vLLM's `CohereDSparkModel` |
+| RedHatAI, Qwen3.6 35B-A3B | the speculators config layout, own `lm_head` over 32,000 tokens | vLLM; acceptance by position on the card |
+| iFlytek, Spark X2.6 4B | fused QKV, a gate per head, a norm per tap, GELU, a window that ends at the block | llama.cpp's `dspark.cpp`; acceptance length on the card |
+
+Finding: no published drafter uses the `gated` head, so nothing independent can check it on real weights. Inkling 2's
+recurrent head already works here: its loader has its own. A DSpark GGUF used to load as a plain DFlash drafter, silently
+without its Markov head.
+
+Implication: build the three; check the heads against vLLM's classes on random weights
+(`scripts/dspark_tiny_reference.py`).
+
+## Run 5 - 2026-12-27 04:49
+
+Question: do the chains match vLLM's, and do the new drafters keep a target's greedy output?
+
+Command: `scripts/local_ci.sh --tests --cuda` and `--vulkan`, `--filter='package(inference-drafters) | ...'`.
+
+Finding: 81 CPU tests, 82 of 83 with CUDA and 3 on Vulkan pass, the recurrent and vanilla chains over a reduced
+vocabulary on all three among them. The one failure was the new test itself: it ran two engines in one process, and the
+metrics recorder installs once. Split in two.
+
+## Run 6 - 2026-12-27 04:59
+
+Question: does Spark X2.6 4B's drafter accept what llama.cpp's does, and what does it give?
+
+Command: the Q8_0 GGUF, `--pa-context-len 8192 --max-seqs 1`, plain and with 7 drafts, from the publisher's safetensors
+and from its GGUF; llama.cpp (56354d960) with `--spec-type draft-dspark --spec-draft-n-max 7` on the same two GGUFs.
+Four greedy prompts, thinking off, 384 tokens; RTX 3090 (VRAM with the desktop's 1,017 MiB).
+
+| tok/s (tokens per step) | code | prose | chat | math | VRAM, MiB |
+|---|---|---|---|---|---|
+| ours, plain | 148.9 | 148.9 | 148.8 | 148.7 | 6,597 |
+| ours, safetensors | 273.0 (3.76) | 134.4 (1.84) | 187.3 (2.55) | 368.2 (5.05) | 7,825 |
+| ours, GGUF | 242.0 (3.48) | 126.9 (1.80) | 161.8 (2.28) | 339.2 (4.80) | 7,953 |
+| llama.cpp, plain | 123.7 | 122.3 | 123.2 | 123.5 | 5,967 |
+| llama.cpp, GGUF | 214.0 (3.72) | 122.0 (1.83) | 154.4 (2.40) | 254.4 (5.04) | 7,705 |
+
+Finding: acceptance is llama.cpp's (the replies differ, so the counts do by a few drafts). RoPE over halves is right,
+whatever the config's `rope_interleave: true` means; llama.cpp ignores the key too. Code gains 83 %, a word problem 147 %,
+and open prose loses 10 % at 7 drafts.
+
+## Run 7 - 2026-12-27 05:01
+
+Question: does Cohere's drafter (recurrent head, 32,000 of 262,144 tokens) run on North-Mini-Code, and what does it give?
+
+Command: Run 6's server and prompts on the UD-IQ4_XS GGUF. llama.cpp has no `CohereDSparkModel`, and the card gives no
+acceptance.
+
+| tok/s (tokens per step) | code | prose | chat | math | VRAM, MiB |
+|---|---|---|---|---|---|
+| plain | 164.9 | 164.9 | 164.8 | 164.4 | 16,551 |
+| 3 drafts | 178.0 (2.52) | 108.0 (1.50) | 143.1 (1.96) | 236.0 (3.25) | 17,267 |
+| 7 drafts | 120.1 (2.82) | 71.8 (1.65) | 89.3 (2.05) | 176.6 (4.06) | 17,525 |
+
+Finding: it drafts, and pays only at 3 drafts on code (8 %) and a word problem (44 %): a verified row reads its own
+experts. The head itself is checked by Run 5's fixture.
+
+The replies leave plain decoding's early (1 to 155 tokens in), by up to 1.2 nats on code's second token, where the top
+four lie within 0.8. Eager and captured passes agree to the bit, with and without drafts, and 1 and 7 drafts agree with
+each other, so the difference is one row against several.
+
+## Run 8 - 2026-12-27 05:27
+
+Question: is that a fault in our verify, or this model's rounding?
+
+Command: `/v1/completions` with logprobs on one prompt, then the prompt plus the first k tokens again, so that a
+many-row prefill scores what a one-row decode did; the same on llama.cpp.
+
+Finding: the target alone does it, in both engines. Largest difference over a position's top five: 0.06 to 1.2 nats here
+and 0.06 to 1.3 in llama.cpp; the first choice moves by 0.1 at most in both. The IQ4_XS experts and a router with narrow margins
+(`mistral4_cohere_dots3_repair`) amplify rounding. Not the drafter's.
+
+## Run 9 - 2026-12-27 05:26
+
+Question: does the reduced-vocabulary drafter for Qwen3.6 35B-A3B (speculators layout) reach its card's acceptance?
+
+Command: as Run 6 on the UD-IQ4_XS GGUF. Card: 4.58 tokens per step on HumanEval, 5.03 on math, 3.76 on writing, at 8
+drafts.
+
+| tok/s (tokens per step) | code | prose | chat | math | VRAM, MiB |
+|---|---|---|---|---|---|
+| plain | 166.2 | 166.1 | 166.1 | 166.0 | 18,183 |
+| 4 drafts | 249.0 (3.46) | 173.0 (2.36) | 230.8 (3.15) | 306.9 (4.22) | 18,897 |
+| 8 drafts | 210.9 (3.92) | 138.3 (2.42) | 185.1 (3.31) | 334.3 (6.19) | 19,159 |
+
+Finding: code and math bracket the card's; prose falls short of its writing set, on one prompt with a 4-bit target. At 4
+drafts it gains on every prompt, 4 to 85 %.
+
+## Run 10 - 2026-12-27 05:55
+
+Question: do the new tests fail when what they cover is broken?
+
+| broken on purpose | test that failed |
+|---|---|
+| the recurrent head's gate applied the wrong way round | `the_chains_match_the_reference` |
+| picks left as draft ids | `the_chains_match_the_reference` |
+| Q and K rows left in adjacent-pair order | `reordered_rows_rotate_as_adjacent_pairs` |
+| a target id accepted twice | `draft_ids_map_to_distinct_target_ids` |
+
+## Run 11 - 2026-12-27 06:11
+
+Question: do the tests that walk many models, and every drafter's, still pass?
+
+Command: `scripts/local_ci.sh --tests`, `--cuda` and `--vulkan`, filtered to `batches_tiny`, `chunks_tiny`,
+`kept_prefix_tiny`, `isq_tiny`, `device_split_tiny`, `uqff_reload_tiny`, `gguf_sweep_tiny`, `image_sizes_tiny` and
+`detected_tiny`, then to the modules with drafters and `inference-drafters`.
+
+Finding: all pass: 13 and 219 on the CPU, 19 and 229 with CUDA, 3 and 17 on Vulkan.

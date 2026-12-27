@@ -12,6 +12,9 @@ use inference_tensor::quantized::gguf_file::Value;
 use inference_tensor::{DType, Device, Result};
 
 pub(super) const ARCHITECTURE: &str = "dflash";
+// tensors only a GGUF stacks: a DSpark block's mask rows, and the taps' norms
+pub(super) const MASK_EMBEDDINGS: &str = "mask_embeddings";
+pub(super) const TAP_NORM_ROWS: &str = "tap_norms";
 const DFLASH2_ARCHITECTURE: &str = "DFlash2DraftModel";
 const DFLASH_ARCHITECTURE: &str = "DFlashDraftModel";
 const SLIDING: &str = "sliding_attention";
@@ -37,6 +40,15 @@ const LILICORR_FEATURE_NAMES: [(&str, &str); 3] = [
     ("feature_mlp.down_proj.", "ffn_down."),
 ];
 const SELECTOR_PREDECESSOR: &str = "selector_predecessor.weight";
+const DSPARK_ARCHITECTURE: &str = "DSparkDraftModel";
+const MARKOV_W1: &str = "markov_w1.weight";
+const JOINT_PROJECTION: &str = "joint_proj.weight";
+const RNN_HEAD: &str = "rnn";
+// a DSpark drafter's own embedding of the block's masks, one row each
+const MASK_ROWS: &str = "mask_embd.weight";
+// a norm row per tap
+const TAP_NORMS: &str = "fc_norm.weight";
+const TARGET_IDS: &str = "d2t";
 
 /// The drafter GGUF at `path`, or None for another file (an EAGLE-3 GGUF, say).
 pub(super) fn open(path: &Path) -> Result<Option<Arc<GgufArchive>>> {
@@ -108,9 +120,11 @@ pub(super) fn config(archive: &GgufArchive) -> Result<serde_json::Value> {
             .collect::<Result<Vec<_>>>()?,
         None => vec![optional("attention.sliding_window").is_some(); layers],
     };
-    let vocab = match archive.tensor_info(SELECTOR_PREDECESSOR) {
-        Ok(info) => info.shape().first().copied(),
-        Err(_) => archive
+    let markov = archive.tensor_info(MARKOV_W1).ok();
+    let vocab_rows = archive.tensor_info(SELECTOR_PREDECESSOR).ok().or(markov);
+    let vocab = match vocab_rows {
+        Some(info) => info.shape().first().copied(),
+        None => archive
             .metadata_value("tokenizer.ggml.tokens")
             .and_then(|tokens| tokens.to_vec().ok())
             .map(Vec::len),
@@ -121,9 +135,14 @@ pub(super) fn config(archive: &GgufArchive) -> Result<serde_json::Value> {
         LILICORR_ARCHITECTURE
     } else if optional("conv_kernel_size").is_some() {
         DFLASH2_ARCHITECTURE
+    } else if markov.is_some() {
+        DSPARK_ARCHITECTURE
     } else {
         DFLASH_ARCHITECTURE
     };
+    // llama.cpp's window counts the anchor of a block whose masks have rows of their own
+    let own_masks = archive.contains_tensor(MASK_ROWS);
+    let window = optional("attention.sliding_window").map(|w| w - usize::from(own_masks));
     let after_correction = meta("selector_softcap_after_correction")
         .and_then(|v| v.to_bool().ok())
         .unwrap_or(false);
@@ -198,8 +217,23 @@ pub(super) fn config(archive: &GgufArchive) -> Result<serde_json::Value> {
         let ratio = mlp as f64 / hidden as f64;
         dflash[format!("{LILICORR}_mlp_ratio")] = ratio.into();
     }
+    let draft_vocab = archive
+        .tensor_info(TARGET_IDS)
+        .ok()
+        .and_then(|info| info.shape().first().copied());
+    let markov_rank = markov.and_then(|info| info.shape().last().copied());
+    let head_type = archive
+        .contains_tensor(JOINT_PROJECTION)
+        .then_some(RNN_HEAD);
+    let flag = |key: &str| meta(key).and_then(|v| v.to_bool().ok());
     Ok(serde_json::json!({
         "architectures": [architecture],
+        "draft_vocab_size": draft_vocab,
+        "markov_rank": markov_rank,
+        "markov_head_type": head_type,
+        "sample_from_anchor": flag("sample_from_anchor"),
+        "window_before_block": own_masks.then_some(true),
+        "hidden_act": meta("hidden_act").and_then(|v| v.to_string().ok()),
         "hidden_size": required("embedding_length")?,
         "intermediate_size": required("feed_forward_length")?,
         "num_hidden_layers": layers,
@@ -210,9 +244,9 @@ pub(super) fn config(archive: &GgufArchive) -> Result<serde_json::Value> {
         "rms_norm_eps": real("attention.layer_norm_rms_epsilon").unwrap_or(1e-6),
         "vocab_size": vocab,
         "rope_theta": real("rope.freq_base"),
-        "sliding_window": optional("attention.sliding_window"),
+        "sliding_window": window,
         "layer_types": sliding.iter().map(|&s| if s { SLIDING } else { FULL }).collect::<Vec<_>>(),
-        "is_causal": meta("attention.causal").and_then(|v| v.to_bool().ok()),
+        "is_causal": flag("attention.causal"),
         "dflash_config": dflash,
     }))
 }
@@ -235,6 +269,20 @@ pub(super) fn var_builder(
             "selector_hidden.weight".to_string(),
         ),
         (
+            "markov_head.markov_w1.weight".to_string(),
+            MARKOV_W1.to_string(),
+        ),
+        (
+            "markov_head.joint_proj.weight".to_string(),
+            JOINT_PROJECTION.to_string(),
+        ),
+        (
+            "markov_head.joint_proj.bias".to_string(),
+            "joint_proj.bias".to_string(),
+        ),
+        (MASK_EMBEDDINGS.to_string(), MASK_ROWS.to_string()),
+        (TAP_NORM_ROWS.to_string(), TAP_NORMS.to_string()),
+        (
             "candidate_selector.predecessor_codebook".to_string(),
             SELECTOR_PREDECESSOR.to_string(),
         ),
@@ -250,6 +298,7 @@ pub(super) fn var_builder(
             ("self_attn.q_norm.weight", "attn_q_norm.weight"),
             ("self_attn.k_norm.weight", "attn_k_norm.weight"),
             ("self_attn.attention_sink_bias", "attn_sinks.weight"),
+            ("self_attn.g_proj.weight", "attn_gate.weight"),
             ("attention_conv.base_kernel", "attn_conv_base"),
             (
                 "attention_conv.kernel_projection.weight",

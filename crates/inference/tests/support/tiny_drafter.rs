@@ -429,3 +429,136 @@ pub fn tiny_dspine(
     inference_tensor::safetensors::save(&tensors, &path)?;
     Ok(dir)
 }
+
+/// A tiny DSpark drafter as Cohere's: RoPE over adjacent pairs without Q/K norms, the recurrent Markov head, and an LM
+/// head of its own over every other token.
+pub fn tiny_cohere_dspark(
+    target: &DrafterTarget,
+    block_size: usize,
+    window: usize,
+    markov_rank: usize,
+) -> anyhow::Result<tempfile::TempDir> {
+    const STRIDE: usize = 2;
+    let draft_vocab = target.vocab / STRIDE;
+    let config = serde_json::json!({
+        "architectures": ["CohereDSparkModel"],
+        "block_size": block_size,
+        "draft_vocab_size": draft_vocab,
+        "is_causal": false,
+        "layer_types": ["sliding_attention"],
+        "markov_head_type": "rnn",
+        "markov_rank": markov_rank,
+        "rope_style": "interleave",
+        "sample_from_anchor": true,
+        "sliding_window": window
+    });
+    let dir = tiny_drafter(target, config, Some(markov_rank))?;
+    edit_tensors(&dir, |tensors| {
+        for name in ["q_norm", "k_norm"] {
+            tensors.remove(&format!("layers.0.self_attn.{name}.weight"));
+        }
+        let w2 = "markov_head.markov_w2.weight";
+        tensors.insert(w2.to_string(), wave(&[draft_vocab, markov_rank], 1.0)?);
+        for (name, shape, salt) in [
+            (
+                "markov_head.joint_proj.weight",
+                vec![3 * markov_rank, 2 * markov_rank + target.hidden],
+                2.0,
+            ),
+            ("markov_head.joint_proj.bias", vec![3 * markov_rank], 3.0),
+            ("lm_head.weight", vec![draft_vocab, target.hidden], 4.0),
+        ] {
+            tensors.insert(name.to_string(), wave(&shape, salt)?);
+        }
+        let step = i64::try_from(STRIDE - 1)?;
+        let offsets = (0i64..).take(draft_vocab).map(|draft| draft * step);
+        let offsets = inference_tensor::Tensor::from_vec(
+            offsets.collect::<Vec<_>>(),
+            draft_vocab,
+            &inference_tensor::Device::Cpu,
+        )?;
+        tensors.insert("d2t".to_string(), offsets);
+        Ok(())
+    })?;
+    Ok(dir)
+}
+
+/// A tiny DSpark drafter as Spark's: Q, K and V in one projection, a gate per head, a norm per tap, a GELU MLP, its own
+/// embeddings, and the window before the block seen by the whole block.
+pub fn tiny_spark_dspark(
+    target: &DrafterTarget,
+    block_size: usize,
+    window: usize,
+    markov_rank: usize,
+) -> anyhow::Result<tempfile::TempDir> {
+    let config = serde_json::json!({
+        "architectures": ["SparkX25DSparkDraftModel"],
+        "draft_layer_types": ["sliding_attention"],
+        "draft_vocab_size": target.vocab,
+        "dspark_block_size": block_size,
+        "dspark_sliding_window": window,
+        "hidden_act": "gelu",
+        "markov_head_type": "vanilla",
+        "markov_rank": markov_rank
+    });
+    let dir = tiny_drafter(target, config, Some(markov_rank))?;
+    edit_tensors(&dir, |tensors| {
+        let attn = "layers.0.self_attn";
+        let parts = ["q_proj", "k_proj", "v_proj"].map(|name| {
+            tensors
+                .remove(&format!("{attn}.{name}.weight"))
+                .expect(name)
+        });
+        tensors.insert(
+            format!("{attn}.q_k_v_proj.weight"),
+            inference_tensor::Tensor::cat(&parts, 0)?,
+        );
+        let out = tensors.remove(&format!("{attn}.o_proj.weight"));
+        tensors.insert(format!("{attn}.out_proj.weight"), out.expect("o_proj"));
+        for name in ["q_norm", "k_norm"] {
+            tensors.remove(&format!("{attn}.{name}.weight"));
+        }
+        tensors.insert(
+            format!("{attn}.g_proj.weight"),
+            wave(&[HEADS, target.hidden], 1.0)?,
+        );
+        for tap in 0..target.taps.len() {
+            tensors.insert(
+                format!("fc_norm.{tap}.weight"),
+                inference_tensor::Tensor::ones(
+                    target.hidden,
+                    inference_tensor::DType::F32,
+                    &inference_tensor::Device::Cpu,
+                )?,
+            );
+        }
+        let embeddings = wave(&[target.vocab, target.hidden], 2.0)?;
+        tensors.insert("embed_tokens.weight".to_string(), embeddings);
+        Ok(())
+    })?;
+    Ok(dir)
+}
+
+type Tensors = std::collections::HashMap<String, inference_tensor::Tensor>;
+
+fn edit_tensors(
+    dir: &tempfile::TempDir,
+    edit: impl FnOnce(&mut Tensors) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let path = dir.path().join("model.safetensors");
+    let mut tensors = inference_tensor::safetensors::load(&path, &inference_tensor::Device::Cpu)?;
+    edit(&mut tensors)?;
+    inference_tensor::safetensors::save(&tensors, &path)?;
+    Ok(())
+}
+
+fn wave(shape: &[usize], salt: f32) -> anyhow::Result<inference_tensor::Tensor> {
+    let data = (0..shape.iter().product::<usize>())
+        .map(|i| ((i as f32) * WEIGHT_STEP + salt).sin() * WEIGHT_SCALE)
+        .collect::<Vec<_>>();
+    Ok(inference_tensor::Tensor::from_vec(
+        data,
+        shape,
+        &inference_tensor::Device::Cpu,
+    )?)
+}

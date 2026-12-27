@@ -72,6 +72,7 @@ let model = inference::ModelBuilder::new("google/gemma-4-E4B-it")
 | DSpark | DeepSeek V4 and V4.1 | Built into the checkpoint (`--mtp`), or beside it (`--mtp-checkpoint`) | Supported with paged attention |
 | DFlash | HunyuanOCR | The checkpoint's `dflash/` directory (`--mtp-model`) | Supported with paged attention |
 | DFlash / DFlash 2 / DSpark / DSpine | Qwen3.5, Qwen3.8, Qwen3.8-Flash-Next, Inkling 2 (DFlash 2) | DFlash, DSpark and DSpine draft checkpoints (`--mtp-model`) | Supported with paged attention |
+| DSpark | North-Mini-Code, Spark 2.5 and 2.6 | DSpark draft checkpoints and GGUFs (`--mtp-model`) | Supported with paged attention |
 | LiLiCorr | Nemotron 3.5 Bolt | LiLiCorr draft checkpoints and GGUFs (`--mtp-model`) | Supported with paged attention |
 | EAGLE-3 | Llama, Qwen3 (dense and MoE) and the other models on the shared decoder, Qwen3.5 / Qwen3.6, gpt-oss, Gemma 4 | EAGLE-3 draft checkpoints (`--mtp-model`) | Supported with paged attention on CUDA |
 
@@ -213,12 +214,14 @@ accepts ~7 of 7 drafts on math/code and much less on thinking-mode reasoning tra
 of its training distribution. As everywhere in this engine, drafts are verified by the target:
 greedy output is byte-identical to non-speculative decoding.
 
-## DSpark (Qwen3.5 / Qwen3.8)
+## DSpark (Qwen3.5 / Qwen3.8, North-Mini-Code, Spark)
 
 DSpark drafters (DeepSeek's DeepSpec, also trained with SpecForge) are DFlash drafters with a low-rank Markov head:
 each draft's logits gain a bias keyed on the previous token, so the drafts chain across the block. They draft from
 every row of the block, the anchor included, so a block of 7 yields 7 drafts and an 8-wide verify. Pass one as
-`--mtp-model`; inference.rs detects it from `architectures` (`DSparkDraftModel`, `Qwen3DSparkModel`):
+`--mtp-model`, as a safetensors repository or a `.gguf` file; inference.rs detects it from `architectures`
+(`DSparkDraftModel`, `Qwen3DSparkModel`, `CohereDSparkModel`, `SparkX25DSparkDraftModel`), the speculators format's
+`speculators_model_type`, or the GGUF's metadata:
 
 ```bash
 inference serve -m Qwen/Qwen3.8-27B --quant 4 \
@@ -226,8 +229,20 @@ inference serve -m Qwen/Qwen3.8-27B --quant 4 \
 ```
 
 Drafting is greedy (the Markov chain picks the argmax at each position, as the reference does), and a drafter that
-ships its own YaRN scaling uses it. Not yet supported: the confidence head's early cutoff (the head loads but is
-unused), the speculators export format (`DSparkSpeculator`), reduced draft vocabularies, and non-Qwen3 backbones.
+ships its own YaRN scaling uses it. The Markov head may be `vanilla`, `gated` or `rnn` (a recurrent state carried across
+the block). A drafter over a reduced vocabulary scores with its own `lm_head` and names the target's tokens through its
+`d2t` table. The confidence head's early cutoff is not supported: the head loads but is unused.
+
+CohereLabs' drafter for North-Mini-Code (an `rnn` head over 32,000 tokens) and iFlytek's for Spark X2.6 4B load the same
+way:
+
+```bash
+inference serve -m XHToken/Spark-X2.6-4B --mtp-model XHToken/Spark-X2.6-4B-DSpark
+```
+
+On an RTX 3090, Spark's 7 drafts take the Q8_0 target from 149 to 273 tok/s on code and 368 on a word problem, and lose
+10% on open prose. On the MoE targets fewer drafts pay better: North-Mini-Code gains at 3 on code and math only, and
+Qwen3.6 35B's reduced-vocabulary drafter (RedHatAI) gains at 4 on every prompt tried, 249 against 166 tok/s on code.
 
 Published DSpark drafters attend to the whole context rather than a window. On CUDA such a drafter (and any DFlash
 drafter with a full-attention layer) keeps its context in the target's paged KV cache as extra layers, at the model's

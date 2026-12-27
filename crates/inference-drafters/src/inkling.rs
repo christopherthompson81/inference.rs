@@ -437,11 +437,8 @@ impl RnnMarkovHead {
             let raw = Tensor::cat(&[&state, &prev_rows], 1)?
                 .matmul(&self.step_w)?
                 .add(&context.i((.., s))?)?;
-            let gate = inference_tensor::nn::ops::sigmoid(&raw.narrow(1, 0, r)?)?;
-            let cand = raw.narrow(1, r, r)?.tanh()?;
-            let keep = (&gate * &state)?;
-            state = (keep + ((1.0 - &gate)? * cand)?)?;
-            let latent = raw.narrow(1, 2 * r, r)?.tanh()?;
+            let latent;
+            (state, latent) = crate::markov::gated_step(&raw, &state)?;
             // the softcap keeps the order, so the fused pick skips it
             #[cfg(feature = "cuda")]
             if let Some(pick) = inference_nn::cuda::inkling::markov_pick(

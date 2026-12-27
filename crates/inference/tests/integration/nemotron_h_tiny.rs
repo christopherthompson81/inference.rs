@@ -611,6 +611,38 @@ async fn a_dspark_drafter_drafts_on_cuda_without_changing_greedy_output() -> any
     external_drafter_keeps_greedy_output(&drafter, DSPARK_BLOCK).await
 }
 
+// the recurrent head over a reduced vocabulary, inside the drafter's decode graph
+#[tokio::test]
+async fn a_cohere_dspark_drafter_drafts_on_cuda_without_changing_greedy_output()
+-> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let drafter = tiny_drafter::tiny_cohere_dspark(
+        &DRAFTER_TARGET,
+        DSPARK_BLOCK,
+        DSPARK_WINDOW,
+        DSPARK_MARKOV_RANK,
+    )?;
+    external_drafter_keeps_greedy_output(&drafter, DSPARK_BLOCK).await
+}
+
+// Spark's gated layers and tap norms, inside the drafter's decode graph
+#[tokio::test]
+async fn a_spark_dspark_drafter_drafts_on_cuda_without_changing_greedy_output() -> anyhow::Result<()>
+{
+    if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    let drafter = tiny_drafter::tiny_spark_dspark(
+        &DRAFTER_TARGET,
+        DSPARK_BLOCK,
+        DSPARK_WINDOW,
+        DSPARK_MARKOV_RANK,
+    )?;
+    external_drafter_keeps_greedy_output(&drafter, DSPARK_BLOCK).await
+}
+
 // LiLiCorr with every layer windowed, as Bolt's: its scorer reads each sequence's last committed row inside the graph
 #[tokio::test]
 async fn a_lilicorr_drafter_drafts_on_cuda_without_changing_greedy_output() -> anyhow::Result<()> {

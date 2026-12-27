@@ -23,12 +23,16 @@ use inference_tensor::{D, DType, Device, IndexOp, Module, Result, Tensor};
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 use inference_tensor::{Var, cuda_backend::cudarc::driver::CudaStream};
 
+mod formats;
 mod gguf;
 use inference_nn::kv_cache::PagedAuxiliaryPrefixState;
 
 use crate::dspine::{BridgeStash, DSpineHead, DSpineKeys, DSpineSpec, SecondPass, TailInputs};
 use crate::lilicorr::{LiLiCorrHead, LiLiCorrSpec, ScoreInputs};
-use inference_nn::layers::{RmsNorm, YarnRopeConfig, yarn_inv_freq_and_attention_factor};
+use crate::markov::MarkovHead;
+use inference_nn::layers::{
+    Activation, RmsNorm, YarnRopeConfig, yarn_inv_freq_and_attention_factor,
+};
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 use inference_nn::paged_attention::AuxiliaryPagedLayers;
 
@@ -63,6 +67,8 @@ pub const DEFAULT_MAX_DRAFTS: usize = 7;
 // depths an autotuned DFlash drafter chooses between, up to its n_predict (DSpine's 15-draft block reaches 11 and 15)
 pub const AUTO_DEPTHS: [usize; 5] = [3, 5, 7, 11, 15];
 const DSPARK_MARKOV_HEAD_TYPE: &str = "vanilla";
+const DSPARK_RNN_HEAD_TYPE: &str = "rnn";
+const ROPE_INTERLEAVED: &str = "interleave";
 const SLIDING_ATTENTION: &str = "sliding_attention";
 use inference_nn::speculative::{DSPINE_ARCHITECTURE as DSPINE, LILICORR_ARCHITECTURE};
 // Eager forwards use this cache; CUDA graphs derive RoPE from their replayed position inputs.
@@ -317,6 +323,12 @@ pub struct DFlashConfig {
     // rows past it are padding)
     pub final_logit_softcapping: Option<f64>,
     pub logit_vocab_size: Option<usize>,
+    // the MLP's gate activation, SiLU when unnamed
+    pub hidden_act: Option<Activation>,
+    // `interleave` rotates adjacent pairs of a head's dimensions, where the default rotates its halves
+    pub rope_style: Option<String>,
+    // a sliding layer's rows all see the window before the block and the whole block
+    pub window_before_block: Option<bool>,
     #[serde(default)]
     pub dflash_config: DFlashSpecificConfig,
     // DSpine: the serial refinement table, beside `dflash_config.selected_prefix_last_write_refine`
@@ -617,7 +629,7 @@ impl DFlashConfig {
         }
     }
 
-    /// DSpark's Markov head rank, or None when the drafter has no head; only the vanilla head exists.
+    /// DSpark's Markov head rank, or None when the drafter has no head.
     fn markov_rank(&self) -> Result<Option<usize>> {
         let rank = self.markov_rank.filter(|rank| *rank > 0);
         let rnn =
@@ -626,18 +638,41 @@ impl DFlashConfig {
             && !rnn
             && let Some(kind) = self.markov_head_type.as_deref()
             && kind != DSPARK_MARKOV_HEAD_TYPE
+            && kind != DSPARK_RNN_HEAD_TYPE
         {
             inference_tensor::bail!("DSpark markov_head_type `{kind}` is unsupported");
         }
-        if let Some(draft_vocab) = self.draft_vocab_size
-            && draft_vocab != self.vocab_size
+        Ok(rank)
+    }
+
+    /// The drafter's own vocabulary where it is smaller than its target's.
+    fn reduced_vocab(&self) -> Result<Option<usize>> {
+        let reduced = self
+            .draft_vocab_size
+            .filter(|&draft| draft != self.vocab_size);
+        if let Some(draft) = reduced
+            && (draft > self.vocab_size
+                || self.is_v2()
+                || self.is_ubtree()
+                || self.is_dspine()
+                || self.is_inkling()
+                || self.is_lilicorr())
         {
             inference_tensor::bail!(
-                "DSpark drafts over a reduced vocabulary ({draft_vocab} of {}), which is unsupported",
+                "{:?} drafting over a vocabulary of {draft} for a target's {} is unsupported",
+                self.architectures,
                 self.vocab_size
             );
         }
-        Ok(rank)
+        Ok(reduced)
+    }
+
+    fn rotates_adjacent_pairs(&self) -> Result<bool> {
+        match self.rope_style.as_deref() {
+            None => Ok(false),
+            Some(ROPE_INTERLEAVED) => Ok(true),
+            Some(other) => inference_tensor::bail!("DFlash rope_style `{other}` is unsupported"),
+        }
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -718,56 +753,35 @@ impl DFlashConfig {
     }
 }
 
-/// DSpark's low-rank bigram bias: draft i's logits gain `w2 . w1[prev]`, prev being the anchor for the first draft
-/// and the previous biased pick after it, so the picks chain greedily across the block as in the reference.
-struct MarkovHead {
-    // [vocab, rank]
-    w1: Tensor,
-    w2: Arc<dyn QuantMethod>,
+/// A drafter's head over a reduced vocabulary, with the target id of each of its rows.
+struct OwnHead {
+    linear: Arc<dyn QuantMethod>,
+    // `[draft vocab]` u32
+    target_ids: Tensor,
 }
 
-impl MarkovHead {
-    fn load(vb: ShardedVarBuilder, vocab: usize, rank: usize, device: &Device) -> Result<Self> {
-        let w2 = match modelopt_nvfp4(&vb.pp("markov_w2"), vocab, rank)? {
-            Some(weight) => gguf_nvfp4_linear(&[weight], device)?.0,
-            None => linear_from_weight(
-                vb.pp("markov_w2").get((vocab, rank), "weight")?,
-                None,
-                device,
-            )?,
-        };
-        Ok(Self {
-            w1: vb.pp("markov_w1").get((vocab, rank), "weight")?,
-            w2,
-        })
-    }
-
-    /// Greedy picks `[batch, drafts]` from base logits `[batch, drafts, vocab]` and each row's anchor `[batch]`.
-    fn chain_greedy(&self, logits: &Tensor, anchors: &Tensor) -> Result<Tensor> {
-        let drafts = logits.dim(1)?;
-        let mut prev = anchors.clone();
-        let mut picks = Vec::with_capacity(drafts);
-        for i in 0..drafts {
-            let bias = self
-                .w2
-                .forward(&self.w1.index_select(&prev, 0)?)?
-                .to_dtype(logits.dtype())?;
-            prev = (logits.i((.., i))? + bias)?.argmax(D::Minus1)?;
-            picks.push(prev.clone());
-        }
-        Tensor::stack(&picks, 1)
-    }
+/// `weight` `[heads * head_dim, hidden]` of a projection trained for RoPE over adjacent pairs, with each head's rows
+/// reordered (even ones first) for RoPE over halves.
+fn half_split_rows(weight: &Tensor, head_dim: usize) -> Result<Tensor> {
+    let (rows, cols) = weight.dims2()?;
+    weight
+        .reshape((rows / head_dim, head_dim / 2, 2, cols))?
+        .transpose(1, 2)?
+        .contiguous()?
+        .reshape((rows, cols))
 }
 
 enum Markov {
-    Vanilla(MarkovHead),
-    Recurrent(crate::inkling::RnnMarkovHead),
+    Chained(MarkovHead),
+    Inkling(crate::inkling::RnnMarkovHead),
 }
 
 // how context rows become each draft layer's keys and values
 enum ContextProjection {
     // one `fc` over the taps side by side, normalized, then every layer's K and V in one product
     Fused {
+        // each tap's norm ahead of `fc`, on drafters that have them
+        tap_norms: Vec<RmsNorm>,
         fc: Arc<dyn QuantMethod>,
         hidden_norm: RmsNorm,
         kv_proj: Arc<dyn QuantMethod>,
@@ -1654,8 +1668,10 @@ pub(crate) fn topk_rows(logits: &Tensor, k: usize) -> Result<TopkRows> {
 struct DFlashLayer {
     qkv_proj: Arc<dyn QuantMethod>,
     o_proj: Arc<dyn QuantMethod>,
-    q_norm: RmsNorm,
-    k_norm: RmsNorm,
+    // None on a drafter that norms neither
+    qk_norms: Option<(RmsNorm, RmsNorm)>,
+    // a sigmoid gate per head on the attention's output, read from its input
+    head_gate: Option<Arc<dyn QuantMethod>>,
     input_layernorm: RmsNorm,
     post_attention_layernorm: RmsNorm,
     gate_up_proj: Arc<dyn QuantMethod>,
@@ -2256,6 +2272,8 @@ pub struct DFlashDraftModel {
     block_size: usize,
     draft_row_offset: usize,
     markov: Option<Markov>,
+    own_head: Option<OwnHead>,
+    activation: Activation,
     lilicorr: Option<LiLiCorrHead>,
     // what the drafting head reads of each sequence's last committed row (Inkling 2's recurrent head, LiLiCorr)
     head_contexts: Mutex<HashMap<usize, Tensor>>,
@@ -3078,14 +3096,12 @@ fn drafter_config_text(config: &MtpConfig) -> Result<Option<String>> {
     let raw = fs::read_to_string(path.join("config.json")).map_err(|e| {
         inference_tensor::Error::Msg(format!("failed to read MTP model config: {e}"))
     })?;
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(Some(raw));
+    };
     // an Inkling 2 checkpoint's own drafter is described by its `mtp_config`
-    let inkling = serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|value| crate::inkling::drafter_config(&value));
-    Ok(Some(match inkling {
-        Some(config) => config.to_string(),
-        None => raw,
-    }))
+    let config = crate::inkling::drafter_config(&value).or_else(|| formats::drafter_config(&value));
+    Ok(Some(config.map_or(raw, |config| config.to_string())))
 }
 
 pub fn peek_config(config: &MtpConfig) -> Result<Option<DFlashConfig>> {
@@ -3200,6 +3216,14 @@ pub struct DFlashGraphProposalInputs<'a> {
 }
 
 impl DFlashDraftModel {
+    /// The head that scores the drafts: the drafter's own over a reduced vocabulary, else the target's.
+    pub fn scoring_head(&self, target: Arc<dyn QuantMethod>) -> Arc<dyn QuantMethod> {
+        match &self.own_head {
+            Some(own) => own.linear.clone(),
+            None => target,
+        }
+    }
+
     pub fn evict_cuda_graphs_lru(&self, max_entries: usize) -> usize {
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         {
@@ -3246,6 +3270,8 @@ impl DFlashDraftModel {
         }
         let yarn = cfg.rope_yarn(yarn_rope_config)?;
         let markov_rank = cfg.markov_rank()?;
+        let reduced_vocab = cfg.reduced_vocab()?;
+        let adjacent_pairs = cfg.rotates_adjacent_pairs()?;
         if cfg.hidden_size != target_hidden_size {
             inference_tensor::bail!(
                 "DFlash hidden size {} does not match target hidden size {target_hidden_size}",
@@ -3353,9 +3379,33 @@ impl DFlashDraftModel {
             let q_size = cfg.num_attention_heads * head_dim;
             let kv_size = cfg.num_key_value_heads * head_dim;
             // a cached drafter reads none of these, its context projection included (Inkling 2's projects its own)
-            if gguf.is_none() && (!cached || cfg.is_inkling()) {
-                context_kv_weights.push(host_attn.pp("k_proj").get((kv_size, hidden), "weight")?);
-                context_kv_weights.push(host_attn.pp("v_proj").get((kv_size, hidden), "weight")?);
+            let qkv_weights = (gguf.is_none() && (!cached || cfg.is_inkling()))
+                .then(|| -> Result<[Tensor; 3]> {
+                    let [mut q, mut k, v] = if host_attn.contains_tensor("q_k_v_proj.weight") {
+                        let fused = host_attn
+                            .pp("q_k_v_proj")
+                            .get((q_size + 2 * kv_size, hidden), "weight")?;
+                        [
+                            fused.narrow(0, 0, q_size)?,
+                            fused.narrow(0, q_size, kv_size)?,
+                            fused.narrow(0, q_size + kv_size, kv_size)?,
+                        ]
+                    } else {
+                        [
+                            host_attn.pp("q_proj").get((q_size, hidden), "weight")?,
+                            host_attn.pp("k_proj").get((kv_size, hidden), "weight")?,
+                            host_attn.pp("v_proj").get((kv_size, hidden), "weight")?,
+                        ]
+                    };
+                    if adjacent_pairs {
+                        q = half_split_rows(&q, head_dim)?;
+                        k = half_split_rows(&k, head_dim)?;
+                    }
+                    Ok([q, k, v])
+                })
+                .transpose()?;
+            if let Some([_, k, v]) = &qkv_weights {
+                context_kv_weights.extend([k.clone(), v.clone()]);
             }
             let qkv_proj = match stacked(&layer_tensors(
                 i,
@@ -3363,18 +3413,20 @@ impl DFlashDraftModel {
             ))? {
                 Some(linear) => linear,
                 None => linears.linear(&format!("layers.{i}.qkv_proj"), || {
-                    let q_weight = host_attn.pp("q_proj").get((q_size, hidden), "weight")?;
-                    let (k_weight, v_weight) = (
-                        &context_kv_weights[context_kv_weights.len() - 2],
-                        &context_kv_weights[context_kv_weights.len() - 1],
-                    );
-                    Tensor::cat(&[&q_weight, k_weight, v_weight], 0)
+                    let weights = qkv_weights
+                        .as_ref()
+                        .expect("read unless a cache holds every projection");
+                    Tensor::cat(weights, 0)
                 })?,
             };
             let o_proj = match stacked(&layer_tensors(i, &["attn_output.weight"]))? {
                 Some(linear) => linear,
                 None => linears.linear(&format!("layers.{i}.o_proj"), || {
-                    host_attn.pp("o_proj").get((hidden, q_size), "weight")
+                    let name = ["o_proj", "out_proj"]
+                        .into_iter()
+                        .find(|name| host_attn.contains_tensor(&format!("{name}.weight")))
+                        .unwrap_or("o_proj");
+                    host_attn.pp(name).get((hidden, q_size), "weight")
                 })?,
             };
             let nvfp4 = (
@@ -3432,12 +3484,36 @@ impl DFlashDraftModel {
                         .to_dtype(DType::F32)
                 })
                 .transpose()?;
+            let qk_norms = vb_attn
+                .contains_tensor("q_norm.weight")
+                .then(|| -> Result<_> {
+                    if adjacent_pairs {
+                        inference_tensor::bail!(
+                            "a DFlash drafter with an interleaved RoPE and Q/K norms is unsupported"
+                        );
+                    }
+                    Ok((
+                        RmsNorm::new(head_dim, eps, vb_attn.pp("q_norm"))?,
+                        RmsNorm::new(head_dim, eps, vb_attn.pp("k_norm"))?,
+                    ))
+                })
+                .transpose()?;
+            // a few rows, so it stays at the drafter's dtype
+            let head_gate = vb_attn
+                .contains_tensor("g_proj.weight")
+                .then(|| {
+                    let weight = vb_attn
+                        .pp("g_proj")
+                        .get((cfg.num_attention_heads, hidden), "weight")?;
+                    linear_from_weight(weight, None, device)
+                })
+                .transpose()?;
             layers.push(DFlashLayer {
                 sinks,
+                qk_norms,
+                head_gate,
                 qkv_proj,
                 o_proj,
-                q_norm: RmsNorm::new(head_dim, eps, vb_attn.pp("q_norm"))?,
-                k_norm: RmsNorm::new(head_dim, eps, vb_attn.pp("k_norm"))?,
                 input_layernorm: RmsNorm::new(hidden, eps, vb_l.pp("input_layernorm"))?,
                 post_attention_layernorm: RmsNorm::new(
                     hidden,
@@ -3490,24 +3566,41 @@ impl DFlashDraftModel {
                         .linear("fc", || vb_host.pp("fc").get((hidden, fc_cols), "weight"))?,
                 },
             };
+            let taps = target_layer_ids.len();
+            let tap_norms = if vb.contains_tensor(gguf::TAP_NORM_ROWS) {
+                let rows = vb.get((taps, hidden), gguf::TAP_NORM_ROWS)?;
+                (0..taps)
+                    .map(|i| RmsNorm::from_w(rows.i(i)?, eps))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                (0..taps)
+                    .map(|i| vb.pp("fc_norm").pp(i))
+                    .filter(|vb| vb.contains_tensor("weight"))
+                    .map(|vb| RmsNorm::new(hidden, eps, vb))
+                    .collect::<Result<Vec<_>>>()?
+            };
+            if !tap_norms.is_empty() && tap_norms.len() != target_layer_ids.len() {
+                inference_tensor::bail!("the drafter norms only some of its taps");
+            }
             ContextProjection::Fused {
+                tap_norms,
                 fc,
                 hidden_norm: RmsNorm::new(hidden, eps, vb.pp("hidden_norm"))?,
                 kv_proj,
             }
         };
         #[cfg(feature = "cuda")]
-        let context_k_norm_weights = if device.is_cuda() {
-            let weights = (0..layers.len())
-                .map(|i| match &context {
-                    ContextProjection::DFlare(dflare) => dflare.k_norms[i].weight().clone(),
-                    ContextProjection::Fused { .. } => layers[i].k_norm.weight().clone(),
-                })
-                .collect::<Vec<_>>();
-            Some(Tensor::stack(&weights, 0)?)
-        } else {
-            None
-        };
+        let context_k_norm_weights = (0..layers.len())
+            .map(|i| match &context {
+                ContextProjection::DFlare(dflare) => Some(dflare.k_norms[i].weight().clone()),
+                ContextProjection::Fused { .. } => {
+                    layers[i].qk_norms.as_ref().map(|(_, k)| k.weight().clone())
+                }
+            })
+            .collect::<Option<Vec<_>>>()
+            .filter(|_| device.is_cuda())
+            .map(|weights| Tensor::stack(&weights, 0))
+            .transpose()?;
         let dspine_spec = cfg
             .is_dspine()
             .then(|| -> Result<DSpineSpec> {
@@ -3543,7 +3636,48 @@ impl DFlashDraftModel {
                 })
             })
             .transpose()?;
+        let own_head = reduced_vocab
+            .map(|draft_vocab| -> Result<OwnHead> {
+                let linear = match stacked(&["output.weight".to_string()])? {
+                    Some(linear) => linear,
+                    None => linears.linear("lm_head", || {
+                        vb_host.pp("lm_head").get((draft_vocab, hidden), "weight")
+                    })?,
+                };
+                let ids = inference_nn::speculative::draft_target_ids(
+                    &vb_host,
+                    gguf.as_deref(),
+                    draft_vocab,
+                    cfg.vocab_size,
+                )?;
+                Ok(OwnHead {
+                    linear,
+                    target_ids: Tensor::from_vec(ids, draft_vocab, device)?,
+                })
+            })
+            .transpose()?;
         linears.finish();
+        let gguf_mask = vb_host
+            .contains_tensor(gguf::MASK_EMBEDDINGS)
+            .then(|| -> Result<Tensor> {
+                let rows = vb_host
+                    .get((cfg.block_size() - 1, hidden), gguf::MASK_EMBEDDINGS)?
+                    .to_dtype(DType::F32)?;
+                let first = rows.narrow(0, 0, 1)?;
+                if rows
+                    .broadcast_sub(&first)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?
+                    > 0.0
+                {
+                    inference_tensor::bail!(
+                        "a DSpark drafter whose mask rows differ by position is unsupported"
+                    );
+                }
+                first.reshape(hidden)?.to_dtype(dtype)?.to_device(device)
+            })
+            .transpose()?;
         let inkling_mask = crate::inkling::mask_embedding(&vb_host, hidden, dtype, device)?;
         let mask_embedding = vb_host
             .pp("embed_tokens")
@@ -3567,7 +3701,8 @@ impl DFlashDraftModel {
                     .to_device(device)
             })
             .transpose()?
-            .or(inkling_mask);
+            .or(inkling_mask)
+            .or(gguf_mask);
         let selector = if cfg.is_ubtree() {
             Some(CandidateSelector::load_ubtree(
                 vb.pp(crate::ubtree::SELECTOR_PREFIX),
@@ -3587,7 +3722,7 @@ impl DFlashDraftModel {
                             "Inkling 2's drafter needs the target's softcap",
                         )
                     })?;
-                    return Ok(Markov::Recurrent(crate::inkling::RnnMarkovHead::load(
+                    return Ok(Markov::Inkling(crate::inkling::RnnMarkovHead::load(
                         vb.pp("markov_head"),
                         vb_host.pp("markov_head"),
                         crate::inkling::RnnShape {
@@ -3600,12 +3735,33 @@ impl DFlashDraftModel {
                         },
                     )?));
                 }
-                Ok(Markov::Vanilla(MarkovHead::load(
-                    vb.pp("markov_head"),
-                    cfg.vocab_size,
-                    rank,
-                    device,
-                )?))
+                let vb = vb.pp("markov_head");
+                let draft_vocab = reduced_vocab.unwrap_or(cfg.vocab_size);
+                let w2 = match modelopt_nvfp4(&vb.pp("markov_w2"), draft_vocab, rank)? {
+                    Some(weight) => gguf_nvfp4_linear(&[weight], device)?.0,
+                    None => match stacked(&["markov_w2.weight".to_string()])? {
+                        Some(linear) => linear,
+                        None => linear_from_weight(
+                            vb.pp("markov_w2").get((draft_vocab, rank), "weight")?,
+                            None,
+                            device,
+                        )?,
+                    },
+                };
+                let joint = (cfg.markov_head_type.as_deref() == Some(DSPARK_RNN_HEAD_TYPE))
+                    .then(|| {
+                        let vb = vb.pp("joint_proj");
+                        crate::markov::JointProjection::new(
+                            &vb.get((3 * rank, 2 * rank + hidden), "weight")?,
+                            &vb.get(3 * rank, "bias")?,
+                        )
+                    })
+                    .transpose()?;
+                Ok(Markov::Chained(MarkovHead {
+                    w1: vb.pp("markov_w1").get((cfg.vocab_size, rank), "weight")?,
+                    w2,
+                    joint,
+                }))
             })
             .transpose()?;
         let dspine = dspine_spec
@@ -3686,9 +3842,11 @@ impl DFlashDraftModel {
             block_size: cfg.block_size(),
             draft_row_offset: cfg.draft_row_offset(),
             markov,
+            own_head,
+            activation: cfg.hidden_act.unwrap_or(Activation::Silu),
             lilicorr,
             head_contexts: Mutex::new(HashMap::new()),
-            windows_from_block_start: cfg.is_inkling(),
+            windows_from_block_start: cfg.is_inkling() || cfg.window_before_block == Some(true),
             dspine,
             #[cfg(all(feature = "cuda", target_family = "unix"))]
             full_attention: cfg.auxiliary_paged_layers().is_some(),
@@ -4614,12 +4772,24 @@ impl DFlashDraftModel {
         let packed = gather_ctx_taps(taps, flat_row_indices, &self.device)?;
         let (raw_k, v_all, head_context) = match &self.context {
             ContextProjection::Fused {
+                tap_norms,
                 fc,
                 hidden_norm,
                 kv_proj,
             } => {
-                let ctx_hidden =
-                    hidden_norm.forward(&fc.forward(&packed.to_dtype(self.dtype)?)?)?;
+                let mut packed = packed.to_dtype(self.dtype)?;
+                if !tap_norms.is_empty() {
+                    let width = packed.dim(D::Minus1)? / tap_norms.len();
+                    let normed = tap_norms
+                        .iter()
+                        .enumerate()
+                        .map(|(i, norm)| {
+                            norm.forward(&packed.narrow(D::Minus1, i * width, width)?.contiguous()?)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    packed = Tensor::cat(&normed, D::Minus1)?;
+                }
+                let ctx_hidden = hidden_norm.forward(&fc.forward(&packed)?)?;
                 let all_kv = kv_proj
                     .forward(&ctx_hidden)?
                     .squeeze(0)?
@@ -4643,7 +4813,7 @@ impl DFlashDraftModel {
                 let packed = packed.squeeze(0)?;
                 let (k, v) =
                     dflare.project(&packed, self.num_kv_heads, self.head_dim, self.dtype)?;
-                let head_context = matches!(self.markov, Some(Markov::Recurrent(_)))
+                let head_context = matches!(self.markov, Some(Markov::Inkling(_)))
                     .then(|| dflare.head_context(&packed))
                     .transpose()?;
                 (k, v, head_context)
@@ -4656,7 +4826,9 @@ impl DFlashDraftModel {
                 .checked_add(entry.rows)
                 .is_some_and(|end| end <= ROPE_CACHE_LEN)
         }) {
-            if let Some(norm_weights) = &self.context_k_norm_weights {
+            if let (Some(norm_weights), Some(norm)) =
+                (&self.context_k_norm_weights, self.context_k_norm(0))
+            {
                 let mut positions = Vec::with_capacity(total);
                 for entry in entries {
                     for position in entry.start_pos..entry.start_pos + entry.rows {
@@ -4671,7 +4843,7 @@ impl DFlashDraftModel {
                     &self.rope_table.0,
                     &self.rope_table.1,
                     &positions,
-                    self.layers[0].k_norm.eps() as f32,
+                    norm.eps() as f32,
                 )?
             } else {
                 None
@@ -4697,7 +4869,11 @@ impl DFlashDraftModel {
             let (cos, sin) = (Tensor::cat(&coss, 0)?, Tensor::cat(&sins, 0)?);
             let mut ks = Vec::with_capacity(self.layers.len());
             for i in 0..self.layers.len() {
-                let k = self.context_k_norm(i).forward(&raw_k.narrow(0, i, 1)?)?;
+                let raw = raw_k.narrow(0, i, 1)?;
+                let k = match self.context_k_norm(i) {
+                    Some(norm) => norm.forward(&raw)?,
+                    None => raw,
+                };
                 let k = self.rope(&k, &cos, &sin)?;
                 ks.push(k.squeeze(0)?);
             }
@@ -4713,10 +4889,10 @@ impl DFlashDraftModel {
     }
 
     // layer `i`'s norm of its context keys: its own (Inkling 2's) or its block keys'
-    fn context_k_norm(&self, i: usize) -> &RmsNorm {
+    fn context_k_norm(&self, i: usize) -> Option<&RmsNorm> {
         match &self.context {
-            ContextProjection::DFlare(dflare) => &dflare.k_norms[i],
-            ContextProjection::Fused { .. } => &self.layers[i].k_norm,
+            ContextProjection::DFlare(dflare) => Some(&dflare.k_norms[i]),
+            ContextProjection::Fused { .. } => self.layers[i].qk_norms.as_ref().map(|(_, k)| k),
         }
     }
 
@@ -5262,7 +5438,7 @@ impl DFlashDraftModel {
     /// Each sequence's drafting-head context `[bucket, hidden]`, rows past the sequences zero; None for a drafter
     /// whose head reads none.
     fn stacked_head_contexts(&self, seq_ids: &[usize], bucket: usize) -> Result<Option<Tensor>> {
-        if !matches!(self.markov, Some(Markov::Recurrent(_))) && self.lilicorr.is_none() {
+        if !matches!(self.markov, Some(Markov::Inkling(_))) && self.lilicorr.is_none() {
             return Ok(None);
         }
         let contexts = self
@@ -5486,7 +5662,7 @@ impl DFlashDraftModel {
                 .reshape((batch, block, self.num_kv_heads, self.head_dim))?
                 .transpose(1, 2)?;
             #[cfg(feature = "cuda")]
-            let fused_qk = {
+            let fused_qk = if let Some((q_norm, k_norm)) = &layer.qk_norms {
                 let cos = q_cos.reshape((batch * block, ()))?;
                 let sin = q_sin.reshape((batch * block, ()))?;
                 let output_layout = match attention_layout {
@@ -5501,15 +5677,17 @@ impl DFlashDraftModel {
                 inference_nn::ops::try_cuda_qk_rms_norm_rope(
                     &q_input,
                     Some(&k_input),
-                    layer.q_norm.weight(),
-                    Some(layer.k_norm.weight()),
-                    layer.q_norm.eps() as f32,
-                    layer.k_norm.eps() as f32,
+                    q_norm.weight(),
+                    Some(k_norm.weight()),
+                    q_norm.eps() as f32,
+                    k_norm.eps() as f32,
                     &cos,
                     &sin,
                     true,
                     output_layout,
                 )?
+            } else {
+                None
             };
             #[cfg(not(feature = "cuda"))]
             let fused_qk: Option<(Tensor, Option<Tensor>)> = None;
@@ -5517,12 +5695,14 @@ impl DFlashDraftModel {
                 Some((q, Some(k))) => (q, k),
                 Some((_, None)) => unreachable!("DFlash fused Q/K omitted K output"),
                 None => {
+                    let (q, k) = match &layer.qk_norms {
+                        Some((q_norm, k_norm)) => {
+                            (q_norm.forward(&q_input)?, k_norm.forward(&k_input)?)
+                        }
+                        None => (q_input.contiguous()?, k_input.contiguous()?),
+                    };
                     let (q, k) = inference_quant::rotary::apply_rotary_qk_preselected(
-                        &layer.q_norm.forward(&q_input)?,
-                        &layer.k_norm.forward(&k_input)?,
-                        q_cos,
-                        q_sin,
-                        true,
+                        &q, &k, q_cos, q_sin, true,
                     )?;
                     match attention_layout {
                         DraftAttentionLayout::HeadsFirst => (q.contiguous()?, k.contiguous()?),
@@ -5545,7 +5725,14 @@ impl DFlashDraftModel {
                 #[cfg(all(feature = "cuda", target_family = "unix"))]
                 DraftAttentionLayout::TokensFirst => v_tokens,
             };
-            let out = attention(layer_idx, layer, &q, &k_noise, &v_noise)?;
+            let mut out = attention(layer_idx, layer, &q, &k_noise, &v_noise)?;
+            if let Some(gate) = &layer.head_gate {
+                let gate = inference_tensor::nn::ops::sigmoid(&gate.forward(&x)?)?;
+                out = out
+                    .reshape((batch, block, self.num_heads, self.head_dim))?
+                    .broadcast_mul(&gate.unsqueeze(D::Minus1)?)?
+                    .reshape((batch, block, q_size))?;
+            }
             let mut out = layer.o_proj.forward(&out)?;
             if let (Some(conv), Some(kernel)) = (&layer.attention_conv, attn_kernel) {
                 out = conv.finish(&out, &kernel)?;
@@ -5566,7 +5753,7 @@ impl DFlashDraftModel {
             let mut out = match inference_nn::ops::try_fused_split_glu_quantized_forward(
                 &gate_up,
                 self.intermediate_size,
-                inference_nn::layers::Activation::Silu,
+                self.activation,
                 &*layer.down_proj,
             )? {
                 Some(output) => output,
@@ -5574,7 +5761,7 @@ impl DFlashDraftModel {
                     let inter = inference_nn::ops::split_mul_and_act(
                         &gate_up,
                         self.intermediate_size,
-                        inference_nn::layers::Activation::Silu,
+                        self.activation,
                     )?;
                     layer.down_proj.forward(&inter)?
                 }
@@ -6130,15 +6317,18 @@ impl DFlashDraftModel {
         anchors: &Tensor,
         lm_head: &dyn QuantMethod,
     ) -> Result<Tensor> {
+        let target_ids = self.own_head.as_ref().map(|own| &own.target_ids);
         match &self.markov {
-            Some(Markov::Vanilla(markov)) => markov.chain_greedy(logits, anchors),
-            Some(Markov::Recurrent(markov)) => {
+            Some(Markov::Chained(markov)) => {
+                markov.chain_greedy(&drafted.rows, logits, anchors, target_ids)
+            }
+            Some(Markov::Inkling(markov)) => {
                 let contexts = drafted.head_context.as_ref().ok_or_else(|| {
                     inference_tensor::Error::msg("a recurrent Markov head needs each context")
                 })?;
                 markov.chain_greedy(&drafted.rows, logits, contexts, anchors, lm_head)
             }
-            None => logits.argmax(D::Minus1),
+            None => crate::markov::to_target(logits.argmax(D::Minus1)?, target_ids),
         }
     }
 
@@ -6260,7 +6450,7 @@ mod tests {
     use super::{
         ADAPT_FULL_DEPTH_MAX_BATCH, CandidateSelector, DEFAULT_BLOCK_SIZE, DFlashConfig,
         DFlashGraphHostInput, DFlashProposalBatch, DFlashSamplingInputs, DFlashSequenceEviction,
-        HyperTap, MarkovHead, SelectorSoftcap, contiguous_row_range, copy_dflash_graph_output_rows,
+        HyperTap, SelectorSoftcap, contiguous_row_range, copy_dflash_graph_output_rows,
         dflash_adaptive_env_value, dflash_adaptive_supported, dflash_graph_host_rows,
         dflash_graph_plans, dflash_graph_positions_fit, dflash_graph_precapture_shapes,
         dflash_prefix_replay, dflash_rope_from_positions, drain_dflash_lru_entries,
@@ -7082,7 +7272,12 @@ mod tests {
         assert!(cfg.markov_rank().is_err());
         let mut cfg = qwen38_dspark_config();
         cfg.draft_vocab_size = Some(32_000);
-        assert!(cfg.markov_rank().is_err());
+        assert!(matches!(cfg.reduced_vocab(), Ok(Some(32_000))));
+        cfg.draft_vocab_size = Some(300_000);
+        assert!(cfg.reduced_vocab().is_err());
+        cfg.draft_vocab_size = Some(32_000);
+        cfg.architectures = vec!["DFlash2DraftModel".to_string()];
+        assert!(cfg.reduced_vocab().is_err());
     }
 
     #[test]
@@ -7100,27 +7295,6 @@ mod tests {
             .rope_yarn(Some(&qwen35_target_yarn()))
             .expect_err("two YaRN scalings must not compose silently");
         assert!(error.to_string().contains("both scale RoPE"));
-        Ok(())
-    }
-
-    #[test]
-    fn markov_head_chains_each_pick_into_the_next_bias() -> Result<()> {
-        let device = Device::Cpu;
-        // rank 1 over a vocabulary of 3: only token 1 has a latent, and its bias favours token 2
-        let w1 = Tensor::new(&[[0f32], [1.0], [0.0]], &device)?;
-        let w2 = Tensor::new(&[[0f32], [0.0], [4.0]], &device)?;
-        let head = MarkovHead {
-            w1,
-            w2: linear_from_weight(w2, None, &device)?,
-        };
-        // anchor 0 adds nothing (draft 0 is the base argmax, 1), pick 1 tips draft 1 to 2, pick 2 adds nothing again
-        let logits = Tensor::new(
-            &[[[0f32, 3.0, 0.0], [0.0, 3.0, 0.0], [0.0, 3.0, 0.0]]],
-            &device,
-        )?;
-        let anchors = Tensor::new(&[0u32], &device)?;
-        let picks = head.chain_greedy(&logits, &anchors)?.to_vec2::<u32>()?;
-        assert_eq!(picks, vec![vec![1, 2, 1]]);
         Ok(())
     }
 
@@ -7540,6 +7714,51 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rope_order_tests {
+    use super::*;
+
+    const HEAD_DIM: usize = 8;
+    const HIDDEN: usize = 3;
+    const ENTRIES: i64 = 48;
+    const ANGLES: [f32; HEAD_DIM / 2] = [0.3, 0.7, 1.1, 1.9];
+
+    fn rotated(x: &[f32], pair: impl Fn(usize) -> (usize, usize)) -> Vec<f32> {
+        let mut out = x.to_vec();
+        for (i, angle) in ANGLES.iter().enumerate() {
+            let (a, b) = pair(i);
+            out[a] = x[a] * angle.cos() - x[b] * angle.sin();
+            out[b] = x[a] * angle.sin() + x[b] * angle.cos();
+        }
+        out
+    }
+
+    // reordered rows under the half-split rotation give the product adjacent pairs do
+    #[test]
+    fn reordered_rows_rotate_as_adjacent_pairs() -> Result<()> {
+        let weight = |salt: f64| {
+            let rows = Tensor::arange(0i64, ENTRIES, &Device::Cpu)?.to_dtype(DType::F32)?;
+            ((rows * 0.37)? + salt)?
+                .sin()?
+                .reshape((2 * HEAD_DIM, HIDDEN))
+        };
+        let x = Tensor::new(&[0.4f32, -1.2, 0.9], &Device::Cpu)?.reshape((HIDDEN, 1))?;
+        let heads = |w: &Tensor| w.matmul(&x)?.reshape((2, HEAD_DIM))?.to_vec2::<f32>();
+        let (q, k) = (weight(0.0)?, weight(1.0)?);
+        let reference = heads(&q)?.into_iter().zip(heads(&k)?);
+        let ours = heads(&half_split_rows(&q, HEAD_DIM)?)?
+            .into_iter()
+            .zip(heads(&half_split_rows(&k, HEAD_DIM)?)?);
+        for ((q, k), (q_half, k_half)) in reference.zip(ours) {
+            let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+            let want = dot(&rotated(&q, |i| (2 * i, 2 * i + 1)), &k);
+            let got = dot(&rotated(&q_half, |i| (i, i + HEAD_DIM / 2)), &k_half);
+            assert!((want - got).abs() < 1e-5, "{got} vs {want}");
         }
         Ok(())
     }
