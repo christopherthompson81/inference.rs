@@ -129,9 +129,7 @@ impl FullAttention {
         let vb_sa_norms = mapper.set_device(layer_idx, vb.pp("self_attn"), false);
         let paged_attn = if use_paged_attention {
             Some(PagedAttention::new_with_fp8_attention_scales(
-                cfg.head_dim,
                 vb_sa_norms.device(),
-                None,
                 load_fp8_attention_scales(&vb_sa_norms)?,
             )?)
         } else {

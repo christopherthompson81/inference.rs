@@ -37,7 +37,6 @@ use crate::{
     vision::token_experts::TokenExperts,
 };
 
-mod alibi;
 mod eagle3;
 pub mod exaone4;
 pub mod external;
@@ -54,9 +53,9 @@ mod stream;
 pub use stream::{BuildLayer, TextPlanes};
 mod value_experts;
 
+use crate::attention::AlibiBias;
+pub use crate::attention::{Alibi, AlibiScaling};
 pub use crate::ops::ExpertGroups;
-use alibi::AlibiBias;
-pub use alibi::{Alibi, AlibiScaling};
 pub use eagle3::{EAGLE3_TAPS, Eagle3Config, Eagle3Drafter, Eagle3Target};
 pub use gated_residual::{BranchNames, GatedResidual, GatedResiduals};
 pub use latent_experts::LatentExpertsSpec;
@@ -84,6 +83,8 @@ pub(crate) const LM_HEAD: &str = "lm_head";
 const EXL3_TRELLIS: &str = "trellis";
 const WEIGHT: &str = "weight";
 const COLUMN_LENGTH_EPS: f64 = 1e-7;
+const ROW_LENGTH_MIN: f64 = 1e-12;
+const HEAD_ROWS_AT_ONCE: usize = 8192;
 // draft tokens per step when `--mtp-n-predict` names none; one MTP layer chained this deep stays well accepted
 pub const DEFAULT_MTP_N_PREDICT: usize = 2;
 /// The `vocab_size` of a stack fed embeddings alone: it loads no token table (DeepSeek-OCR-2's query encoder).
@@ -97,6 +98,7 @@ pub const PHI_ROPE_FACTORS: (&str, &str) =
     ("rope_factors_short.weight", "rope_factors_long.weight");
 // Llama 3 checkpoints may carry per-frequency rope factors under this name
 const ROPE_FREQS: &str = "rope_freqs.weight";
+const HEAD_NORMS: &str = "norms";
 
 const AMOE_LORA_TARGETS: &[AnyMoeLoraTarget] = &[
     AnyMoeLoraTarget::up("gate_proj"),
@@ -179,12 +181,47 @@ pub enum HeadWeights {
     Unquantized,
     /// To be divided by the length of each column (Ling 1).
     UnitColumns,
+    /// To be divided by the length of each row (Baichuan 2).
+    UnitRows,
+}
+
+/// The token embeddings' norm, named under the stack's prefix.
+#[derive(Clone, Copy, Debug)]
+pub struct EmbedNorm {
+    pub kind: NormKind,
+    pub name: &'static str,
 }
 
 fn unit_columns(weight: &Tensor) -> Result<Tensor> {
     let wide = weight.to_dtype(DType::F32)?;
     let lengths = (wide.sqr()?.sum_keepdim(0)?.sqrt()? + COLUMN_LENGTH_EPS)?;
     wide.broadcast_div(&lengths)?.to_dtype(weight.dtype())
+}
+
+fn unit_rows(weight: &Tensor) -> Result<Tensor> {
+    let wide = weight.to_dtype(DType::F32)?;
+    wide.broadcast_mul(&row_scales(&wide)?.unsqueeze(1)?)?
+        .to_dtype(weight.dtype())
+}
+
+/// One over the length of each row, as PyTorch's `F.normalize` bounds it.
+fn row_scales(rows: &Tensor) -> Result<Tensor> {
+    let lengths = rows.to_dtype(DType::F32)?.sqr()?.sum(D::Minus1)?.sqrt()?;
+    lengths.maximum(ROW_LENGTH_MIN)?.recip()
+}
+
+/// The same for a head whose weight stays as its file quantized it.
+fn head_row_scales(head: &dyn QuantMethod, rows: usize) -> Result<Tensor> {
+    let device = head.dtype_and_device().1;
+    let scales = (0..rows)
+        .step_by(HEAD_ROWS_AT_ONCE)
+        .map(|start| {
+            let end = rows.min(start + HEAD_ROWS_AT_ONCE);
+            let ids = Tensor::arange(start as u32, end as u32, &device)?;
+            row_scales(&head.embedding_forward(&ids, DType::F32)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Tensor::cat(&scales, 0)
 }
 
 /// The layer and final norms: RMS, Gemma's RMS over `1 + weight`, LayerNorm with or without a bias, or RMS in f32.
@@ -465,6 +502,8 @@ pub struct DecoderSpec {
     /// The eps of every norm, whatever its [`NormKind`].
     pub rms_norm_eps: f64,
     pub rope: RopeKind,
+    /// The checkpoint's queries and keys rotate in adjacent pairs, not as two halves.
+    pub adjacent_rope: bool,
     pub max_position_embeddings: usize,
     pub qkv_bias: bool,
     /// q, k and v clamped to `[-clip, clip]` after their projections (OLMo 1).
@@ -475,7 +514,7 @@ pub struct DecoderSpec {
     /// Layers that skip RoPE (NoPE).
     pub no_rope_layers: Vec<usize>,
     pub no_rope_scale: Option<NoRopeScale>,
-    /// ALiBi in place of RoPE, for eager attention alone.
+    /// ALiBi in place of RoPE.
     pub alibi: Option<Alibi>,
     /// The RoPE sliding layers take instead, as Gemma 3's local layers do.
     pub local_rope: Option<RopeKind>,
@@ -530,8 +569,7 @@ pub struct DecoderSpec {
     pub final_logit_softcap: Option<f32>,
     /// Multiplies the token embeddings, as Gemma scales them by `sqrt(hidden_size)`.
     pub embed_scale: Option<f64>,
-    /// A weightless RMS norm of the token embeddings (Muse Spark).
-    pub embed_norm: bool,
+    pub embed_norm: Option<EmbedNorm>,
     pub gated_residuals: Option<GatedResiduals>,
     /// Multiplies the output logits.
     pub logit_scale: Option<f64>,
@@ -1199,7 +1237,7 @@ pub struct StackShape<'a> {
     pub module_names: ModuleNames,
     pub learned_positions: Option<PositionTable>,
     pub embed_scale: Option<f64>,
-    pub embed_norm: bool,
+    pub embed_norm: Option<EmbedNorm>,
     pub gated_residuals: Option<&'a GatedResiduals>,
     pub final_logit_softcap: Option<f32>,
     pub mlp: MlpKind,
@@ -1248,7 +1286,7 @@ impl LayerBuilder for StandardLayers<'_> {
             }
             AttentionImplementation::Eager => None,
             AttentionImplementation::PagedAttention => {
-                let mut paged = PagedAttention::new(spec.head_dim, load.device, None)?;
+                let mut paged = PagedAttention::new(load.device)?;
                 if let Some(value_dim) = spec.value_dim {
                     paged = paged.with_value_dim(value_dim);
                 }
@@ -1512,8 +1550,8 @@ impl AttentionBlock {
                     .narrow(0, comm.rank() % world_size * num_heads, num_heads)
             })
             .transpose()?;
-        if spec.alibi.is_some() && (paged_attn.is_some() || world_size > 1) {
-            inference_tensor::bail!("ALiBi runs without PagedAttention and tensor parallelism");
+        if spec.alibi.is_some() && world_size > 1 {
+            inference_tensor::bail!("ALiBi runs without tensor parallelism");
         }
         let alibi = spec
             .alibi
@@ -1521,6 +1559,15 @@ impl AttentionBlock {
                 AlibiBias::new(alibi, num_heads, spec.max_position_embeddings, load.device)
             })
             .transpose()?;
+        let paged_attn = match &alibi {
+            Some(_)
+                if !crate::attention::paged_alibi_runs_on(load.device) && paged_attn.is_some() =>
+            {
+                inference_tensor::bail!("ALiBi runs without PagedAttention on {:?}", load.device)
+            }
+            Some(alibi) => paged_attn.map(|paged| paged.with_alibi(alibi.clone())),
+            None => paged_attn,
+        };
         Ok(Self {
             qkv,
             o_proj,
@@ -1836,8 +1883,11 @@ impl LayerAttention for AttentionBlock {
         self.sdpa_params.sliding_window
     }
     fn supports_packed_prefill(&self) -> bool {
-        if self.alibi.is_some() || self.value_dim != self.head_dim {
+        if self.value_dim != self.head_dim {
             return false;
+        }
+        if self.alibi.is_some() {
+            return self.paged_attn.is_some();
         }
         self.sdpa_params.softcap.is_none()
             || crate::attention::flash_backend_supports(self.head_dim, true)
@@ -1967,7 +2017,17 @@ impl Norm {
         eps: f64,
         vb: ShardedVarBuilder,
     ) -> Result<Self> {
-        let stored = |name| vb.get((heads, head_dim), name)?.unsqueeze(1);
+        // StableLM stores a norm for each head
+        let first = format!("{HEAD_NORMS}.0.weight");
+        let stored = |name: &str| {
+            let table = if vb.contains_tensor(&first) {
+                let norm = |head| vb.pp(HEAD_NORMS).pp(head).get(head_dim, name);
+                Tensor::stack(&(0..heads).map(norm).collect::<Result<Vec<_>>>()?, 0)?
+            } else {
+                vb.get((heads, head_dim), name)?
+            };
+            table.unsqueeze(1)
+        };
         Ok(Self::PerHead {
             weight: stored("weight")?,
             bias: match kind {
@@ -2335,7 +2395,7 @@ pub struct DecoderStack<A = AttentionBlock, F = Ffn> {
     norm_names: NormNames,
     module_names: ModuleNames,
     embed_scale: Option<f64>,
-    embed_norm: Option<Norm>,
+    embed_norm: Option<(&'static str, Norm)>,
     learned_positions: Option<(PositionTable, Tensor)>,
     dtype: DType,
     sliding_window: Option<usize>,
@@ -2639,9 +2699,10 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
         )?;
         let embed_norm = shape
             .embed_norm
-            .then(|| {
-                let vb = mapper.set_nm_device(vb_m.clone(), false);
-                Norm::new(NormKind::RmsNoWeight, embed_dim, shape.rms_norm_eps, vb)
+            .map(|EmbedNorm { kind, name }| {
+                let vb = mapper.set_nm_device(vb_m.pp(name), false);
+                let norm = Norm::new(kind, embed_dim, shape.rms_norm_eps, vb)?;
+                Ok::<_, inference_tensor::Error>((name, norm))
             })
             .transpose()?;
         let learned_positions = shape
@@ -2732,7 +2793,7 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             None => xs,
         };
         match &self.embed_norm {
-            Some(norm) => norm.forward(&xs),
+            Some((_, norm)) => norm.forward(&xs),
             None => Ok(xs),
         }
     }
@@ -2923,6 +2984,9 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
         if !self.embeds_only {
             uvb_m.pp(modules.embed_tokens).add(&self.embed_tokens);
         }
+        if let Some((name, norm)) = &self.embed_norm {
+            norm.add_residual(&uvb_m.pp(name));
+        }
         if let Some((table, weight)) = &self.learned_positions {
             uvb_m.pp(table.name).add_tensor(WEIGHT, weight.clone());
         }
@@ -2976,6 +3040,8 @@ pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     option_head: Option<crate::option_head::OptionHead>,
     final_logit_softcap: Option<f32>,
     logit_scale: Option<f64>,
+    // `(vocab)`, for a quantized head whose rows are not of unit length
+    row_scales: Option<Tensor>,
     muted: Option<MutedTokens>,
     mlp: MlpKind,
     cache: EitherCache,
@@ -3175,6 +3241,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             shape.quantization_config,
             Some(inference_quant::QuantizedConfig::Exl3 { .. })
         ) && vb_lm_head.contains_tensor(EXL3_TRELLIS);
+        let mut row_scales = None;
         let lm_head = if shape.tie_word_embeddings && !own_head {
             if shape.lm_head_bias {
                 inference_tensor::bail!("a tied lm_head with a bias is not supported");
@@ -3186,22 +3253,34 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             }
             let vb = stack.mapper.set_nm_device(vb_lm_head, loading_isq);
             let size = (shape.vocab_size, shape.hidden_size);
+            // a GGUF or a UQFF holds unit columns already
+            let own = vb.contains_tensor(WEIGHT) && vb.weight_source().is_none();
             match shape.head_weights {
-                // other sources (a GGUF, a UQFF) hold them divided already
-                HeadWeights::UnitColumns if vb.contains_tensor(WEIGHT) => {
+                HeadWeights::UnitColumns if own => {
                     let weight = unit_columns(&vb.get(size, WEIGHT)?)?;
                     ReplicatedLayer::from_linear(Linear::new(weight, None), vb)?
                 }
-                weights => ReplicatedLayer::new(
-                    shape.hidden_size,
-                    shape.vocab_size,
-                    match weights {
-                        HeadWeights::Unquantized => &None,
-                        _ => shape.quantization_config,
-                    },
-                    shape.lm_head_bias,
-                    vb,
-                )?,
+                HeadWeights::UnitRows if own => {
+                    let weight = unit_rows(&vb.get(size, WEIGHT)?)?;
+                    ReplicatedLayer::from_linear(Linear::new(weight, None), vb)?
+                }
+                weights => {
+                    let head = ReplicatedLayer::new(
+                        shape.hidden_size,
+                        shape.vocab_size,
+                        match weights {
+                            HeadWeights::Unquantized => &None,
+                            _ => shape.quantization_config,
+                        },
+                        shape.lm_head_bias,
+                        vb,
+                    )?;
+                    // llama.cpp's converter leaves the rows as they are; unit rows scale by one
+                    if weights == HeadWeights::UnitRows {
+                        row_scales = Some(head_row_scales(&*head, shape.vocab_size)?);
+                    }
+                    head
+                }
             }
         };
         let windows = if shape.window_keeps_prompt {
@@ -3217,6 +3296,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             option_head: None,
             final_logit_softcap: shape.final_logit_softcap,
             logit_scale: None,
+            row_scales,
             muted: None,
             mlp: shape.mlp,
             cache: EitherCache::Normal(NormalCache::from_types(cache_types)),
@@ -3548,6 +3628,15 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
     fn finish_logits(&self, logits: Tensor) -> Result<Tensor> {
         let logits = match self.logit_scale {
             Some(scale) => (logits * scale)?,
+            None => logits,
+        };
+        let logits = match &self.row_scales {
+            Some(scales) => {
+                let scales = scales
+                    .to_device(logits.device())?
+                    .to_dtype(logits.dtype())?;
+                logits.broadcast_mul(&scales)?
+            }
             None => logits,
         };
         let logits = match self.final_logit_softcap {

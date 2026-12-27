@@ -371,6 +371,54 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_gpt2,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Bloom,
+        build: build_bloom,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Mpt,
+        build: build_mpt,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Falcon,
+        build: build_falcon,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::BigCode,
+        build: build_bigcode,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::StableLm,
+        build: build_stablelm,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Xverse,
+        build: build_xverse,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Orion,
+        build: build_orion,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Grok,
+        build: build_grok,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Maincoder,
+        build: build_maincoder,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::ChatGlm,
+        build: build_chatglm,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Refact,
+        build: build_refact,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Baichuan,
+        build: build_baichuan,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::GptNeoX,
         build: build_gpt_neox,
     },
@@ -1870,6 +1918,211 @@ fn layer_norm_fields(
 fn build_gpt2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let (_, mut config) = layer_norm_fields(metadata)?;
     config.insert("hidden_act".into(), json!("gelu_new"));
+    Ok(JsonValue::Object(config))
+}
+
+fn build_bloom(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let (_, mut config) = layer_norm_fields(metadata)?;
+    // llama.cpp's converter writes the width where the config names no length, which none published does
+    if config["max_position_embeddings"] == config["hidden_size"] {
+        config.remove("max_position_embeddings");
+    }
+    Ok(JsonValue::Object(config))
+}
+
+fn build_mpt(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let max_bias = metadata.optional_f64("attention.max_alibi_bias")?;
+    let max_bias = max_bias.filter(|bias| *bias > 0.0);
+    let ratio = exact_div(
+        metadata,
+        "expansion_ratio",
+        fields.intermediate_size,
+        fields.hidden_size,
+    )?;
+    let mut attention = json!({
+        "alibi": max_bias.is_some(),
+        "clip_qkv": metadata.optional_f64("attention.clamp_kqv")?,
+        "qk_ln": metadata.has_tensor_marker("blk.0.attn_q_norm"),
+        "kv_n_heads": fields.num_key_value_heads,
+    });
+    if let Some(bias) = max_bias {
+        attention["alibi_bias_max"] = json!(bias);
+    }
+    Ok(json!({
+        "vocab_size": fields.vocab_size,
+        "d_model": fields.hidden_size,
+        "n_heads": fields.num_attention_heads,
+        "n_layers": fields.num_hidden_layers,
+        "max_seq_len": fields.max_position_embeddings,
+        "expansion_ratio": ratio,
+        "attn_config": attention,
+        "learned_pos_emb": metadata.has_tensor_marker("position_embd"),
+        "no_bias": !metadata.has_tensor_marker("blk.0.attn_qkv.bias"),
+        "tie_word_embeddings": fields.tie_word_embeddings,
+        "quantization_config": null,
+    }))
+}
+
+fn build_refact(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let (_, config) = layer_norm_fields(metadata)?;
+    Ok(JsonValue::Object(config))
+}
+
+// one written by llama.cpp holds none of the switches, only what they make of the tensors
+fn build_falcon(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let norms = 1 + usize::from(metadata.has_tensor_marker("blk.0.attn_norm_2"));
+    Ok(json!({
+        "vocab_size": fields.vocab_size,
+        "hidden_size": fields.hidden_size,
+        "num_hidden_layers": fields.num_hidden_layers,
+        "num_attention_heads": fields.num_attention_heads,
+        "num_kv_heads": fields.num_key_value_heads,
+        "ffn_hidden_size": fields.intermediate_size,
+        "layer_norm_epsilon": fields.norm_epsilon,
+        "max_position_embeddings": fields.max_position_embeddings,
+        "new_decoder_architecture": true,
+        "num_ln_in_parallel_attn": norms,
+        "bias": metadata.has_tensor_marker("blk.0.attn_qkv.bias"),
+        "rope_theta": fields.rope_theta,
+        "rope_scaling": linear_or_yarn_scaling(metadata, "Falcon")?,
+        "tie_word_embeddings": fields.tie_word_embeddings,
+        "quantization_config": null,
+    }))
+}
+
+fn build_bigcode(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let (_, mut config) = layer_norm_fields(metadata)?;
+    if !metadata.has_tensor_marker("position_embd") {
+        let groups = config["num_key_value_heads"].clone();
+        config.insert("num_query_groups".into(), groups);
+        let scaling = linear_or_yarn_scaling(metadata, "CodeShell")?;
+        config.insert("rope_scaling".into(), scaling);
+    }
+    Ok(JsonValue::Object(config))
+}
+
+fn build_stablelm(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let (head_dim, mut config) = layer_norm_fields(metadata)?;
+    let rotated = metadata.required_usize("rope.dimension_count")?;
+    let factor = ratio_f64(metadata, "partial_rotary_factor", rotated, head_dim)?;
+    let has = |marker| json!(metadata.has_tensor_marker(marker));
+    config.insert("partial_rotary_factor".into(), json!(factor));
+    config.insert("use_qkv_bias".into(), has("blk.0.attn_q.bias"));
+    config.insert("qk_layernorm".into(), has("blk.0.attn_q_norm"));
+    // `use_parallel_residual` is true in some sequential models' files
+    let parallel = !metadata.has_tensor_marker("blk.0.ffn_norm");
+    config.insert("use_parallel_residual".into(), json!(parallel));
+    let scaling = linear_or_yarn_scaling(metadata, "StableLM")?;
+    config.insert("rope_scaling".into(), scaling);
+    Ok(JsonValue::Object(config))
+}
+
+fn build_xverse(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    Ok(JsonValue::Object(fields.rms_json()))
+}
+
+fn build_orion(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let (_, mut config) = layer_norm_fields(metadata)?;
+    let eps = config.remove("layer_norm_eps");
+    config.insert("rms_norm_eps".into(), json!(eps));
+    Ok(JsonValue::Object(config))
+}
+
+const GROK_SCALES: [(&str, &str, f64); 3] = [
+    (
+        "attention.output_scale",
+        "attn_output_multiplier",
+        0.088_388_347_648_318_45,
+    ),
+    (
+        "embedding_scale",
+        "embedding_multiplier_scale",
+        78.383_671_769_061_69,
+    ),
+    (
+        "logit_scale",
+        "output_multiplier_scale",
+        0.577_350_269_189_625_7,
+    ),
+];
+
+fn build_grok(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    if metadata.has_tensor_marker("blk.0.ffn_up.") {
+        return Err(NormalConfigSynthesisError::new(
+            "Grok 2's dense MLP beside its experts is not implemented",
+        ));
+    }
+    let mut config = fields.rms_json();
+    config.insert("hidden_act".into(), json!("gelu_new"));
+    let experts = metadata.required_usize("expert_count")?;
+    config.insert("num_local_experts".into(), json!(experts));
+    let used = metadata.required_usize("expert_used_count")?;
+    config.insert("num_experts_per_tok".into(), json!(used));
+    // older files leave Grok 1's scales out
+    for (key, field, published) in GROK_SCALES {
+        let scale = metadata.optional_f64(key)?.unwrap_or(published);
+        config.insert(field.into(), json!(scale));
+    }
+    Ok(JsonValue::Object(config))
+}
+
+fn build_maincoder(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    let mut config = fields.rms_json();
+    config.insert("hidden_act".into(), json!("silu"));
+    config.insert("head_dim".into(), json!(fields.head_dim));
+    config.insert("rope_scaling".into(), llama_rope_scaling(metadata)?);
+    Ok(JsonValue::Object(config))
+}
+
+fn build_chatglm(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    reject_unsupported_rope_scaling(metadata, "ChatGLM")?;
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let rotated = metadata.required_usize("rope.dimension_count")?;
+    if 2 * rotated != fields.head_dim {
+        return Err(NormalConfigSynthesisError::new(format!(
+            "ChatGLM rotates half of a head's {} dimensions, not {rotated}",
+            fields.head_dim
+        )));
+    }
+    let bias = ["blk.0.attn_qkv.bias", "blk.0.attn_q.bias"];
+    Ok(json!({
+        "padded_vocab_size": fields.vocab_size,
+        "hidden_size": fields.hidden_size,
+        "ffn_hidden_size": fields.intermediate_size,
+        "num_layers": fields.num_hidden_layers,
+        "num_attention_heads": fields.num_attention_heads,
+        "kv_channels": fields.head_dim,
+        "multi_query_group_num": fields.num_key_value_heads,
+        "layernorm_epsilon": fields.norm_epsilon,
+        "seq_length": fields.max_position_embeddings,
+        "rope_ratio": fields.rope_theta / DEFAULT_ROPE_THETA,
+        "add_qkv_bias": bias.iter().any(|name| metadata.has_tensor_marker(name)),
+        "tie_word_embeddings": fields.tie_word_embeddings,
+        "quantization_config": null,
+    }))
+}
+
+// the layers by which llama.cpp tells the 13Bs, whose files say nothing of ALiBi
+const BAICHUAN_ALIBI_LAYERS: usize = 40;
+
+fn build_baichuan(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let mut config = fields.rms_json();
+    if fields.num_hidden_layers == BAICHUAN_ALIBI_LAYERS {
+        config.remove("max_position_embeddings");
+        config.insert(
+            "model_max_length".into(),
+            json!(fields.max_position_embeddings),
+        );
+    }
     Ok(JsonValue::Object(config))
 }
 
@@ -6389,10 +6642,11 @@ mod tests {
             apertus, arcee, chameleon, llada, llama, minicpm, mistral, mixtral, nanbeige, smollm3,
         };
         pub use inference_models_other::{
-            afmoe, bailing_moe, beam, bitnet, cohere, ernie4_5, exaone, exaone_moe, exaone4, flint,
-            gpt_neox, gpt_oss, gpt2, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2,
-            k2_horizon, maple, mellum, mimo_v2, minimax_01, minimax_m2, minimax_m3, olmo, plamo,
-            plamo3, seed_oss, smallthinker, spark2_5, starcoder2, step3p5, t5,
+            afmoe, baichuan, bailing_moe, beam, bigcode, bitnet, bloom, chatglm, cohere, ernie4_5,
+            exaone, exaone_moe, exaone4, falcon, flint, gpt_neox, gpt_oss, gpt2, grok,
+            hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2, k2_horizon, maincoder, maple,
+            mellum, mimo_v2, minimax_01, minimax_m2, minimax_m3, mpt, olmo, plamo, plamo3, refact,
+            seed_oss, smallthinker, spark2_5, stablelm, starcoder2, step3p5, t5, xverse,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -6473,6 +6727,7 @@ mod tests {
         matches!(
             loader,
             NormalLoaderType::Mixtral
+                | NormalLoaderType::Grok
                 | NormalLoaderType::Phi3_5MoE
                 | NormalLoaderType::DeepSeekV2
                 | NormalLoaderType::Mistral4
@@ -6588,6 +6843,9 @@ mod tests {
             loader
         {
             insert_f32(&mut metadata, architecture, "logit_scale", 0.25);
+        }
+        if matches!(loader, NormalLoaderType::ChatGlm) {
+            insert_u32(&mut metadata, architecture, "rope.dimension_count", 32);
         }
         if matches!(loader, NormalLoaderType::MiniCpm3) {
             insert_u32(&mut metadata, architecture, "rope.dimension_count", 32);
@@ -7473,6 +7731,44 @@ mod tests {
             }
             NormalLoaderType::Gpt2 => {
                 assert_deserializes(loader, config, models::gpt2::Gpt2Config::from_json)
+            }
+            NormalLoaderType::Bloom => {
+                assert_deserializes(loader, config, models::bloom::BloomConfig::from_json)
+            }
+            NormalLoaderType::Mpt => {
+                assert_deserializes(loader, config, models::mpt::MptConfig::from_json)
+            }
+            NormalLoaderType::Falcon => {
+                assert_deserializes(loader, config, models::falcon::FalconConfig::from_json)
+            }
+            NormalLoaderType::BigCode => {
+                assert_deserializes(loader, config, models::bigcode::BigCodeConfig::from_json)
+            }
+            NormalLoaderType::StableLm => {
+                assert_deserializes(loader, config, models::stablelm::StableLmConfig::from_json)
+            }
+            NormalLoaderType::Xverse => {
+                assert_deserializes(loader, config, models::xverse::XverseConfig::from_json)
+            }
+            NormalLoaderType::Orion => {
+                assert_deserializes(loader, config, models::stablelm::OrionConfig::from_json)
+            }
+            NormalLoaderType::Grok => {
+                assert_deserializes(loader, config, models::grok::GrokConfig::from_json)
+            }
+            NormalLoaderType::Maincoder => assert_deserializes(
+                loader,
+                config,
+                models::maincoder::MaincoderConfig::from_json,
+            ),
+            NormalLoaderType::ChatGlm => {
+                assert_deserializes(loader, config, models::chatglm::ChatGlmConfig::from_json)
+            }
+            NormalLoaderType::Refact => {
+                assert_deserializes(loader, config, models::refact::RefactConfig::from_json)
+            }
+            NormalLoaderType::Baichuan => {
+                assert_deserializes(loader, config, models::baichuan::BaichuanConfig::from_json)
             }
             NormalLoaderType::GptNeoX => {
                 assert_deserializes(loader, config, models::gpt_neox::GptNeoXConfig::from_json)

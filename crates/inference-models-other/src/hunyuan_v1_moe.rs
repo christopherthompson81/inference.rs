@@ -922,9 +922,7 @@ impl Model {
                 .clone();
             let paged_attn = match &attention_mechanism {
                 AttentionImplementation::Eager => None,
-                AttentionImplementation::PagedAttention => {
-                    Some(PagedAttention::new(head_dim, device, None)?)
-                }
+                AttentionImplementation::PagedAttention => Some(PagedAttention::new(device)?),
             };
             let comm = mapper.get_comm_for(layer_idx)?;
             DecoderLayer::new(

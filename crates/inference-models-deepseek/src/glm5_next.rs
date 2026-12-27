@@ -475,9 +475,7 @@ impl Layer {
         let mixer = if cfg.is_full_attention(layer_idx) {
             let paged_attn = match attention {
                 AttentionImplementation::Eager => None,
-                AttentionImplementation::PagedAttention => {
-                    Some(PagedAttention::new(cfg.v_head_dim, &device, None)?)
-                }
+                AttentionImplementation::PagedAttention => Some(PagedAttention::new(&device)?),
             };
             Mixer::Mla(Box::new(MlaAttention::load(
                 &ctx,
@@ -888,9 +886,7 @@ fn build_mtp_head(
     };
     let paged_attn = match attention_mechanism {
         AttentionImplementation::Eager => None,
-        AttentionImplementation::PagedAttention => {
-            Some(PagedAttention::new(cfg.v_head_dim, device, None)?)
-        }
+        AttentionImplementation::PagedAttention => Some(PagedAttention::new(device)?),
     };
     let self_attn = MlaAttention::load(&ctx, None, vb_mtp.pp("self_attn"), paged_attn)?;
     let mlp = if cfg.is_moe_layer(mtp_idx) {

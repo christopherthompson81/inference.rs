@@ -703,7 +703,7 @@ fn build_layer(
         LayerType::FullAttention => {
             let rotary_emb = rope.expect("no RoPE for the layer's device").clone();
             let paged_attn = matches!(attention, AttentionImplementation::PagedAttention)
-                .then(|| PagedAttention::new(cfg.head_dim, &device, None))
+                .then(|| PagedAttention::new(&device))
                 .transpose()?;
             LayerImpl::FullAttention(FullAttention::load(
                 vb_layer.clone(),

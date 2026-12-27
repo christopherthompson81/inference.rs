@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 use inference_fattn::{
-    FattnOptions, KvScales, Packed, PagedKv, flash_attn_paged_varlen, flash_attn_varlen,
+    Alibi, FattnOptions, KvScales, Packed, PagedKv, flash_attn_paged_varlen, flash_attn_varlen,
     paged_kv_len, varlen_causal_mask, varlen_kv_len,
 };
 use inference_tensor::{DType, Device, Tensor};
@@ -37,11 +37,12 @@ struct Extras {
     // implicit-mask-only modes: a causal sliding window, or no causality at all (an encoder over packed sequences)
     window_left: Option<usize>,
     bidirectional: bool,
+    alibi: Option<Alibi>,
 }
 
 impl Extras {
     fn implicit_only(&self) -> bool {
-        self.window_left.is_some() || self.bidirectional
+        self.window_left.is_some() || self.bidirectional || self.alibi.is_some()
     }
 }
 
@@ -69,9 +70,27 @@ fn reference_mask(
             })
         })
         .collect();
-    Ok(Some(
-        Tensor::from_vec(mask, (1, q_len, kv_len), dev)?.to_dtype(DType::F16)?,
-    ))
+    let mask = Tensor::from_vec(mask, (1, q_len, kv_len), dev)?;
+    let Some(alibi) = extras.alibi else {
+        return Ok(Some(mask.to_dtype(DType::F16)?));
+    };
+    let shrunk = match alibi.trained {
+        Some(trained) if kv_len > trained => trained as f32 / kv_len as f32,
+        _ => 1.,
+    };
+    let bias: Vec<f32> = (0..N_HEAD * q_len * kv_len)
+        .map(|at| {
+            let (head, row, key) = (
+                at / (q_len * kv_len),
+                at / kv_len % q_len,
+                at as f32 % kv_len as f32,
+            );
+            let slope = 2f32.powf(-alibi.max_bias * (head + 1) as f32 / N_HEAD as f32);
+            slope * alibi.scale * shrunk * (key - (row + offset) as f32)
+        })
+        .collect();
+    let bias = Tensor::from_vec(bias, (1, N_HEAD, q_len, kv_len), dev)?;
+    Ok(Some(bias.broadcast_add(&mask.unsqueeze(1)?)?))
 }
 
 // The kernel's own mask for these modes (causal by default).
@@ -79,6 +98,7 @@ fn implicit_opts(opts: &FattnOptions, extras: Extras) -> FattnOptions {
     FattnOptions {
         causal: !extras.bidirectional,
         window_left: extras.window_left,
+        alibi: extras.alibi,
         mask: None,
         ..opts.clone()
     }
@@ -319,6 +339,7 @@ fn check_paged(c: VarlenCase, extras: Extras) -> Result<()> {
 inference_tensor::gpu_cases!(
     cuda_cases,
     [
+        alibi_biases_each_head,
         fp8_softcap_sinks_one_sequence_and_a_generous_max_len,
         implicit_windows_and_bidirectional_packed_sequences,
         packed_prefill_and_chunks,
@@ -345,6 +366,49 @@ fn packed_prefill_and_chunks() -> Result<()> {
         kv_lens: &[300, 3, 600],
     };
     check_dense(long_beside_short, Extras::default())
+}
+
+// N_HEAD is a power of two; a model of six heads (Jais's tiny checkpoint) checks the other slopes
+fn alibi_biases_each_head() -> Result<()> {
+    let alibi = |scale, trained| Extras {
+        alibi: Some(Alibi {
+            max_bias: 8.,
+            scale,
+            trained,
+        }),
+        ..Default::default()
+    };
+    for (d, h_kv) in [(64, N_HEAD), (128, 1), (80, 2)] {
+        let c = VarlenCase {
+            head_dim: d,
+            n_head_kv: h_kv,
+            q_lens: Q_LENS,
+            kv_lens: KV_LENS,
+        };
+        check_dense(c, alibi(1., None))?;
+        check_paged(c, alibi(1., None))?;
+        check_paged(c, alibi(0.5, Some(60)))?;
+    }
+    // past f16's exact integers, and one row of a long sequence
+    let long = VarlenCase {
+        head_dim: 64,
+        n_head_kv: N_HEAD,
+        q_lens: &[40, 1],
+        kv_lens: &[5000, 3001],
+    };
+    check_paged(long, alibi(1., None))?;
+    check_dense(
+        VarlenCase {
+            head_dim: 128,
+            n_head_kv: 2,
+            q_lens: Q_LENS,
+            kv_lens: KV_LENS,
+        },
+        Extras {
+            fp8: true,
+            ..alibi(1., None)
+        },
+    )
 }
 
 fn fp8_softcap_sinks_one_sequence_and_a_generous_max_len() -> Result<()> {

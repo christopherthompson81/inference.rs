@@ -85,6 +85,10 @@ const GAPS: &[(&str, &str)] = &[
         "the tiny tokenizer and config give `<sound>` different ids",
     ),
     ("deepseek_ocr write", TINY_CONFIG),
+    (
+        "falcon_rw write",
+        "llama.cpp's Falcon layout has no place for ALiBi or for sequential blocks",
+    ),
     ("flash_next write", TINY_CONFIG),
     ("flash_next_vl write", TINY_CONFIG),
     ("gpt_oss write", TINY_NAMES),

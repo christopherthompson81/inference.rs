@@ -2,6 +2,7 @@
 // Each fixture includes the recording helpers itself, so server-core and ffi can include one fixture alone.
 #![allow(clippy::duplicate_mod)]
 
+mod alibi_tiny;
 mod anymoe_tiny;
 mod audio_clips;
 mod audio_flamingo3_tiny;

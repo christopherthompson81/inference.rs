@@ -24,6 +24,7 @@ pub use logger::{IntervalLogger, SpeculativeStats};
 use paged_step::PagedStepCtx;
 use rand::SeedableRng;
 use rand_isaac::Isaac64Rng;
+use recurrent_slot::{hybrid_cache, longest_held_prefix};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -69,6 +70,7 @@ pub mod agentic_session;
 mod logger;
 mod paged_step;
 mod prefix_disk;
+mod recurrent_slot;
 mod reply_warmup;
 
 const PAGED_RECURRENT_PREFIX_VALIDATION_METRIC: &str =
@@ -334,30 +336,20 @@ fn open_prefix_disk_tier(
 }
 
 impl HybridPagedPrefixValidator {
-    fn snapshot_held(&self, checkpoint: &PagedPrefixCheckpoint) -> bool {
-        let pipeline = get_mut_arcmutex!(self.pipeline);
-        !pipeline.cache().is_hybrid()
-            || pipeline
-                .cache()
-                .hybrid()
-                .recurrent_snapshot_held(checkpoint.recurrent_snapshot)
-    }
-
-    // Entries whose snapshot slot went back to running sequences are dropped, so the next-longest prefix gets a turn
     fn longest_held_prefix(
         &self,
         block_hashes: &[BlockHash],
         max_blocks: usize,
     ) -> Option<(usize, PagedPrefixCheckpoint)> {
-        loop {
-            let (n_blocks, checkpoint) = get_mut_arcmutex!(self.prefix_cacher)
-                .peek_longest_paged_recurrent_prefix(block_hashes, max_blocks)?;
-            if self.snapshot_held(&checkpoint) {
-                return Some((n_blocks, checkpoint));
-            }
-            get_mut_arcmutex!(self.prefix_cacher)
-                .drop_paged_recurrent_prefix(&block_hashes[..n_blocks]);
-        }
+        let pipeline = get_mut_arcmutex!(self.pipeline);
+        let mut prefix_cacher = get_mut_arcmutex!(self.prefix_cacher);
+        let hybrid = hybrid_cache(&*pipeline);
+        longest_held_prefix(
+            hybrid.as_deref(),
+            &mut prefix_cacher,
+            block_hashes,
+            max_blocks,
+        )
     }
 
     fn stage_recurrent_reset(

@@ -1096,7 +1096,7 @@ impl Model {
             let rotary_emb = ropes.get(&device.location()).cloned();
             let paged_attn = match (&attention_mechanism, layer_types[layer_idx]) {
                 (AttentionImplementation::PagedAttention, LayerType::Attention) => {
-                    Some(PagedAttention::new(head_dim, device, None)?)
+                    Some(PagedAttention::new(device)?)
                 }
                 _ => None,
             };

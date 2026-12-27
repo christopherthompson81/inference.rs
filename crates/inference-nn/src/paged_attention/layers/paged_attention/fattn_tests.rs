@@ -234,7 +234,7 @@ fn check_with(c: Case, capture: bool, kv_bits: Option<(u32, u32)>) -> Result<()>
         k: FP8_SCALES.k,
         v: FP8_SCALES.v,
     });
-    let layer = PagedAttention::new_with_fp8_attention_scales(d, &dev, None, scales)?;
+    let layer = PagedAttention::new_with_fp8_attention_scales(&dev, scales)?;
     if capture {
         // a gather inside a capture would replay these lengths forever after
         let stream = dev.as_cuda_device()?.cuda_stream();
@@ -779,9 +779,7 @@ fn check_prefill_heads(c: PrefillCase, (n_head, n_head_kv): (usize, usize)) -> R
         KvCacheScales { k: 1., v: 1. }
     };
     let layer = PagedAttention::new_with_fp8_attention_scales(
-        d,
         &dev,
-        None,
         fp8.then_some(Fp8AttentionScales {
             q: 1.,
             k: scales.k,
@@ -804,7 +802,7 @@ fn check_prefill_heads(c: PrefillCase, (n_head, n_head_kv): (usize, usize)) -> R
             key_value_heads: n_head_kv,
         },
         use_full: true,
-        alibi_slopes: None,
+        alibi: None,
         keeps_prompt: false,
     };
     let out = layer

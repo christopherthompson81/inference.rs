@@ -1818,6 +1818,62 @@ fn write_bpe_vocab_with_extra_specials(
     special_vocab.write(out)
 }
 
+/// GLM-4's vocabulary, under the names ChatGLM's converter gives its special tokens.
+pub(super) fn write_chatglm_vocab(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    pre_override: Option<&str>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    anyhow::ensure!(
+        dir.join("tokenizer.json").is_file(),
+        "ChatGLM converts with a `tokenizer.json`, which its repository does not have"
+    );
+    let named = |token| find_added_token(dir, token);
+    let end = named("<|endoftext|>")?;
+    let specials = [("eos", end), ("eot", named("<|user|>")?), ("unk", end)];
+    write_bpe_vocab_with_extra_specials(dir, vocab_size, 1, pre_override, &specials, out)
+}
+
+fn find_added_token(dir: &Path, token: &str) -> Result<u32> {
+    let json = read_json(dir, "tokenizer.json")?.context("no tokenizer.json")?;
+    let added = json.get("added_tokens").and_then(Json::as_array);
+    let mut added = added.into_iter().flatten();
+    let entry = added.find(|entry| entry.get("content").and_then(Json::as_str) == Some(token));
+    let id = entry.and_then(|entry| entry.get("id")?.as_u64());
+    let id = id.with_context(|| format!("the tokenizer has no `{token}`"))?;
+    Ok(u32::try_from(id)?)
+}
+
+/// XVERSE's vocabulary: SentencePiece's kind, with neither its scores nor the merges of `tokenizer.json`.
+pub(super) fn write_xverse_vocab(
+    dir: &Path,
+    vocab_size: Option<usize>,
+    out: &mut MetadataWriter,
+) -> Result<()> {
+    use inference_tensor::quantized::gguf_file::Value;
+
+    let base = collect_hf_vocab_base(dir, vocab_size, 1, Some("default"))?;
+    let named = base.tokens.into_iter().zip(base.types);
+    let (tokens, types): (Vec<_>, Vec<_>) = named
+        .map(|(token, kind)| match &*token {
+            // as Python writes the byte
+            "\0" => (r"<b'\x00'>".to_string(), TOKEN_BYTE),
+            byte if byte.len() == 6 && byte.starts_with("<0x") && byte.ends_with('>') => {
+                (token, TOKEN_BYTE)
+            }
+            _ => (token, kind),
+        })
+        .unzip();
+    let count = tokens.len();
+    out.string("tokenizer.ggml.model", "llama");
+    out.string("tokenizer.ggml.pre", base.pre);
+    out.string_array("tokenizer.ggml.tokens", &tokens);
+    let types = types.into_iter().map(Value::I32).collect();
+    out.set("tokenizer.ggml.token_type", Value::Array(types));
+    SpecialVocab::load(dir, base.json.as_ref(), false, Some(count))?.write(out)
+}
+
 /// WordPiece (`bert`) vocabulary as `BertModel.set_vocab` writes it: `token_type_count`, phantom-space
 /// transformation on non-control tokens, `model = "bert"`, and `SpecialVocab` without merges.
 pub(super) fn write_wordpiece_vocab(

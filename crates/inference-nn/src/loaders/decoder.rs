@@ -12,7 +12,9 @@ use super::{
     language_model_pack_factors, moe_prompt_activation_bytes_per_token,
 };
 use crate::{
-    decoder::{DecoderSpec, EXPERTS, LM_HEAD, MlpKind, ModuleNames, MoeSpec, MtpPlace, NormKind},
+    decoder::{
+        DecoderSpec, EXPERTS, LM_HEAD, MlpKind, ModuleNames, MoeSpec, MtpPlace, NormKind, QkNorm,
+    },
     moe::ExpertProjNames,
     paged_attention::{ModelConfigLike, ModelConfigMetadata, WindowedModelConfig},
 };
@@ -48,6 +50,19 @@ macro_rules! decoder_loader {
                 Ok(Box::new(<$crate::decoder::CausalLm>::new(
                     &spec, vb, is_gptx, metadata, attention,
                 )?))
+            }
+
+            fn is_gptx(&self, config: &str) -> anyhow::Result<bool> {
+                Ok(!Self::spec(config)?.adjacent_rope)
+            }
+
+            fn supports_paged_attention_on(
+                &self,
+                config: &str,
+                device: &inference_tensor::Device,
+            ) -> anyhow::Result<bool> {
+                Ok(Self::spec(config)?.alibi.is_none()
+                    || $crate::attention::paged_alibi_runs_on(device))
             }
 
             fn get_config_repr(&self, config: &str) -> anyhow::Result<Box<dyn std::fmt::Debug>> {
@@ -138,7 +153,10 @@ macro_rules! decoder_loader {
 
 fn embeddings(spec: &DecoderSpec) -> String {
     let names = spec.module_names;
-    format!("{}.{}", names.model, names.embed_tokens)
+    match names.model {
+        "" => names.embed_tokens.to_string(),
+        model => format!("{model}.{}", names.embed_tokens),
+    }
 }
 
 fn head(spec: &DecoderSpec) -> &'static str {
@@ -148,7 +166,10 @@ fn head(spec: &DecoderSpec) -> &'static str {
 fn mlp_projections(spec: &DecoderSpec) -> String {
     match spec.mlp {
         MlpKind::Plain { projections, .. } => projections.each_ref().map(|to| to.name).join("|"),
-        _ => any_of(spec.module_names.mlp),
+        MlpKind::MergedGateUp | MlpKind::FusedGateUp => {
+            format!("gate_up_proj|{}", spec.module_names.mlp.down)
+        }
+        MlpKind::Gated => any_of(spec.module_names.mlp),
     }
 }
 
@@ -281,7 +302,12 @@ pub fn spec_non_mapped_bytes(
         None => 0,
     };
     let norm = spec.hidden_size + norm_bias(spec);
-    let ends = (rows / embed_pack + head + positions + norm) * dtype.size_in_bytes();
+    let embed_norm = match spec.embed_norm.map(|norm| norm.kind) {
+        None | Some(NormKind::RmsNoWeight | NormKind::LayerNoAffine) => 0,
+        Some(NormKind::Layer) => 2 * spec.hidden_size,
+        Some(_) => spec.hidden_size,
+    };
+    let ends = (rows / embed_pack + head + positions + embed_norm + norm) * dtype.size_in_bytes();
     Ok(ends + mtp_bytes(spec, dtype, pack))
 }
 
@@ -360,6 +386,17 @@ fn block_bytes(
         elems -= hidden * heads * spec.head_dim / pack - hidden * heads * spec.value_width() / pack;
     }
     elems += spec.sinks.map_or(0, |_| heads);
+    let qk_kind = spec.qk_norm_kind.unwrap_or(spec.norm);
+    let per_head = matches!(
+        qk_kind,
+        NormKind::LayerPerHead | NormKind::LayerPerHeadNoBias
+    );
+    let full_width = matches!(spec.qk_norm, Some(QkNorm::FullWidth { .. }));
+    if full_width || (per_head && spec.qk_norm.is_some()) {
+        // the shape's norms are one head wide
+        let bias = matches!(qk_kind, NormKind::Layer | NormKind::LayerPerHead);
+        elems += (heads + kv_heads) * spec.head_dim * (1 + usize::from(bias)) - 2 * spec.head_dim;
+    }
     let mut f32_elems = 0;
     if let Some(gate) = spec.output_gate {
         let width = match gate.per_head {

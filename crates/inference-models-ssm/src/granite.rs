@@ -3812,9 +3812,7 @@ fn load_block(
     if mixer == GraniteLayerType::Mamba {
         return Ok(DecoderLayer::Mamba(MambaBlock::load(vb_m, layout, load)?));
     }
-    let paged_attn = paged
-        .map(|device| PagedAttention::new(load.cfg.head_dim(), device, None))
-        .transpose()?;
+    let paged_attn = paged.map(PagedAttention::new).transpose()?;
     Ok(if mixer == GraniteLayerType::Parallel {
         DecoderLayer::Parallel(ParallelBlock::load(
             vb_m, layout, load, rotary_emb, paged_attn,
@@ -4360,9 +4358,7 @@ impl GraniteMoeHybrid {
         let device = self.device.clone();
         let paged_attn = match attention_mechanism {
             AttentionImplementation::Eager => None,
-            AttentionImplementation::PagedAttention => {
-                Some(PagedAttention::new(cfg.head_dim(), &device, None)?)
-            }
+            AttentionImplementation::PagedAttention => Some(PagedAttention::new(&device)?),
         };
         // with the model's experts offloaded the head's stay on the GPU, requantized small by the loader: its misses
         // would cost each draft more than its forward

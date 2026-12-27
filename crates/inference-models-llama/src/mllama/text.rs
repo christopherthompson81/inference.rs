@@ -834,9 +834,7 @@ impl MLlamaTextModel {
                     .unwrap_or(&normal_loading_metadata.real_device);
                 let paged_attn = match &attention_mechanism {
                     AttentionImplementation::Eager => None,
-                    AttentionImplementation::PagedAttention => {
-                        Some(PagedAttention::new(cfg.head_dim(), device, None)?)
-                    }
+                    AttentionImplementation::PagedAttention => Some(PagedAttention::new(device)?),
                 };
                 layers.push(MLlamaDecoderLayer::SelfAttn(
                     MLlamaSelfAttentionDecoderLayer::new(

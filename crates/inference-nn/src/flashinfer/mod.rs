@@ -469,23 +469,6 @@ pub struct FlashInferMetadata {
     pub decode_tile_plan_used: Option<Arc<AtomicBool>>,
 }
 
-#[cfg(all(feature = "cuda", target_family = "unix"))]
-#[derive(Clone, Copy, Debug)]
-pub struct FlashInferDecodePlan;
-
-#[cfg(all(feature = "cuda", target_family = "unix"))]
-pub struct FlashInferDecodePlanInput {
-    pub has_alibi: bool,
-}
-
-#[cfg(all(feature = "cuda", target_family = "unix"))]
-pub fn decode_plan(input: FlashInferDecodePlanInput) -> Result<FlashInferDecodePlan> {
-    if input.has_alibi {
-        inference_tensor::bail!("HND-layout decode does not support alibi");
-    }
-    Ok(FlashInferDecodePlan)
-}
-
 pub struct FlashInferAttentionBackend;
 
 impl AttentionBackend for FlashInferAttentionBackend {

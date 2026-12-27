@@ -26,6 +26,9 @@ use crate::tiny_harness::{
 #[path = "../support/traces.rs"]
 mod traces;
 
+#[cfg(feature = "vulkan")]
+use crate::tiny_models::VULKAN;
+
 pub(crate) const FIXTURES: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/published_tiny");
 const TOKENIZER_FILES: [&str; 2] = ["tokenizer.json", "tokenizer_config.json"];
@@ -37,6 +40,8 @@ const CPU_TOL: f32 = 2e-4;
 const CUDA_TOL: f32 = 2e-2;
 // the references move by up to 0.12 when their linears round to BF16
 const BF16_CUDA_TOL: f32 = 1.5e-1;
+#[cfg(feature = "vulkan")]
+const VULKAN_TOL: f32 = 2e-2;
 // a wrong variant must miss the reference by this much for the fixture to count as able to see it
 const VISIBLE: f32 = 5.0 * CUDA_TOL;
 
@@ -75,6 +80,10 @@ struct Published {
 
 fn adjacent_rope() -> Value {
     json!({QK_ROPE_LAYOUT_CONFIG_KEY: "adjacent"})
+}
+
+fn half_split_rope() -> Value {
+    json!({QK_ROPE_LAYOUT_CONFIG_KEY: "half_split"})
 }
 
 /// The CPU, and the GPU where there is one.
@@ -527,6 +536,42 @@ async fn check_published(case: Published) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// ALiBi runs without paged attention there, asked for or not.
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn alibi_on_vulkan() -> anyhow::Result<()> {
+    if Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    let mut failures = Vec::new();
+    for name in [
+        "bloom",
+        "mpt",
+        "refact",
+        "baichuan_13b",
+        "falcon_rw",
+        "jais",
+    ] {
+        let golden = golden(name)?;
+        let dir = checkpoint(name, None)?;
+        for paged in [false, true] {
+            let label = format!("{name} on Vulkan paged={paged}");
+            let model = load_safetensors(dir.path(), Some(VULKAN), paged).await?;
+            let checked = assert_matches_reference_logits(
+                &label,
+                &model,
+                &golden.prompt,
+                &golden.reference,
+                VULKAN_TOL,
+            )
+            .await;
+            failures.extend(checked.err().map(|e| format!("{label}: {e:#}")));
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
 /// Prompts of different lengths together, each the golden one with some of its answer already given.
 #[tokio::test]
 async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
@@ -544,6 +589,27 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "rugpt3xl",
         "gpt_neox",
         "gpt_neox_sequential",
+        "jais",
+        "bloom",
+        "mpt",
+        "mpt_learned",
+        "refact",
+        "falcon",
+        "falcon_40b",
+        "falcon_11b",
+        "falcon_rw",
+        "starcoder",
+        "codeshell",
+        "orion",
+        "xverse",
+        "stablelm",
+        "stablelm_12b",
+        "chatglm",
+        "chatglm4",
+        "maincoder",
+        "grok",
+        "baichuan",
+        "baichuan_13b",
         "flint",
         "mellum",
         "laguna",
@@ -860,7 +926,7 @@ async fn jais2() -> anyhow::Result<()> {
 async fn jais() -> anyhow::Result<()> {
     check_published(Published {
         name: "jais",
-        paged: false,
+        paged: true,
         gguf_alone: true,
         wrong: vec![
             json!({"max_alibi_bias": 4.0}),
@@ -1079,6 +1145,306 @@ async fn gpt_neox_sequential() -> anyhow::Result<()> {
         paged: true,
         gguf_alone: true,
         wrong: vec![json!({"use_parallel_residual": true})],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn bloom() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "bloom",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![json!({"layer_norm_epsilon": 0.1})],
+    })
+    .await
+}
+
+/// The fixture's `attn_config` with some fields changed.
+fn mpt_attention(name: &str, edit: Value) -> anyhow::Result<Value> {
+    let config = std::fs::read_to_string(Path::new(FIXTURES).join(name).join("config.json"))?;
+    let config: Value = serde_json::from_str(&config)?;
+    let mut attention = config["attn_config"].clone();
+    for (key, value) in edit.as_object().into_iter().flatten() {
+        attention[key] = value.clone();
+    }
+    Ok(json!({"attn_config": attention}))
+}
+
+/// Grouped K/V, a clip and a bias over 16, as in Replit's code model.
+#[tokio::test]
+async fn mpt() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "mpt",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            mpt_attention("mpt", json!({"alibi_bias_max": 8}))?,
+            mpt_attention("mpt", json!({"clip_qkv": null}))?,
+            json!({"logit_scale": 2.0}),
+        ],
+    })
+    .await
+}
+
+/// A position table in ALiBi's place, biases, and norms of the queries and keys.
+#[tokio::test]
+async fn mpt_learned() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "mpt_learned",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"learned_pos_emb": false}),
+            json!({"no_bias": true}),
+            mpt_attention("mpt_learned", json!({"qk_ln": false}))?,
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn refact() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "refact",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![json!({"layer_norm_epsilon": 0.1})],
+    })
+    .await
+}
+
+/// One norm and one K/V head, the 7B's.
+#[tokio::test]
+async fn falcon() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "falcon",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_theta": 500.0}),
+            json!({"activation": "relu"}),
+            json!({"layer_norm_epsilon": 0.1}),
+        ],
+    })
+    .await
+}
+
+/// Grouped K/V, and a norm each for the attention and the feed-forward.
+#[tokio::test]
+async fn falcon_40b() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "falcon_40b",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"rope_theta": 500.0})],
+    })
+    .await
+}
+
+/// Falcon 2's: grouped K/V with one norm.
+#[tokio::test]
+async fn falcon_11b() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "falcon_11b",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"rope_theta": 10_000.0})],
+    })
+    .await
+}
+
+/// Sequential blocks with biases, and ALiBi scaled with the scores.
+#[tokio::test]
+async fn falcon_rw() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "falcon_rw",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![json!({"alibi": false}), json!({"bias": false})],
+    })
+    .await
+}
+
+/// A position table and one K/V head.
+#[tokio::test]
+async fn starcoder() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "starcoder",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"scale_attn_weights": false}),
+            json!({"activation_function": "relu"}),
+        ],
+    })
+    .await
+}
+
+/// RoPE and grouped K/V in StarCoder's blocks.
+#[tokio::test]
+async fn codeshell() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "codeshell",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_scaling": {"type": "linear", "factor": 4.0}}),
+        ],
+    })
+    .await
+}
+
+/// Llama's decoder with LayerNorms.
+#[tokio::test]
+async fn orion() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "orion",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rms_norm_eps": 0.1}),
+            json!({"rope_theta": 500.0}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn xverse() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "xverse",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"rope_theta": 500.0})],
+    })
+    .await
+}
+
+/// A quarter of each head rotated, and biases on q, k and v.
+#[tokio::test]
+async fn stablelm() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "stablelm",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"partial_rotary_factor": 1.0}),
+            json!({"use_qkv_bias": false}),
+        ],
+    })
+    .await
+}
+
+/// Norms of each head's queries and keys, and a feed-forward beside the attention.
+#[tokio::test]
+async fn stablelm_12b() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "stablelm_12b",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"partial_rotary_factor": 1.0}),
+            json!({"qk_layernorm": false}),
+        ],
+    })
+    .await
+}
+
+/// Half of each head rotated, q, k and v in one projection and the gate in the up projection.
+#[tokio::test]
+async fn chatglm() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "chatglm",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            half_split_rope(),
+            json!({"rope_ratio": 50.0}),
+            json!({"add_qkv_bias": false}),
+        ],
+    })
+    .await
+}
+
+/// GLM-4's, whose RoPE has another base.
+#[tokio::test]
+async fn chatglm4() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "chatglm4",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![half_split_rope(), json!({"rope_ratio": 1.0})],
+    })
+    .await
+}
+
+/// Queries and keys normed after the rotation.
+#[tokio::test]
+async fn maincoder() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "maincoder",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            half_split_rope(),
+            json!({"use_qk_norm": false}),
+            json!({"rope_theta": 500.0}),
+        ],
+    })
+    .await
+}
+
+/// Two GELU-gated experts a token, capped attention scores and a scale each for them, the embeddings and the logits.
+#[tokio::test]
+async fn grok() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "grok",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"attn_output_multiplier": 0.25}),
+            json!({"embedding_multiplier_scale": 4.0}),
+            json!({"output_multiplier_scale": 1.0}),
+            json!({"num_experts_per_tok": 1}),
+            json!({"hidden_act": "silu"}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn baichuan() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "baichuan",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"max_position_embeddings": null}),
+            json!({"norm_head": false}),
+        ],
+    })
+    .await
+}
+
+/// Baichuan's larger size, which biases by distance and has no RoPE.
+#[tokio::test]
+async fn baichuan_13b() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "baichuan_13b",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"max_position_embeddings": 128}),
+            json!({"norm_head": false}),
+        ],
     })
     .await
 }

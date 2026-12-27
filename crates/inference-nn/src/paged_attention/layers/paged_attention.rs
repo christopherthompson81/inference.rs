@@ -26,7 +26,7 @@ use crate::flashinfer::{
     fa3_prefill_cache_num_sm, with_fa3_prefill_workspace,
 };
 use crate::{
-    attention::{AttentionMask, SdpaParams, mask_of_newest_keys},
+    attention::{AlibiBias, AttentionMask, SdpaParams, mask_of_newest_keys},
     layers::Sdpa,
     paged_attention::{
         _PAD_SLOT_ID, AttentionBackendKind, Fp8AttentionScales, block_aligned_sliding_window_start,
@@ -597,6 +597,56 @@ fn repack_padded_query(output: &Tensor, query_lens: &[usize]) -> Result<Tensor> 
     Tensor::cat(&rows, 2)
 }
 
+// Sequences whose keys and values are gathered, `(tokens, kv heads, dim)` one after another, and whose queries `(b,
+// heads, queries, dim)` are a padded row each or packed into one.
+struct AlibiSequences<'a> {
+    alibi: &'a AlibiBias,
+    query: &'a Tensor,
+    keys: &'a Tensor,
+    values: &'a Tensor,
+    query_lens: &'a [usize],
+    kv_lens: &'a [usize],
+    sdpa_params: &'a SdpaParams,
+}
+
+fn attend_with_alibi(seqs: AlibiSequences<'_>) -> Result<Tensor> {
+    let AlibiSequences {
+        alibi,
+        query,
+        keys,
+        values,
+        query_lens,
+        kv_lens,
+        sdpa_params,
+    } = seqs;
+    let (rows, _, width, _) = query.dims4()?;
+    let packed = rows == 1 && query_lens.iter().sum::<usize>() == width;
+    if !packed && rows != query_lens.len() || kv_lens.len() != query_lens.len() {
+        inference_tensor::bail!(
+            "{rows} rows of {width} queries do not hold {query_lens:?} over {kv_lens:?} keys"
+        );
+    }
+    let (mut query_at, mut key_at) = (0, 0);
+    let mut outputs = Vec::with_capacity(query_lens.len());
+    for (seq, (&queries, &tokens)) in query_lens.iter().zip(kv_lens).enumerate() {
+        let q = if packed {
+            query.narrow(2, query_at, queries)?
+        } else {
+            query.narrow(0, seq, 1)?.narrow(2, 0, queries)?
+        };
+        let own = |t: &Tensor| t.narrow(0, key_at, tokens)?.unsqueeze(0)?.transpose(1, 2);
+        let out = alibi.attend(&q, &own(keys)?, &own(values)?, sdpa_params)?;
+        outputs.push(if packed {
+            out
+        } else {
+            out.pad_with_zeros(2, 0, width - queries)?
+        });
+        query_at += queries;
+        key_at += tokens;
+    }
+    Tensor::cat(&outputs, if packed { 2 } else { 0 })
+}
+
 fn should_use_gather_path(
     has_block_tables: bool,
     has_cached_prefix: bool,
@@ -1010,7 +1060,7 @@ struct PagedForwardCtx<'a> {
     slot_mapping: Tensor,
     dims: PagedForwardDims,
     use_full: bool,
-    alibi_slopes: Option<Tensor>,
+    alibi: Option<&'a AlibiBias>,
     // a decode step under a prompt-keeping window, whose rows carry their prompt lengths
     keeps_prompt: bool,
 }
@@ -1102,6 +1152,10 @@ impl PagedForwardCtx<'_> {
     }
 
     fn use_gather_path(&self, attention_mask: &AttentionMask, write_cache: bool) -> bool {
+        // the kernels of a first prompt chunk have no term for ALiBi
+        if self.alibi.is_some() {
+            return !self.input_metadata.is_decode_step();
+        }
         let has_block_tables = self.input_metadata.block_tables.is_some();
         let has_cached_prefix = self.input_metadata.num_cached_tokens.is_some();
         let mask_is_prefill = !matches!(attention_mask, AttentionMask::None)
@@ -1122,7 +1176,7 @@ impl PagedForwardCtx<'_> {
 }
 
 pub struct PagedAttention {
-    alibi_slopes: Option<Tensor>,
+    alibi: Option<AlibiBias>,
     fp8_attention_scales: Fp8AttentionScales,
     fp8_attention_scales_calibrated: bool,
     // read only in the cuda FA3 path
@@ -1147,26 +1201,18 @@ impl PagedAttention {
 }
 
 impl PagedAttention {
-    pub fn new(head_dim: usize, device: &Device, alibi_slopes: Option<Vec<f32>>) -> Result<Self> {
-        Self::new_with_fp8_attention_scales(head_dim, device, alibi_slopes, None)
+    pub fn new(device: &Device) -> Result<Self> {
+        Self::new_with_fp8_attention_scales(device, None)
     }
 
     pub fn new_with_fp8_attention_scales(
-        head_dim: usize,
         device: &Device,
-        alibi_slopes: Option<Vec<f32>>,
         fp8_attention_scales: Option<Fp8AttentionScales>,
     ) -> Result<Self> {
-        let alibi_slopes = if let Some(alibi_slopes) = alibi_slopes {
-            assert_eq!(alibi_slopes.len(), head_dim);
-            Some(Tensor::new(alibi_slopes, device)?)
-        } else {
-            None
-        };
         let fp8_attention_scales_calibrated = fp8_attention_scales.is_some();
         let fp8_attention_scales = fp8_attention_scales.unwrap_or_default().validate()?;
         Ok(Self {
-            alibi_slopes,
+            alibi: None,
             fp8_attention_scales,
             fp8_attention_scales_calibrated,
             fp8_q_scale: Tensor::new(fp8_attention_scales.q, device)?,
@@ -1175,6 +1221,11 @@ impl PagedAttention {
             window_keeps_prompt: false,
             value_dim: None,
         })
+    }
+
+    pub fn with_alibi(mut self, alibi: AlibiBias) -> Self {
+        self.alibi = Some(alibi);
+        self
     }
 
     /// Values of `value_dim`, where that is narrower than the keys: `forward` takes and returns them so.
@@ -1335,7 +1386,10 @@ impl PagedAttention {
         Ok((unpack(k)?, unpack(v)?))
     }
 
-    fn build_forward_ctx<'a>(&self, setup: PagedForwardSetup<'a>) -> Result<PagedForwardCtx<'a>> {
+    fn build_forward_ctx<'a>(
+        &'a self,
+        setup: PagedForwardSetup<'a>,
+    ) -> Result<PagedForwardCtx<'a>> {
         // a windowed layer of a model with a sliding group writes into its own pool's blocks
         let slots = match &setup.input_metadata.sliding_slot_mappings {
             Some(sliding) if setup.sdpa_params.sliding_window.is_some() => sliding,
@@ -1370,11 +1424,6 @@ impl PagedAttention {
             .is_some_and(|metadata| metadata.views.sliding.is_some());
         let use_full = setup.sdpa_params.sliding_window.is_none()
             && (setup.input_metadata.full_block_tables.is_some() || has_flashinfer_sliding_view);
-        let alibi_slopes = if let Some(alibi_slopes) = self.alibi_slopes.as_ref() {
-            Some(alibi_slopes.to_device(setup.tensors.query.device())?)
-        } else {
-            None
-        };
 
         Ok(PagedForwardCtx {
             input_metadata: setup.input_metadata,
@@ -1390,7 +1439,7 @@ impl PagedAttention {
                 key_value_heads,
             },
             use_full,
-            alibi_slopes,
+            alibi: self.alibi.as_ref(),
             keeps_prompt: self.window_keeps_prompt && setup.input_metadata.is_decode_step(),
         })
     }
@@ -1404,6 +1453,25 @@ impl PagedAttention {
         value_cache: &mut Option<Tensor>,
         write_cache: bool,
     ) -> Result<Option<Tensor>> {
+        // a prompt-only pass (an importance matrix's) keeps no cache
+        if let (Some(alibi), None) = (ctx.alibi, key_cache.as_ref()) {
+            let flat = |t: &Tensor| t.transpose(1, 2)?.contiguous()?.flatten(0, 1);
+            let (rows, _, width, _) = tensors.key.dims4()?;
+            let lens = match ctx.input_metadata.query_lens.clone() {
+                Some(lens) if rows == 1 => lens,
+                _ => vec![width; rows],
+            };
+            let output = attend_with_alibi(AlibiSequences {
+                alibi,
+                query: tensors.query,
+                keys: &flat(tensors.key)?,
+                values: &flat(tensors.value)?,
+                query_lens: &lens,
+                kv_lens: &lens,
+                sdpa_params: ctx.sdpa_params,
+            })?;
+            return prefix_attention_output_layout(output, tensors.attention_mask).map(Some);
+        }
         let dev = tensors.query.device().location();
         let block_tables = ctx.block_tables(&dev);
         let mm_prefix_ranges = ctx.mm_prefix_ranges(&dev);
@@ -1441,11 +1509,6 @@ impl PagedAttention {
                 &ctx.slot_mapping,
             )?;
         }
-
-        assert!(
-            ctx.alibi_slopes.is_none(),
-            "alibi slopes not supported in prefix cache path"
-        );
 
         let device = tensors.query.device();
         let query_lens = match ctx.input_metadata.query_lens.clone() {
@@ -1540,7 +1603,7 @@ impl PagedAttention {
             device_is_cuda: tensors.query.device().is_cuda(),
             dtype: tensors.query.dtype(),
             cache_dtype: key_cache.as_ref().unwrap().dtype(),
-            has_alibi: ctx.alibi_slopes.is_some(),
+            has_alibi: ctx.alibi.is_some(),
             has_sinks: ctx.sdpa_params.sinks.is_some(),
             has_custom_mask: tensors.attention_mask.is_custom(),
             causality_known,
@@ -1568,7 +1631,7 @@ impl PagedAttention {
             kv_lens: &kv_lens,
             causal: prefix_causal || single_queries,
             plain: mm_prefix_ranges.is_none()
-                && ctx.alibi_slopes.is_none()
+                && ctx.alibi.is_none()
                 && ctx.sdpa_params.chunk.is_none()
                 && query_layout_is_dense,
             window: ctx.sdpa_params.sliding_window,
@@ -1601,9 +1664,10 @@ impl PagedAttention {
         if ctx.sdpa_params.chunk.is_some() && !tensors.attention_mask.is_custom() {
             inference_tensor::bail!("chunked prefill over the paged cache runs only on fattn");
         }
-        // the limit is the GPU's, which a CPU layer's gather takes nothing of
+        // the limit is the GPU's, which a CPU layer's gather takes nothing of; ALiBi scores a few rows at a time
         if matches!(prefill_plan, PrefixPrefillPlan::GatherSdpa)
             && !device.is_cpu()
+            && ctx.alibi.is_none()
             && let Some(limit) = ctx.input_metadata.prefix_gather_workspace_limit
         {
             let v_head_dim = tensors.value.dims().last().copied().ok_or_else(|| {
@@ -1658,6 +1722,18 @@ impl PagedAttention {
             ctx.dims.head_size,
             tensors.query.dtype(),
         )?;
+        if let Some(alibi) = ctx.alibi {
+            let output = attend_with_alibi(AlibiSequences {
+                alibi,
+                query: tensors.query,
+                keys: &k_gathered,
+                values: &v_gathered,
+                query_lens: &query_lens,
+                kv_lens: &kv_lens,
+                sdpa_params: ctx.sdpa_params,
+            })?;
+            return prefix_attention_output_layout(output, tensors.attention_mask).map(Some);
+        }
         let max_kv = kv_lens.iter().copied().max().unwrap_or(0);
         // Pure-causal prefix prefills run flash varlen over the gathered KV: the kernels align causal
         // bottom-right when kv_len > q_len, so no O(q*kv) mask or score materialization is needed.
@@ -1993,7 +2069,7 @@ impl PagedAttention {
             .clone()
             .unwrap_or_else(|| vec![ctx.dims.seq_len; ctx.dims.batch_size]);
         // the chunk masks go to SDPA
-        let plain = ctx.alibi_slopes.is_none() && ctx.sdpa_params.chunk.is_none();
+        let plain = ctx.alibi.is_none() && ctx.sdpa_params.chunk.is_none();
         if !tensors.query.device().is_vulkan()
             || !write_cache
             || !causal
@@ -2207,10 +2283,9 @@ impl PagedAttention {
                 k_head_dim: ctx.dims.head_size,
                 v_head_dim: self.value_dim.unwrap_or(ctx.dims.head_size),
             },
-            has_alibi: ctx.alibi_slopes.is_some(),
             has_sliding_window: ctx.sdpa_params.sliding_window.is_some(),
             on_metal: key_cache_ref.device().is_metal(),
-        })? {
+        }) {
             DecodePlan::GatherSdpa => self.run_decode_gather_sdpa(
                 ctx,
                 &query,
@@ -2220,7 +2295,7 @@ impl PagedAttention {
                 tensors.attention_mask,
             ),
             #[cfg(all(feature = "cuda", target_family = "unix"))]
-            DecodePlan::FlashInfer(_) => self.run_hnd_decode(HndDecodeCall {
+            DecodePlan::FlashInfer => self.run_hnd_decode(HndDecodeCall {
                 ctx,
                 query: &query,
                 key_cache: key_cache_ref,
@@ -2244,9 +2319,6 @@ impl PagedAttention {
         dev: &DeviceLocation,
         attention_mask: &AttentionMask,
     ) -> Result<Tensor> {
-        if ctx.alibi_slopes.is_some() {
-            inference_tensor::bail!("paged decode over gathered K/V does not apply alibi");
-        }
         // a custom mask carries the chunks; without one the gather would attend past them
         if ctx.sdpa_params.chunk.is_some() && !attention_mask.is_custom() {
             inference_tensor::bail!("chunked decode over the paged cache runs only on fattn");
@@ -2295,6 +2367,17 @@ impl PagedAttention {
             query.dtype(),
         )?;
         let q_4d = query.reshape((query_rows, ctx.dims.attention_heads, 1, ctx.dims.head_size))?;
+        if let Some(alibi) = ctx.alibi {
+            return attend_with_alibi(AlibiSequences {
+                alibi,
+                query: &q_4d,
+                keys: &k_gathered,
+                values: &v_gathered,
+                query_lens: &vec![1; query_rows],
+                kv_lens: &kv_lens,
+                sdpa_params: ctx.sdpa_params,
+            });
+        }
 
         // the varlen kernels' window would drop the prompt a keeping window spares
         if !attention_mask.is_custom()
@@ -2421,7 +2504,7 @@ impl PagedAttention {
                         ctx.dims.attention_heads,
                         head_dim,
                     ),
-            has_alibi: ctx.alibi_slopes.is_some(),
+            has_alibi: ctx.alibi.is_some(),
             has_sinks: ctx.sdpa_params.sinks.is_some(),
             has_softcap: ctx.sdpa_params.softcap.is_some(),
             has_sliding_window: ctx.sdpa_params.sliding_window.is_some(),
@@ -2538,6 +2621,7 @@ impl PagedAttention {
             sinks: fattn_sinks(ctx.sdpa_params.sinks.as_ref())?,
             chunk: ctx.sdpa_params.chunk,
             kv_bits: None,
+            alibi: ctx.alibi.map(AlibiBias::fattn),
             ..Default::default()
         };
         let Some(opts) = with_quant_bits(opts, key_cache, &value_cache, d) else {
@@ -2651,6 +2735,7 @@ impl PagedAttention {
             sinks: fattn_sinks(ctx.sdpa_params.sinks.as_ref())?,
             chunk: ctx.sdpa_params.chunk,
             kv_bits: None,
+            alibi: ctx.alibi.map(AlibiBias::fattn),
             ..Default::default()
         };
         let Some(opts) = with_quant_bits(opts, key_cache, &value_cache, query.dim(D::Minus1)?)
@@ -2701,6 +2786,23 @@ impl PagedAttention {
         value_cache: &Tensor,
         dev: &DeviceLocation,
     ) -> Result<Tensor> {
+        let slopes = match ctx.alibi {
+            Some(alibi) => {
+                let Some(slopes) = alibi.slopes_over(ctx.context_lens_cpu().unwrap_or_default())?
+                else {
+                    return self.run_decode_gather_sdpa(
+                        ctx,
+                        query,
+                        key_cache,
+                        value_cache,
+                        dev,
+                        &AttentionMask::None,
+                    );
+                };
+                Some(slopes)
+            }
+            None => None,
+        };
         let scales = self.cache_scales(key_cache);
         paged_attention(
             query,
@@ -2710,7 +2812,7 @@ impl PagedAttention {
             value_cache,
             ctx.block_tables(dev).unwrap(),
             ctx.context_lens(dev).unwrap(),
-            ctx.alibi_slopes.as_ref(),
+            slopes.as_ref(),
             if ctx.use_full {
                 ctx.input_metadata.full_max_context_len.unwrap()
             } else {
@@ -3453,8 +3555,7 @@ mod tests {
             k: 0.5,
             v: 0.75,
         };
-        let attention =
-            PagedAttention::new_with_fp8_attention_scales(128, &Device::Cpu, None, Some(scales))?;
+        let attention = PagedAttention::new_with_fp8_attention_scales(&Device::Cpu, Some(scales))?;
         assert_eq!(attention.fp8_attention_scales(), scales);
         assert!(attention.has_calibrated_fp8_attention_scales());
         let [q_scale, k_scale, v_scale] = attention.fp8_scale_tensors();
@@ -3469,20 +3570,18 @@ mod tests {
             assert_eq!(flashinfer_scales.v, scales.v);
         }
 
-        let default = PagedAttention::new(128, &Device::Cpu, None)?;
+        let default = PagedAttention::new(&Device::Cpu)?;
         assert_eq!(default.fp8_attention_scales(), Fp8AttentionScales::UNIT);
         assert!(!default.has_calibrated_fp8_attention_scales());
 
         assert!(
             PagedAttention::new_with_fp8_attention_scales(
-                128,
                 &Device::Cpu,
-                None,
                 Some(Fp8AttentionScales {
                     q: 1.0,
                     k: 0.0,
                     v: 1.0,
-                }),
+                })
             )
             .is_err()
         );
@@ -4444,7 +4543,7 @@ mod mixed_cached_prefix_tests {
     fn cuda_mixed_cached_prefix_packed_paged_attention_matches_individual_and_reference()
     -> Result<()> {
         let device = Device::new_cuda(0)?;
-        let attention = PagedAttention::new(HEAD_DIM, &device, None)?;
+        let attention = PagedAttention::new(&device)?;
         for dtype in [DType::BF16, DType::F16] {
             let tolerance = if dtype == DType::BF16 {
                 BF16_ABS_TOLERANCE

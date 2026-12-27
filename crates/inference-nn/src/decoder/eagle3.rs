@@ -690,7 +690,7 @@ impl Eagle3Drafter {
             LAYER0
         };
         let vb_layer = vb.pp(prefix);
-        let paged = PagedAttention::new(cfg.head_dim, target.device, None)?;
+        let paged = PagedAttention::new(target.device)?;
         let mut attention =
             AttentionBlock::new(&spec, &load, vb_layer.pp("self_attn"), rope, Some(paged))?;
         let isq = |layer| at_isq(layer, target.isq, target.device);

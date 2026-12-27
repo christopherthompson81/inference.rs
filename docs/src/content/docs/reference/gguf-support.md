@@ -68,6 +68,19 @@ Fine-tunes and model sizes within a family use the same entry.
 | K-EXAONE | `exaone-moe` |
 | GPT-2 and ruGPT-3 XL | `gpt2` |
 | GPT-NeoX and Pythia | `gptneox` |
+| Bloom | `bloom` |
+| MPT and Replit Code | `mpt` |
+| Refact | `refact` |
+| Baichuan 1 and 2 | `baichuan` |
+| Falcon 1 and 2 | `falcon` |
+| StarCoder 1 | `starcoder` |
+| CodeShell | `codeshell` |
+| Orion | `orion` |
+| XVERSE | `xverse` |
+| StableLM 3B and StableLM 2 | `stablelm` |
+| ChatGLM 2 and 3, and GLM-4 9B of 2024 | `chatglm` |
+| Maincoder | `maincoder` |
+| Grok 1 | `grok` |
 | Flint | `flint` |
 | Mellum 2 | `mellum` |
 | InternLM 2 and 2.5 | `internlm2` |

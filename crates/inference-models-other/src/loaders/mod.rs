@@ -21,20 +21,26 @@ use regex::Regex;
 use crate::paddleocr_vl::{PaddleOcrVlModel, config::Config as PaddleOcrVlConfig};
 
 mod afmoe;
+mod baichuan;
 mod bailing_moe;
 mod beam;
 mod bert;
+mod bigcode;
 mod bitnet;
+mod bloom;
+mod chatglm;
 mod cohere;
 mod cohere_vision;
 mod ernie4_5;
 mod exaone;
 mod exaone4;
 mod exaone_moe;
+mod falcon;
 mod flint;
 mod gpt2;
 mod gpt_neox;
 mod gpt_oss;
+mod grok;
 mod hunyuan_v1_dense;
 mod hunyuan_v1_moe;
 mod hunyuan_vl;
@@ -42,6 +48,7 @@ mod hy3;
 mod jais;
 mod jais2;
 mod k2_horizon;
+mod maincoder;
 mod maple;
 mod mellum;
 mod mimo_v2;
@@ -52,38 +59,49 @@ mod minimax_m3;
 mod minimax_m3_vl;
 mod modern_bert;
 mod modern_bert_decision;
+mod mpt;
 mod neo_bert;
 mod nomic_bert;
 mod olmo;
+mod orion;
 mod paddleocr_vl;
 mod plamo;
 mod plamo3;
+mod refact;
 mod seed_oss;
 mod smallthinker;
 mod spark2_5;
+mod stablelm;
 mod starcoder2;
 mod step3p5;
 mod step3p7;
 mod t5;
+mod xverse;
 
 #[cfg(test)]
 mod sizing_tests;
 
 pub use afmoe::*;
+pub use baichuan::*;
 pub use bailing_moe::*;
 pub use beam::*;
 pub use bert::*;
+pub use bigcode::*;
 pub use bitnet::*;
+pub use bloom::*;
+pub use chatglm::*;
 pub use cohere::*;
 pub use cohere_vision::*;
 pub use ernie4_5::*;
 pub use exaone::*;
 pub use exaone_moe::*;
 pub use exaone4::*;
+pub use falcon::*;
 pub use flint::*;
 pub use gpt_neox::*;
 pub use gpt_oss::*;
 pub use gpt2::*;
+pub use grok::*;
 pub use hunyuan_v1_dense::*;
 pub use hunyuan_v1_moe::*;
 pub use hunyuan_vl::*;
@@ -91,6 +109,7 @@ pub use hy3::*;
 pub use jais::*;
 pub use jais2::*;
 pub use k2_horizon::*;
+pub use maincoder::*;
 pub use maple::*;
 pub use mellum::*;
 pub use mimo_v2::*;
@@ -101,19 +120,24 @@ pub use minimax_m3::*;
 pub use minimax_m3_vl::*;
 pub use modern_bert::*;
 pub use modern_bert_decision::*;
+pub use mpt::*;
 pub use neo_bert::*;
 pub use nomic_bert::*;
 pub use olmo::*;
+pub use orion::*;
 pub use paddleocr_vl::*;
 pub use plamo::*;
 pub use plamo3::*;
+pub use refact::*;
 pub use seed_oss::*;
 pub use smallthinker::*;
 pub use spark2_5::*;
+pub use stablelm::*;
 pub use starcoder2::*;
 pub use step3p5::*;
 pub use step3p7::*;
 pub use t5::*;
+pub use xverse::*;
 
 inference_nn::boxed_loaders!(
     NormalModelLoader:
@@ -131,7 +155,19 @@ inference_nn::boxed_loaders!(
     ExaoneMoeLoader,
     FlintLoader,
     Gpt2Loader,
+    BaichuanLoader,
+    BloomLoader,
     GptNeoXLoader,
+    MptLoader,
+    RefactLoader,
+    ChatGlmLoader,
+    MaincoderLoader,
+    GrokLoader,
+    OrionLoader,
+    XverseLoader,
+    StableLmLoader,
+    BigCodeLoader,
+    FalconLoader,
     GptOssLoader,
     HunYuanDenseV1Loader,
     HunYuanMoEV1Loader,
