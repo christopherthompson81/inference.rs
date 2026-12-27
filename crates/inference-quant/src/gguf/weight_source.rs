@@ -1256,6 +1256,10 @@ impl GgufWeightSource {
 }
 
 impl QuantizedWeightSource for GgufWeightSource {
+    fn is_gguf(&self) -> bool {
+        true
+    }
+
     fn contains(&self, name: &str) -> bool {
         self.bindings.contains_key(name)
     }

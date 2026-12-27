@@ -351,8 +351,9 @@ pub(crate) enum Split {
 }
 
 #[cfg(feature = "cuda")]
-const LAYER_COUNTS: [&str; 6] = [
+const LAYER_COUNTS: [&str; 7] = [
     "num_hidden_layers",
+    "num_transformer_layers",
     "n_layer",
     "n_layers",
     "num_layers",

@@ -2001,7 +2001,7 @@ pub(crate) fn quantized_experts(name: &str, dir: &Path) -> anyhow::Result<()> {
     for tensor in content.tensor_infos.keys() {
         let mut stored = content.tensor(&mut file, tensor, &Device::Cpu)?;
         let shared = tensor.ends_with("_shexp.weight");
-        if shared || tensor.ends_with("_exps.weight") {
+        if (shared || tensor.ends_with("_exps.weight")) && stored.rank() >= 2 {
             let wide = padded_units(tensor, stored.dequantize(&Device::Cpu)?)?;
             let dtype = if shared {
                 GgmlDType::F32

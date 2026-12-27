@@ -75,7 +75,7 @@ impl OpenElmConfig {
         mut spec: DecoderSpec,
         vb: ShardedVarBuilder,
     ) -> (DecoderSpec, ShardedVarBuilder) {
-        if vb.weight_source().is_some() {
+        if vb.is_gguf() {
             // llama.cpp splits `ffn.proj_1` into `ffn_gate` and `ffn_up`
             spec.mlp = MlpKind::Gated;
             spec.module_names.mlp = ExpertProjNames::DEFAULT;

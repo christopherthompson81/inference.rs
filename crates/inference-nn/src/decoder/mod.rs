@@ -3033,6 +3033,7 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             hidden_size: shape.hidden_size,
             head: None,
             planes: Default::default(),
+            has_embed_skip: shape.layer_gains.is_some(),
         };
         let mut stack = Self::new_with_layers(
             shape,
@@ -3512,6 +3513,7 @@ pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     option_head: Option<crate::option_head::OptionHead>,
     final_logit_softcap: Option<f32>,
     logit_scale: Option<f64>,
+    lm_head_gain: Option<((&'static str, &'static str), Tensor)>,
     // `(vocab)`, for a quantized head whose rows are not of unit length
     row_scales: Option<Tensor>,
     muted: Option<MutedTokens>,
@@ -3560,11 +3562,12 @@ impl CausalLm {
         if model.logit_scale.is_none()
             && let Some((module, tensor)) = spec.lm_head_gain
         {
-            let gain = vb
-                .pp(module)
-                .get_with_hints_dtype(1, tensor, Default::default(), DType::F32)?
-                .to_vec1::<f32>()?[0];
+            let gain_tensor =
+                vb.pp(module)
+                    .get_with_hints_dtype(1, tensor, Default::default(), DType::F32)?;
+            let gain = gain_tensor.to_vec1::<f32>()?[0];
             model.logit_scale = Some(f64::from(gain));
+            model.lm_head_gain = Some(((module, tensor), gain_tensor));
         }
         if let Some(head) = &spec.option_head {
             let vb = model.stack.mapper.set_nm_device(vb.pp("decision"), false);
@@ -3837,6 +3840,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             option_head: None,
             final_logit_softcap: shape.final_logit_softcap,
             logit_scale: None,
+            lm_head_gain: None,
             row_scales,
             muted: None,
             mlp: shape.mlp,
@@ -4213,6 +4217,9 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         let uvb = UnVarBuilder::new();
         let uvb_m = uvb.pp(self.stack.module_names.model);
         self.stack.residual_uvb(&uvb_m, with_projections);
+        if let Some(((module, tensor), gain)) = &self.lm_head_gain {
+            uvb.pp(module).add_tensor(tensor, gain.clone());
+        }
         if let Some(mtp) = &self.mtp {
             mtp.add_residual(if mtp.at_root() { &uvb } else { &uvb_m });
         }

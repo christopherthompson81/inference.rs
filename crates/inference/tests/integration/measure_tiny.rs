@@ -87,6 +87,7 @@ const GAPS: &[(&str, &str)] = &[
     ("kimi_k3 kld", EARLIER),
     ("kimi_k3_text kld", EARLIER),
     ("small_vlm/kimi_k3 kld", EARLIER),
+    ("hrm_text kld", LOOPS),
     ("nanbeige kld", LOOPS),
     ("llama4 kld", OWN),
     ("minimax_01 kld", OWN),

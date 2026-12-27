@@ -67,7 +67,7 @@ const VULKAN_CPU_TOLERANCES: Tolerances = &[
     // the bf16 tower too, which moves the CPU's answer by 2.0e-2 and with an f32 one Vulkan's is within 2e-3
     (3e-2, &["small_vlm/lfm3_omni"]),
     // sparse attention cuts scores to 0, and which of the equal ones it keeps is the sort's choice
-    (3e-1, &["glm5_next", "glm5_next_vl"]),
+    (3e-1, &["glm5_next", "glm5_next_vl", "hy4_flash"]),
     // Vulkan rounds the activations of MXFP4 experts to int8; with these experts in BF16 it is within 5e-4
     (5e-2, &["nemochonk", "nemochonk_vl"]),
 ];

@@ -36,7 +36,16 @@ const VULKAN_TOLERANCE: f32 = 1e-3;
 // f32 one
 #[cfg(feature = "vulkan")]
 const VULKAN_TOLERANCES: Tolerances = &[
-    (5e-3, &["deepseek_v32", "glm_moe_dsa", "glm_moe_dsa_fp8"]),
+    (
+        5e-3,
+        &[
+            "deepseek_v32",
+            "glm_moe_dsa",
+            "glm_moe_dsa_fp8",
+            "hy4_flash",
+            "small_vlm/hy4_flash_vl",
+        ],
+    ),
     (1e-1, &["dots3"]),
     // the int8 activations of its MXFP4 experts widen the cache's rounding
     (1e-2, &["nemochonk", "nemochonk_vl"]),

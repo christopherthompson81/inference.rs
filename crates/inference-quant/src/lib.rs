@@ -118,6 +118,10 @@ pub struct EndBytes {
 }
 
 pub trait QuantizedWeightSource: Send + Sync {
+    fn is_gguf(&self) -> bool {
+        false
+    }
+
     fn contains(&self, name: &str) -> bool;
 
     fn load_linear(
@@ -176,6 +180,10 @@ pub trait QuantizedWeightSource: Send + Sync {
 }
 
 impl<T: QuantizedWeightSource + ?Sized> QuantizedWeightSource for Arc<T> {
+    fn is_gguf(&self) -> bool {
+        (**self).is_gguf()
+    }
+
     fn contains(&self, name: &str) -> bool {
         (**self).contains(name)
     }
