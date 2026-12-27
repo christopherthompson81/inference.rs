@@ -3248,3 +3248,47 @@ Dead end: Vulkan's decode was expected to agree with CUDA's, both rounding. They
 way.
 
 Both lists are rewritten. An F32 entry there for a GGUF type says "int8 activations", not "broken".
+
+## Run 121 - 2026-12-26 20:05 to 20:45
+
+**Question:** do the expert models that jumped in Run 119 swap experts, and does it matter in a real one?
+
+**Commands:** routes dumped with `INFERENCE_ROUTE_DUMP`, in Run 119's tiny models at four weight draws each, then in
+Qwen3.6-35B-A3B (IQ4_XS experts) with `quantize kld --resident` over 6 chunks of 512 WikiText-2 tokens, and Nemotron Lightning
+30B-A3B (Q5 experts) over the 40 chunks of its BF16 original's base. Radeon 780M. "Exact" is every f32 product off the
+matrix cores (a temporary switch); "residual" is `--residual-activations true`.
+
+**Finding:** they do, and it does not. In the tiny models each large jump (OLMoE 0.017, Qwen3-VL-MoE 0.023 and 0.045) came
+with a swap between near-equal experts; the draws without one stayed under 0.007. ERNIE 4.5 MoE did not jump or swap here.
+
+Qwen3.6, against Vulkan f32 exact with the residual:
+
+| | KLD | routings with a swap |
+| --- | --- | --- |
+| the same again | 0.0000 | 0 |
+| f32 | 0.0053 | 17.2% |
+| f32, the reference's routes and weights forced | 0.0005 | 6.7% (its own choices, unused) |
+| f32 exact | 0.0055 | 16.9% |
+| f32 residual | 0.0056 | 16.8% |
+| bf16 | 0.0072 | 23.8% |
+| CPU f32 | 0.0061 | 19.7% |
+
+The routes carry nine tenths of the difference, but removing either rounding alone removes none of it: a small change of
+any kind swaps about as many near-ties. That says the outputs differ, not that one is worse. Against its unquantized original,
+Nemotron says:
+
+| | KLD | over exact with the residual |
+| --- | --- | --- |
+| f32 | 0.00914 | 0.00030 +- 0.00017 |
+| bf16 | 0.00905 | 0.00021 +- 0.00017 |
+| f32 exact | 0.00898 | 0.00013 +- 0.00014 |
+| f32 exact, residual | 0.00885 | |
+
+So all of it costs at most ~3% of what the quantization does, within two standard errors of nothing. No change made.
+
+**Found on the way:** an expert stack that the block kernels don't take falls to the gather path, which copies a matrix per
+token and expert. Scoring Qwen3.6 a layer at a time (no `--resident`) asks Vulkan for 96 GiB at layer 35, the first with a
+Q6_K down projection among IQ4_XS ones; resident it runs. On the CPU, exact mode and MXFP4 experts take that path: over 30 GB
+for a call of 1024 or more tokens.
+
+**Left:** that path's memory; other expert models against their originals.
