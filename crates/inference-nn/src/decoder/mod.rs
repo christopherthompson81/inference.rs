@@ -257,6 +257,7 @@ pub struct NormNames {
     pub input: Option<&'static str>,
     pub pre_ffn: Option<&'static str>,
     pub post_attn: Option<&'static str>,
+    /// Optional `"dense|moe"` pair when dense and MoE layers name their post-FFN norm differently (Hy4-flash).
     pub post_ffn: Option<&'static str>,
     /// The stack's final norm, under the stack's prefix.
     pub last: &'static str,
@@ -286,6 +287,19 @@ impl NormNames {
         post_ffn: Some("post_feedforward_layernorm"),
         last: "norm",
     };
+
+    fn resolve_post_ffn(self, is_moe: bool) -> Option<&'static str> {
+        self.post_ffn.map(|name| match name.split_once('|') {
+            Some((dense, moe)) => {
+                if is_moe {
+                    moe
+                } else {
+                    dense
+                }
+            }
+            None => name,
+        })
+    }
 }
 
 impl Default for NormNames {
@@ -1275,6 +1289,22 @@ impl LayerFfn for Ffn {
 }
 
 /// Builds each layer's attention and feed-forward halves from the layer's weights.
+/// Optional per-layer hook running on the layer's input (or residual streams) before attention (e.g. Hy4-flash Engram).
+pub trait PreLayerHook: Send + Sync {
+    fn forward(
+        &self,
+        xs: &Tensor,
+        ctx: &ModelForwardContext<'_>,
+        layer_idx: usize,
+    ) -> Result<Tensor>;
+
+    fn add_residual(&self, _uvb: &UnVarBuilder, _layer_idx: usize) {}
+
+    fn token_window_preceding(&self) -> usize {
+        0
+    }
+}
+
 pub trait LayerBuilder: Sync {
     type Attention: LayerAttention;
     type Ffn: LayerFfn;
@@ -1284,6 +1314,14 @@ pub trait LayerBuilder: Sync {
         load: &LayerLoad<'_>,
         vb: ShardedVarBuilder,
     ) -> Result<(Self::Attention, Self::Ffn)>;
+
+    fn pre_hook(
+        &self,
+        _load: &LayerLoad<'_>,
+        _vb: &ShardedVarBuilder,
+    ) -> Result<Option<Arc<dyn PreLayerHook>>> {
+        Ok(None)
+    }
 }
 
 /// Learned absolute positions, by their name in the stack.
@@ -2524,6 +2562,7 @@ pub struct DecoderLayer<A, F> {
     pub mlp: F,
     pub norms: LayerNorms,
     pub streams: Option<LayerStreams>,
+    pub pre_hook: Option<Arc<dyn PreLayerHook>>,
     /// How the attention's and the feed-forward's outputs join the stream, in place of plain adds.
     pub gated_residuals: Option<[GatedResidual; 2]>,
     pub layer_gains: Option<LoadedLayerGains>,
@@ -2557,6 +2596,14 @@ impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
         layer_idx: usize,
         flash: Option<&FlashParams>,
     ) -> Result<Tensor> {
+        let hooked;
+        let xs = match &self.pre_hook {
+            Some(hook) => {
+                hooked = hook.forward(xs, ctx, layer_idx)?;
+                &hooked
+            }
+            None => xs,
+        };
         if let Some(streams) = &self.streams {
             let norm = |norm: &Option<Norm>, xs: Tensor| match norm {
                 Some(norm) => norm.forward(&xs),
@@ -2567,10 +2614,18 @@ impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
             let out =
                 self.self_attn
                     .forward(&out, attention_mask, kv_cache, ctx, layer_idx, flash)?;
+            let out = match &self.norms.post {
+                Some((post_attn, _)) => post_attn.forward(&out)?,
+                None => out,
+            };
             let xs = streams.attn.post_merge(&out, xs, &mix)?;
             let (out, mix) = streams.ffn.pre_collapse(&xs)?;
             let out = norm(&self.norms.pre_ffn, out.to_dtype(streams.dtype)?)?;
             let out = self.mlp.forward_routed(&out, ctx.token_experts())?;
+            let out = match &self.norms.post {
+                Some((_, post_ffn)) => post_ffn.forward(&out)?,
+                None => out,
+            };
             return streams.ffn.post_merge(&out, &xs, &mix);
         }
         if self.self_attn.is_noop() || self.mlp.is_noop() {
@@ -2748,16 +2803,21 @@ pub fn build_layer<B: LayerBuilder>(
     vb: ShardedVarBuilder,
 ) -> Result<DecoderLayer<B::Attention, B::Ffn>> {
     let (self_attn, mlp) = builder.build(load, vb.clone())?;
-    let norm = |name| {
+    let pre_hook = builder.pre_hook(load, &vb)?;
+    let norm = |name: &str| {
+        let norm_vb = name
+            .split('.')
+            .fold(vb.clone(), |builder, part| builder.pp(part));
         Norm::new(
             shape.norm,
             shape.hidden_size,
             shape.rms_norm_eps,
-            load.mapper.set_device(load.layer_idx, vb.pp(name), false),
+            load.mapper.set_device(load.layer_idx, norm_vb, false),
         )
     };
     let names = shape.norm_names;
-    let post = match (names.input, names.post_attn, names.post_ffn, names.pre_ffn) {
+    let post_ffn_name = names.resolve_post_ffn(mlp.moe_experts());
+    let post = match (names.input, names.post_attn, post_ffn_name, names.pre_ffn) {
         (_, Some(post_attn), Some(post_ffn), Some(_))
         | (None, Some(post_attn), Some(post_ffn), None) => {
             Some((norm(post_attn)?, norm(post_ffn)?))
@@ -2787,6 +2847,7 @@ pub fn build_layer<B: LayerBuilder>(
             .streams
             .map(|spec| LayerStreams::new(spec, shape, load, &vb))
             .transpose()?,
+        pre_hook,
         parallel: shape.parallel_residual,
         gated_residuals: shape
             .gated_residuals
@@ -3399,11 +3460,20 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             if let (Some(pre_ffn), Some(name)) = (&layer.norms.pre_ffn, names.pre_ffn) {
                 pre_ffn.add_residual(&uvb_l.pp(name));
             }
+            let post_ffn_name = names.resolve_post_ffn(layer.mlp.moe_experts());
             if let (Some((post_attn, post_ffn)), Some(attn_name), Some(ffn_name)) =
-                (&layer.norms.post, names.post_attn, names.post_ffn)
+                (&layer.norms.post, names.post_attn, post_ffn_name)
             {
-                post_attn.add_residual(&uvb_l.pp(attn_name));
-                post_ffn.add_residual(&uvb_l.pp(ffn_name));
+                let sub = |name: &str| {
+                    let mut parts = name.split('.');
+                    let first = parts.next().expect("non-empty norm name");
+                    parts.fold(uvb_l.pp(first), |u, part| u.pp(part))
+                };
+                post_attn.add_residual(&sub(attn_name));
+                post_ffn.add_residual(&sub(ffn_name));
+            }
+            if let Some(hook) = &layer.pre_hook {
+                hook.add_residual(&uvb_l, layer_idx);
             }
             for gated in layer.gated_residuals.iter().flatten() {
                 gated.add_residual(&uvb_l);
@@ -4451,6 +4521,16 @@ impl<A: LayerAttention, F: LayerFfn> NormalModel for CausalLm<A, F> {
     }
     fn layer_stream(&self) -> Option<&dyn crate::model::LayerStream> {
         self.layer_stream()
+    }
+    fn token_window(&self) -> Option<usize> {
+        let preceding = self
+            .stack
+            .layers
+            .iter()
+            .filter_map(|layer| layer.pre_hook.as_ref().map(|h| h.token_window_preceding()))
+            .max()
+            .unwrap_or(0);
+        (preceding > 0).then_some(preceding)
     }
     fn joint_decision(
         &self,

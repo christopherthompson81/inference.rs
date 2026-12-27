@@ -294,10 +294,13 @@ impl<A: LayerAttention, F: LayerFfn> MultimodalModel for ImageTextModel<A, F> {
                 Some(prompt) => prompt,
                 None => self.planes(input_ids, ctx)?,
             };
-            let tables = self
+            ctx.set_position_planes(planes.clone());
+            if let Ok(tables) = self
                 .text
-                .mrope_tables_with(|attention| attention.rope_tables(&planes, embeds.dtype()))?;
-            ctx.set_rope_tables(tables.0, tables.1);
+                .mrope_tables_with(|attention| attention.rope_tables(&planes, embeds.dtype()))
+            {
+                ctx.set_rope_tables(tables.0, tables.1);
+            }
         }
         match self.image_masks(input_ids, image_token, embeds.dtype(), ctx)? {
             Some(masks) => self.text.forward_with_masks(embeds, &masks, ctx),
@@ -333,6 +336,10 @@ impl<A: LayerAttention, F: LayerFfn> MultimodalModel for ImageTextModel<A, F> {
         &self,
     ) -> std::sync::Arc<dyn crate::paged_attention::ModelConfigLike + Send + Sync> {
         self.text.model_config()
+    }
+
+    fn token_window(&self) -> Option<usize> {
+        NormalModel::token_window(&self.text)
     }
 
     fn default_model_specific_args(&self, _input_ids: &Tensor) -> Box<dyn Any> {

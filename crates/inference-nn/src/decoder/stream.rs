@@ -67,9 +67,9 @@ struct Unit<A, F> {
     planes: TextPlanes,
 }
 
-impl<A: LayerAttention, F: LayerFfn> StreamedLayer for Unit<A, F> {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        WholeRun::over(xs, None, |run| {
+impl<A: LayerAttention, F: LayerFfn> Unit<A, F> {
+    fn run(&self, xs: &Tensor, tokens: Option<&[&[u32]]>) -> Result<Tensor> {
+        WholeRun::over(xs, tokens, |run| {
             let mut xs = xs.clone();
             for (layer_idx, layer) in &self.layers {
                 let attn = &layer.self_attn;
@@ -92,6 +92,16 @@ impl<A: LayerAttention, F: LayerFfn> StreamedLayer for Unit<A, F> {
             }
             Ok(xs)
         })
+    }
+}
+
+impl<A: LayerAttention, F: LayerFfn> StreamedLayer for Unit<A, F> {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        self.run(xs, None)
+    }
+
+    fn forward_tokens(&self, xs: &Tensor, tokens: &[&[u32]]) -> Result<Tensor> {
+        self.run(xs, Some(tokens))
     }
 
     fn modules(&self) -> &[TrackedModule] {

@@ -31,6 +31,7 @@ const MOQE: [&str; 2] = [
     r"layers\.(\d+)\.mlp\.experts\.(gate_proj|up_proj|down_proj)\.weight$",
 ];
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum AttentionSizing {
     Mla {
         q_lora_rank: Option<usize>,

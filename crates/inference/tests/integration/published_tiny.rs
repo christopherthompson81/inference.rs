@@ -623,6 +623,7 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "spark2_5",
         "hy3",
         "hy4",
+        "hy4_flash",
         "step3p5",
         "mimo_v2_flash",
         "mimo_v2",
@@ -2207,6 +2208,28 @@ async fn hy4() -> anyhow::Result<()> {
             json!({"gated_mla": false}),
             json!({"learnable_sink": false}),
             json!({"index_topk": 64}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn hy4_flash() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "hy4_flash",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"sliding_window": 32}),
+            json!({"routed_scaling_factor": 1.0}),
+            json!({"norm_topk_prob": false}),
+            json!({"n_shared_experts": 0}),
+            json!({"swiglu_limit": 0.0}),
+            json!({"hc_magnitude": 1.0}),
+            json!({"gated_mla": false}),
+            json!({"learnable_sink": false}),
+            json!({"index_topk": 64}),
+            json!({"engram_enable": false}),
         ],
     })
     .await

@@ -120,6 +120,7 @@ pub trait ClipPrompt {
 }
 
 /// A prompt's positions, one plane after another, and the position that follows it.
+#[derive(Clone, Debug)]
 pub struct PromptPositions {
     pub planes: Vec<Vec<u32>>,
     pub next: usize,
@@ -574,6 +575,8 @@ impl ImagePromptProcessor {
             layout.extend_ranges(ranges, hashes, splice.kind, self.0.attention());
         }
         seq.set_mm_features(layout.into_features());
+        let grids = media.grids(seq.multimodal().mm_features());
+        seq.multimodal_mut().prompt_positions = self.0.positions(&ids, &grids);
         let has_prefill_toks = seq.has_prefill_toks();
         seq.set_toks_and_reallocate(ids.clone(), paged_attn_metadata);
         if has_prefill_toks {
@@ -592,15 +595,21 @@ impl ImagePromptProcessor {
     ) -> anyhow::Result<Option<PromptPlanes>> {
         let mut parts = Vec::with_capacity(seqs.len());
         for seq in seqs {
-            // the sequence's own accessors say no in a chunk without images
-            let grids = if seq.multimodal().mm_features().is_empty() {
-                Vec::new()
-            } else {
-                let media = self.prepared(&mut **seq, preprocessor_config(config))?;
-                media.grids(seq.multimodal().mm_features())
+            let computed = match seq.multimodal().prompt_positions.clone() {
+                Some(positions) => Some(positions),
+                None => {
+                    // the sequence's own accessors say no in a chunk without images
+                    let grids = if seq.multimodal().mm_features().is_empty() {
+                        Vec::new()
+                    } else {
+                        let media = self.prepared(&mut **seq, preprocessor_config(config))?;
+                        media.grids(seq.multimodal().mm_features())
+                    };
+                    self.0.positions(seq.whole_prompt_toks(), &grids)
+                }
             };
             let ids = seq.whole_prompt_toks();
-            let Some(PromptPositions { planes, next }) = self.0.positions(ids, &grids) else {
+            let Some(PromptPositions { planes, next }) = computed else {
                 return Ok(None);
             };
             // a prefix cache's hit leaves the rest of the prompt without a view of its own

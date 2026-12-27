@@ -697,7 +697,8 @@ fn unpack_gathered_kv(
         let mut seq = packed
             .narrow(0, start, kv_len)?
             .transpose(0, 1)?
-            .unsqueeze(0)?;
+            .unsqueeze(0)?
+            .contiguous()?;
         if kv_len < max_kv {
             let pad = Tensor::zeros(
                 (1, num_kv_heads, max_kv - kv_len, head_size),

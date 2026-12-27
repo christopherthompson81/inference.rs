@@ -8,7 +8,7 @@ use inference_quant::{
 };
 use inference_tensor::{DType, Device, Result, Tensor};
 
-use super::{LayerStream, ModelForwardContext, StreamedLayer};
+use super::{LayerStream, ModelForwardContext, StreamedLayer, TokenWindow, TokenWindowRow};
 use crate::attention::{AttentionMask, FlashParams};
 use crate::device_map::{DeviceMappedMask, DeviceMapper, DummyDeviceMapper};
 use crate::kv_cache::KvCache;
@@ -44,13 +44,23 @@ impl WholeRun<'_> {
             vec![tokens; batch],
         );
         let flash = FlashParams::empty(true);
+        let token_window = ids.map(|rows| TokenWindow {
+            rows: rows
+                .iter()
+                .map(|row| TokenWindowRow {
+                    tokens: row.to_vec(),
+                    preceding: 0,
+                })
+                .collect(),
+        });
         f(&mut WholeRun {
             batch,
             tokens,
             device: xs.device(),
             dtype: xs.dtype(),
             ids,
-            ctx: ModelForwardContext::new(&offsets, &context_lens, &position_ids, None, &flash),
+            ctx: ModelForwardContext::new(&offsets, &context_lens, &position_ids, None, &flash)
+                .with_token_window(token_window.as_ref()),
         })
     }
 

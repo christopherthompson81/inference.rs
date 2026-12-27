@@ -10,7 +10,7 @@ use inference_quant::{QuantMethod, QuantizedConfig, ReplicatedLayer, ShardedVarB
 use inference_tensor::{D, DType, Device, IndexOp, Module, Result, Tensor, nn::LayerNorm};
 
 use crate::{
-    layers::{DeepSeekV2RotaryEmbedding, layer_norm},
+    layers::{DeepSeekV2RotaryEmbedding, RmsNorm, layer_norm},
     mla::{MlaKvBProjection, MlaWeights},
     paged_attention::{
         _PAD_SLOT_ID, AuxiliaryPagedLayers, PagedAttention, PagedAttentionInputMetadata,
@@ -24,6 +24,46 @@ const INDEXER_LAYER_NORM_EPS: f64 = 1e-6;
 const DSA_QUERY_SLICE: usize = 128;
 const DSA_ATTN_SLICE: usize = 64;
 
+/// Tensor names under a layer's DSA indexer prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DsaNames {
+    pub prefix: &'static str,
+    pub wq_b: &'static str,
+    pub wk: &'static str,
+    pub k_norm: &'static str,
+    pub weights_proj: &'static str,
+    pub kpool_value: Option<&'static str>,
+    pub kpool_gate: &'static str,
+    pub kpool_ape: &'static str,
+    pub kpool_comp_norm: Option<&'static str>,
+}
+
+impl DsaNames {
+    pub const DEEPSEEK: Self = Self {
+        prefix: "indexer",
+        wq_b: "wq_b",
+        wk: "wk",
+        k_norm: "k_norm",
+        weights_proj: "weights_proj",
+        kpool_value: None,
+        kpool_gate: "index_kpool_compress_gate",
+        kpool_ape: "index_kpool_compress_ape",
+        kpool_comp_norm: None,
+    };
+
+    pub const HY4_FLASH: Self = Self {
+        prefix: "compressed_indexer",
+        wq_b: "query_projection",
+        wk: "token_key_projection",
+        k_norm: "token_key_norm",
+        weights_proj: "head_weight_projection",
+        kpool_value: Some("key_value_projection"),
+        kpool_gate: "key_gate_projection",
+        kpool_ape: "intra_group_ape",
+        kpool_comp_norm: Some("key_norm"),
+    };
+}
+
 /// Hyperparameters of a DSA lightning indexer layer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DsaConfig {
@@ -33,13 +73,18 @@ pub struct DsaConfig {
     pub qk_rope_head_dim: usize,
     /// `false` for DeepSeek-V3.2 (half-split / NeoX RoPE on the indexer), `true` for interleaved RoPE.
     pub interleaved_rope: bool,
-    /// Group size for k-pool indexer compression (GLM-5.3-Flash uses 4); 0 or 1 disables pooling.
+    /// Group size for k-pool indexer compression (GLM-5.3-Flash and Hy4-flash use 4); 0 or 1 disables pooling.
     pub index_kpool: usize,
-    /// When pooling, always append the incomplete trailing pool as raw tokens.
+    /// When pooling, always append the incomplete trailing pool (or own group) as raw tokens.
     pub index_kpool_always_select_tail: bool,
     pub norm_eps: f64,
     /// The rotated dims are a head's last (Hy4), not its first.
     pub rope_last: bool,
+    /// Weight-only RMSNorm on `k_norm` instead of LayerNorm with bias (Hy4-flash).
+    pub k_norm_rms: bool,
+    /// Pool unrotated `(value, gate)` from normed keys, then RMSNorm and rotate each pooled key at its first member's position (Hy4-flash).
+    pub kpool_post_norm_rope: bool,
+    pub names: DsaNames,
 }
 
 impl DsaConfig {
@@ -54,6 +99,9 @@ impl DsaConfig {
         index_kpool_always_select_tail: false,
         norm_eps: INDEXER_LAYER_NORM_EPS,
         rope_last: false,
+        k_norm_rms: false,
+        kpool_post_norm_rope: false,
+        names: DsaNames::DEEPSEEK,
     };
 
     pub fn uses_kpool(&self) -> bool {
@@ -62,7 +110,9 @@ impl DsaConfig {
 
     pub fn sparse_threshold(&self) -> usize {
         if self.uses_kpool() {
-            if self.index_kpool_always_select_tail {
+            if self.kpool_post_norm_rope {
+                self.index_topk
+            } else if self.index_kpool_always_select_tail {
                 self.index_topk + self.index_kpool - 1
             } else {
                 0
@@ -72,13 +122,22 @@ impl DsaConfig {
         }
     }
 
+    /// Width of each cached auxiliary key/gate vector (includes per-token `(cos, sin)` when post-pool RoPE is enabled).
+    pub fn aux_head_dim(&self) -> usize {
+        if self.kpool_post_norm_rope && self.qk_rope_head_dim > 0 {
+            (self.index_head_dim + self.qk_rope_head_dim / 2).next_multiple_of(8)
+        } else {
+            self.index_head_dim
+        }
+    }
+
     /// Geometry of the auxiliary paged KV layers holding each full DSA layer's indexer keys (and pool gates).
     pub fn auxiliary_paged_layers(&self, num_full_layers: usize) -> AuxiliaryPagedLayers {
         AuxiliaryPagedLayers {
             count: num_full_layers,
             num_attn_heads: 1,
             num_kv_heads: 1,
-            head_dim: self.index_head_dim,
+            head_dim: self.aux_head_dim(),
             attended: false,
             on_fattn: false,
             gathers_kept_cells: false,
@@ -130,12 +189,16 @@ impl DsaSharedState {
 pub struct DsaStepInputs {
     /// Rotated indexer queries `[bs, seq_len, index_n_heads, index_head_dim]`.
     pub q: Tensor,
-    /// Normed and rotated indexer keys `[bs, seq_len, index_head_dim]`.
+    /// Normed and rotated indexer keys `[bs, seq_len, index_head_dim]` (or unrotated pool values when `kpool_post_norm_rope`).
     pub k: Tensor,
     /// Per-head scaling weights `[bs, seq_len, index_n_heads]` in F32 (already divided by `sqrt(index_n_heads)`).
     pub weights: Tensor,
     /// K-pool compression gate logits `[bs, seq_len, index_head_dim]` when pooling is enabled.
     pub gate: Option<Tensor>,
+    /// Rotary embedding for post-pool key rotation (`kpool_post_norm_rope`).
+    pub rotary_emb: Option<Arc<DeepSeekV2RotaryEmbedding>>,
+    /// Optional 3D M-RoPE position planes `[3, bs, seq_len]` and sections for post-pool key rotation.
+    pub mrope: Option<(Tensor, [usize; 3])>,
 }
 
 /// Per-sequence lengths and block table rows resolved for a paged DSA step.
@@ -212,14 +275,42 @@ impl KpoolGate {
     }
 }
 
+enum IndexerNorm {
+    Layer(LayerNorm),
+    Rms(RmsNorm),
+}
+
+impl IndexerNorm {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Layer(n) => n.forward(x),
+            Self::Rms(n) => n.forward(x),
+        }
+    }
+
+    fn add_residual(&self, uvb: &UnVarBuilder) {
+        match self {
+            Self::Layer(n) => {
+                uvb.add_tensor("weight", n.weight().clone());
+                if let Some(bias) = n.bias() {
+                    uvb.add_tensor("bias", bias.clone());
+                }
+            }
+            Self::Rms(n) => uvb.add(n),
+        }
+    }
+}
+
 /// Lightweight top-k token selector for DeepSeek Sparse Attention.
 pub struct DsaIndexer {
     wq_b: Arc<dyn QuantMethod>,
     wk: Arc<dyn QuantMethod>,
-    k_norm: LayerNorm,
+    k_norm: IndexerNorm,
     weights_proj: Arc<dyn QuantMethod>,
+    kpool_value: Option<Arc<dyn QuantMethod>>,
     kpool_gate: Option<KpoolGate>,
     kpool_ape: Option<Tensor>,
+    kpool_comp_norm: Option<RmsNorm>,
     cfg: DsaConfig,
 }
 
@@ -239,64 +330,99 @@ impl DsaIndexer {
                 cfg.index_head_dim
             );
         }
+        let names = cfg.names;
         let wq_b = ReplicatedLayer::new(
             q_lora_rank,
             cfg.index_n_heads * cfg.index_head_dim,
             quantization_config,
             false,
-            vb.pp("wq_b"),
+            vb.pp(names.wq_b),
         )?;
         let wk = ReplicatedLayer::new(
             hidden_size,
             cfg.index_head_dim,
             quantization_config,
             false,
-            vb.pp("wk"),
+            vb.pp(names.wk),
         )?;
-        let k_norm = layer_norm(cfg.index_head_dim, cfg.norm_eps, vb_norms.pp("k_norm"))?;
+        let k_norm = if cfg.k_norm_rms {
+            IndexerNorm::Rms(RmsNorm::new(
+                cfg.index_head_dim,
+                cfg.norm_eps,
+                vb_norms.pp(names.k_norm),
+            )?)
+        } else {
+            IndexerNorm::Layer(layer_norm(
+                cfg.index_head_dim,
+                cfg.norm_eps,
+                vb_norms.pp(names.k_norm),
+            )?)
+        };
         let weights_proj = ReplicatedLayer::new(
             hidden_size,
             cfg.index_n_heads,
             quantization_config,
             false,
-            vb.pp("weights_proj"),
+            vb.pp(names.weights_proj),
         )?;
-        let (kpool_gate, kpool_ape) = if cfg.uses_kpool() {
-            let gate_sub = vb.pp("index_kpool_compress_gate");
-            let gate = if gate_sub.contains_tensor("weight") {
+        let (kpool_value, kpool_gate, kpool_ape, kpool_comp_norm) = if cfg.uses_kpool() {
+            let value = names
+                .kpool_value
+                .map(|name| {
+                    ReplicatedLayer::new(
+                        cfg.index_head_dim,
+                        cfg.index_head_dim,
+                        quantization_config,
+                        false,
+                        vb.pp(name),
+                    )
+                })
+                .transpose()?;
+            let gate_in_dim = if cfg.kpool_post_norm_rope {
+                cfg.index_head_dim
+            } else {
+                hidden_size
+            };
+            let gate_sub = vb.pp(names.kpool_gate);
+            let gate = if cfg.kpool_post_norm_rope || gate_sub.contains_tensor("weight") {
                 KpoolGate::Linear(ReplicatedLayer::new(
-                    hidden_size,
+                    gate_in_dim,
                     cfg.index_head_dim,
                     quantization_config,
                     false,
                     gate_sub,
                 )?)
             } else {
-                KpoolGate::Param(vb_norms.get(
-                    (cfg.index_head_dim, hidden_size),
-                    "index_kpool_compress_gate",
-                )?)
+                KpoolGate::Param(vb_norms.get((cfg.index_head_dim, gate_in_dim), names.kpool_gate)?)
             };
-            let ape_sub = vb_norms.pp("index_kpool_compress_ape");
+            let ape_sub = vb_norms.pp(names.kpool_ape);
             let ape = if ape_sub.contains_tensor("weight") {
                 ape_sub.get((cfg.index_kpool, cfg.index_head_dim), "weight")?
             } else {
-                vb_norms.get(
-                    (cfg.index_kpool, cfg.index_head_dim),
-                    "index_kpool_compress_ape",
-                )?
+                vb_norms.get((cfg.index_kpool, cfg.index_head_dim), names.kpool_ape)?
             };
-            (Some(gate), Some(ape.to_dtype(DType::F32)?))
+            let comp_norm = names
+                .kpool_comp_norm
+                .map(|name| RmsNorm::new(cfg.index_head_dim, cfg.norm_eps, vb_norms.pp(name)))
+                .transpose()?;
+            (
+                value,
+                Some(gate),
+                Some(ape.to_dtype(DType::F32)?),
+                comp_norm,
+            )
         } else {
-            (None, None)
+            (None, None, None, None)
         };
         Ok(Self {
             wq_b,
             wk,
             k_norm,
             weights_proj,
+            kpool_value,
             kpool_gate,
             kpool_ape,
+            kpool_comp_norm,
             cfg,
         })
     }
@@ -306,25 +432,70 @@ impl DsaIndexer {
     }
 
     pub fn add_residual(&self, uvb: &UnVarBuilder) {
-        let uvb_kn = uvb.pp("k_norm");
-        uvb_kn.add_tensor("weight", self.k_norm.weight().clone());
-        if let Some(bias) = self.k_norm.bias() {
-            uvb_kn.add_tensor("bias", bias.clone());
-        }
+        let names = self.cfg.names;
+        self.k_norm.add_residual(&uvb.pp(names.k_norm));
         if let Some(KpoolGate::Param(w)) = &self.kpool_gate {
-            uvb.add_tensor("index_kpool_compress_gate", w.clone());
+            uvb.add_tensor(names.kpool_gate, w.clone());
         }
         if let Some(ape) = &self.kpool_ape {
-            uvb.add_tensor("index_kpool_compress_ape", ape.clone());
+            uvb.add_tensor(names.kpool_ape, ape.clone());
+        }
+        if let (Some(norm), Some(name)) = (&self.kpool_comp_norm, names.kpool_comp_norm) {
+            uvb.pp(name).add(norm);
         }
     }
 
     pub fn add_projections(&self, uvb: &UnVarBuilder) {
-        uvb.pp("wq_b").add(&self.wq_b);
-        uvb.pp("wk").add(&self.wk);
-        uvb.pp("weights_proj").add(&self.weights_proj);
+        let names = self.cfg.names;
+        uvb.pp(names.wq_b).add(&self.wq_b);
+        uvb.pp(names.wk).add(&self.wk);
+        uvb.pp(names.weights_proj).add(&self.weights_proj);
+        if let (Some(proj), Some(name)) = (&self.kpool_value, names.kpool_value) {
+            uvb.pp(name).add(proj);
+        }
         if let Some(KpoolGate::Linear(proj)) = &self.kpool_gate {
-            uvb.pp("index_kpool_compress_gate").add(proj);
+            uvb.pp(names.kpool_gate).add(proj);
+        }
+    }
+
+    fn rotate_single(
+        &self,
+        x: &Tensor,
+        rotary_emb: &DeepSeekV2RotaryEmbedding,
+        positions: Option<&Tensor>,
+        tables: Option<(&(Tensor, Tensor), &Tensor)>,
+    ) -> Result<Tensor> {
+        let head_dim = self.cfg.index_head_dim;
+        let rope_dim = self.cfg.qk_rope_head_dim;
+        let apply = |rot: &Tensor| -> Result<Tensor> {
+            let rot = rot.transpose(1, 2)?.contiguous()?;
+            let out = if let Some((tbl, rows)) = tables {
+                rotary_emb.forward_one_tables(&rot, tbl, rows)?
+            } else if let Some(pos) = positions {
+                if self.cfg.interleaved_rope {
+                    rotary_emb.forward_one(&rot, pos)?
+                } else {
+                    rotary_emb.forward_one_neox(&rot, pos)?
+                }
+            } else {
+                rot
+            };
+            out.transpose(1, 2)
+        };
+        if rope_dim < head_dim {
+            let still = head_dim - rope_dim;
+            let (rot_at, still_at) = match self.cfg.rope_last {
+                true => (still, 0),
+                false => (0, rope_dim),
+            };
+            let rot = apply(&x.narrow(D::Minus1, rot_at, rope_dim)?)?;
+            let kept = x.narrow(D::Minus1, still_at, still)?;
+            match self.cfg.rope_last {
+                true => Tensor::cat(&[&kept, &rot], D::Minus1),
+                false => Tensor::cat(&[&rot, &kept], D::Minus1),
+            }
+        } else {
+            apply(x)
         }
     }
 
@@ -336,6 +507,26 @@ impl DsaIndexer {
         rotary_emb: Option<&DeepSeekV2RotaryEmbedding>,
         rope_positions: Option<&Tensor>,
     ) -> Result<DsaStepInputs> {
+        self.project_and_rotate_mrope(
+            hidden_states,
+            q_resid,
+            rotary_emb.cloned().map(Arc::new),
+            rope_positions,
+            None,
+            None,
+        )
+    }
+
+    /// Like [`Self::project_and_rotate`], with optional per-token M-RoPE `(cos, sin)` tables and position planes.
+    pub fn project_and_rotate_mrope(
+        &self,
+        hidden_states: &Tensor,
+        q_resid: &Tensor,
+        rotary_emb: Option<Arc<DeepSeekV2RotaryEmbedding>>,
+        rope_positions: Option<&Tensor>,
+        mrope_tables: Option<(&(Tensor, Tensor), &Tensor)>,
+        mrope_planes: Option<(Tensor, [usize; 3])>,
+    ) -> Result<DsaStepInputs> {
         let (bs, seq_len, _) = hidden_states.dims3()?;
         let n_heads = self.cfg.index_n_heads;
         let head_dim = self.cfg.index_head_dim;
@@ -345,66 +536,106 @@ impl DsaIndexer {
             .wq_b
             .forward(q_resid)?
             .reshape((bs, seq_len, n_heads, head_dim))?;
-        let k = self
-            .k_norm
-            .forward(&self.wk.forward(hidden_states)?)?
-            .unsqueeze(2)?;
+        let ik = self.k_norm.forward(&self.wk.forward(hidden_states)?)?;
 
-        let (q, k) = if rope_dim > 0
-            && let (Some(rotary_emb), Some(positions)) = (rotary_emb, rope_positions)
-        {
-            let apply_rope = |q_rot: &Tensor, k_rot: &Tensor| -> Result<(Tensor, Tensor)> {
-                let q_rot = q_rot.transpose(1, 2)?.contiguous()?;
-                let k_rot = k_rot.transpose(1, 2)?.contiguous()?;
-                let (q_rot, k_rot) = if self.cfg.interleaved_rope {
-                    rotary_emb.forward(&q_rot, &k_rot, positions)?
-                } else {
-                    rotary_emb.forward_neox(&q_rot, &k_rot, positions)?
-                };
-                Ok((q_rot.transpose(1, 2)?, k_rot.transpose(1, 2)?))
+        let (q, k, gate) = if self.cfg.kpool_post_norm_rope {
+            let q = if rope_dim > 0
+                && let Some(rotary) = rotary_emb.as_deref()
+            {
+                self.rotate_single(&q, rotary, rope_positions, mrope_tables)?
+            } else {
+                q
             };
-            if rope_dim < head_dim {
-                let still = head_dim - rope_dim;
-                let (rot_at, still_at) = match self.cfg.rope_last {
-                    true => (still, 0),
-                    false => (0, rope_dim),
+            let iv = match &self.kpool_value {
+                Some(proj) => proj.forward(&ik)?,
+                None => ik.clone(),
+            };
+            let ig = match &self.kpool_gate {
+                Some(proj) => Some(proj.forward(&ik)?.contiguous()?),
+                None => None,
+            };
+            let (iv, ig) = if rope_dim > 0
+                && let Some(rotary) = rotary_emb.as_deref()
+            {
+                let half_rot = rope_dim / 2;
+                let (cos, sin) = if let Some(((cos, sin), _)) = mrope_tables {
+                    (
+                        cos.to_dtype(iv.dtype())?.reshape((bs, seq_len, half_rot))?,
+                        sin.to_dtype(iv.dtype())?.reshape((bs, seq_len, half_rot))?,
+                    )
+                } else if let Some(positions) = rope_positions {
+                    let (cos, sin) = rotary.cos_sin_for_positions(positions)?;
+                    (
+                        cos.to_dtype(iv.dtype())?.reshape((bs, seq_len, half_rot))?,
+                        sin.to_dtype(iv.dtype())?.reshape((bs, seq_len, half_rot))?,
+                    )
+                } else {
+                    (
+                        Tensor::ones((bs, seq_len, half_rot), iv.dtype(), iv.device())?,
+                        Tensor::zeros((bs, seq_len, half_rot), iv.dtype(), iv.device())?,
+                    )
                 };
-                let part = |xs: &Tensor, at, len| xs.narrow(D::Minus1, at, len);
-                let (q_rot, k_rot) =
-                    apply_rope(&part(&q, rot_at, rope_dim)?, &part(&k, rot_at, rope_dim)?)?;
-                let joined = |rot: &Tensor, xs: &Tensor| {
-                    let still = part(xs, still_at, still)?;
-                    match self.cfg.rope_last {
-                        true => Tensor::cat(&[&still, rot], D::Minus1),
-                        false => Tensor::cat(&[rot, &still], D::Minus1),
+                let pad = self.cfg.aux_head_dim() - head_dim - half_rot;
+                let pack = |base: &Tensor, trig: &Tensor| -> Result<Tensor> {
+                    if pad > 0 {
+                        let zeros = Tensor::zeros((bs, seq_len, pad), base.dtype(), base.device())?;
+                        Tensor::cat(&[base, trig, &zeros], D::Minus1)
+                    } else {
+                        Tensor::cat(&[base, trig], D::Minus1)
                     }
                 };
-                (joined(&q_rot, &q)?, joined(&k_rot, &k)?)
+                let iv_packed = pack(&iv, &cos)?;
+                let ig_packed = match &ig {
+                    Some(g) => Some(pack(g, &sin)?),
+                    None => None,
+                };
+                (iv_packed, ig_packed)
             } else {
-                apply_rope(&q, &k)?
-            }
+                (iv, ig)
+            };
+            (q.contiguous()?, iv.contiguous()?, ig)
         } else {
-            (q, k)
+            let k = ik.unsqueeze(2)?;
+            let (q, k) = if rope_dim > 0
+                && let Some(rotary) = rotary_emb.as_deref()
+            {
+                if let Some((tbl, rows)) = mrope_tables {
+                    (
+                        self.rotate_single(&q, rotary, None, Some((tbl, rows)))?,
+                        self.rotate_single(&k, rotary, None, Some((tbl, rows)))?,
+                    )
+                } else if let Some(positions) = rope_positions {
+                    (
+                        self.rotate_single(&q, rotary, Some(positions), None)?,
+                        self.rotate_single(&k, rotary, Some(positions), None)?,
+                    )
+                } else {
+                    (q, k)
+                }
+            } else {
+                (q, k)
+            };
+            let gate = match &self.kpool_gate {
+                Some(proj) => Some(proj.forward(hidden_states)?.contiguous()?),
+                None => None,
+            };
+            (q.contiguous()?, k.squeeze(2)?.contiguous()?, gate)
         };
 
-        let q = q.contiguous()?;
-        let k = k.squeeze(2)?.contiguous()?;
         let weight_scale = (n_heads as f64).powf(-0.5);
         let weights = (self
             .weights_proj
             .forward(hidden_states)?
             .to_dtype(DType::F32)?
             * weight_scale)?;
-        let gate = match &self.kpool_gate {
-            Some(proj) => Some(proj.forward(hidden_states)?.contiguous()?),
-            None => None,
-        };
 
         Ok(DsaStepInputs {
             q,
             k,
             weights,
             gate,
+            rotary_emb,
+            mrope: mrope_planes,
         })
     }
 
@@ -426,7 +657,7 @@ impl DsaIndexer {
         prev_len: usize,
         mask_dtype: DType,
     ) -> Result<(Tensor, Option<Tensor>)> {
-        let width = self.cfg.index_head_dim;
+        let width = self.cfg.aux_head_dim();
         let gate_width = if self.cfg.uses_kpool() { width } else { 0 };
         let (k, riders) = split_rider_heads(cached, width + gate_width)?;
         if riders.dim(1)? <= self.cfg.sparse_threshold() {
@@ -471,7 +702,7 @@ impl DsaIndexer {
                         inference_tensor::Error::msg("DSA k-pool gate missing for selection")
                     })?
                     .i(b)?;
-                self.select_topk_seq_kpool(&q_b, &k_b, &g_b, &w_b, prev_len)?
+                self.select_topk_seq_kpool_with_step(step, b, &q_b, &k_b, &g_b, &w_b, prev_len)?
             } else {
                 self.select_topk_seq(&q_b, &k_b, &w_b, prev_len)?
             };
@@ -602,11 +833,11 @@ impl DsaIndexer {
             batch,
             batch_idx,
             total_len,
-            self.cfg.index_head_dim,
+            self.cfg.aux_head_dim(),
         )
     }
 
-    /// Gathers one sequence's `[total_len, index_head_dim]` k-pool gates from `aux_value_cache`.
+    /// Gathers one sequence's `[total_len, aux_head_dim]` k-pool gates from `aux_value_cache`.
     fn gather_paged_indexer_gates(
         &self,
         aux_key_cache: &Tensor,
@@ -619,7 +850,7 @@ impl DsaIndexer {
         let n_blk = blocks.len();
         let block_ids = Tensor::from_vec(blocks, (n_blk,), &Device::Cpu)?
             .to_device(aux_value_cache.device())?;
-        let d = self.cfg.index_head_dim;
+        let d = self.cfg.aux_head_dim();
         let flat = if aux_key_cache.dims().len() == 4 {
             let (_, _, blk_size, _) = aux_value_cache.dims4()?;
             aux_value_cache
@@ -649,12 +880,64 @@ impl DsaIndexer {
         weights: &Tensor,
         offset: usize,
     ) -> Result<Tensor> {
+        self.select_topk_seq_kpool_inner(q, k, gate, weights, offset, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_topk_seq_kpool_with_step(
+        &self,
+        step: &DsaStepInputs,
+        batch_idx: usize,
+        q: &Tensor,
+        k: &Tensor,
+        gate: &Tensor,
+        weights: &Tensor,
+        offset: usize,
+    ) -> Result<Tensor> {
+        let mrope = match &step.mrope {
+            Some((planes, sections)) if offset == 0 => {
+                // planes: [3, bs, seq_len] -> [3, 1, seq_len] for this batch item
+                let p_b = planes.narrow(1, batch_idx, 1)?;
+                Some((p_b, *sections))
+            }
+            _ => None,
+        };
+        self.select_topk_seq_kpool_inner(
+            q,
+            k,
+            gate,
+            weights,
+            offset,
+            step.rotary_emb.as_deref(),
+            mrope.as_ref().map(|(p, s)| (p, *s)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_topk_seq_kpool_inner(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        gate: &Tensor,
+        weights: &Tensor,
+        offset: usize,
+        rotary_emb: Option<&DeepSeekV2RotaryEmbedding>,
+        _mrope: Option<(&Tensor, [usize; 3])>,
+    ) -> Result<Tensor> {
         let (cur_len, _, d) = q.dims3()?;
         let total_len = k.dim(0)?;
         let kpool = self.cfg.index_kpool;
         let n_pools = total_len / kpool;
-        let select_k = (self.cfg.index_topk / kpool).min(n_pools);
-        let tail_width = if self.cfg.index_kpool_always_select_tail {
+        let own_group_tail =
+            self.cfg.kpool_post_norm_rope && self.cfg.index_kpool_always_select_tail;
+        let select_k = if own_group_tail {
+            (self.cfg.index_topk / kpool).saturating_sub(1).min(n_pools)
+        } else {
+            (self.cfg.index_topk / kpool).min(n_pools)
+        };
+        let tail_width = if own_group_tail {
+            kpool
+        } else if self.cfg.index_kpool_always_select_tail {
             kpool - 1
         } else {
             0
@@ -674,11 +957,21 @@ impl DsaIndexer {
                 .kpool_ape
                 .as_ref()
                 .ok_or_else(|| inference_tensor::Error::msg("DSA k-pool APE missing"))?;
-            let k_full = k
+            let k_val = if self.cfg.kpool_post_norm_rope && self.cfg.qk_rope_head_dim > 0 {
+                k.narrow(D::Minus1, 0, d)?
+            } else {
+                k.clone()
+            };
+            let g_val = if self.cfg.kpool_post_norm_rope && self.cfg.qk_rope_head_dim > 0 {
+                gate.narrow(D::Minus1, 0, d)?
+            } else {
+                gate.clone()
+            };
+            let k_full = k_val
                 .narrow(0, 0, n_pools * kpool)?
                 .to_dtype(DType::F32)?
                 .reshape((n_pools, kpool, d))?;
-            let g_full = gate
+            let g_full = g_val
                 .narrow(0, 0, n_pools * kpool)?
                 .to_dtype(DType::F32)?
                 .reshape((n_pools, kpool, d))?;
@@ -687,7 +980,35 @@ impl DsaIndexer {
                 &logits.transpose(1, 2)?.contiguous()?,
             )?
             .transpose(1, 2)?;
-            let pool_keys = (probs * k_full)?.sum(1)?;
+            let mut pool_keys = (probs * k_full)?.sum(1)?;
+            if let Some(norm) = &self.kpool_comp_norm {
+                pool_keys = norm
+                    .forward(&pool_keys.to_dtype(q.dtype())?)?
+                    .to_dtype(DType::F32)?;
+            }
+            if self.cfg.kpool_post_norm_rope
+                && self.cfg.qk_rope_head_dim > 0
+                && let Some(rotary) = rotary_emb
+            {
+                let half_rot = self.cfg.qk_rope_head_dim / 2;
+                let pk_4d = pool_keys.to_dtype(q.dtype())?.reshape((1, n_pools, 1, d))?;
+                let first_idx: Vec<u32> = (0..n_pools).map(|g| (g * kpool) as u32).collect();
+                let first_idx = Tensor::from_vec(first_idx, (n_pools,), device)?;
+                let pool_cos = k
+                    .narrow(D::Minus1, d, half_rot)?
+                    .contiguous()?
+                    .index_select(&first_idx, 0)?
+                    .to_dtype(q.dtype())?;
+                let pool_sin = gate
+                    .narrow(D::Minus1, d, half_rot)?
+                    .contiguous()?
+                    .index_select(&first_idx, 0)?
+                    .to_dtype(q.dtype())?;
+                let rows = Tensor::arange(0u32, n_pools as u32, device)?;
+                let rotated =
+                    self.rotate_single(&pk_4d, rotary, None, Some((&(pool_cos, pool_sin), &rows)))?;
+                pool_keys = rotated.reshape((n_pools, d))?.to_dtype(DType::F32)?;
+            }
             let pk_t = pool_keys.t()?.contiguous()?.unsqueeze(0)?;
             let softmax_scale = (self.cfg.index_head_dim as f64).powf(-0.5);
 
@@ -703,7 +1024,11 @@ impl DsaIndexer {
                 let mut mask_data = vec![0f32; m * n_pools];
                 let mut any_masked = false;
                 for r in 0..m {
-                    let valid_pools = (offset + r0 + r + 1) / kpool;
+                    let valid_pools = if own_group_tail {
+                        (offset + r0 + r) / kpool
+                    } else {
+                        (offset + r0 + r + 1) / kpool
+                    };
                     if valid_pools < n_pools {
                         any_masked = true;
                         for p in valid_pools..n_pools {
@@ -733,8 +1058,13 @@ impl DsaIndexer {
 
         let mut expanded = vec![sentinel; cur_len * out_w];
         for r in 0..cur_len {
-            let visible = offset + r + 1;
-            let valid_pools = visible / kpool;
+            let pos = offset + r;
+            let visible = pos + 1;
+            let valid_pools = if own_group_tail {
+                pos / kpool
+            } else {
+                visible / kpool
+            };
             let row = &mut expanded[r * out_w..(r + 1) * out_w];
             if let Some(pool_rows) = &top_pools {
                 for (slot, &pool) in pool_rows[r].iter().enumerate() {
@@ -747,7 +1077,13 @@ impl DsaIndexer {
                     }
                 }
             }
-            if tail_width > 0 {
+            if own_group_tail {
+                let tail_start = (pos / kpool) * kpool;
+                let tail_count = visible - tail_start;
+                for t in 0..tail_count {
+                    row[pool_out_w + t] = (tail_start + t) as u32;
+                }
+            } else if tail_width > 0 {
                 let tail_count = visible % kpool;
                 let tail_start = visible - tail_count;
                 for t in 0..tail_count {
@@ -858,7 +1194,9 @@ impl DsaIndexer {
                         total_len,
                     )?
                 };
-                self.select_topk_seq_kpool(&q_idx_b, &k_idx_seq, &g_idx_seq, &w_idx_b, cached_len)?
+                self.select_topk_seq_kpool_with_step(
+                    step, b, &q_idx_b, &k_idx_seq, &g_idx_seq, &w_idx_b, cached_len,
+                )?
             } else {
                 self.select_topk_seq(&q_idx_b, &k_idx_seq, &w_idx_b, cached_len)?
             };
