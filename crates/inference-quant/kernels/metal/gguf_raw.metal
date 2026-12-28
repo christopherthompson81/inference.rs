@@ -693,6 +693,25 @@ struct mxfp4_block {
   }
 };
 
+// The halved scale of ggml's UE4M3 byte, its sign ignored and 0x7f read as zero
+static inline float ue4m3_half(uchar e) {
+  const uint exponent = (e >> 3) & 15, mantissa = e & 7;
+  if (e == 0x7f) return 0.f;
+  return exponent == 0 ? float(mantissa) * 0x1p-10f : as_type<float>(((exponent + 119) << 23) | (mantissa << 20));
+}
+
+struct nvfp4 {
+  static bool dq(bytes_t row, uint i, uint ncols, ushort tid, thread float *v, thread ushort *pos) {
+    if (past_row(i, ncols, tid)) return false;
+    bytes_t x = row + 36 * (4 * i + tid / 8);
+    const ushort group = (tid / 2) % 4;
+    const float d = ue4m3_half(x[group]);
+    for (ushort j = 0; j < 8; ++j) v[j] = d * float(kvalues_fp4[(x[4 + 8 * group + j] >> (4 * (tid % 2))) & 15]);
+    lane_of_8(tid, pos);
+    return true;
+  }
+};
+
 // One 32-thread threadgroup per 256-value step of a row: (step, row) over the grid
 template <typename Q, typename T>
 kernel void gguf_raw_dequant(bytes_t src [[buffer(0)]], device T *dst [[buffer(1)]], constant uint &ncols [[buffer(2)]],
@@ -752,11 +771,14 @@ kernel void gguf_raw_mv(bytes_t src [[buffer(0)]], device const T *x [[buffer(1)
   }
 }
 
-#define instantiate_gguf_raw_t(name, tname, T)                                                                       \
+#define instantiate_gguf_raw_rows(name, tname, T)                                                                    \
   template [[host_name("gguf_raw_dequant_" #name "_" #tname)]] [[kernel]] void gguf_raw_dequant<name, T>(            \
       bytes_t, device T *, constant uint &, constant ulong &, uint2, ushort);                                          \
   template [[host_name("gguf_raw_get_rows_" #name "_" #tname)]] [[kernel]] void gguf_raw_get_rows<name, T>(          \
-      bytes_t, device const uint *, device T *, constant uint &, constant ulong &, constant uint &, uint2, ushort);     \
+      bytes_t, device const uint *, device T *, constant uint &, constant ulong &, constant uint &, uint2, ushort);
+
+#define instantiate_gguf_raw_t(name, tname, T)                                                                       \
+  instantiate_gguf_raw_rows(name, tname, T)                                                                          \
   template [[host_name("gguf_raw_mv_" #name "_" #tname)]] [[kernel]] void gguf_raw_mv<name, T>(                      \
       bytes_t, device const T *, device T *, constant uint &, constant ulong &, constant uint &, constant uint &,      \
       uint, ushort, ushort);
@@ -795,3 +817,8 @@ instantiate_gguf_raw(tq1_0);
 instantiate_gguf_raw(tq2_0);
 instantiate_gguf_raw(ptq1_0);
 instantiate_gguf_raw(mxfp4_block);
+
+// nvfp4.metal has its products
+instantiate_gguf_raw_rows(nvfp4, f32, float);
+instantiate_gguf_raw_rows(nvfp4, f16, half);
+instantiate_gguf_raw_rows(nvfp4, bf16, bfloat16_t);

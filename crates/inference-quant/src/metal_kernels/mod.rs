@@ -183,6 +183,8 @@ mod moe;
 pub use moe::*;
 mod mxfp4;
 pub use mxfp4::*;
+mod nvfp4;
+pub use nvfp4::*;
 mod blockwise_fp8;
 pub use blockwise_fp8::*;
 mod hqq;

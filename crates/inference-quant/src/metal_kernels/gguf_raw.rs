@@ -18,7 +18,7 @@ pub struct GgufRawBlocks<'a> {
     pub row_bytes: usize,
 }
 
-fn dtype_tag(dtype: DType) -> Result<&'static str, MetalKernelError> {
+pub(super) fn dtype_tag(dtype: DType) -> Result<&'static str, MetalKernelError> {
     match dtype {
         DType::F32 => Ok("f32"),
         DType::F16 => Ok("f16"),

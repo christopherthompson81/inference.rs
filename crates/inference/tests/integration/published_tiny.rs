@@ -2227,7 +2227,8 @@ async fn nvfp4_weights_take_the_scale_beside_them() -> anyhow::Result<()> {
         info.dtype().gguf_type() == Some(inference_quant::GgufType::Nvfp4)
     };
     assert!(archive.tensors().values().any(nvfp4));
-    for device in devices() {
+    let metal = cfg!(feature = "metal").then_some(Some("metal:0"));
+    for device in devices().into_iter().chain(metal) {
         let expected = load_gguf(whole.path(), device, true).await?;
         let expected = prompt_logits(&expected, &golden.prompt).await?;
         let actual = load_gguf(scaled.path(), device, true).await?;

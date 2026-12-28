@@ -154,7 +154,11 @@ and reads older ModelOpt metadata from `hf_quant_config.json`. ModelOpt uses `we
 `input_scale`; compressed-tensors uses reciprocal `weight_global_scale` and `input_global_scale`.
 These conventions are normalized during loading.
 
-Accelerated inference requires an NVIDIA Blackwell GPU, CUDA 13.3 or newer, a compatible `tileiras`,
+On Apple GPUs, a binary built with `metal` runs both schemes from the packed weights, dense and MoE, in F32, BF16 or
+F16. Apple GPUs have no 4-bit float arithmetic, so W4A4 rounds its activations to E2M1 as calibrated but multiplies them
+in F32: it matches the checkpoint's scheme and is no faster than W4A16.
+
+On CUDA, the kernels described below require an NVIDIA Blackwell GPU, CUDA 13.3 or newer, a compatible `tileiras`,
 and a binary built with `cuda,cutile`. Use BF16 or F16 model dtype. With CUDA 13.3 selected in the
 build and runtime environment, load [NVIDIA's Qwen3-14B-NVFP4 checkpoint](https://huggingface.co/nvidia/Qwen3-14B-NVFP4):
 
@@ -178,7 +182,7 @@ For the [Python SDK](/developer/from-source/#python-sdk), build the library with
 Dense and MoE projections are supported. Experts within each projection must share a quantization
 scheme, and input-dimension shards must align to 16 weights. NVFP4 creation through ISQ and NVFP4 UQFF
 serialization are not supported. A GGUF file's NVFP4 tensors load through the GGUF kernels instead, on any CUDA
-GPU and on the CPU (see [GGUF support](/reference/gguf-support/)).
+GPU, on Vulkan and Metal, and on the CPU (see [GGUF support](/reference/gguf-support/)).
 
 The CUDA backend uses a dedicated matrix-vector kernel for small decode batches. Larger dense
 batches use tiled matrix multiplication; W4A4 activations are quantized once and reused across

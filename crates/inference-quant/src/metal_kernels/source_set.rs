@@ -14,6 +14,7 @@ inference_metal_compile::metal_source_set! {
         "hqq_bitpack",
         "moe",
         "mxfp4",
+        "nvfp4",
         "quantized",
         "rotary",
         "rmsnorm_residual",

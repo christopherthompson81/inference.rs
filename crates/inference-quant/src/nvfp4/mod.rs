@@ -12,6 +12,8 @@ use crate::{
 #[cfg(all(feature = "cuda", feature = "cutile", has_nvfp4_cutlass_sm121_kernels))]
 pub(crate) mod cutlass;
 pub mod gguf_blocks;
+#[cfg(feature = "metal")]
+pub(crate) mod metal_ops;
 
 #[cfg(all(
     test,
@@ -121,8 +123,11 @@ impl Nvfp4Layer {
         if parts.weight.device().is_cuda() {
             inference_tensor::bail!("NVFP4 CUDA inference requires the cuda and cutile features");
         }
-        if parts.weight.device().is_metal() || parts.weight.device().is_vulkan() {
-            inference_tensor::bail!("NVFP4 accelerator inference requires CUDA");
+        if parts.weight.device().is_vulkan() {
+            inference_tensor::bail!(
+                "NVFP4 on Vulkan needs a bias-free weight whose rows are whole {}-value GGUF blocks, not {dims:?} bytes",
+                gguf_blocks::GGUF_BLOCK_VALUES
+            );
         }
         let k = dims[dims.len() - 1] * VALUES_PER_BYTE;
         if !k.is_multiple_of(NVFP4_BLOCK_SIZE) {
@@ -741,6 +746,26 @@ impl Nvfp4Layer {
         )
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_weight(&self) -> Result<metal_ops::Weight<'_>> {
+        let parts = &self.parts;
+        let (experts, rows, half) = match *parts.weight.dims() {
+            [experts, rows, half] => (experts, rows, half),
+            _ => (1, parts.weight.dim(0)?, parts.weight.dim(1)?),
+        };
+        Ok(metal_ops::Weight {
+            codes: metal_ops::Codes::Parts {
+                weight: &parts.weight,
+                scales: &parts.scales,
+            },
+            dims: (experts, rows, half * VALUES_PER_BYTE),
+            scale: 1.0,
+            scales: Some(&parts.global_scales),
+            bias: parts.bias.as_ref(),
+            input_scales: parts.input_scale.as_ref(),
+        })
+    }
+
     fn logical_shape(&self) -> Vec<usize> {
         let mut shape = self.parts.weight.dims().to_vec();
         *shape.last_mut().unwrap() *= VALUES_PER_BYTE;
@@ -840,8 +865,8 @@ impl Nvfp4Layer {
         let scales = self
             .parts
             .scales
-            .to_dtype(DType::F32)?
             .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
         let mut values = Vec::with_capacity(packed.len() * VALUES_PER_BYTE);
@@ -932,6 +957,10 @@ impl QuantMethod for Nvfp4Layer {
             *shape.last_mut().unwrap() = self.parts.weight.dim(0)?;
             return output.reshape(shape);
         }
+        #[cfg(feature = "metal")]
+        if x.device().is_metal() {
+            return metal_ops::matmul(&self.metal_weight()?, x);
+        }
         if !x.device().is_cpu() {
             inference_tensor::bail!(
                 "NVFP4 accelerator inference requires CUDA 13.3 and the cutile feature"
@@ -1002,6 +1031,12 @@ impl QuantMethod for Nvfp4Layer {
                 None => output,
             };
             return output.reshape(output_shape);
+        }
+        #[cfg(feature = "metal")]
+        if x.device().is_metal() {
+            let x = x.reshape((tokens, input_routes, k))?;
+            let indices = indices.reshape((tokens, topk))?;
+            return metal_ops::gather(&self.metal_weight()?, &x, &indices)?.reshape(output_shape);
         }
         if !x.device().is_cpu() {
             inference_tensor::bail!(
