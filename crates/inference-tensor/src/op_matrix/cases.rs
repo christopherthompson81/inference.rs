@@ -338,6 +338,16 @@ fn cuda_op_matrix_matches_its_gap_list() {
     check_gaps(&sweep(&device, &all()), &gap_list("cuda"));
 }
 
+#[cfg(feature = "metal")]
+#[test]
+fn metal_op_matrix_matches_its_gap_list() {
+    let Ok(device) = Device::new_metal(0) else {
+        eprintln!("skipping: no Metal device");
+        return;
+    };
+    check_gaps(&sweep(&device, &all()), &gap_list("metal"));
+}
+
 #[cfg(feature = "vulkan")]
 #[test]
 fn vulkan_op_matrix_matches_its_gap_list() {

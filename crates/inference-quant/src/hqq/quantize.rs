@@ -98,6 +98,36 @@ impl HqqLayer {
 mod test {
     use inference_tensor::{Device, Result, Tensor};
 
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_hqq_layers_keep_the_weight() -> Result<()> {
+        use crate::{HqqAxis, HqqBits, HqqConfig, HqqLayer, QuantMethod};
+
+        let metal = Device::new_metal(0)?;
+        let weight = Tensor::rand(-1f32, 1f32, (64, 192), &Device::Cpu)?;
+        // the largest error is about half a level of a group's range of 2
+        for (bits, tolerance) in [(HqqBits::Eight, 0.01), (HqqBits::Four, 0.15)] {
+            let layer = HqqLayer::quantize(
+                &weight.to_device(&metal)?,
+                &metal,
+                HqqConfig {
+                    bits,
+                    group_size: 64.try_into()?,
+                    axis: HqqAxis::Zero,
+                    optimization_steps: None,
+                    round_zeros: false,
+                    channel_wise: true,
+                },
+            )?;
+            let error = (layer.dequantize_w()?.to_device(&Device::Cpu)? - &weight)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(error < tolerance, "{bits:?}: {error}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_quantize_hqq() -> Result<()> {
         use inference_tensor::DType;

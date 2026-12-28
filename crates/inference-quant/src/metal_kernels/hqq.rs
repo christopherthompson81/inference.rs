@@ -7,36 +7,6 @@ use super::*;
 
 // HQQ Bitpacking functions
 
-pub fn call_hqq_pack_8bit(
-    device: &Device,
-    ep: impl EncoderProvider,
-    kernels: &Kernels,
-    input: &Buffer,
-    output: &Buffer,
-    num_elements: usize,
-) -> Result<(), MetalKernelError> {
-    let encoder = ep.encoder();
-    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
-    let pipeline = kernels.load_pipeline(device, "pack_8bit")?;
-    encoder.set_compute_pipeline_state(&pipeline);
-
-    set_params!(encoder, (input, Output::new(output), num_elements));
-
-    let grid_size = MTLSize {
-        width: num_elements.div_ceil(256),
-        height: 1,
-        depth: 1,
-    };
-    let threadgroup_size = MTLSize {
-        width: 256,
-        height: 1,
-        depth: 1,
-    };
-
-    encoder.dispatch_thread_groups(grid_size, threadgroup_size);
-    Ok(())
-}
-
 pub fn call_hqq_pack_4bit(
     device: &Device,
     ep: impl EncoderProvider,

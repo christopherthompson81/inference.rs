@@ -1,14 +1,11 @@
-//! Metal selective scan kernel for Mamba SSM.
-//!
-//! Replaces the per-timestep Rust loop in `MambaLayer::forward_full` with a
-//! single GPU kernel dispatch on Metal devices.
+//! Metal selective scan kernel for Mamba SSM: a prompt chunk's scan in one dispatch.
 
 #![allow(clippy::cast_possible_truncation)]
 
 #[cfg(feature = "metal")]
 use inference_tensor::backend::BackendStorage;
 #[cfg(feature = "metal")]
-use inference_tensor::{DType, Device, Result, Storage, Tensor};
+use inference_tensor::{DType, Result, Storage, Tensor};
 
 #[cfg(feature = "metal")]
 use candle_metal_kernels::metal::{
@@ -32,6 +29,12 @@ type Pipelines = HashMap<String, ComputePipeline>;
 
 #[cfg(feature = "metal")]
 static SSM_PIPELINES: OnceLock<RwLock<Pipelines>> = OnceLock::new();
+
+// SIMD_SIZE in ssm.metal
+#[cfg(feature = "metal")]
+const SCAN_LANES: usize = 32;
+/// The largest state [`selective_scan_metal`] takes: 8 items a lane, the most ssm.metal instantiates.
+pub const SCAN_MAX_STATE: usize = 256;
 
 #[cfg(feature = "metal")]
 const SSM_METAL_SOURCE: &str = include_str!("../../kernels/metal/ssm.metal");
@@ -96,137 +99,220 @@ fn metal_buffer_and_offset(tensor: &Tensor) -> Result<(Buffer, usize)> {
     }
 }
 
-/// Selective scan on Metal.
-///
-/// Inputs:
-/// - `x`:       (batch, seq_len, n_heads, head_dim) - input after conv1d+SiLU, f32
-/// - `dt`:      (batch, seq_len, n_heads) - timestep (pre-bias, pre-softplus), f32
-/// - `a`:       (n_heads,) - negative exp of A_log, f32
-/// - `b`:       (batch, seq_len, n_heads, d_state) - input projection, f32
-/// - `c`:       (batch, seq_len, n_heads, d_state) - output projection, f32
-/// - `d`:       (n_heads,) - skip connection weight, f32
-/// - `dt_bias`: (n_heads,) - dt bias, f32
-/// - `state`:   (batch, n_heads, head_dim, d_state) - SSM state (mutated in-place), f32
-///
-/// Returns:
-/// - `y`:       (batch, seq_len, n_heads, head_dim) - output, f32
+// as `ScanDims` in ssm.metal lays it out
 #[cfg(feature = "metal")]
-#[allow(clippy::too_many_arguments)]
-pub fn selective_scan_metal(
-    x: &Tensor,
-    dt: &Tensor,
-    a: &Tensor,
-    b: &Tensor,
-    c: &Tensor,
-    d: &Tensor,
-    dt_bias: &Tensor,
-    state: &mut Tensor,
+#[repr(C)]
+struct ScanDims {
+    n_heads: i32,
+    n_groups: i32,
+    head_dim: i32,
+    d_state: i32,
+    seq_len: i32,
+    a_per_state: i32,
     dt_min: f32,
     dt_max: f32,
-) -> Result<Tensor> {
-    let x = x.contiguous()?;
-    let dt = dt.contiguous()?;
-    let a = a.contiguous()?;
-    let b = b.contiguous()?;
-    let c = c.contiguous()?;
-    let d = d.contiguous()?;
-    let dt_bias = dt_bias.contiguous()?;
+}
 
-    let (batch_size, seq_len, n_heads, head_dim) = x.dims4()?;
-    let d_state = b.dims4()?.3;
+/// The selective scan on Metal, over the inputs [`crate::ops::SelectiveScan`] describes (f32, B and C by group).
+/// `state` `(batch, heads, head_dim, d_state)`, f32 and contiguous, is advanced in place. Returns `y`
+/// `(batch, seq_len, heads, head_dim)`, f32.
+#[cfg(feature = "metal")]
+pub fn selective_scan_metal(scan: crate::ops::SelectiveScan<'_>, state: &Tensor) -> Result<Tensor> {
+    let y = Tensor::zeros(scan.x.shape(), DType::F32, scan.x.device())?;
+    scan_into(scan, state, &y)?;
+    Ok(y)
+}
 
-    // Reshape to flat layout expected by kernel
-    let x_flat = x.reshape((batch_size, seq_len, n_heads * head_dim))?;
-    let b_flat = b.reshape((batch_size, seq_len, n_heads * d_state))?;
-    let c_flat = c.reshape((batch_size, seq_len, n_heads * d_state))?;
-
-    let Device::Metal(dev) = x_flat.device() else {
-        inference_tensor::bail!("selective_scan_metal: expected Metal device");
+#[cfg(feature = "metal")]
+fn scan_into(scan: crate::ops::SelectiveScan<'_>, state: &Tensor, y: &Tensor) -> Result<()> {
+    let (batch_size, seq_len, n_heads, head_dim) = scan.x.dims4()?;
+    let (_, _, n_groups, d_state) = scan.b.dims4()?;
+    if !n_heads.is_multiple_of(n_groups) {
+        inference_tensor::bail!(
+            "selective_scan_metal: {n_heads} heads do not split over {n_groups} groups"
+        );
+    }
+    if d_state > SCAN_MAX_STATE {
+        inference_tensor::bail!("selective_scan_metal: {d_state} states, over {SCAN_MAX_STATE}");
+    }
+    let a_per_state = d_state > 1 && scan.a.elem_count() == n_heads * d_state;
+    let dims = ScanDims {
+        n_heads: n_heads as i32,
+        n_groups: n_groups as i32,
+        head_dim: head_dim as i32,
+        d_state: d_state as i32,
+        seq_len: seq_len as i32,
+        a_per_state: i32::from(a_per_state),
+        dt_min: scan.dt_min,
+        // fast math takes no infinities
+        dt_max: scan.dt_max.min(f32::MAX),
     };
 
-    // Select kernel based on c_factor = ceil(d_state / 32)
-    let c_factor = d_state.div_ceil(32);
-    let kernel_name = match c_factor {
-        1 => "ssm_scan_c1",
-        2 => "ssm_scan_c2",
-        3 | 4 => "ssm_scan_c4",
-        _ => "ssm_scan_c8",
+    let dev = scan.x.device().as_metal_device()?;
+    let lane_items = d_state.div_ceil(SCAN_LANES).next_power_of_two();
+    let kernel = if d_state == SCAN_LANES * lane_items && !a_per_state {
+        "ssm_scan"
+    } else {
+        "ssm_scan_any"
     };
-
-    let pipeline = load_pipeline(dev.device(), kernel_name)?;
-
-    // Allocate output
-    let y = Tensor::zeros(
-        (batch_size, seq_len, n_heads * head_dim),
-        DType::F32,
-        x_flat.device(),
-    )?;
-
-    let (x_buf, x_off) = metal_buffer_and_offset(&x_flat)?;
-    let (dt_buf, dt_off) = metal_buffer_and_offset(&dt)?;
-    let (a_buf, a_off) = metal_buffer_and_offset(&a)?;
-    let (b_buf, b_off) = metal_buffer_and_offset(&b_flat)?;
-    let (c_buf, c_off) = metal_buffer_and_offset(&c_flat)?;
-    let (d_buf, d_off) = metal_buffer_and_offset(&d)?;
-    let (dtb_buf, dtb_off) = metal_buffer_and_offset(&dt_bias)?;
-    let (st_buf, st_off) = metal_buffer_and_offset(state)?;
-    let (y_buf, y_off) = metal_buffer_and_offset(&y)?;
+    let pipeline = load_pipeline(dev.device(), &format!("{kernel}_{lane_items}"))?;
+    // the copies of strided inputs encode before this encoder opens
+    let inputs = [
+        scan.x,
+        scan.dt,
+        scan.a,
+        scan.b,
+        scan.c,
+        scan.d,
+        scan.dt_bias,
+    ]
+    .into_iter()
+    .map(Tensor::contiguous)
+    .collect::<Result<Vec<_>>>()?;
 
     let encoder = dev.command_encoder()?;
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
-
-    encoder.set_input_buffer(0, Some(&x_buf), x_off);
-    encoder.set_input_buffer(1, Some(&dt_buf), dt_off);
-    encoder.set_input_buffer(2, Some(&a_buf), a_off);
-    encoder.set_input_buffer(3, Some(&b_buf), b_off);
-    encoder.set_input_buffer(4, Some(&c_buf), c_off);
-    encoder.set_input_buffer(5, Some(&d_buf), d_off);
-    encoder.set_input_buffer(6, Some(&dtb_buf), dtb_off);
-    encoder.set_output_buffer(7, Some(&st_buf), st_off);
-    encoder.set_output_buffer(8, Some(&y_buf), y_off);
-
-    let n_heads_i32 = n_heads as i32;
-    let head_dim_i32 = head_dim as i32;
-    let d_state_i32 = d_state as i32;
-    let seq_len_i32 = seq_len as i32;
-    encoder.set_bytes(9, &n_heads_i32);
-    encoder.set_bytes(10, &head_dim_i32);
-    encoder.set_bytes(11, &d_state_i32);
-    encoder.set_bytes(12, &seq_len_i32);
-    encoder.set_bytes(13, &dt_min);
-    encoder.set_bytes(14, &dt_max);
-
-    let n_warps = n_heads * head_dim;
-    let thread_groups = MTLSize {
-        width: n_warps,
-        height: batch_size,
-        depth: 1,
-    };
-    let threads_per_group = MTLSize {
-        width: 32, // SIMD_SIZE
-        height: 1,
-        depth: 1,
-    };
-    encoder.dispatch_thread_groups(thread_groups, threads_per_group);
-
-    let y = y.reshape((batch_size, seq_len, n_heads, head_dim))?;
-    Ok(y)
+    for (i, input) in inputs.iter().enumerate() {
+        let (buffer, offset) = metal_buffer_and_offset(input)?;
+        encoder.set_input_buffer(i, Some(&buffer), offset);
+    }
+    for (i, output) in [state, y].into_iter().enumerate() {
+        let (buffer, offset) = metal_buffer_and_offset(output)?;
+        encoder.set_output_buffer(inputs.len() + i, Some(&buffer), offset);
+    }
+    encoder.set_bytes(inputs.len() + 2, &dims);
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: n_heads * head_dim,
+            height: batch_size,
+            depth: 1,
+        },
+        MTLSize {
+            width: SCAN_LANES,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(())
 }
 
 #[cfg(not(feature = "metal"))]
-#[allow(dead_code, clippy::too_many_arguments)]
 pub fn selective_scan_metal(
-    _x: &inference_tensor::Tensor,
-    _dt: &inference_tensor::Tensor,
-    _a: &inference_tensor::Tensor,
-    _b: &inference_tensor::Tensor,
-    _c: &inference_tensor::Tensor,
-    _d: &inference_tensor::Tensor,
-    _dt_bias: &inference_tensor::Tensor,
-    _state: &mut inference_tensor::Tensor,
-    _dt_min: f32,
-    _dt_max: f32,
+    _scan: crate::ops::SelectiveScan<'_>,
+    _state: &inference_tensor::Tensor,
 ) -> inference_tensor::Result<inference_tensor::Tensor> {
     inference_tensor::bail!("selective_scan_metal requires the metal feature")
+}
+
+#[cfg(all(test, feature = "metal"))]
+mod tests {
+    use super::*;
+    use crate::ops::{SelectiveScan, selective_scan_cpu};
+    use inference_tensor::Device;
+
+    const BATCH: usize = 2;
+    const SEQ: usize = 7;
+    const TOLERANCE: f32 = 1e-4;
+
+    fn rand(shape: &[usize]) -> Result<Tensor> {
+        Tensor::randn(0f32, 0.5, shape, &Device::Cpu)
+    }
+
+    fn view(t: &[Tensor], dt_range: [f32; 2]) -> SelectiveScan<'_> {
+        SelectiveScan {
+            x: &t[0],
+            dt: &t[1],
+            a: &t[2],
+            b: &t[3],
+            c: &t[4],
+            d: &t[5],
+            dt_bias: &t[6],
+            dt_min: dt_range[0],
+            dt_max: dt_range[1],
+        }
+    }
+
+    fn assert_close(label: &str, got: &Tensor, want: &Tensor) -> Result<()> {
+        let error = (got.to_device(&Device::Cpu)? - want)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        let scale = want.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            error < TOLERANCE * scale,
+            "{label}: max error {error} at scale {scale}"
+        );
+        Ok(())
+    }
+
+    // the scan runs on the middle rows of a wider state and output, whose other rows must stay as they were
+    fn check(
+        [heads, groups, head_dim, d_state]: [usize; 4],
+        a_per_state: bool,
+        dt_range: [f32; 2],
+    ) -> Result<()> {
+        let label = format!("{heads} heads, {groups} groups, {d_state} states");
+        let metal = Device::new_metal(0)?;
+        let a = if a_per_state {
+            rand(&[heads, d_state])?
+        } else {
+            rand(&[heads])?
+        };
+        let host = [
+            rand(&[BATCH, SEQ, heads, head_dim])?,
+            rand(&[BATCH, SEQ, heads])?,
+            a.abs()?.neg()?,
+            rand(&[BATCH, SEQ, groups, d_state])?,
+            rand(&[BATCH, SEQ, groups, d_state])?,
+            rand(&[heads])?,
+            rand(&[heads])?,
+        ];
+        let on_metal = host
+            .iter()
+            .map(|t| t.to_device(&metal))
+            .collect::<Result<Vec<_>>>()?;
+        let states = rand(&[BATCH + 2, heads, head_dim, d_state])?;
+        let outputs = rand(&[BATCH + 2, SEQ, heads, head_dim])?;
+        let (metal_states, metal_outputs) = (states.to_device(&metal)?, outputs.to_device(&metal)?);
+        scan_into(
+            view(&on_metal, dt_range),
+            &metal_states.narrow(0, 1, BATCH)?,
+            &metal_outputs.narrow(0, 1, BATCH)?,
+        )?;
+
+        let mut state = states.narrow(0, 1, BATCH)?.copy()?;
+        let y = selective_scan_cpu(view(&host, dt_range), &mut state)?;
+        for (what, got, before, want) in [
+            ("state", &metal_states, &states, &state),
+            ("output", &metal_outputs, &outputs, &y),
+        ] {
+            assert_close(&format!("{label}: {what}"), &got.narrow(0, 1, BATCH)?, want)?;
+            for row in [0, BATCH + 1] {
+                assert_eq!(
+                    got.get(row)?.flatten_all()?.to_vec1::<f32>()?,
+                    before.get(row)?.flatten_all()?.to_vec1::<f32>()?,
+                    "{label}: {what} row {row} is outside the scan"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metal_scan_matches_the_cpu_scan_at_any_state_size() -> Result<()> {
+        for d_state in [1, 5, 16, 31, 32, 40, 64, 96, 128, 200, 256] {
+            check([6, 2, 8, d_state], false, [0.0, f32::INFINITY])?;
+        }
+        check([4, 1, 8, 48], false, [0.01, 0.8])
+    }
+
+    // Mamba 1: a channel a head, one group, A per state item
+    #[test]
+    fn metal_scan_with_a_per_state_item_matches_the_cpu_scan() -> Result<()> {
+        for d_state in [8, 16, 40, 64] {
+            check([24, 1, 1, d_state], true, [0.0, f32::INFINITY])?;
+        }
+        Ok(())
+    }
 }

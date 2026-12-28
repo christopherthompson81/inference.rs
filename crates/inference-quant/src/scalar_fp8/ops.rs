@@ -279,3 +279,77 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "metal"))]
+mod metal_tests {
+    use float8::F8E4M3;
+    use inference_tensor::{DType, Device, Result, Tensor};
+
+    // 448; `F8E4M3::MAX` is 416
+    const MAX_FINITE: u8 = 0x7E;
+
+    fn bits(t: &Tensor) -> Result<Vec<u8>> {
+        let values = t.to_device(&Device::Cpu)?.to_vec1::<F8E4M3>()?;
+        Ok(values.iter().map(F8E4M3::to_bits).collect())
+    }
+
+    // every finite value, the halfway points between neighbours and the f32s beside those, both saturation edges
+    fn encode_cases() -> Vec<f32> {
+        let finite = (0..=MAX_FINITE)
+            .map(|b| F8E4M3::from_bits(b).to_f32())
+            .collect::<Vec<_>>();
+        let mut values = finite.clone();
+        for pair in finite.windows(2) {
+            let half = (pair[0] + pair[1]) / 2.0;
+            values.extend([half.next_down(), half, half.next_up()]);
+        }
+        values.extend([
+            1e-30,
+            1e-9,
+            456.0,
+            464.0,
+            480.0,
+            1e6,
+            f32::MAX,
+            f32::INFINITY,
+        ]);
+        let negative = values.iter().map(|v| -v).collect::<Vec<_>>();
+        values.extend(negative);
+        values
+    }
+
+    #[test]
+    fn metal_fp8_casts_match_the_cpu_bit_for_bit() -> Result<()> {
+        let metal = Device::new_metal(0)?;
+        let values = encode_cases();
+        let values = Tensor::from_vec(values.clone(), values.len(), &Device::Cpu)?;
+        let every_byte = (0..=u8::MAX).map(F8E4M3::from_bits).collect::<Vec<_>>();
+        let every_byte = Tensor::from_vec(every_byte, 256, &Device::Cpu)?;
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let cpu = values.to_dtype(dtype)?;
+            let want = bits(&super::dtype_to_fp8(&cpu)?)?;
+            let got = bits(&super::dtype_to_fp8(&cpu.to_device(&metal)?)?)?;
+            let inputs = cpu.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+            for ((x, got), want) in inputs.iter().zip(got).zip(want) {
+                assert_eq!(got, want, "{x:e} in {dtype:?}");
+            }
+
+            let floats = |t: Tensor| -> Result<Vec<f32>> {
+                super::fp8_to_dtype(&t, dtype)?
+                    .to_dtype(DType::F32)?
+                    .to_vec1::<f32>()
+            };
+            let want = floats(every_byte.clone())?;
+            let got = floats(every_byte.to_device(&metal)?)?;
+            for (byte, (got, want)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    got == want || (got.is_nan() && want.is_nan()),
+                    "byte {byte:#04x} in {dtype:?}: {got} vs {want}"
+                );
+            }
+        }
+        let nan = Tensor::new(&[f32::NAN, -f32::NAN], &metal)?;
+        assert_eq!(bits(&super::dtype_to_fp8(&nan)?)?, [0x7F, 0xFF]);
+        Ok(())
+    }
+}

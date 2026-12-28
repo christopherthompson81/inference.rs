@@ -195,48 +195,6 @@ impl HqqBits {
                     return Ok(Tensor::from((storage, output_shape)));
                 }
 
-                #[cfg(feature = "metal")]
-                if device.is_metal() {
-                    use inference_tensor::MetalStorage;
-
-                    let dev = device.as_metal_device()?;
-                    let encoder = dev.command_encoder()?;
-                    encoder.set_label("hqq_pack_8bit");
-
-                    let (wq_storage, _wq_layout) = wq.storage_and_layout();
-                    let wq_storage = match &*wq_storage {
-                        Storage::Metal(s) => s,
-                        _ => inference_tensor::bail!("Expected Metal storage"),
-                    };
-
-                    let output_shape = wq.shape().clone();
-                    let output = dev.new_buffer(
-                        output_shape.elem_count(),
-                        DType::U8,
-                        "hqq_pack_8bit_output",
-                    )?;
-
-                    crate::metal_kernels::call_hqq_pack_8bit(
-                        dev.device(),
-                        &encoder,
-                        crate::metal_kernels::Kernels::global(),
-                        wq_storage.buffer(),
-                        &output,
-                        output_shape.elem_count(),
-                    )
-                    .map_err(inference_tensor::Error::wrap)?;
-
-                    let storage = MetalStorage::new(
-                        output,
-                        dev.clone(),
-                        output_shape.elem_count(),
-                        DType::U8,
-                    );
-                    let storage = Storage::Metal(storage);
-
-                    return Ok(Tensor::from((storage, output_shape)));
-                }
-
                 wq.to_dtype(DType::U8)
             },
             Self::Four => |wq_in: Tensor| -> Result<Tensor> {
@@ -291,10 +249,9 @@ impl HqqBits {
                     use inference_tensor::MetalStorage;
 
                     let dev = device.as_metal_device()?;
+                    let wq = wq_in.to_dtype(DType::U8)?;
                     let encoder = dev.command_encoder()?;
                     encoder.set_label("hqq_pack_4bit");
-
-                    let wq = wq_in.to_dtype(DType::U8)?;
                     let (wq_storage, _wq_layout) = wq.storage_and_layout();
                     let wq_storage = match &*wq_storage {
                         Storage::Metal(s) => s,

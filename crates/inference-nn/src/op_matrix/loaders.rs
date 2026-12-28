@@ -30,6 +30,9 @@ const ACTIVATION_SEED: u64 = 42;
 // activations rounded to int8 or fp8 on the way into a kernel
 const QUANTIZED_TOLERANCE: f32 = 1e-2;
 
+// an AFQ weight Metal quantized may be this much further from the dense one than the CPU's (measured: 1.05)
+const AFQ_DISTANCE_FACTOR: f32 = 1.1;
+
 const FP8_BLOCK: usize = 128;
 const NVFP4_BLOCK: usize = 16;
 const NVFP4_GLOBAL: f32 = 0.01;
@@ -627,6 +630,47 @@ fn isq_layer(i: &Inputs, ty: IsqType) -> Result<Arc<dyn QuantMethod>> {
     isq(unquantized(weight)?, ty, i.device())
 }
 
+// the CPU's decode of the weight it quantized in `dtype`, transposed, from the dense one rounded to `round`
+fn isq_reference_t(ty: IsqType, round: DType, dtype: DType) -> Result<Tensor> {
+    let weight = host(dense_weight(), &[OUT, COLS])?
+        .to_dtype(round)?
+        .to_dtype(dtype)?;
+    isq(unquantized(weight)?, ty, &Device::Cpu)?
+        .dequantize_w()?
+        .to_dtype(DType::F32)?
+        .t()
+}
+
+// Metal's AFQ picks other levels than the CPU's, as close to the dense weight. So the layer is held to its own weight,
+// its error put on the CPU's product, and that weight to the dense one.
+fn metal_afq_forward(
+    ty: IsqType,
+    layer: &Arc<dyn QuantMethod>,
+    x: &Tensor,
+    cpu_t: &Tensor,
+) -> Result<Tensor> {
+    let on_host = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F32);
+    let dense_t = host(dense_weight(), &[OUT, COLS])?.t()?;
+    let own_t = on_host(&layer.dequantize_w()?)?.t()?;
+    let distance = |t: &Tensor| {
+        (t - &dense_t)?
+            .sqr()?
+            .mean_all()?
+            .sqrt()?
+            .to_scalar::<f32>()
+    };
+    let own = distance(&own_t)?;
+    let cpu = distance(&isq_reference_t(ty, x.dtype(), x.dtype())?)?;
+    // Metal quantizes and decodes in the layer's dtype, the CPU in f32
+    let rounding = distance(&dense_t.to_dtype(x.dtype())?.to_dtype(DType::F32)?)?;
+    if own.is_nan() || own > AFQ_DISTANCE_FACTOR * cpu + rounding {
+        inference_tensor::bail!("the weight is {own} off the dense one, the CPU's {cpu}");
+    }
+    let got = on_host(&layer.forward(x)?)?;
+    let x = on_host(x)?;
+    x.broadcast_matmul(cpu_t)? + (got - x.broadcast_matmul(&own_t)?)?
+}
+
 fn uqff_round_trip(
     layer: &Arc<dyn QuantMethod>,
     ty: IsqType,
@@ -651,15 +695,17 @@ fn isq_cases() -> Vec<Case> {
         let dev_isq: LayerOutcomeCache = new_cache();
         let dev_uqff: LayerOutcomeCache = new_cache();
         let hqq = matches!(ty, IsqType::HQQ4 | IsqType::HQQ8);
+        // AFQ8's levels are fine enough to hold Metal to the CPU's product
+        let coarse_afq = name.starts_with("afq") && name != "afq8";
         for rows in ROWS {
             let (ref_isq, dev_isq_c) = (ref_weight_t.clone(), dev_isq.clone());
             cases.push(
                 Case::new(format!("isq_{name}_{rows}_rows"), move |i| {
                     let x = i.x(&[1, rows, COLS], ACTIVATION_SEED)?;
+                    let weight_t = cached(&ref_isq, i.round_dtype(), || {
+                        isq_reference_t(ty, i.round_dtype(), DType::F32)
+                    })?;
                     if i.is_reference() {
-                        let weight_t = cached(&ref_isq, i.round_dtype(), || {
-                            isq_layer(i, ty)?.dequantize_w()?.to_dtype(DType::F32)?.t()
-                        })?;
                         return x.broadcast_matmul(&weight_t);
                     }
                     // HQQ quantizes on device, so Vulkan's dispatch trace includes apply_isq per case.
@@ -670,6 +716,9 @@ fn isq_cases() -> Vec<Case> {
                             isq_layer(i, ty)
                         })?
                     };
+                    if coarse_afq && i.device().is_metal() {
+                        return metal_afq_forward(ty, &q, &x, &weight_t);
+                    }
                     q.forward(&x)
                 })
                 .with_tolerance(QUANTIZED_TOLERANCE),
@@ -679,10 +728,10 @@ fn isq_cases() -> Vec<Case> {
             cases.push(
                 Case::new(format!("uqff_{name}_{rows}_rows"), move |i| {
                     let x = i.x(&[1, rows, COLS], ACTIVATION_SEED)?;
+                    let weight_t = cached(&ref_uqff, i.round_dtype(), || {
+                        isq_reference_t(ty, i.round_dtype(), DType::F32)
+                    })?;
                     if i.is_reference() {
-                        let weight_t = cached(&ref_uqff, i.round_dtype(), || {
-                            isq_layer(i, ty)?.dequantize_w()?.to_dtype(DType::F32)?.t()
-                        })?;
                         return x.broadcast_matmul(&weight_t);
                     }
                     let key = (i.device().location(), i.dtype());
@@ -695,6 +744,9 @@ fn isq_cases() -> Vec<Case> {
                             uqff_round_trip(&layer, ty, i.device())
                         })?
                     };
+                    if coarse_afq && i.device().is_metal() {
+                        return metal_afq_forward(ty, &q, &x, &weight_t);
+                    }
                     q.forward(&x)
                 })
                 .with_tolerance(QUANTIZED_TOLERANCE),
