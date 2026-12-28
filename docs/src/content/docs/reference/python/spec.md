@@ -943,6 +943,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.MELLUM` | `'mellum'` |
 | `NormalLoaderType.AION` | `'aion'` |
 | `NormalLoaderType.RICURSIVE` | `'ricursive'` |
+| `NormalLoaderType.ZAYA1` | `'zaya1'` |
 | `NormalLoaderType.K2_HORIZON` | `'k2_horizon'` |
 | `NormalLoaderType.PLAMO` | `'plamo'` |
 | `NormalLoaderType.PLAMO2` | `'plamo2'` |

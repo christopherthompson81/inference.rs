@@ -431,6 +431,7 @@ class NormalLoaderType(str, Enum):
     MELLUM = "mellum"
     AION = "aion"
     RICURSIVE = "ricursive"
+    ZAYA1 = "zaya1"
     K2_HORIZON = "k2_horizon"
     PLAMO = "plamo"
     PLAMO2 = "plamo2"
