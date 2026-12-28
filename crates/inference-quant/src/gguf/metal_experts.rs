@@ -148,8 +148,9 @@ mod tests {
     ];
     const EXPERTS: usize = 6;
     const ROUTES: usize = 3;
-    // the grouped kernel's weights are f16
-    const TOLERANCE: f32 = 5e-4;
+    // of the summed term sizes: the grouped kernel's weights are f16
+    const TOLERANCE: f32 = 1.5e-4;
+    const EXACT_TOLERANCE: f32 = 2e-6;
 
     #[derive(Clone, Copy, Debug)]
     enum Routing {
@@ -178,11 +179,10 @@ mod tests {
             .narrow(1, 1, second)
     }
 
-    fn assert_near(got: &Tensor, want: &Tensor, tolerance: f32, label: &str) -> Result<()> {
+    fn assert_near(got: &Tensor, want: &Tensor, limit: f32, label: &str) -> Result<()> {
         let got = got.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
         let off = (got - want)?.abs()?.max_all()?.to_scalar::<f32>()?;
-        let most = want.abs()?.max_all()?.to_scalar::<f32>()?;
-        assert!(off < tolerance * most, "{label}: off by {off} of {most}");
+        assert!(off < limit, "{label}: off by {off}, limit {limit}");
         Ok(())
     }
 
@@ -209,16 +209,21 @@ mod tests {
                     let label = format!("{dtype:?} {rows}x{cols}, {tokens} {routing:?} x{per}");
                     let picks = picks(tokens, routing);
                     let x = Tensor::randn(0f32, 1., (tokens, per, cols), &host)?;
-                    let want = (0..tokens * ROUTES)
-                        .map(|j| {
-                            let row = x.i(j / ROUTES)?.narrow(0, j % ROUTES % per, 1)?;
-                            row.matmul(&dense.get(picks[j] as usize)?.t()?)
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let want = Tensor::cat(&want, 0)?.reshape((tokens, ROUTES, rows))?;
+                    let products = |x: &Tensor, dense: &Tensor| {
+                        let rows_of = (0..tokens * ROUTES)
+                            .map(|j| {
+                                let row = x.i(j / ROUTES)?.narrow(0, j % ROUTES % per, 1)?;
+                                row.matmul(&dense.get(picks[j] as usize)?.t()?)
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        Tensor::cat(&rows_of, 0)?.reshape((tokens, ROUTES, rows))
+                    };
+                    let want = products(&x, &dense)?;
+                    let terms = products(&x.abs()?, &dense.abs()?)?.max_all()?;
+                    let terms = terms.to_scalar::<f32>()?;
                     let ids = Tensor::from_vec(picks, (tokens, ROUTES), &host)?;
                     let exact = qtensor_indexed_moe_forward(&on_host, &x, &ids)?;
-                    assert_near(&exact, &want, 1e-5, &label)?;
+                    assert_near(&exact, &want, EXACT_TOLERANCE * terms, &label)?;
 
                     let on_metal = (x.to_device(&metal)?, ids.to_device(&metal)?);
                     let views = (view_of(&x, &metal)?, view_of(&ids, &metal)?);
@@ -227,7 +232,12 @@ mod tests {
                             let got = expert_products(&stack, x, ids, kernel)?
                                 .unwrap_or_else(|| panic!("{label} has no kernel"));
                             assert_eq!(got.dims(), &[tokens, ROUTES, rows]);
-                            assert_near(&got, &want, TOLERANCE, &format!("{label} {kernel:?}"))?;
+                            assert_near(
+                                &got,
+                                &want,
+                                TOLERANCE * terms,
+                                &format!("{label} {kernel:?}"),
+                            )?;
                         }
                     }
                 }

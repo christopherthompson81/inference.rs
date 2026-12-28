@@ -834,6 +834,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.DOTS3_NOTE` | `'dots3_note'` |
 | `NormalLoaderType.DEEPSEEKV2` | `'deepseekv2'` |
 | `NormalLoaderType.MISTRAL4` | `'mistral4'` |
+| `NormalLoaderType.MISTRAL_LARGE4` | `'mistral_large4'` |
 | `NormalLoaderType.NEMOCHONK` | `'nemochonk'` |
 | `NormalLoaderType.DEEPSEEKV3` | `'deepseekv3'` |
 | `NormalLoaderType.DEEPSEEKV32` | `'deepseekv32'` |
@@ -843,6 +844,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.GLM4MOELITE` | `'glm4moelite'` |
 | `NormalLoaderType.GLM4MOE` | `'glm4moe'` |
 | `NormalLoaderType.GLM_MOE_DSA` | `'glm_moe_dsa'` |
+| `NormalLoaderType.GLM_LOOP` | `'glm_loop'` |
 | `NormalLoaderType.GLM5_NEXT` | `'glm5_next'` |
 | `NormalLoaderType.DOTS1` | `'dots1'` |
 | `NormalLoaderType.QWEN3MOE` | `'qwen3moe'` |
@@ -879,6 +881,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.OLMO` | `'olmo'` |
 | `NormalLoaderType.OLMO2` | `'olmo2'` |
 | `NormalLoaderType.OLMO3` | `'olmo3'` |
+| `NormalLoaderType.ERGO` | `'ergo'` |
 | `NormalLoaderType.ERNIE4_5` | `'ernie4.5'` |
 | `NormalLoaderType.ERNIE4_5MOE` | `'ernie4.5moe'` |
 | `NormalLoaderType.OLMOE` | `'olmoe'` |
