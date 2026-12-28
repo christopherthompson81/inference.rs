@@ -95,6 +95,10 @@ jobs:
   generated-docs:
     name: Generated docs
     runs-on: ubuntu-latest
+    env:
+      # These golden tests only check metadata/string output; skip [profile.dev]'s opt-level = 3 codegen.
+      CARGO_PROFILE_DEV_OPT_LEVEL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
