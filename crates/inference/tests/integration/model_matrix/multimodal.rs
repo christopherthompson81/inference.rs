@@ -64,7 +64,12 @@ const MIN_BF16_TOL: f32 = 1.5e-2;
 #[derive(Clone, Copy)]
 enum Media {
     Image(u32, u32),
-    Audio { sample_rate: u32, samples: usize },
+    /// High-contrast stripes whose vision tokens overflow an unscaled F16 post-norm MLP (#1865).
+    Stripes(u32, u32),
+    Audio {
+        sample_rate: u32,
+        samples: usize,
+    },
 }
 
 fn synthetic_image(width: u32, height: u32) -> DynamicImage {
@@ -74,6 +79,13 @@ fn synthetic_image(width: u32, height: u32) -> DynamicImage {
             ((x * 19 + y * 53 + 40) % 256) as u8,
             ((x * 7 + y * 29 + 110) % 256) as u8,
         ])
+    }))
+}
+
+fn striped_image(width: u32, height: u32) -> DynamicImage {
+    DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, _| {
+        let v = if (x % 8) < 4 { 255 } else { 0 };
+        Rgb([v, 255 - v, 128])
     }))
 }
 
@@ -95,6 +107,11 @@ fn request(media: Media) -> RequestBuilder {
             TextMessageRole::User,
             PROMPT,
             vec![synthetic_image(w, h)],
+        ),
+        Media::Stripes(w, h) => MultimodalMessages::new().add_image_message(
+            TextMessageRole::User,
+            PROMPT,
+            vec![striped_image(w, h)],
         ),
         Media::Audio {
             sample_rate,
@@ -179,6 +196,11 @@ fn specs() -> Vec<(&'static str, Build, Media)> {
         ("qwen3_vl_moe", qwen_vl::tiny_qwen3_vl_moe, IMG),
         ("qwen3_5_moe_vl", qwen_vl::tiny_qwen3_5_moe, IMG),
         ("exaone4_5_vl", qwen_vl::tiny_exaone4_5, IMG),
+        (
+            "exaone4_5_vl_stripes",
+            qwen_vl::tiny_exaone4_5,
+            Media::Stripes(112, 112),
+        ),
         ("paddleocr_vl", paddleocr_vl::tiny_checkpoint, IMG),
         (
             "deepseek_ocr",

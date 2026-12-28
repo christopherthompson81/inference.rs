@@ -1192,6 +1192,11 @@ pub trait LayerFfn: Send + Sync + 'static {
         self.forward_routed(xs, experts)
     }
 
+    /// Overflow-safe F32 output for F16 inputs (for post-norm layers before their RMS norm).
+    fn forward_f16_wide(&self, _xs: &Tensor) -> Result<Option<Tensor>> {
+        Ok(None)
+    }
+
     /// The feed-forward's name in the layer.
     fn name(&self) -> &'static str {
         MLP
@@ -1264,6 +1269,12 @@ impl LayerFfn for Ffn {
         match self {
             Self::Moe(moe) if moe.reads_layer_input() => moe.forward(xs, layer_input),
             _ => self.forward_routed(xs, experts),
+        }
+    }
+    fn forward_f16_wide(&self, xs: &Tensor) -> Result<Option<Tensor>> {
+        match self {
+            Self::Dense(mlp, _) => mlp.forward_f16_wide(xs),
+            Self::Moe(_) | Self::NoOp => Ok(None),
         }
     }
     fn name(&self) -> &'static str {
@@ -2472,6 +2483,23 @@ impl Norm {
         }
     }
 
+    /// `self(x) + residual` where `x` is in F32 (e.g. a wide post-norm MLP output), normalizing
+    /// in F32 before casting back to `residual.dtype()`.
+    fn forward_residual_f32(&self, x: &Tensor, residual: &Tensor) -> Result<Tensor> {
+        let dtype = residual.dtype();
+        let normed = match self {
+            Self::Rms(norm) | Self::BareRms(norm) => {
+                crate::ops::rms_norm(x, &norm.weight().to_dtype(DType::F32)?, norm.eps() as f32)?
+            }
+            Self::Gemma(norm) => {
+                crate::ops::rms_norm(x, &norm.weight().to_dtype(DType::F32)?, norm.eps() as f32)?
+            }
+            Self::F32Rms(norm) => norm.forward(x)?,
+            _ => self.forward(&x.to_dtype(dtype)?)?,
+        };
+        normed.to_dtype(dtype)? + residual
+    }
+
     /// `x + residual` and self of it, fused for the RMS norms.
     fn forward_add(&self, x: &Tensor, residual: &Tensor) -> Result<(Tensor, Tensor)> {
         match self {
@@ -2790,6 +2818,11 @@ impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
             if let Some((post_attn, post_ffn)) = &self.norms.post {
                 // post-norm: each sublayer's output is normed before its residual add
                 let xs = post_attn.forward_residual(&xs, residual)?;
+                if xs.dtype() == DType::F16
+                    && let Some(mlp_out) = self.mlp.forward_f16_wide(&xs)?
+                {
+                    return post_ffn.forward_residual_f32(&mlp_out, &xs);
+                }
                 let mlp_out = self
                     .mlp
                     .forward_in_layer(&xs, residual, ctx.token_experts())?;
