@@ -20,6 +20,7 @@ use inference_quant::requantize::{
     DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source, writable_type,
 };
 use inference_tensor::op_matrix::{Case, Entry, Inputs, check_gaps, sweep};
+use inference_tensor::quantized::cpu_exact;
 use inference_tensor::quantized::gguf_file::Header;
 use inference_tensor::{DType, Device, Tensor};
 
@@ -37,8 +38,8 @@ mod tiny_eagle3;
 mod voxtral;
 
 use super::{
-    BASELINE_FACTOR, DECODE_FROM, apply_limits, check_matrix, device_name, gap_list, model_dtype,
-    runtime, scores, updating_limits, write_limits,
+    BASELINE_FACTOR, DECODE_FROM, check_matrix, device_name, exact_cpu, gap_list, held_to_limits,
+    model_dtype, runtime, scores, updating_limits, write_limits,
 };
 
 const QUANT_HIDDEN: usize = 256;
@@ -533,8 +534,8 @@ fn cases(rt: &Arc<tokio::runtime::Runtime>, device: &Device) -> Vec<Case> {
             convert_quant_gguf(quant_ckpt.path(), quant)
                 .unwrap_or_else(|e| panic!("converting {name}: {e:#}")),
         );
-        // the CPU rounds activations to int8 for these types and Metal does not: decode them for its reference
-        let cpu_dir = if device.is_metal() {
+        // the CPU rounds activations to int8 for these types; Metal and the exact path do not: decode them for theirs
+        let reference_dir = if device.is_metal() || cpu_exact() {
             let decoded = decoded_gguf(quant_ckpt.path(), gdir.path(), quant);
             Arc::new(decoded.unwrap_or_else(|e| panic!("decoding {name}: {e:#}")))
         } else {
@@ -542,14 +543,18 @@ fn cases(rt: &Arc<tokio::runtime::Runtime>, device: &Device) -> Vec<Case> {
         };
         let tdir = Arc::clone(&quant_ckpt);
         let rt = Arc::clone(rt);
-        out.push(
-            Case::new(name, move |i| {
-                let on_cpu = i.is_reference() || i.device().is_cpu();
-                let gguf = if on_cpu { &cpu_dir } else { &gdir };
-                run_gguf(&rt, gguf.path(), tdir.path(), i)
-            })
-            .fixed_reference(),
-        );
+        let case = Case::new(name, move |i| {
+            let decoded = i.is_reference() || i.device().is_cpu() && !cpu_exact();
+            let gguf = if decoded { &reference_dir } else { &gdir };
+            run_gguf(&rt, gguf.path(), tdir.path(), i)
+        })
+        .fixed_reference();
+        // the exact path's F32 run reads the quantized file, its reference the decoded one
+        out.push(if cpu_exact() {
+            case.clone().share_reference_from(&case)
+        } else {
+            case
+        });
     }
     for (name, isq) in [
         ("isq_llama_q8_0", IsqType::Q8_0),
@@ -848,7 +853,13 @@ fn check(device: &Device, backend: &str) {
             write_limits(&drafters, "drafters");
             drafters
         } else {
-            apply_limits(device, drafter_cases, "drafters", str::to_string)
+            held_to_limits(
+                device,
+                drafter_cases,
+                with_baseline,
+                "drafters",
+                str::to_string,
+            )
         };
         check_gaps(
             &sweep(device, &drafters),
@@ -860,6 +871,12 @@ fn check(device: &Device, backend: &str) {
 #[test]
 fn cpu_extras_matrix_matches_its_gap_list() {
     check(&Device::Cpu, "cpu");
+}
+
+#[test]
+fn exact_cpu_extras_matrix_matches_its_gap_list() {
+    exact_cpu();
+    check(&Device::Cpu, "cpu-exact");
 }
 
 #[cfg(feature = "cuda")]

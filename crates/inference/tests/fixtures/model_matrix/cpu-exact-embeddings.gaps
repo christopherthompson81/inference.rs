@@ -1,0 +1,9 @@
+# case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+llama_embed bf16 off
+llama_embed f16 off
+qwen3_embed f16 off
+embedding_gemma2_media bf16 off
+embedding_gemma2_media f16 off
+laya_decision bf16 off
+gguf_qwen3_embed bf16 off
+gguf_qwen3_embed f16 off

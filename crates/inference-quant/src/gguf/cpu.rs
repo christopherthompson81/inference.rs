@@ -112,7 +112,7 @@ pub fn cpu_indexed_moe_forward(qmatmul: &QMatMul, x: &Tensor, ids: &Tensor) -> R
 mod tests {
     use std::sync::Arc;
 
-    use inference_tensor::quantized::{CPU_EXACT_ENV, GgmlDType, QTensor};
+    use inference_tensor::quantized::{CPU_EXACT_ENV, GgmlDType, QTensor, cpu_exact};
     use inference_tensor::{DType, Device, Result, Tensor};
 
     use crate::gguf::GgufMatMul;
@@ -125,6 +125,15 @@ mod tests {
     const OUTLIER: f32 = 60.0;
     // rounded activations miss by 1e-2 with these outliers
     const TOLERANCE: f32 = 1e-5;
+    const RAW_TYPES: [GgufType; 2] = [GgufType::Tq2_0, GgufType::Iq4Nl];
+
+    fn expert_rows() -> Result<Tensor> {
+        Tensor::randn(0f32, 1., (4, 1, COLS), &Device::Cpu)
+    }
+
+    fn expert_ids() -> Result<Tensor> {
+        Tensor::from_vec([0u32, 1].repeat(4), (4, 2), &Device::Cpu)
+    }
 
     // `f` over 16-bit activations is `f` over the same values in f32, its output rounded
     fn rounds_once(name: &str, x: &Tensor, f: impl Fn(&Tensor) -> Result<Tensor>) -> Result<()> {
@@ -135,13 +144,13 @@ mod tests {
         Ok(())
     }
 
-    // one test: the variable is read once a process
-    #[test]
-    fn exact_cpu_matmuls_round_no_activations() -> Result<()> {
-        unsafe { std::env::set_var(CPU_EXACT_ENV, "1") };
+    // a name, the layer and its weight's floats
+    type DenseLayer = (String, Arc<dyn QuantMethod>, Tensor);
+
+    fn dense_layers() -> Result<Vec<DenseLayer>> {
         let dev = Device::Cpu;
         let w = Tensor::randn(0f32, 1., (ROWS, COLS), &dev)?;
-        let mut layers: Vec<(String, Arc<dyn QuantMethod>, Tensor)> = Vec::new();
+        let mut layers: Vec<DenseLayer> = Vec::new();
         for dtype in [GgmlDType::Q4K, GgmlDType::Q6K, GgmlDType::Q8_0] {
             let q = QTensor::quantize(&w, dtype)?;
             // `dequantize_w` rounds these to f16
@@ -149,7 +158,7 @@ mod tests {
             let layer = Arc::new(GgufMatMul::from_qtensor(q, None)?);
             layers.push((format!("{dtype:?}"), layer, dense));
         }
-        for ty in [GgufType::Tq2_0, GgufType::Iq4Nl] {
+        for ty in RAW_TYPES {
             let bytes = crate::requantize::quantize_matrix(
                 ty,
                 COLS,
@@ -161,6 +170,33 @@ mod tests {
             let layer = gguf_linear(ty, &[ROWS, COLS], bytes, &dev, false)?;
             let dense = layer.dequantize_w()?;
             layers.push((format!("{ty:?}"), layer, dense));
+        }
+        Ok(layers)
+    }
+
+    fn rows_with_outliers(rows: usize) -> Result<Tensor> {
+        let mut x = Tensor::randn(0f32, 1., rows * COLS, &Device::Cpu)?.to_vec1::<f32>()?;
+        x.iter_mut()
+            .step_by(OUTLIER_EVERY)
+            .for_each(|v| *v *= OUTLIER);
+        Tensor::from_vec(x, (1, rows, COLS), &Device::Cpu)
+    }
+
+    // the largest error of the layer's product over the largest value of its floats'
+    fn off_its_floats(layer: &dyn QuantMethod, dense: &Tensor, x: &Tensor) -> Result<f32> {
+        let want = x.squeeze(0)?.matmul(&dense.t()?)?.unsqueeze(0)?;
+        let off = (layer.forward(x)? - &want)?.abs()?.max_all()?;
+        let most = want.abs()?.max_all()?.to_scalar::<f32>()?;
+        Ok(off.to_scalar::<f32>()? / most)
+    }
+
+    // one test: the variable is read once a process
+    #[test]
+    fn exact_cpu_matmuls_round_no_activations() -> Result<()> {
+        unsafe { std::env::set_var(CPU_EXACT_ENV, "1") };
+        let dev = Device::Cpu;
+        let layers = dense_layers()?;
+        for ty in RAW_TYPES {
             assert!(!supports_resident(ty, COLS), "{ty:?} experts round");
         }
         let stack = Tensor::randn(0f32, 1., (2, ROWS, COLS), &dev)?;
@@ -173,6 +209,7 @@ mod tests {
             crate::requantize::Quantizer::default(),
         )?;
         let q = QTensor::quantize(&stack, GgmlDType::Q8_0)?;
+        assert!(q.indexed_gemv(&expert_rows()?, &expert_ids()?)?.is_none());
         let experts: [(&str, Arc<dyn QuantMethod>); 2] = [
             ("Q8_0 experts", Arc::new(GgufMatMul::from_qtensor(q, None)?)),
             (
@@ -181,16 +218,9 @@ mod tests {
             ),
         ];
         for rows in [1, 8, 40] {
-            let mut x = Tensor::randn(0f32, 1., rows * COLS, &dev)?.to_vec1::<f32>()?;
-            x.iter_mut()
-                .step_by(OUTLIER_EVERY)
-                .for_each(|v| *v *= OUTLIER);
-            let x = Tensor::from_vec(x, (1, rows, COLS), &dev)?;
+            let x = rows_with_outliers(rows)?;
             for (name, layer, dense) in &layers {
-                let want = x.squeeze(0)?.matmul(&dense.t()?)?.unsqueeze(0)?;
-                let off = (layer.forward(&x)? - &want)?.abs()?.max_all()?;
-                let most = want.abs()?.max_all()?.to_scalar::<f32>()?;
-                let off = off.to_scalar::<f32>()? / most;
+                let off = off_its_floats(layer.as_ref(), dense, &x)?;
                 assert!(off < TOLERANCE, "{name}, {rows} rows: off by {off}");
             }
             let (q, k) = (layers[0].1.as_ref(), layers[0].1.as_ref());
@@ -206,6 +236,33 @@ mod tests {
                     rounds_once(name, &x, |x| layer.gather_forward(x, &ids))?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    // the kernels the test above keeps off do run by default, and miss its tolerance
+    #[test]
+    fn default_cpu_matmuls_round_activations() -> Result<()> {
+        assert!(!cpu_exact(), "run without the switch");
+        let layers = dense_layers()?;
+        for rows in [1, 8] {
+            let x = rows_with_outliers(rows)?;
+            for (name, layer, dense) in &layers {
+                let off = off_its_floats(layer.as_ref(), dense, &x)?;
+                assert!(off > TOLERANCE, "{name}, {rows} rows: off by {off}");
+            }
+        }
+        for ty in RAW_TYPES {
+            assert!(supports_resident(ty, COLS), "{ty:?}");
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            let (q, k) = (layers[0].1.as_ref(), layers[0].1.as_ref());
+            let x = rows_with_outliers(1)?;
+            assert!(crate::try_fused_gemv_shared_lhs_cpu(&x, &[q, k])?.is_some());
+            let stack = Tensor::randn(0f32, 1., (2, ROWS, COLS), &Device::Cpu)?;
+            let q = QTensor::quantize(&stack, GgmlDType::Q8_0)?;
+            assert!(q.indexed_gemv(&expert_rows()?, &expert_ids()?)?.is_some());
         }
         Ok(())
     }

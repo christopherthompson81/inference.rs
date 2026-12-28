@@ -37,7 +37,7 @@ mod voxlingua;
 #[path = "../../support/whisper_tiny.rs"]
 mod whisper;
 
-use super::{BASELINE_FACTOR, check_matrix, device_name, model_dtype, runtime};
+use super::{BASELINE_FACTOR, check_matrix, device_name, exact_cpu, model_dtype, runtime};
 
 const RATE_16K: u32 = 16_000;
 const RATE_24K: u32 = 24_000;
@@ -411,6 +411,12 @@ fn check(device: &Device, backend: &str) {
 #[test]
 fn cpu_speech_matrix_matches_its_gap_list() {
     check(&Device::Cpu, "cpu");
+}
+
+#[test]
+fn exact_cpu_speech_matrix_matches_its_gap_list() {
+    exact_cpu();
+    check(&Device::Cpu, "cpu-exact");
 }
 
 #[cfg(feature = "cuda")]

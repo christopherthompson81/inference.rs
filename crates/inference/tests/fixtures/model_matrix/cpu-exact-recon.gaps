@@ -1,0 +1,4 @@
+# case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+trellis2_shape_dec bf16 off
+trellis2_shape_dec f16 off
+splatting_ssim f16 off

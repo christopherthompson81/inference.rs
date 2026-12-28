@@ -19,7 +19,7 @@ mod qwen3;
 #[path = "../../support/rope_encoders_tiny.rs"]
 mod rope;
 
-use super::{BASELINE_FACTOR, check_matrix, device_name, model_dtype, runtime};
+use super::{BASELINE_FACTOR, check_matrix, device_name, exact_cpu, model_dtype, runtime};
 
 const PROMPTS: [&str; 2] = ["hello there, how are you", "goodbye for now"];
 const QUERY: &str = "hello";
@@ -325,6 +325,12 @@ fn check(device: &Device, backend: &str) {
 #[test]
 fn cpu_embedding_matrix_matches_its_gap_list() {
     check(&Device::Cpu, "cpu");
+}
+
+#[test]
+fn exact_cpu_embedding_matrix_matches_its_gap_list() {
+    exact_cpu();
+    check(&Device::Cpu, "cpu-exact");
 }
 
 #[cfg(feature = "cuda")]

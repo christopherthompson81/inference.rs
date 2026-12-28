@@ -1,0 +1,20 @@
+# case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+llama_eager bf16 off
+qwen3_5_eager bf16 off
+qwen3_5_eager f16 off
+flash_next_eager bf16 off
+flash_next_eager f16 off
+nemotron_h_eager bf16 off
+nemotron_h_eager f16 off
+kimi_linear_eager bf16 off
+kimi_linear_eager f16 off
+falcon_h1_eager bf16 off
+falcon_h1_eager f16 off
+ernie4_5_moe_eager bf16 off
+ernie4_5_moe_eager f16 off
+rwkv6_eager bf16 off
+rwkv6_eager f16 off
+arwkv_eager bf16 off
+arwkv_eager f16 off
+qrwkv6_eager bf16 off
+qrwkv6_eager f16 off
