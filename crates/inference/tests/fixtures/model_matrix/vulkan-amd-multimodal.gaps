@@ -11,6 +11,8 @@ qwen3_vl_moe f16 widened:convert_f16,widen_f16
 qwen3_5_moe_vl f16 widened:convert_f16,widen_f16
 exaone4_5_vl bf16 widened:convert_bf16
 exaone4_5_vl f16 widened:convert_f16,widen_f16
+exaone4_5_vl_stripes bf16 widened:convert_bf16
+exaone4_5_vl_stripes f16 widened:convert_f16,widen_f16
 paddleocr_vl bf16 widened:convert_bf16
 paddleocr_vl f16 widened:convert_f16,widen_f16
 deepseek_ocr bf16 widened:convert_bf16
