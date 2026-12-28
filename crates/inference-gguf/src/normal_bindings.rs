@@ -1872,7 +1872,8 @@ fn bind_block_tensor(
             NormalLoaderType::Gemma2
             | NormalLoaderType::Plamo3
             | NormalLoaderType::Beam
-            | NormalLoaderType::Grok => {
+            | NormalLoaderType::Grok
+            | NormalLoaderType::Ergo => {
                 format!("{p}.pre_feedforward_layernorm.{suffix}")
             }
             NormalLoaderType::GLM4 => format!("{p}.post_attention_layernorm.{suffix}"),
@@ -1913,7 +1914,8 @@ fn bind_block_tensor(
             | NormalLoaderType::Exaone4
             | NormalLoaderType::Plamo3
             | NormalLoaderType::Beam
-            | NormalLoaderType::Grok => {
+            | NormalLoaderType::Grok
+            | NormalLoaderType::Ergo => {
                 format!("{p}.post_feedforward_layernorm.{suffix}")
             }
             _ => return Ok(()),
@@ -1945,6 +1947,7 @@ fn bind_block_tensor(
                     | NormalLoaderType::OpenElm
                     | NormalLoaderType::Plamo3
                     | NormalLoaderType::MimoV2
+                    | NormalLoaderType::Ergo
             ) =>
         {
             Some(format!("{p}.self_attn.qkv_proj.{suffix}"))
@@ -2056,6 +2059,18 @@ fn bind_block_tensor(
             Some(shared_expert_target(loader, &p, "down", suffix))
         }
         "ffn_gate_inp_shexp" => Some(format!("{p}.mlp.shared_expert_gate.{suffix}")),
+        "attn_resid_scale" if matches!(loader, NormalLoaderType::Ergo) => {
+            Some(format!("{p}.attn_resid_scale.{suffix}"))
+        }
+        "ffn_resid_scale" if matches!(loader, NormalLoaderType::Ergo) => {
+            Some(format!("{p}.ffn_resid_scale.{suffix}"))
+        }
+        "ffn_post_exp_norm" if matches!(loader, NormalLoaderType::Ergo) => {
+            Some(format!("{p}.mlp.experts.post_expert_norm.{suffix}"))
+        }
+        "ffn_post_shexp_norm" if matches!(loader, NormalLoaderType::Ergo) => {
+            Some(format!("{p}.mlp.shared_expert.post_norm.{suffix}"))
+        }
         "exp_probs_b" => Some(match loader {
             NormalLoaderType::Lfm2 | NormalLoaderType::Lfm2Moe => {
                 format!("{p}.feed_forward.expert_bias")

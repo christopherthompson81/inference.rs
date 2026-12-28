@@ -5,6 +5,7 @@
 mod bert;
 mod deepseek;
 mod deepseek_v4;
+mod ergo;
 mod extra;
 mod fp8;
 mod gated_decoders;
@@ -619,6 +620,7 @@ enum Architecture {
     Rwkv(rwkv::RwkvFamily),
     Inkling2 { looped: bool },
     NemoChonk,
+    Ergo,
 }
 
 fn match_hf_class(class: &str) -> Option<Architecture> {
@@ -909,6 +911,7 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "Inkling2LoopForConditionalGeneration" | "Inkling2LoopForCausalLM" => {
             Some(Architecture::Inkling2 { looped: true })
         }
+        "ErgoForCausalLM" => Some(Architecture::Ergo),
         _ => None,
     }
 }
@@ -1075,6 +1078,7 @@ impl HfGgufSource {
                 inkling2::convert(&checkpoint, looped, outtype, options)?
             }
             Architecture::NemoChonk => nemochonk::convert(&checkpoint, outtype, options)?,
+            Architecture::Ergo => ergo::convert(&checkpoint, outtype, options)?,
         };
         let mut plans = HashMap::new();
         let mut tensor_order = Vec::new();
