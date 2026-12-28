@@ -1,0 +1,13 @@
+# Fixed per-case/dtype RMS error limits; regenerate on CPU with INFERENCE_MATRIX_LIMITS_UPDATE=1.
+doclayout_yolo bf16 2.0000e-2
+doclayout_yolo f16 5.0000e-3
+doclayout_yolo f32 2.0000e-3
+msda bf16 2.0000e-2
+msda f16 5.0000e-3
+msda f32 2.0000e-3
+pp_doclayout_v3 bf16 2.0000e-2
+pp_doclayout_v3 f16 5.0000e-3
+pp_doclayout_v3 f32 1.0000e-4
+pp_doclayout_v4 bf16 2.0000e-2
+pp_doclayout_v4 f16 5.0000e-3
+pp_doclayout_v4 f32 1.0000e-4

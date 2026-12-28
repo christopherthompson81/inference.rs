@@ -1,0 +1,19 @@
+# Fixed per-case/dtype RMS error limits; regenerate on CPU with INFERENCE_MATRIX_LIMITS_UPDATE=1.
+dflash2_glimmer bf16 1.2190e-1
+dflash2_glimmer f16 1.1208e-2
+dflash2_glimmer f32 1.1208e-2
+dflash_qwen3_5 bf16 3.2591e-2
+dflash_qwen3_5 f16 5.2028e-3
+dflash_qwen3_5 f32 5.2028e-3
+dspine_qwen3_5 bf16 3.2591e-2
+dspine_qwen3_5 f16 5.2028e-3
+dspine_qwen3_5 f32 5.2028e-3
+eagle3_llama bf16 3.5963e-2
+eagle3_llama f16 3.6555e-3
+eagle3_llama f32 3.6555e-3
+eagle3_llama_gguf bf16 3.5963e-2
+eagle3_llama_gguf f16 3.6555e-3
+eagle3_llama_gguf f32 3.6555e-3
+qwen3_5_builtin_mtp bf16 3.2591e-2
+qwen3_5_builtin_mtp f16 5.2028e-3
+qwen3_5_builtin_mtp f32 5.2028e-3

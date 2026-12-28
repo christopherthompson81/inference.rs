@@ -1,0 +1,26 @@
+# Fixed per-case/dtype RMS error limits; regenerate on CPU with INFERENCE_MATRIX_LIMITS_UPDATE=1.
+lato2_stack_full bf16 2.4051e-2
+lato2_stack_full f16 5.0000e-3
+lato2_stack_full f32 2.9193e-3
+lato2_stack_swin bf16 2.0000e-2
+lato2_stack_swin f16 5.0000e-3
+lato2_stack_swin f32 2.0000e-3
+splatting_gsplat f32 2.0000e-3
+splatting_ssim bf16 2.0000e-2
+splatting_ssim f16 2.0273e-2
+splatting_ssim f32 2.0273e-2
+trellis2_shape_dec bf16 1.9476e-1
+trellis2_shape_dec f16 1.8018e-2
+trellis2_shape_dec f32 1.8018e-2
+trellis2_shape_enc bf16 2.0000e-2
+trellis2_shape_enc f16 5.0000e-3
+trellis2_shape_enc f32 2.4424e-3
+trellis2_shape_flow bf16 3.0594e-2
+trellis2_shape_flow f16 5.0000e-3
+trellis2_shape_flow f32 2.5151e-3
+trellis2_sparse_conv bf16 2.0000e-2
+trellis2_sparse_conv f16 5.0000e-3
+trellis2_sparse_conv f32 2.0000e-3
+trellis2_structure_dec bf16 3.2387e-2
+trellis2_structure_dec f16 5.0000e-3
+trellis2_structure_dec f32 4.0342e-3

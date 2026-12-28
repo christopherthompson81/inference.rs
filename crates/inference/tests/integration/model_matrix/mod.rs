@@ -3,6 +3,7 @@
 //! `DECODE_FROM` (row 1), against the CPU's F32 scores. On Vulkan the entries also list the kernels a real model
 //! dispatched and the ops it ran on the host.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,7 +11,9 @@ use inference::{
     Model, ModelDType, MultimodalModelBuilder, PagedCacheSpec, PromptInput, PromptLogitsRequest,
     TextModelBuilder,
 };
-use inference_tensor::op_matrix::{Case, Entry, Inputs, apply_tolerances, check_gaps, sweep};
+use inference_tensor::op_matrix::{
+    Case, Entry, Inputs, LIMITS_UPDATE_ENV, apply_tolerances, check_gaps, sweep,
+};
 use inference_tensor::{DType, Device, Tensor};
 
 #[path = "../../support/gemma3_tiny.rs"]
@@ -219,17 +222,100 @@ pub(super) fn runtime() -> Arc<tokio::runtime::Runtime> {
     Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"))
 }
 
+const LIMITS_HEADER: &str = "# Fixed per-case/dtype RMS error limits; regenerate on CPU with INFERENCE_MATRIX_LIMITS_UPDATE=1.";
+
+pub(super) fn updating_limits() -> bool {
+    std::env::var_os(LIMITS_UPDATE_ENV).is_some()
+}
+
+pub(super) fn limits_path(suite: &str) -> String {
+    format!(
+        "{}/tests/fixtures/model_matrix/{suite}.limits",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+pub(super) fn write_limits(cases: &[Case], suite: &str) {
+    let mut rows: BTreeMap<(String, &'static str), f32> = BTreeMap::new();
+    for case in cases {
+        for &dtype in case.dtypes {
+            rows.insert(
+                (case.name.clone(), dtype.as_str()),
+                case.tolerance_for(dtype),
+            );
+        }
+    }
+    let lines: Vec<String> = rows
+        .into_iter()
+        .map(|((case, dtype), limit)| format!("{case} {dtype} {limit:.4e}"))
+        .collect();
+    let path = limits_path(suite);
+    let text = format!("{LIMITS_HEADER}\n{}\n", lines.join("\n"));
+    std::fs::write(&path, text).unwrap_or_else(|e| panic!("writing {path}: {e}"));
+}
+
+pub(super) fn apply_limits(
+    cases: Vec<Case>,
+    suite: &str,
+    key_for: impl Fn(&str) -> String,
+) -> Vec<Case> {
+    let path = limits_path(suite);
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!("reading {path}: {e} (generate with {LIMITS_UPDATE_ENV}=1 on CPU)")
+    });
+    let mut table: BTreeMap<(String, String), f32> = BTreeMap::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(case), Some(dtype), Some(val)) = (parts.next(), parts.next(), parts.next())
+        else {
+            panic!("malformed limit line in {path}: {line}");
+        };
+        let limit: f32 = val
+            .parse()
+            .unwrap_or_else(|e| panic!("bad limit `{val}` in {path}: {e}"));
+        table.insert((case.to_string(), dtype.to_string()), limit);
+    }
+    cases
+        .into_iter()
+        .map(|mut case| {
+            let key = key_for(&case.name);
+            for &dtype in case.dtypes {
+                let Some(&limit) = table.get(&(key.clone(), dtype.as_str().to_string())) else {
+                    panic!(
+                        "missing limit for {} {} in {path} (rerun CPU matrix with {LIMITS_UPDATE_ENV}=1)",
+                        key,
+                        dtype.as_str()
+                    );
+                };
+                case = case.with_dtype_tolerance(dtype, limit);
+            }
+            case
+        })
+        .collect()
+}
+
 pub(super) fn check_matrix(
     device: &Device,
     cases: Vec<Case>,
     with_baseline: impl FnOnce(Vec<Case>, &[Entry]) -> Vec<Case>,
+    suite: &str,
     gap_name: &str,
 ) {
-    let baseline = sweep(&Device::Cpu, &cases);
-    let held = with_baseline(cases, &baseline);
-    let entries = if device.is_cpu() {
-        apply_tolerances(baseline, &held)
+    let entries = if updating_limits() {
+        let baseline = sweep(&Device::Cpu, &cases);
+        let held = with_baseline(cases, &baseline);
+        write_limits(&held, suite);
+        if device.is_cpu() {
+            apply_tolerances(baseline, &held)
+        } else {
+            sweep(device, &held)
+        }
     } else {
+        let held = apply_limits(cases, suite, str::to_string);
         sweep(device, &held)
     };
     check_gaps(&entries, &gap_list(gap_name));
@@ -421,14 +507,27 @@ pub(super) fn seeded_unit_input(
 fn check(device: &Device, backend: &str) {
     let rt = runtime();
     let (eager_cases, paged_cases) = case_pairs(&rt);
-    let baseline = sweep(&Device::Cpu, &eager_cases);
-    let eager = with_baseline(eager_cases, &baseline);
-    let paged = inference_nn::utils::paged_attn_supported_on(device)
-        .then(|| with_baseline(paged_cases, &baseline));
-    let eager_entries = if device.is_cpu() {
-        apply_tolerances(baseline, &eager)
+    let paged_supported = inference_nn::utils::paged_attn_supported_on(device);
+    let (eager_entries, paged) = if updating_limits() {
+        let baseline = sweep(&Device::Cpu, &eager_cases);
+        let eager = with_baseline(eager_cases, &baseline);
+        write_limits(&eager, "model");
+        let paged = paged_supported.then(|| with_baseline(paged_cases, &baseline));
+        let eager_entries = if device.is_cpu() {
+            apply_tolerances(baseline, &eager)
+        } else {
+            sweep(device, &eager)
+        };
+        (eager_entries, paged)
     } else {
-        sweep(device, &eager)
+        let eager = apply_limits(eager_cases, "model", str::to_string);
+        let paged = paged_supported.then(|| {
+            apply_limits(paged_cases, "model", |name| {
+                let model = name.rsplit_once('_').map_or(name, |(model, _)| model);
+                format!("{model}_eager")
+            })
+        });
+        (sweep(device, &eager), paged)
     };
     check_gaps(&eager_entries, &gap_list(backend));
     if let Some(paged) = paged {

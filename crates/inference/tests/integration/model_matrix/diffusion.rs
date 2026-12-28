@@ -370,6 +370,7 @@ fn check(device: &Device, backend: &str) {
         device,
         cases(&rt),
         with_baseline,
+        "diffusion",
         &format!("{backend}-diffusion"),
     );
 }

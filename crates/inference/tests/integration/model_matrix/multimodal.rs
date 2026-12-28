@@ -266,6 +266,7 @@ fn check(device: &Device, backend: &str) {
         device,
         cases(&rt),
         with_baseline,
+        "multimodal",
         &format!("{backend}-multimodal"),
     );
 }

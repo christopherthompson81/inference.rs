@@ -37,7 +37,8 @@ mod tiny_eagle3;
 mod voxtral;
 
 use super::{
-    BASELINE_FACTOR, DECODE_FROM, check_matrix, device_name, gap_list, model_dtype, runtime, scores,
+    BASELINE_FACTOR, DECODE_FROM, apply_limits, check_matrix, device_name, gap_list, model_dtype,
+    runtime, scores, updating_limits, write_limits,
 };
 
 const QUANT_HIDDEN: usize = 256;
@@ -836,12 +837,19 @@ fn check(device: &Device, backend: &str) {
         device,
         cases(&rt, device),
         with_baseline,
+        "extras",
         &format!("{backend}-extras"),
     );
     if inference_nn::utils::paged_attn_supported_on(device) {
         let (plain_cases, drafter_cases) = drafter_case_pairs(&rt);
-        let drafter_baseline = sweep(&Device::Cpu, &plain_cases);
-        let drafters = with_baseline(drafter_cases, &drafter_baseline);
+        let drafters = if updating_limits() {
+            let drafter_baseline = sweep(&Device::Cpu, &plain_cases);
+            let drafters = with_baseline(drafter_cases, &drafter_baseline);
+            write_limits(&drafters, "drafters");
+            drafters
+        } else {
+            apply_limits(drafter_cases, "drafters", str::to_string)
+        };
         check_gaps(
             &sweep(device, &drafters),
             &gap_list(&format!("{backend}-drafters")),
