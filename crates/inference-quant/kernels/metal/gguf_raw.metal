@@ -816,9 +816,11 @@ instantiate_gguf_raw(q2_0);
 instantiate_gguf_raw(tq1_0);
 instantiate_gguf_raw(tq2_0);
 instantiate_gguf_raw(ptq1_0);
-instantiate_gguf_raw(mxfp4_block);
 
-// nvfp4.metal has its products
+// fp4.metal has their products
+instantiate_gguf_raw_rows(mxfp4_block, f32, float);
+instantiate_gguf_raw_rows(mxfp4_block, f16, half);
+instantiate_gguf_raw_rows(mxfp4_block, bf16, bfloat16_t);
 instantiate_gguf_raw_rows(nvfp4, f32, float);
 instantiate_gguf_raw_rows(nvfp4, f16, half);
 instantiate_gguf_raw_rows(nvfp4, bf16, bfloat16_t);

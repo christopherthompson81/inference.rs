@@ -13,8 +13,6 @@ use crate::{
 
 #[cfg(feature = "cuda")]
 pub(crate) mod ffi;
-#[cfg(feature = "metal")]
-pub(crate) mod metal_ops;
 #[cfg(feature = "cuda")]
 pub(crate) mod ops;
 
@@ -134,27 +132,8 @@ impl QuantMethod for MXFP4Layer {
         }
 
         #[cfg(feature = "metal")]
-        {
-            if x.device().is_metal() {
-                let orig_dims = x.dims().to_vec();
-                let x_2d = if orig_dims.len() > 2 {
-                    let features = orig_dims[orig_dims.len() - 1];
-                    let batch_size: usize = orig_dims[..orig_dims.len() - 1].iter().product();
-                    x.reshape((batch_size, features))?
-                } else {
-                    x.clone()
-                };
-
-                let result =
-                    metal_ops::mxfp4_matmul(&x_2d, &self.blocks, &self.scales, self.bias.as_ref())?;
-
-                if orig_dims.len() > 2 {
-                    let mut new_dims = orig_dims[..orig_dims.len() - 1].to_vec();
-                    new_dims.push(result.dim(1)?);
-                    return result.reshape(new_dims);
-                }
-                return Ok(result);
-            }
+        if x.device().is_metal() {
+            return crate::fp4_metal::matmul(&self.metal_weight()?, x);
         }
 
         self.forward_dequantize(x)
@@ -325,6 +304,31 @@ impl QuantMethod for MXFP4Layer {
 impl MXFP4Layer {
     pub fn supports_stacked_isq(ty: IsqType) -> bool {
         ty.supports_stacked_gather() || ty == IsqType::MXFP4
+    }
+
+    #[cfg(all(test, feature = "metal"))]
+    pub(crate) fn parts(&self) -> (&Tensor, &Tensor, Option<&Tensor>) {
+        (&self.blocks, &self.scales, self.bias.as_ref())
+    }
+
+    #[cfg(feature = "metal")]
+    pub(crate) fn metal_weight(&self) -> Result<crate::fp4_metal::Weight<'_>> {
+        let (experts, rows, half) = match *self.blocks.dims() {
+            [experts, rows, half] => (experts, rows, half),
+            _ => (1, self.blocks.dim(0)?, self.blocks.dim(1)?),
+        };
+        Ok(crate::fp4_metal::Weight {
+            format: crate::metal_kernels::Fp4Format::Mxfp4,
+            codes: crate::fp4_metal::Codes::Parts {
+                weight: &self.blocks,
+                scales: &self.scales,
+            },
+            dims: (experts, rows, half * 2),
+            scale: 1.0,
+            scales: None,
+            bias: self.bias.as_ref(),
+            input_scales: None,
+        })
     }
 
     pub fn from_parts(blocks: Tensor, scales: Tensor, bias: Option<Tensor>) -> Self {
@@ -1005,16 +1009,9 @@ impl MXFP4Layer {
         }
 
         #[cfg(feature = "metal")]
-        {
-            if x.device().is_metal() {
-                return metal_ops::mxfp4_indexed_moe_gemm(
-                    x,
-                    &self.blocks,
-                    &self.scales,
-                    self.bias.as_ref(),
-                    indices,
-                );
-            }
+        if x.device().is_metal() {
+            let x = x.reshape((indices.dim(0)?, (), x.dim(D::Minus1)?))?;
+            return crate::fp4_metal::gather(&self.metal_weight()?, &x, indices);
         }
 
         self.gather_forward_dequantize(x, indices)
@@ -1936,10 +1933,15 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "metal"))]
     #[test]
-    fn cuda_mxfp4_layer_collects_stats_hessian_and_inputs() -> Result<()> {
-        let Ok(gpu) = Device::new_cuda(0) else {
+    fn gpu_mxfp4_layer_collects_stats_hessian_and_inputs() -> Result<()> {
+        let gpu = if cfg!(feature = "metal") {
+            Device::new_metal(0)
+        } else {
+            Device::new_cuda(0)
+        };
+        let Ok(gpu) = gpu else {
             return Ok(());
         };
         let cpu = Device::Cpu;

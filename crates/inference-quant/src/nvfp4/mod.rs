@@ -12,8 +12,6 @@ use crate::{
 #[cfg(all(feature = "cuda", feature = "cutile", has_nvfp4_cutlass_sm121_kernels))]
 pub(crate) mod cutlass;
 pub mod gguf_blocks;
-#[cfg(feature = "metal")]
-pub(crate) mod metal_ops;
 
 #[cfg(all(
     test,
@@ -58,7 +56,7 @@ pub struct Nvfp4LayerParts {
 
 #[derive(Debug)]
 pub struct Nvfp4Layer {
-    parts: Nvfp4LayerParts,
+    pub(crate) parts: Nvfp4LayerParts,
     input_global_scale: Option<f32>,
     // Value equality is safe only for private calibration allocations.
     input_scale_immutable: bool,
@@ -747,14 +745,15 @@ impl Nvfp4Layer {
     }
 
     #[cfg(feature = "metal")]
-    fn metal_weight(&self) -> Result<metal_ops::Weight<'_>> {
+    pub(crate) fn metal_weight(&self) -> Result<crate::fp4_metal::Weight<'_>> {
         let parts = &self.parts;
         let (experts, rows, half) = match *parts.weight.dims() {
             [experts, rows, half] => (experts, rows, half),
             _ => (1, parts.weight.dim(0)?, parts.weight.dim(1)?),
         };
-        Ok(metal_ops::Weight {
-            codes: metal_ops::Codes::Parts {
+        Ok(crate::fp4_metal::Weight {
+            format: crate::metal_kernels::Fp4Format::Nvfp4,
+            codes: crate::fp4_metal::Codes::Parts {
                 weight: &parts.weight,
                 scales: &parts.scales,
             },
@@ -959,7 +958,7 @@ impl QuantMethod for Nvfp4Layer {
         }
         #[cfg(feature = "metal")]
         if x.device().is_metal() {
-            return metal_ops::matmul(&self.metal_weight()?, x);
+            return crate::fp4_metal::matmul(&self.metal_weight()?, x);
         }
         if !x.device().is_cpu() {
             inference_tensor::bail!(
@@ -1036,7 +1035,8 @@ impl QuantMethod for Nvfp4Layer {
         if x.device().is_metal() {
             let x = x.reshape((tokens, input_routes, k))?;
             let indices = indices.reshape((tokens, topk))?;
-            return metal_ops::gather(&self.metal_weight()?, &x, &indices)?.reshape(output_shape);
+            return crate::fp4_metal::gather(&self.metal_weight()?, &x, &indices)?
+                .reshape(output_shape);
         }
         if !x.device().is_cpu() {
             inference_tensor::bail!(

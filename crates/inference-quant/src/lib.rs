@@ -53,6 +53,8 @@ mod gemv;
 pub use gemv::{gemv, should_use_gemv};
 mod clustered_head;
 pub mod exl3;
+#[cfg(feature = "metal")]
+mod fp4_metal;
 mod gguf;
 mod gptq;
 mod host_memory;

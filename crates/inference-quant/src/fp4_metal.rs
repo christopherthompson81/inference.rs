@@ -1,4 +1,4 @@
-//! NVFP4 products on Metal, from a checkpoint's tensors or llama.cpp's blocks.
+//! NVFP4 and MXFP4 products on Metal, from a checkpoint's tensors or llama.cpp's blocks.
 
 use inference_tensor::{
     D, DType, Layout, MetalStorage, Result, Shape, Storage, StorageRef, Tensor,
@@ -6,13 +6,13 @@ use inference_tensor::{
 };
 
 use crate::metal_kernels::{
-    Kernels, Nvfp4Inputs, Nvfp4Layout, Nvfp4Weight, call_nvfp4_mm, call_nvfp4_mv,
+    Fp4Format, Fp4Inputs, Fp4Layout, Fp4Weight, Kernels, call_fp4_mm, call_fp4_mv,
     call_nvfp4_round_inputs, gguf_expert_tile_sizes, supports_gguf_experts_mm,
 };
 
-// inputs from which decoding a weight once for up to 32 of them beats a matvec each
-const TILED_MIN_INPUTS: usize = 5;
-// the same for routes, as a mean over the experts
+// inputs from which decoding a weight once for up to 32 of them beats once for every 4
+const TILED_MIN_INPUTS: usize = 13;
+// routes from which it beats a matvec each, as a mean over the experts
 const TILED_MIN_ROUTES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,7 +26,7 @@ enum Kernel {
 pub(crate) enum Codes<'a> {
     /// llama.cpp's blocks, as flat U8.
     Gguf(&'a Tensor),
-    /// `[.., rows, cols / 2]` U8 and `[.., rows, cols / 16]` F8E4M3.
+    /// `[.., rows, cols / 2]` U8, and `[.., rows, cols / 16]` F8E4M3 or for MXFP4 `[.., rows, cols / 32]` U8.
     Parts {
         weight: &'a Tensor,
         scales: &'a Tensor,
@@ -37,6 +37,7 @@ pub(crate) enum Codes<'a> {
 /// dtype.
 #[derive(Clone, Copy)]
 pub(crate) struct Weight<'a> {
+    pub format: Fp4Format,
     pub codes: Codes<'a>,
     /// experts, rows and columns
     pub dims: (usize, usize, usize),
@@ -60,7 +61,7 @@ impl<'a> Held<'a> {
     fn metal(&self) -> Result<&MetalStorage> {
         match &*self.0 {
             Storage::Metal(storage) => Ok(storage),
-            _ => inference_tensor::bail!("NVFP4 products on Metal need their tensors there"),
+            _ => inference_tensor::bail!("FP4 products on Metal need their tensors there"),
         }
     }
 
@@ -78,9 +79,13 @@ fn flat_f32(t: Option<&Tensor>) -> Result<Option<Tensor>> {
 
 /// `x` `(.., cols)` by a dense weight, in `x`'s dtype.
 pub(crate) fn matmul(w: &Weight, x: &Tensor) -> Result<Tensor> {
+    if w.dims.0 != 1 {
+        inference_tensor::bail!("{} stacked FP4 experts need each input's routes", w.dims.0);
+    }
     let mut dims = x.dims().to_vec();
-    if let Some(last) = dims.last_mut() {
-        *last = w.dims.1;
+    match dims.last_mut() {
+        Some(last) if *last == w.dims.2 => *last = w.dims.1,
+        _ => inference_tensor::bail!("FP4 weight of {} columns got inputs {dims:?}", w.dims.2),
     }
     let count = x.elem_count() / w.dims.2;
     products(w, &x.reshape((count, w.dims.2))?, None, 1, None)?.reshape(dims)
@@ -93,7 +98,7 @@ pub(crate) fn gather(w: &Weight, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
     let (inputs, per_token, cols) = x.dims3()?;
     if inputs != tokens || (per_token != 1 && per_token != k) || cols != w.dims.2 {
         inference_tensor::bail!(
-            "NVFP4 experts of {} columns got inputs {:?} for ids {:?}",
+            "FP4 experts of {} columns got inputs {:?} for ids {:?}",
             w.dims.2,
             x.dims(),
             ids.dims()
@@ -124,12 +129,16 @@ fn products(
     }
     let count = ids.as_ref().map_or(x.dim(0)?, Tensor::elem_count);
     let dtype = x.dtype();
+    if count == 0 {
+        return Tensor::zeros((0, rows), dtype, x.device());
+    }
     let x = x.contiguous()?;
     let (scales, bias) = (flat_f32(w.scales)?, flat_f32(w.bias)?);
     let (codes, block_scales) = match w.codes {
-        Codes::Gguf(blocks) => (Held::new(blocks), None),
-        Codes::Parts { weight, scales } => (Held::new(weight), Some(Held::new(scales))),
+        Codes::Gguf(blocks) => (blocks.contiguous()?, None),
+        Codes::Parts { weight, scales } => (weight.contiguous()?, Some(scales.contiguous()?)),
     };
+    let (codes, block_scales) = (Held::new(&codes), block_scales.as_ref().map(Held::new));
     let held = Held::new(&x);
     let device = held.metal()?.device().clone();
     let held_ids = ids.as_ref().map(Held::new);
@@ -143,10 +152,11 @@ fn products(
     } else {
         [1, 0]
     };
-    let weight = Nvfp4Weight {
+    let weight = Fp4Weight {
+        format: w.format,
         layout: match &block_scales {
-            None => Nvfp4Layout::Gguf(codes.buffer()?),
-            Some(scales) => Nvfp4Layout::Parts {
+            None => Fp4Layout::Gguf(codes.buffer()?),
+            Some(scales) => Fp4Layout::Parts {
                 codes: codes.buffer()?,
                 scales: scales.buffer()?,
             },
@@ -161,7 +171,7 @@ fn products(
         },
         bias: held_bias.as_ref().map(Held::buffer).transpose()?,
     };
-    let inputs = Nvfp4Inputs {
+    let inputs = Fp4Inputs {
         x: held.buffer()?,
         dtype,
         count,
@@ -182,22 +192,22 @@ fn products(
         None if tiles && count >= min => Kernel::Tiled,
         None => Kernel::Matvec,
     };
-    let out = device.new_buffer(count * rows, dtype, "nvfp4")?;
+    let out = device.new_buffer(count * rows, dtype, "fp4")?;
     let scratch = match (kernel, &inputs.ids) {
         (Kernel::Tiled, Some(_)) => {
             let (sorted, tiles) = gguf_expert_tile_sizes(experts, count);
             Some((
-                device.new_buffer(sorted, DType::U32, "nvfp4-routes")?,
-                device.new_buffer(tiles, DType::U32, "nvfp4-tiles")?,
+                device.new_buffer(sorted, DType::U32, "fp4-routes")?,
+                device.new_buffer(tiles, DType::U32, "fp4-tiles")?,
             ))
         }
         _ => None,
     };
     let encoder = device.command_encoder()?;
-    encoder.set_label("nvfp4");
+    encoder.set_label("fp4");
     match kernel {
-        Kernel::Matvec => call_nvfp4_mv(device.device(), &encoder, kernels, &weight, &inputs, &out),
-        Kernel::Tiled => call_nvfp4_mm(
+        Kernel::Matvec => call_fp4_mv(device.device(), &encoder, kernels, &weight, &inputs, &out),
+        Kernel::Tiled => call_fp4_mm(
             device.device(),
             &encoder,
             kernels,
@@ -237,7 +247,7 @@ fn round_inputs(
         device.device(),
         &encoder,
         Kernels::global(),
-        &Nvfp4Inputs {
+        &Fp4Inputs {
             x: held.buffer()?,
             dtype: x.dtype(),
             count,
@@ -264,10 +274,10 @@ mod tests {
     use inference_tensor::quantized::CPU_EXACT_ENV;
     use inference_tensor::{DType, Device, IndexOp, Result, Tensor};
 
-    use super::{Kernel, products};
+    use super::{Kernel, TILED_MIN_INPUTS, products};
     use crate::gguf::kernel::GgufType;
     use crate::gguf::raw::{GgufRawMatMul, RawGgufTensor};
-    use crate::{Nvfp4ActivationMode, Nvfp4Layer, Nvfp4LayerParts, QuantMethod};
+    use crate::{MXFP4Layer, Nvfp4ActivationMode, Nvfp4Layer, Nvfp4LayerParts, QuantMethod};
 
     const EXPERTS: usize = 5;
     const ROUTES: usize = 3;
@@ -387,6 +397,28 @@ mod tests {
         })
     }
 
+    // the same values as a GGUF's blocks, whose exact CPU products both are held to, and as a checkpoint's tensors
+    fn mxfp4_layers(
+        shape: Shape,
+        biased: bool,
+    ) -> Result<(Arc<dyn QuantMethod>, Arc<dyn QuantMethod>)> {
+        // 2^-24 to 2, which half cannot hold for every code
+        const SCALE_BYTES: std::ops::RangeInclusive<u8> = 103..=128;
+        let ty = GgufType::Mxfp4;
+        let mut blocks = bytes(shape.count() * shape.cols / 32 * ty.type_size(), 7);
+        for block in blocks.chunks_exact_mut(ty.type_size()) {
+            block[0] = SCALE_BYTES.start() + block[0] % SCALE_BYTES.len() as u8;
+        }
+        let bias = biased.then(|| bias(shape, DType::F32)).transpose()?;
+        let dims = shape.dims(shape.cols);
+        let checkpoint = MXFP4Layer::from_gguf_blocks(&blocks, &dims, bias.clone())?;
+        let raw = RawGgufTensor::new(ty, &dims, blocks, &Device::Cpu)?;
+        Ok((
+            Arc::new(GgufRawMatMul::new(raw, bias)),
+            Arc::new(checkpoint),
+        ))
+    }
+
     fn on_metal(layer: &Arc<dyn QuantMethod>, metal: &Device) -> Result<Arc<dyn QuantMethod>> {
         layer.clone().apply_isq(
             None,
@@ -425,13 +457,18 @@ mod tests {
         Tensor::randn(0f32, 30., (rows, cols), &Device::Cpu)
     }
 
-    fn check_dense(layer: Arc<dyn QuantMethod>, metal: &Device, label: &str) -> Result<()> {
-        let on_gpu = on_metal(&layer, metal)?;
+    // `on_gpu` against its weight on the host, `layer`
+    fn check_dense(
+        layer: &dyn QuantMethod,
+        on_gpu: &dyn QuantMethod,
+        metal: &Device,
+        label: &str,
+    ) -> Result<()> {
         let dims = layer.weight_dims().expect("a weight");
         let (rows, cols) = (dims[0], dims[1]);
         let sizes = layer.dequantize_w()?.to_dtype(DType::F32)?.abs()?;
         for dtype in DTYPES {
-            for count in [1, 3, 4, 8, 31, 33, 70] {
+            for count in [1, 2, 3, 8, 13, 33, 70] {
                 let x = inputs(count, cols)?.to_dtype(dtype)?;
                 let want = layer.forward(&x)?;
                 let terms = x.to_dtype(DType::F32)?.abs()?.matmul(&sizes.t()?)?;
@@ -459,8 +496,9 @@ mod tests {
                 cols,
             };
             for (biased, scales) in [(false, 0), (true, 0), (false, 1), (true, 1)] {
-                let layer = Arc::new(gguf_layer(shape, biased, scales)?);
-                check_dense(layer, &metal, &format!("{shape:?} {biased} {scales}"))?;
+                let layer: Arc<dyn QuantMethod> = Arc::new(gguf_layer(shape, biased, scales)?);
+                let label = format!("{shape:?} {biased} {scales}");
+                check_dense(&*layer, &*on_metal(&layer, &metal)?, &metal, &label)?;
             }
         }
         // a checkpoint's widths need only be whole groups of 16
@@ -472,8 +510,23 @@ mod tests {
             };
             for (biased, rounds) in [(false, false), (true, false), (false, true), (true, true)] {
                 let layer = checkpoint_layer(shape, biased, rounds, DType::F32)?;
+                let layer: Arc<dyn QuantMethod> = Arc::new(layer);
                 let label = format!("{shape:?} bias {biased}, W4A4 {rounds}");
-                check_dense(Arc::new(layer), &metal, &label)?;
+                check_dense(&*layer, &*on_metal(&layer, &metal)?, &metal, &label)?;
+            }
+        }
+        for (rows, cols) in [(1, 32), (7, 96), (70, 1056), (136, 512)] {
+            let shape = Shape {
+                experts: None,
+                rows,
+                cols,
+            };
+            for biased in [false, true] {
+                let (gguf, checkpoint) = mxfp4_layers(shape, biased)?;
+                for (layer, name) in [(&gguf, "GGUF"), (&checkpoint, "checkpoint")] {
+                    let label = format!("MXFP4 {name} {shape:?} bias {biased}");
+                    check_dense(&*gguf, &*on_metal(layer, &metal)?, &metal, &label)?;
+                }
             }
         }
         experts_match_the_exact_cpu(&metal)
@@ -490,6 +543,7 @@ mod tests {
                 cols: cols - 16,
                 ..shape
             };
+            let (mxfp4_gguf, mxfp4_checkpoint) = mxfp4_layers(shape, true)?;
             let layers: [Arc<dyn QuantMethod>; 6] = [
                 Arc::new(gguf_layer(shape, false, 0)?),
                 Arc::new(gguf_layer(shape, false, 1)?),
@@ -498,8 +552,12 @@ mod tests {
                 Arc::new(checkpoint_layer(narrow, true, false, DType::F32)?),
                 Arc::new(checkpoint_layer(narrow, false, true, DType::F32)?),
             ];
-            for (which, layer) in layers.iter().enumerate() {
-                let on_gpu = on_metal(layer, metal)?;
+            let pairs = layers
+                .iter()
+                .map(|layer| (layer, layer))
+                .chain([(&mxfp4_gguf, &mxfp4_gguf), (&mxfp4_gguf, &mxfp4_checkpoint)]);
+            for (which, (layer, moved)) in pairs.enumerate() {
+                let on_gpu = on_metal(moved, metal)?;
                 let cols = layer.weight_dims().expect("a weight")[2];
                 let sizes = layer.dequantize_w()?.to_dtype(DType::F32)?.abs()?;
                 // few routes and many, one expert taking most of them
@@ -599,6 +657,65 @@ mod tests {
         Ok(())
     }
 
+    // every exponent byte with every code, under inputs that reach past F16 and near F32's ends
+    #[test]
+    fn metal_decodes_every_mxfp4_scale_and_code() -> Result<()> {
+        const SCALES: usize = 256;
+        const COLS: usize = 32;
+        // Metal takes subnormals, weights and products alike, as zero
+        const SMALLEST: f32 = f32::MIN_POSITIVE;
+        unsafe { std::env::set_var(CPU_EXACT_ENV, "1") };
+        let metal = Device::new_metal(0)?;
+        // every code twice, in both halves of a byte
+        let blocks = (0..=u8::MAX)
+            .flat_map(|e| std::iter::once(e).chain((0..16).map(|j| j | ((15 - j) << 4))))
+            .collect::<Vec<_>>();
+        let dims = [SCALES, COLS];
+        let checkpoint = MXFP4Layer::from_gguf_blocks(&blocks, &dims, None)?;
+        let raw = RawGgufTensor::new(GgufType::Mxfp4, &dims, blocks, &Device::Cpu)?;
+        let gguf: Arc<dyn QuantMethod> = Arc::new(GgufRawMatMul::new(raw, None));
+        let checkpoint: Arc<dyn QuantMethod> = Arc::new(checkpoint);
+        for (layer, label) in [(gguf, "gguf"), (checkpoint, "checkpoint")] {
+            let on_gpu = on_metal(&layer, &metal)?;
+            for size in [1.0, 2f32.powi(20), 2f32.powi(-20)] {
+                let x = (Tensor::eye(COLS, DType::F32, &Device::Cpu)? * f64::from(size))?;
+                let want = layer.forward(&x)?.flatten_all()?.to_vec1::<f32>()?;
+                let x = x.to_device(&metal)?;
+                let tiled = on_gpu.forward(&x)?;
+                let rows = (0..COLS)
+                    .map(|i| on_gpu.forward(&x.narrow(0, i, 1)?))
+                    .collect::<Result<Vec<_>>>()?;
+                for (got, kernel) in [(tiled, "tiled"), (Tensor::cat(&rows, 0)?, "matvec")] {
+                    let got = got.flatten_all()?.to_vec1::<f32>()?;
+                    for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                        let same = g == w || (g.is_nan() && w.is_nan());
+                        let flushed = g == 0.0 && w.abs().min(w.abs() / size) < SMALLEST;
+                        let (e, col) = (i % SCALES, i / SCALES);
+                        assert!(
+                            same || flushed,
+                            "{label} {kernel}, scale {e} column {col} by {size}: {g} for {w}"
+                        );
+                    }
+                }
+            }
+        }
+        // infinities keep their code's sign, which the zeros beside them above hide: -1, 1 and 0 under E8M0's NaN
+        let blocks =
+            [0xaau8, 0x22, 0x00].map(|codes| [&[u8::MAX][..], &[codes; COLS / 2]].concat());
+        let layer = MXFP4Layer::from_gguf_blocks(&blocks.concat(), &[blocks.len(), COLS], None)?;
+        let layer: Arc<dyn QuantMethod> = Arc::new(layer);
+        let on_gpu = on_metal(&layer, &metal)?;
+        for count in [1, TILED_MIN_INPUTS] {
+            let x = Tensor::ones((count, COLS), DType::F32, &metal)?;
+            let got = on_gpu.forward(&x)?.to_vec2::<f32>()?;
+            for row in got {
+                assert_eq!(row[..2], [f32::NEG_INFINITY, f32::INFINITY], "x{count}");
+                assert!(row[2].is_nan(), "x{count}: {}", row[2]);
+            }
+        }
+        Ok(())
+    }
+
     // a weight of ones on its diagonal hands back the W4A4 inputs: the CPU's bits, for ties, zeros, tiny and
     // saturating values
     #[test]
@@ -652,13 +769,12 @@ mod tests {
         Ok(())
     }
 
-    // milliseconds a call, beside MXFP4 and Q4_0 at the same shape
+    // milliseconds a call, beside Q4_0 at the same shape
     #[test]
     #[ignore = "a benchmark"]
-    fn metal_nvfp4_times() -> Result<()> {
+    fn metal_fp4_times() -> Result<()> {
         use inference_tensor::quantized::{GgmlDType, QTensor};
         const CALLS: usize = 20;
-        const PER_TOKEN: usize = 8;
         let (host, metal) = (Device::Cpu, Device::new_metal(0)?);
         let best = |f: &dyn Fn() -> Result<Tensor>| -> Result<f64> {
             let mut best = f64::INFINITY;
@@ -673,18 +789,12 @@ mod tests {
             }
             Ok(best)
         };
-        for shape in [
-            Shape {
-                experts: None,
-                rows: 4096,
-                cols: 4096,
-            },
-            Shape {
-                experts: Some(64),
-                rows: 1024,
-                cols: 2048,
-            },
-        ] {
+        for (experts, rows, cols, per_token) in [(None, 4096, 4096, 1), (Some(64), 1024, 2048, 8)] {
+            let shape = Shape {
+                experts,
+                rows,
+                cols,
+            };
             let dense = Tensor::randn(0f32, 1., shape.dims(shape.cols), &host)?;
             let q4 = QTensor::quantize_onto(&dense, GgmlDType::Q4_0, &metal)?;
             let q4: Arc<dyn QuantMethod> = Arc::new(crate::GgufMatMul::from_qtensor(q4, None)?);
@@ -692,7 +802,14 @@ mod tests {
             let blocks = vec![0x77; shape.count() * shape.cols / mx.block_size() * mx.type_size()];
             let mxfp4 =
                 crate::MXFP4Layer::from_gguf_blocks(&blocks, &shape.dims(shape.cols), None)?;
-            let mxfp4 = on_metal(&(Arc::new(mxfp4) as _), &metal)?;
+            let (codes, scales, _) = mxfp4.parts();
+            let mxfp4 =
+                MXFP4Layer::from_parts(codes.to_device(&metal)?, scales.to_device(&metal)?, None);
+            let raw = GgufRawMatMul::new(
+                RawGgufTensor::new(mx, &shape.dims(shape.cols), blocks, &host)?,
+                None,
+            );
+            let mxfp4_gguf = on_metal(&(Arc::new(raw) as _), &metal)?;
             let gguf = on_metal(&(Arc::new(gguf_layer(shape, false, 0)?) as _), &metal)?;
             let layer = |rounds| -> Result<Nvfp4Layer> {
                 let Nvfp4LayerParts {
@@ -722,7 +839,7 @@ mod tests {
                     Some(experts) => {
                         let (_, ids) = Tensor::rand(0f32, 1., (tokens, experts), &host)?
                             .sort_last_dim(true)?;
-                        let ids = ids.narrow(1, 0, PER_TOKEN)?.contiguous()?;
+                        let ids = ids.narrow(1, 0, per_token)?.contiguous()?;
                         Some(ids.to_dtype(DType::U32)?.to_device(&metal)?)
                     }
                     None => None,
@@ -733,18 +850,20 @@ mod tests {
                         None => layer.forward(&x),
                     })
                 };
-                let w = a16.metal_weight()?;
-                let per_input = if ids.is_some() { PER_TOKEN } else { 1 };
-                let of = |kernel| best(&|| products(&w, &x, ids.as_ref(), per_input, Some(kernel)));
+                let w = mxfp4.metal_weight()?;
+                let of = |kernel| best(&|| products(&w, &x, ids.as_ref(), per_token, Some(kernel)));
+                // brings the GPU up to speed
+                run(&*q4)?;
                 println!(
-                    "{:?} x{tokens}: matvec {:.3}, tiled {:.3}; GGUF {:.3}, W4A16 {:.3}, W4A4 {:.3}, MXFP4 {:.3}, Q4_0 {:.3}",
-                    shape.experts,
+                    "{:?} x{tokens}: MXFP4 matvec {:.3}, tiled {:.3}; GGUF {:.3}, W4A16 {:.3}, W4A4 {:.3}, MXFP4 {:.3}, MXFP4 GGUF {:.3}, Q4_0 {:.3}",
+                    (experts, rows, cols),
                     of(Kernel::Matvec)?,
                     of(Kernel::Tiled)?,
                     run(&*gguf)?,
                     run(&a16)?,
                     run(&a4)?,
-                    run(&*mxfp4)?,
+                    run(&mxfp4)?,
+                    run(&*mxfp4_gguf)?,
                     run(&*q4)?,
                 );
             }
