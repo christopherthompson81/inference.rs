@@ -181,8 +181,10 @@ impl TextModel {
             let attention_mask = open_images(causal_mask, None)?;
             let sliding_attention_mask = open_images(sliding_mask, Some(self.sliding_window))?;
 
-            // PagedAttention prompt chunking filter
-            let keep_mask = ctx.is_first_prompt_chunk() || is_non_causal_media_chunk;
+            // PagedAttention prompt chunking filter: on later paged chunks with range metadata,
+            // let PagedAttention reconstruct the per-row mask with each row's prefix_len and mm ranges.
+            let keep_mask = ctx.is_first_prompt_chunk()
+                || (is_non_causal_media_chunk && !(ctx.is_paged() && has_range_metadata));
             let attention_mask = if keep_mask {
                 attention_mask
             } else {
