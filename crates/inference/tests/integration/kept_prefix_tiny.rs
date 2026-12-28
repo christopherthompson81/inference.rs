@@ -276,6 +276,62 @@ async fn a_kept_prefix_changes_no_text_models_scores() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn deepseek_v4_kept_prefix_cpu_many_prompts() -> anyhow::Result<()> {
+    use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+
+    let dir = crate::deepseek_v4_tiny::build_tiny_deepseek_v4(4)?;
+    let plain = TextModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .with_prefix_cache_n(None)
+        .build()
+        .await?;
+    let keeping = TextModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .with_prefix_cache_n(Some(KEPT_PREFIXES))
+        .build()
+        .await?;
+
+    let mut rng = StdRng::seed_from_u64(0x1846_d504);
+    let mut worst = 0.0f64;
+    let mut over = 0usize;
+    for i in 0..40 {
+        let prefix_len = rng.random_range(16..48);
+        let tail_len = rng.random_range(4..24);
+        let prefix: Vec<u32> = (0..prefix_len).map(|_| rng.random_range(1..200)).collect();
+        let mut full = prefix.clone();
+        full.extend((0..tail_len).map(|_| rng.random_range(1..200)));
+
+        // Warm the prefix cache on `keeping`, then score `full` on both models.
+        let _ = scored(&keeping, &prefix).await?;
+        let expected = scored(&plain, &full).await?;
+        let got = scored(&keeping, &full).await?;
+        anyhow::ensure!(
+            got.cached > 0,
+            "prompt {i}: expected kept prefix hit, got cached={}",
+            got.cached
+        );
+        let diff = expected
+            .top
+            .iter()
+            .zip(&got.top)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        worst = worst.max(diff);
+        if diff > 2e-3 {
+            over += 1;
+        }
+    }
+    eprintln!("deepseek_v4 CPU kept-prefix (40 prompts): worst={worst:.3e}, over_2e-3={over}");
+    anyhow::ensure!(
+        over == 0,
+        "deepseek_v4 kept prefix changed scores on {over}/40 prompts (worst={worst:.3e})"
+    );
+    Ok(())
+}
+
 // a picture or a clip asked about again is kept whole
 #[cfg(feature = "vulkan")]
 async fn media_faults(

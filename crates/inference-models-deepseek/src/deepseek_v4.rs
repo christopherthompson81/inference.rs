@@ -1555,11 +1555,6 @@ impl DeepseekV4Attention {
             let full_len = full_k.dim(2)?;
             let mut out = Vec::with_capacity(b);
             for (bi, &past) in seqlen_offsets.iter().enumerate().take(b) {
-                if past == 0 {
-                    let seq_kv = kv.narrow(0, bi, 1)?.squeeze(0)?.squeeze(0)?;
-                    out.push((seq_kv, 0));
-                    continue;
-                }
                 let total = past + s;
                 let base_pos = total.saturating_sub(full_len);
                 let mut win_start = past.saturating_sub(self.sliding_window.saturating_sub(1));
