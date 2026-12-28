@@ -666,33 +666,57 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "ling3",
         "ling3_flash",
     ] {
-        let Golden {
-            prompt, reference, ..
-        } = golden(name)?;
-        let rows = reference.logits.len() - reference.tokens.len();
+        let golden = golden(name)?;
         let dir = checkpoint(name, None)?;
         for device in devices() {
             for paged in [false, true] {
                 let label = format!("{name} on {} paged={paged}", device.unwrap_or("cpu"));
                 let tol = if device.is_some() { CUDA_TOL } else { CPU_TOL };
                 let model = load_safetensors(dir.path(), device, paged).await?;
-                let answers = GIVEN_TOKENS.map(|given| {
-                    let (known, wanted) = reference.tokens.split_at(given);
-                    let prompt = [&prompt[..], known].concat();
-                    let logits = &reference.logits[rows + given..];
-                    let (label, model) = (&label, &model);
-                    async move { reference_decode_diff(label, model, &prompt, wanted, logits).await }
-                });
-                for (given, diff) in GIVEN_TOKENS
-                    .iter()
-                    .zip(futures::future::join_all(answers).await)
-                {
-                    match diff {
-                        Ok(diff) if diff < tol => {}
-                        other => failures.push(format!("{label}, {given} given: {other:?}")),
-                    }
-                }
+                failures.extend(batch_failures(&label, &model, &golden, tol).await);
             }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+async fn batch_failures(label: &str, model: &Model, golden: &Golden, tol: f32) -> Vec<String> {
+    let (prompt, reference) = (&golden.prompt, &golden.reference);
+    let rows = reference.logits.len() - reference.tokens.len();
+    let answers = GIVEN_TOKENS.map(|given| {
+        let (known, wanted) = reference.tokens.split_at(given);
+        let prompt = [&prompt[..], known].concat();
+        let logits = &reference.logits[rows + given..];
+        async move { reference_decode_diff(label, model, &prompt, wanted, logits).await }
+    });
+    let diffs = futures::future::join_all(answers).await;
+    let mut failures = Vec::new();
+    for (given, diff) in GIVEN_TOKENS.iter().zip(diffs) {
+        match diff {
+            Ok(diff) if diff < tol => {}
+            other => failures.push(format!("{label}, {given} given: {other:?}")),
+        }
+    }
+    failures
+}
+
+/// Sinks at head sizes and value widths that Metal's fused kernels are not built for, alone and in a batch.
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn sinks_on_metal() -> anyhow::Result<()> {
+    let mut failures = Vec::new();
+    for name in ["flint", "mimo_v2", "mimo_v2_flash", "mimo_v2_fp8"] {
+        let golden = golden(name)?;
+        let dir = checkpoint(name, None)?;
+        for paged in [false, true] {
+            let label = format!("{name} on Metal paged={paged}");
+            let model = load_safetensors(dir.path(), Some("metal:0"), paged).await?;
+            let (prompt, reference) = (&golden.prompt, &golden.reference);
+            let alone =
+                assert_matches_reference_logits(&label, &model, prompt, reference, CPU_TOL).await;
+            failures.extend(alone.err().map(|e| format!("{label}: {e:#}")));
+            failures.extend(batch_failures(&label, &model, &golden, CPU_TOL).await);
         }
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));

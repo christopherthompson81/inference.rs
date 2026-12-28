@@ -780,10 +780,9 @@ template <typename T, int HEAD_DIM, int BR, int BC>
 
 #define instantiate_sdpa_vector_with_sinks_heads(type)                         \
   instantiate_sdpa_vector_with_sinks(type, 64)                                 \
-      instantiate_sdpa_vector_with_sinks(type, 80)                             \
-          instantiate_sdpa_vector_with_sinks(type, 96)                         \
-              instantiate_sdpa_vector_with_sinks(type, 128)                    \
-                  instantiate_sdpa_vector_with_sinks(type, 256)
+      instantiate_sdpa_vector_with_sinks(type, 96)                             \
+          instantiate_sdpa_vector_with_sinks(type, 128)                        \
+              instantiate_sdpa_vector_with_sinks(type, 256)
 
 instantiate_sdpa_vector_with_sinks_heads(float)
     instantiate_sdpa_vector_with_sinks_heads(half)

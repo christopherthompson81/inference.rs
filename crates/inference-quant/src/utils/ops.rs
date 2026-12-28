@@ -1451,6 +1451,13 @@ pub fn softmax_with_sinks(
 
 // Fused flash attention with sinks (Metal)
 
+/// The head sizes Metal's prompt sinks kernels are built for.
+pub const METAL_SINKS_HEAD_SIZES: [usize; 7] = [64, 80, 96, 112, 128, 192, 256];
+
+// the one-query kernels split a head evenly over 32 lanes; one query at the other sizes runs the prompt kernel
+#[cfg(feature = "metal")]
+const METAL_SINKS_VECTOR_HEAD_SIZES: [usize; 4] = [64, 96, 128, 256];
+
 #[cfg_attr(not(feature = "metal"), allow(dead_code))]
 struct FlashAttnSinksMetal {
     key: Tensor,
@@ -1517,7 +1524,7 @@ impl CustomOp1 for FlashAttnSinksMetal {
         let k_offset = k_l.start_offset() * dtype.size_in_bytes();
         let v_offset = v_l.start_offset() * dtype.size_in_bytes();
 
-        if q_len == 1 {
+        if q_len == 1 && METAL_SINKS_VECTOR_HEAD_SIZES.contains(&head_dim) {
             // Decode path: use sdpa_vector_with_sinks
             let gqa_factor = (num_heads / num_kv_heads) as i32;
             let b = batch_size * num_heads;
@@ -1592,7 +1599,6 @@ impl CustomOp1 for FlashAttnSinksMetal {
                 .map_err(inference_tensor::Error::wrap)?;
             }
         } else {
-            // Prefill path: use flash_attn_sinks_kernel
             crate::metal_kernels::call_flash_attn_sinks_prefill(
                 device.device(),
                 &encoder,

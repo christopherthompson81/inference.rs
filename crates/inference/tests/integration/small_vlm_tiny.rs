@@ -782,6 +782,33 @@ async fn mimo_v2_mm_answers_as_published() -> anyhow::Result<()> {
     chats_as_published(&Path::new(FIXTURES).join("mimo_v2_mm")).await
 }
 
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn mimo_v2_mm_answers_as_published_on_metal() -> anyhow::Result<()> {
+    let fixture = Path::new(FIXTURES).join("mimo_v2_mm");
+    let golden = golden(&fixture)?;
+    let checkpoint = copied(&fixture, false)?;
+    let mut failures = Vec::new();
+    for paged in [false, true] {
+        let mut builder = MultimodalModelBuilder::new(checkpoint.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_device("metal:0");
+        if paged {
+            builder = builder.with_paged_attn(PagedAttentionMetaBuilder::default().build()?);
+        }
+        let model = builder.build().await?;
+        for (i, chat) in golden.chats.iter().enumerate() {
+            let result = difference(&model, &golden, chat).await;
+            eprintln!("paged={paged} chat {i}: {result:?}");
+            if !matches!(result, Ok((worst, _)) if worst < CPU_TOL) {
+                failures.push(format!("paged={paged} chat {i}: {result:?}"));
+            }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
 #[tokio::test]
 async fn dots3_note_answers_as_transformers() -> anyhow::Result<()> {
     chats_as_published(&Path::new(FIXTURES).join("dots3_note")).await
