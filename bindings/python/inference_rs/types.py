@@ -430,6 +430,7 @@ class NormalLoaderType(str, Enum):
     FLINT = "flint"
     MELLUM = "mellum"
     AION = "aion"
+    RICURSIVE = "ricursive"
     K2_HORIZON = "k2_horizon"
     PLAMO = "plamo"
     PLAMO2 = "plamo2"
