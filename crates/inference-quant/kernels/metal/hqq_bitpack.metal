@@ -1,18 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Pack 8-bit values kernel (essentially a copy with type conversion)
-kernel void pack_8bit(constant int32_t *input [[buffer(0)]],
-                      device uint8_t *output [[buffer(1)]],
-                      constant uint64_t &num_elems [[buffer(2)]],
-                      uint tid [[thread_position_in_grid]]) {
-  if (tid >= num_elems)
-    return;
-
-  // Extract lower 8 bits from int32
-  output[tid] = uint8_t(input[tid] & 0xFF);
-}
-
 // Pack 4-bit values kernel - packs 2 4-bit values into 1 byte
 kernel void pack_4bit(constant uint8_t *input [[buffer(0)]],
                       device uint8_t *output [[buffer(1)]],

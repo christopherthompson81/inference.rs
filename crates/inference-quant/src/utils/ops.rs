@@ -164,7 +164,7 @@ impl CustomOp1 for Leftshift {
             crate::metal_kernels::Kernels::global(),
             s1.dtype(),
             s1.buffer(),
-            l1.start_offset(),
+            l1.start_offset() * s1.dtype().size_in_bytes(),
             self.0 as u32,
             out_shape.elem_count(),
             &output,
@@ -3561,17 +3561,43 @@ mod tests {
 
     #[cfg(feature = "metal")]
     #[test]
-    fn test_bitpack_8bit_metal() {
+    fn metal_bitpack_of_float_codes_matches_the_cpu() {
         use crate::HqqBits;
-        use inference_tensor::{Device, Tensor};
-        let bits = HqqBits::Eight;
+        use inference_tensor::{DType, Device, Tensor};
+        const ROWS: usize = 40;
+        // not a multiple of a threadgroup
+        const COLS: usize = 13;
         let device = Device::new_metal(0).unwrap();
-        let wq = Tensor::from_vec(vec![257_i32, 258, 259, 260, 511, 512], (3, 2), &device).unwrap();
-        let c = bits.bitpack_type()(wq.clone())
+        for bits in [
+            HqqBits::Eight,
+            HqqBits::Four,
+            HqqBits::Three,
+            HqqBits::Two,
+            HqqBits::One,
+        ] {
+            let levels = 1usize << bits as usize;
+            let codes = (0..ROWS * COLS)
+                .map(|i| (i * 37 % levels) as f32)
+                .collect::<Vec<_>>();
+            let codes = Tensor::from_vec(codes, (ROWS, COLS), &Device::Cpu).unwrap();
+            let want = bits.bitpack_type()(codes.clone()).unwrap();
+            let got = bits.bitpack_type()(codes.to_device(&device).unwrap()).unwrap();
+            assert_eq!(got.dtype(), want.dtype());
+            let difference = (got
+                .to_device(&Device::Cpu)
+                .unwrap()
+                .to_dtype(DType::F64)
+                .unwrap()
+                - want.to_dtype(DType::F64).unwrap())
             .unwrap()
-            .to_vec2::<u8>()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f64>()
             .unwrap();
-        assert_eq!(c, [[1, 2], [3, 4], [255, 0]]);
+            assert_eq!(difference, 0.0, "{bits:?}");
+        }
     }
 
     #[test]
