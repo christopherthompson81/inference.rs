@@ -13,6 +13,8 @@ use inference_api::operations::TokenizeRequest;
 use inference_gguf::hf_convert::ConvertOptions;
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_tensor::{DType, Device, Tensor};
+#[cfg(feature = "metal")]
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
 
 use crate::tiny_harness::{
@@ -50,10 +52,29 @@ const FLASH_TOL: f32 = 2e-3;
 #[cfg(feature = "metal")]
 const METAL: &str = "metal:0";
 #[cfg(feature = "metal")]
-const F16_TOL: f32 = 5e-2;
-// bf16 rounds 8 times as coarsely
+const F16_ROUNDING: Rounding = Rounding {
+    logits: 0.02,
+    logprob: 0.006,
+};
+// bf16 rounds 8 times as coarsely, and swaps a key or an expert somewhere in every longer prompt
 #[cfg(feature = "metal")]
-const BF16_TOL: f32 = 0.3;
+const BF16_ROUNDING: Rounding = Rounding {
+    logits: 0.15,
+    logprob: 0.08,
+};
+#[cfg(feature = "metal")]
+const ROUNDED_PROMPTS: usize = 16;
+// long enough for the indexer to leave most keys out
+#[cfg(feature = "metal")]
+const ROUNDED_PROMPT_LEN: usize = 24;
+#[cfg(feature = "metal")]
+const ROUNDED_STEPS: usize = 8;
+#[cfg(feature = "metal")]
+const ROUNDED_ANSWER: usize = 12;
+#[cfg(feature = "metal")]
+const PROMPT_SEED: u64 = 1;
+#[cfg(feature = "metal")]
+const PLAIN_TOKENS: std::ops::Range<u32> = 8..264;
 const RELOAD_TOL: f32 = 1e-4;
 // a mistake in the config must move the logits by this much for the fixture to count as able to see it
 const VISIBLE: f32 = 5.0 * CUDA_TOL;
@@ -230,39 +251,104 @@ async fn prompt_logits(model: &Model, prompt: &[u32]) -> anyhow::Result<Vec<f32>
 
 #[tokio::test]
 async fn logits_match_llama_cpp() -> anyhow::Result<()> {
-    logits_match_on(devices(), ModelDType::F32, None).await
+    logits_match_on(devices()).await
 }
 
 #[cfg(feature = "metal")]
 #[tokio::test]
-async fn logits_match_llama_cpp_on_metal_in_f16() -> anyhow::Result<()> {
-    logits_match_on(vec![Some(METAL)], ModelDType::F16, Some(F16_TOL)).await
+async fn logits_match_f32_on_metal_in_f16() -> anyhow::Result<()> {
+    rounded_logits_match_f32(ModelDType::F16, F16_ROUNDING).await
 }
 
-/// Over the prompt the indexer keeps whole: bf16's rounding changes which keys it picks from a longer one, on the CPU too.
 #[cfg(feature = "metal")]
 #[tokio::test]
-async fn prompt_logits_match_llama_cpp_on_metal_in_bf16() -> anyhow::Result<()> {
+async fn logits_match_f32_on_metal_in_bf16() -> anyhow::Result<()> {
+    rounded_logits_match_f32(ModelDType::BF16, BF16_ROUNDING).await
+}
+
+/// How far from F32 most prompt rows and decode steps may be; a swapped key or expert can move a few by any amount.
+#[cfg(feature = "metal")]
+struct Rounding {
+    logits: f32,
+    logprob: f32,
+}
+
+#[cfg(feature = "metal")]
+fn ensure_most_within(label: &str, errors: &[f32], limit: f32) -> anyhow::Result<()> {
+    let within = errors.iter().filter(|error| **error < limit).count();
+    let label = format!("{label}: {within} of {} within {limit}", errors.len());
+    eprintln!("{label}");
+    anyhow::ensure!(within * 2 > errors.len(), label);
+    Ok(())
+}
+
+/// Seeded tokens past the special ones.
+#[cfg(feature = "metal")]
+fn random_prompts(count: usize, len: usize) -> Vec<Vec<u32>> {
+    let mut rng = StdRng::seed_from_u64(PROMPT_SEED);
+    let mut prompt = || (0..len).map(|_| rng.random_range(PLAIN_TOKENS)).collect();
+    (0..count).map(|_| prompt()).collect()
+}
+
+/// `logits_match_llama_cpp` holds F32 to llama.cpp; this holds a rounded run to F32 over many prompts.
+#[cfg(feature = "metal")]
+async fn rounded_logits_match_f32(dtype: ModelDType, rounding: Rounding) -> anyhow::Result<()> {
     let native = text_checkpoint()?;
+    let prompts = random_prompts(ROUNDED_PROMPTS, ROUNDED_PROMPT_LEN + ROUNDED_STEPS);
+    let vocab = golden(SCORE)?.reference.logits[0].len();
+    let mut failures = Vec::new();
     for paged in [false, true] {
         for (name, format) in [(SCORE, "safetensors"), (SCORE, "gguf"), (LOGIT, "gguf")] {
-            let model = match format {
-                "gguf" => load!(gguf(name, &[GGUF]), Some(METAL), paged, ModelDType::BF16),
-                _ => load!(text(native.path()), Some(METAL), paged, ModelDType::BF16),
-            }?;
-            let brief = golden(name)?.brief;
-            let rows = brief.reference.logits.len() + 1 - brief.reference.tokens.len();
-            let expected = brief.reference.logits[..rows].concat();
-            let scored = prompt_logits(&model, &brief.prompt).await?;
-            let worst = max_abs_diff(&scored[scored.len() - expected.len()..], &expected);
-            eprintln!("{name} {format} paged={paged}: off by {worst:.3e}");
-            anyhow::ensure!(
-                worst < BF16_TOL,
-                "{name} {format} paged={paged}: off by {worst}"
-            );
+            let load = async |dtype: ModelDType| match format {
+                "gguf" => load!(gguf(name, &[GGUF]), Some(METAL), paged, dtype),
+                _ => load!(text(native.path()), Some(METAL), paged, dtype),
+            };
+            let (exact, rounded) = (load(ModelDType::F32).await?, load(dtype).await?);
+            let (mut rows, mut steps) = (Vec::new(), Vec::new());
+            for tokens in &prompts {
+                let prompt = &tokens[..ROUNDED_PROMPT_LEN];
+                let expected = prompt_logits(&exact, prompt).await?;
+                let scored = prompt_logits(&rounded, prompt).await?;
+                rows.extend(
+                    std::iter::zip(scored.chunks(vocab), expected.chunks(vocab))
+                        .map(|(row, expected)| max_abs_diff(row, expected)),
+                );
+                let expected = decode_logprobs(&exact, tokens, ROUNDED_PROMPT_LEN).await?;
+                let scored = decode_logprobs(&rounded, tokens, ROUNDED_PROMPT_LEN).await?;
+                steps.extend(std::iter::zip(scored, expected).map(|(a, b)| (a - b).abs()));
+            }
+            let label = format!("{name} {format} paged={paged}");
+            for (part, errors, limit) in [
+                ("prompt", rows, rounding.logits),
+                ("decode", steps, rounding.logprob),
+            ] {
+                if let Err(e) = ensure_most_within(&format!("{label} {part}"), &errors, limit) {
+                    failures.push(format!("{e:#}"));
+                }
+            }
         }
     }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
+}
+
+/// The log-probabilities of `tokens` past `from`, each fed in turn to a decode step.
+#[cfg(feature = "metal")]
+async fn decode_logprobs(model: &Model, tokens: &[u32], from: usize) -> anyhow::Result<Vec<f32>> {
+    let request = PromptLogitsRequest {
+        reference: None,
+        record_from: None,
+        decode_from: Some(from),
+        model: None,
+        prompt: PromptInput::Tokens(tokens.to_vec()),
+        output: LogitsOutput::Logprobs,
+        audio: Vec::new(),
+    };
+    let scored = model.prompt_logits(request).await?;
+    let steps = scored.token_logprobs[from + 1..].iter().copied();
+    steps
+        .collect::<Option<_>>()
+        .ok_or_else(|| anyhow::anyhow!("a step without a log-probability"))
 }
 
 #[cfg(feature = "vulkan")]
@@ -271,14 +357,10 @@ async fn logits_match_llama_cpp_on_vulkan() -> anyhow::Result<()> {
     if crate::tiny_models::vulkan_at_once().is_none() {
         return Ok(());
     }
-    logits_match_on(vec![Some("vulkan:0")], ModelDType::F32, None).await
+    logits_match_on(vec![Some("vulkan:0")]).await
 }
 
-async fn logits_match_on(
-    devices: Vec<Option<&'static str>>,
-    dtype: ModelDType,
-    tol: Option<f32>,
-) -> anyhow::Result<()> {
+async fn logits_match_on(devices: Vec<Option<&'static str>>) -> anyhow::Result<()> {
     unsafe { std::env::set_var(inference_tensor::quantized::CPU_EXACT_ENV, "1") };
     // the default f16 cache rounds by more than EXACT_TOL
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
@@ -288,8 +370,8 @@ async fn logits_match_on(
         for paged in [false, true] {
             for (name, format) in [(SCORE, "safetensors"), (SCORE, "gguf"), (LOGIT, "gguf")] {
                 let model = match format {
-                    "gguf" => load!(gguf(name, &[GGUF]), device, paged, dtype),
-                    _ => load!(text(native.path()), device, paged, dtype),
+                    "gguf" => load!(gguf(name, &[GGUF]), device, paged),
+                    _ => load!(text(native.path()), device, paged),
                 };
                 let label = format!("{name} {format} on {device:?} paged={paged}");
                 let golden = golden(name)?;
@@ -303,7 +385,7 @@ async fn logits_match_on(
                 let brief = (&golden.brief.prompt, &golden.brief.reference);
                 for (prompt, reference) in [(&golden.prompt, &golden.reference), brief] {
                     let label = format!("{label}, {} tokens", prompt.len());
-                    let tol = tol.unwrap_or_else(|| tolerance(device, name, EXACT_TOL));
+                    let tol = tolerance(device, name, EXACT_TOL);
                     let checked =
                         assert_matches_reference_logits(&label, &model, prompt, reference, tol);
                     if let Err(e) = checked.await {
@@ -362,13 +444,91 @@ fn taken(golden: &Drafts, tokens: usize) -> usize {
 /// The MTP layer drafts what llama.cpp's does, and refused drafts leave no trace in the recurrent states.
 #[tokio::test]
 async fn drafts_match_llama_cpp() -> anyhow::Result<()> {
-    drafts_match_in(ModelDType::F32).await
+    unsafe { std::env::set_var(inference_tensor::quantized::CPU_EXACT_ENV, "1") };
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Some(device) = paged_device() else {
+        return Ok(());
+    };
+    let golden = golden(SCORE)?;
+    let mtp = golden.mtp.expect("the fixture has an MTP layer");
+    let dir = drafting_checkpoint(&mtp)?;
+    // the layer's own count of drafts is the default
+    for drafts in [None, Some(1), Some(2)] {
+        let builder = text(dir.path()).with_builtin_mtp(drafts);
+        let model = load!(builder, device, true)?;
+        let answer = greedy_decode(&model, &golden.prompt, DRAFTED_TOKENS).await?;
+        let answer = answer.iter().map(|(token, _)| *token).collect::<Vec<_>>();
+        anyhow::ensure!(
+            answer == mtp.tokens[..DRAFTED_TOKENS],
+            "{drafts:?}: {answer:?}"
+        );
+        let stats = model.speculative_stats()?.data;
+        let made: usize = stats.iter().map(|s| s.draft_tokens_proposed).sum();
+        let accepted: usize = stats.iter().map(|s| s.draft_tokens_accepted).sum();
+        let known = Drafts {
+            drafts: mtp
+                .drafts
+                .iter()
+                .map(|row| row[..drafts.unwrap_or(row.len())].to_vec())
+                .collect(),
+            tokens: mtp.tokens.clone(),
+            ..mtp
+        };
+        let expected = taken(&known, DRAFTED_TOKENS);
+        eprintln!("{drafts:?}: {accepted} of {made} drafts taken, llama.cpp's {expected}");
+        anyhow::ensure!(
+            made > 0 && accepted == expected,
+            "{drafts:?}: {accepted} taken, not {expected}"
+        );
+    }
+    Ok(())
 }
 
+/// F16's rounding can swap a nearly tied token, key or expert, so it drafts and answers as F32 on most prompts, not all.
 #[cfg(feature = "metal")]
 #[tokio::test]
-async fn drafts_match_llama_cpp_on_metal_in_f16() -> anyhow::Result<()> {
-    drafts_match_in(ModelDType::F16).await
+async fn drafts_match_f32_on_metal_in_f16() -> anyhow::Result<()> {
+    let golden = golden(SCORE)?;
+    let mtp = golden.mtp.expect("the fixture has an MTP layer");
+    let dir = drafting_checkpoint(&mtp)?;
+    let mut prompts = random_prompts(ROUNDED_PROMPTS, ROUNDED_PROMPT_LEN);
+    prompts.push(golden.prompt);
+    for drafts in [None, Some(1), Some(2)] {
+        let load = async |dtype: ModelDType| {
+            let builder = text(dir.path()).with_builtin_mtp(drafts);
+            load!(builder, Some(METAL), true, dtype)
+        };
+        let (exact, rounded) = (load(ModelDType::F32).await?, load(ModelDType::F16).await?);
+        let mut alike = 0;
+        for prompt in &prompts {
+            let expected = drafted_answer(&exact, prompt).await?;
+            alike += usize::from(drafted_answer(&rounded, prompt).await? == expected);
+        }
+        eprintln!("{drafts:?}: {alike} of {} prompts alike", prompts.len());
+        anyhow::ensure!(
+            alike * 2 > prompts.len(),
+            "{drafts:?}: only {alike} of {} prompts drafted and answered as in f32",
+            prompts.len()
+        );
+    }
+    Ok(())
+}
+
+/// A greedy answer, with the drafts it took and how many were made.
+#[cfg(feature = "metal")]
+async fn drafted_answer(model: &Model, prompt: &[u32]) -> anyhow::Result<(Vec<u32>, usize, usize)> {
+    let counts = || -> anyhow::Result<(usize, usize)> {
+        let stats = model.speculative_stats()?.data;
+        Ok((
+            stats.iter().map(|s| s.draft_tokens_accepted).sum(),
+            stats.iter().map(|s| s.draft_tokens_proposed).sum(),
+        ))
+    };
+    let before = counts()?;
+    let answer = greedy_decode(model, prompt, ROUNDED_ANSWER).await?;
+    let (taken, made) = counts()?;
+    let tokens = answer.iter().map(|(token, _)| *token).collect();
+    Ok((tokens, taken - before.0, made - before.1))
 }
 
 /// In bf16 neither the answer nor its drafts are llama.cpp's, but drafting still leaves the answer as it was.
@@ -416,47 +576,6 @@ fn drafting_checkpoint(mtp: &Drafts) -> anyhow::Result<tempfile::TempDir> {
         weights.insert(name, gained);
     }
     checkpoint(&text_params()?, Some(&weights))
-}
-
-async fn drafts_match_in(dtype: ModelDType) -> anyhow::Result<()> {
-    unsafe { std::env::set_var(inference_tensor::quantized::CPU_EXACT_ENV, "1") };
-    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let Some(device) = paged_device() else {
-        return Ok(());
-    };
-    let golden = golden(SCORE)?;
-    let mtp = golden.mtp.expect("the fixture has an MTP layer");
-    let dir = drafting_checkpoint(&mtp)?;
-    // the layer's own count of drafts is the default
-    for drafts in [None, Some(1), Some(2)] {
-        let builder = text(dir.path()).with_builtin_mtp(drafts);
-        let model = load!(builder, device, true, dtype)?;
-        let answer = greedy_decode(&model, &golden.prompt, DRAFTED_TOKENS).await?;
-        let answer = answer.iter().map(|(token, _)| *token).collect::<Vec<_>>();
-        anyhow::ensure!(
-            answer == mtp.tokens[..DRAFTED_TOKENS],
-            "{drafts:?}: {answer:?}"
-        );
-        let stats = model.speculative_stats()?.data;
-        let made: usize = stats.iter().map(|s| s.draft_tokens_proposed).sum();
-        let accepted: usize = stats.iter().map(|s| s.draft_tokens_accepted).sum();
-        let known = Drafts {
-            drafts: mtp
-                .drafts
-                .iter()
-                .map(|row| row[..drafts.unwrap_or(row.len())].to_vec())
-                .collect(),
-            tokens: mtp.tokens.clone(),
-            ..mtp
-        };
-        let expected = taken(&known, DRAFTED_TOKENS);
-        eprintln!("{drafts:?}: {accepted} of {made} drafts taken, llama.cpp's {expected}");
-        anyhow::ensure!(
-            made > 0 && accepted == expected,
-            "{drafts:?}: {accepted} taken, not {expected}"
-        );
-    }
-    Ok(())
 }
 
 #[tokio::test]

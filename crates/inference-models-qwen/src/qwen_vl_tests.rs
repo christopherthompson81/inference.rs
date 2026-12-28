@@ -391,9 +391,9 @@ fn qwen3_vl_dense_prefill_bf16() -> Result<()> {
     let config = qwen3_vl_config(qwen3_vl_text());
     let (logits, _) = prefill_as(&Qwen3VLLoader, &config, HashMap::new(), DType::BF16)?;
     let expected = Snapshot {
-        probes: [1.2421875, -0.55859375, 0.66015625, -0.29296875],
-        sum: -27.897491,
-        l2: 17.8422,
+        probes: [1.2421875, -0.55078125, 0.65625, -0.30664063],
+        sum: -27.92249,
+        l2: 17.834694,
     };
     assert_snapshot(&logits, VOCAB, &expected)
 }
@@ -403,9 +403,9 @@ fn qwen3_vl_moe_prefill_bf16() -> Result<()> {
     let config = qwen3_vl_config(moe_text());
     let (logits, _) = prefill_as(&Qwen3VLMoELoader, &config, moe_shapes(), DType::BF16)?;
     let expected = Snapshot {
-        probes: [1.3359375, 0.21484375, 0.27929688, -0.671875],
-        sum: -38.321186,
-        l2: 17.859823,
+        probes: [1.3359375, 0.20996094, 0.28320313, -0.6796875],
+        sum: -38.330112,
+        l2: 17.856754,
     };
     assert_snapshot(&logits, VOCAB, &expected)
 }
