@@ -484,6 +484,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_ricursive,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Zaya1,
+        build: build_zaya1,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Ergo,
         build: build_ergo,
     },
@@ -5682,6 +5686,38 @@ fn build_kimi_k3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(JsonValue::Object(obj))
 }
 
+fn build_zaya1(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let head_dim = fields.head_dim;
+    let rot_dim = metadata
+        .optional_usize("rope.dimension_count")?
+        .unwrap_or(head_dim);
+    let partial_rotary_factor = rot_dim as f64 / head_dim as f64;
+    let rope_theta = metadata.optional_f64("rope.freq_base")?.unwrap_or(10_000.0);
+    let cca_time0 = metadata.optional_usize("ssm.conv_kernel")?.unwrap_or(2);
+    let router_hidden_size = metadata.required_usize("router_hidden_size")?;
+    let num_experts = metadata.required_usize("expert_count")?;
+    let num_experts_per_tok = metadata.optional_usize("expert_used_count")?.unwrap_or(1);
+    let moe_intermediate_size = metadata
+        .optional_usize("expert_feed_forward_length")?
+        .unwrap_or(fields.intermediate_size);
+
+    let mut config = fields.rms_json();
+    for (k, v) in [
+        ("head_dim", json!(head_dim)),
+        ("rope_theta", json!(rope_theta)),
+        ("partial_rotary_factor", json!(partial_rotary_factor)),
+        ("cca_time0", json!(cca_time0)),
+        ("router_hidden_size", json!(router_hidden_size)),
+        ("num_local_experts", json!(num_experts)),
+        ("num_experts_per_tok", json!(num_experts_per_tok)),
+        ("moe_intermediate_size", json!(moe_intermediate_size)),
+    ] {
+        config.insert(k.to_string(), v);
+    }
+    Ok(JsonValue::Object(config))
+}
+
 fn build_ergo(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
     let num_layers = fields.num_hidden_layers;
@@ -7480,7 +7516,7 @@ mod tests {
         };
         pub use inference_models_ssm::{
             falcon_h1, granite, inkling2, jamba, lfm2, mamba, mamba2, nemotron_h, plamo2,
-            rwkv_hybrid, rwkv6, rwkv7,
+            rwkv_hybrid, rwkv6, rwkv7, zaya1,
         };
     }
     use std::collections::HashSet;
@@ -7559,6 +7595,7 @@ mod tests {
                 | NormalLoaderType::DeepSeekV2
                 | NormalLoaderType::Mistral4
                 | NormalLoaderType::MistralLarge4
+                | NormalLoaderType::Zaya1
                 | NormalLoaderType::Hy4
                 | NormalLoaderType::BailingMoe
                 | NormalLoaderType::BailingMoeV2
@@ -7744,6 +7781,19 @@ mod tests {
             );
         }
 
+        if matches!(loader, NormalLoaderType::Zaya1) {
+            insert_u32(&mut metadata, architecture, "attention.head_count_kv", 2);
+            insert_u32(&mut metadata, architecture, "ssm.conv_kernel", 2);
+            insert_u32(&mut metadata, architecture, "router_hidden_size", 32);
+            insert_u32(&mut metadata, architecture, "expert_count", 4);
+            insert_u32(&mut metadata, architecture, "expert_used_count", 1);
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "expert_feed_forward_length",
+                64,
+            );
+        }
         if matches!(
             loader,
             NormalLoaderType::Afmoe | NormalLoaderType::Aion | NormalLoaderType::Ricursive
@@ -7931,6 +7981,7 @@ mod tests {
             NormalLoaderType::DeepSeekV2
                 | NormalLoaderType::Mistral4
                 | NormalLoaderType::MistralLarge4
+                | NormalLoaderType::Zaya1
                 | NormalLoaderType::Hy4
                 | NormalLoaderType::Hy4Flash
                 | NormalLoaderType::BailingMoeV3
@@ -8758,6 +8809,9 @@ mod tests {
                 config,
                 models::ricursive::RicursiveConfig::from_json,
             ),
+            NormalLoaderType::Zaya1 => {
+                assert_deserializes(loader, config, models::zaya1::Zaya1Config::from_json)
+            }
             NormalLoaderType::Ergo => {
                 assert_deserializes(loader, config, models::ergo::ErgoConfig::from_json)
             }

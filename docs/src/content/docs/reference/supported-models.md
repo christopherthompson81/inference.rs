@@ -149,6 +149,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `MellumForCausalLM` | Mellum 2 | <details><summary><code>JetBrains/Mellum2-12B-A2.5B-Instruct</code></summary><code>inference run -m JetBrains/Mellum2-12B-A2.5B-Instruct</code></details> |
 | `AionInstructForCausalLM` | Aion 1.0, Relic-Y2K | <details><summary><code>microsoft/Aion-1.0-Instruct-2.3B</code>, <code>GeneralReasoning/Relic-Y2K-20B-Chat</code></summary><code>inference run -m microsoft/Aion-1.0-Instruct-2.3B</code><br><code>inference run -m GeneralReasoning/Relic-Y2K-20B-Chat</code></details> |
 | `RicursiveForCausalLM` | Ripple | <details><summary><code>ricursiveAI/Ripple-65B-Preview</code></summary><code>inference run -m ricursiveAI/Ripple-65B-Preview</code></details> |
+| `ZayaForCausalLM` | ZAYA1 | <details><summary><code>Zyphra/ZAYA1-8B</code></summary><code>inference run -m Zyphra/ZAYA1-8B</code></details> |
 | `K2HorizonForCausalLM` | K2 Horizon | <details><summary><code>IFM/K2-Horizon-7B</code></summary><code>inference run -m IFM/K2-Horizon-7B</code></details> |
 | `PlamoForCausalLM` | PLaMo 1 | <details><summary><code>pfnet/plamo-13b</code></summary><code>inference run -m pfnet/plamo-13b</code></details> |
 | `Plamo2ForCausalLM` | PLaMo 2 | <details><summary><code>pfnet/plamo-2-1b</code></summary><code>inference run -m pfnet/plamo-2-1b</code></details> |

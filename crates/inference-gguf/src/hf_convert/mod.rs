@@ -29,6 +29,7 @@ mod rwkv;
 mod ssm;
 mod text;
 pub(crate) mod vocab;
+mod zaya1;
 
 pub use inkling2::metadata as inkling2_checkpoint_metadata;
 pub(crate) use moe_decoders::lfm2_feed_forward_width;
@@ -626,6 +627,7 @@ enum Architecture {
     Ergo,
     MistralLarge4,
     Ricursive,
+    Zaya1,
 }
 
 fn match_hf_class(class: &str) -> Option<Architecture> {
@@ -923,6 +925,7 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         }
         "ErgoForCausalLM" => Some(Architecture::Ergo),
         "RicursiveForCausalLM" => Some(Architecture::Ricursive),
+        "ZayaForCausalLM" => Some(Architecture::Zaya1),
         _ => None,
     }
 }
@@ -1092,6 +1095,7 @@ impl HfGgufSource {
             Architecture::Ergo => ergo::convert(&checkpoint, outtype, options)?,
             Architecture::MistralLarge4 => mistral_large4::convert(&checkpoint, outtype, options)?,
             Architecture::Ricursive => ricursive::convert(&checkpoint, outtype, options)?,
+            Architecture::Zaya1 => zaya1::convert(&checkpoint, outtype, options)?,
         };
         let mut plans = HashMap::new();
         let mut tensor_order = Vec::new();

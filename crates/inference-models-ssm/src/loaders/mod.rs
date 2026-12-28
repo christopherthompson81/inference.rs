@@ -42,6 +42,7 @@ mod plamo2;
 mod rwkv6;
 mod rwkv7;
 mod rwkv_hybrid;
+mod zaya1;
 
 pub use falcon_h1::*;
 pub use granite::*;
@@ -65,6 +66,7 @@ pub use plamo2::*;
 pub use rwkv_hybrid::*;
 pub use rwkv6::*;
 pub use rwkv7::*;
+pub use zaya1::*;
 
 inference_nn::boxed_loaders!(
     NormalModelLoader:
@@ -81,6 +83,7 @@ inference_nn::boxed_loaders!(
     Qrwkv6Loader,
     Rwkv6Loader,
     Rwkv7Loader,
+    Zaya1Loader,
 );
 inference_nn::boxed_loaders!(
     MultimodalModelLoader:

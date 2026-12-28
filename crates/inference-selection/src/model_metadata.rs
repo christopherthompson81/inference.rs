@@ -788,6 +788,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("ricursiveAI/Ripple-65B-Preview")],
             },
+            Self::Zaya1 => ArchMetadata {
+                families: &["ZAYA1"],
+                modalities: m,
+                examples: &[ex!("Zyphra/ZAYA1-8B")],
+            },
             Self::K2Horizon => ArchMetadata {
                 families: &["K2 Horizon"],
                 modalities: m,
