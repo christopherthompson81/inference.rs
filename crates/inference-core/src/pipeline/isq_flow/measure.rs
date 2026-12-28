@@ -123,7 +123,13 @@ pub(crate) fn measure(
             let MeasureConfig::Hessians(config) = config else {
                 anyhow::bail!("only Hessians are collected over a model loaded whole");
             };
-            return write_hessians_resident(drive, modules, config, ctx);
+            return write_hessians_resident(
+                drive,
+                modules,
+                config,
+                hessian_column_order(source.weights)?,
+                ctx,
+            );
         }
     };
     match config {
@@ -194,11 +200,26 @@ fn write_kld_base(
     Ok(())
 }
 
+fn hessian_column_order(weights: &[PathBuf]) -> Result<crate::gguf_imatrix::HessianColumnOrder> {
+    use std::io::Read;
+    let Some(first) = weights.first() else {
+        return Ok(crate::gguf_imatrix::HessianColumnOrder::Checkpoint);
+    };
+    let mut file = std::fs::File::open(first)?;
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_ok() && magic == GGUF_MAGIC {
+        Ok(crate::gguf_imatrix::HessianColumnOrder::Gguf)
+    } else {
+        Ok(crate::gguf_imatrix::HessianColumnOrder::Checkpoint)
+    }
+}
+
 // the layers collect in passes over the calibration text whose Hessians fit `HESSIAN_PASS_BYTES`
 fn write_hessians_resident(
     drive: &dyn CalibrationDrive,
     modules: &[TrackedModule],
     config: &HessiansConfig,
+    column_order: crate::gguf_imatrix::HessianColumnOrder,
     ctx: &CalibrationCtx<'_>,
 ) -> Result<()> {
     if config.twin.is_some() {
@@ -208,6 +229,7 @@ fn write_hessians_resident(
     }
     let tokens = calibration_tokens(&config.calibration_file, ctx)?;
     std::fs::create_dir_all(&config.output)?;
+    crate::gguf_imatrix::write_hessian_meta(&config.output, column_order)?;
     let group = modules.iter().filter(|m| encoded(m)).collect::<Vec<_>>();
     let dims = group
         .iter()
@@ -671,6 +693,10 @@ fn run_streamed(
     let collect = match &run {
         StreamedRun::Collect(config) => {
             std::fs::create_dir_all(&config.output)?;
+            crate::gguf_imatrix::write_hessian_meta(
+                &config.output,
+                hessian_column_order(source.weights)?,
+            )?;
             Some(*config)
         }
         StreamedRun::Score(..) | StreamedRun::WriteBase(_) => None,

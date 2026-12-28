@@ -268,6 +268,93 @@ async fn a_gdn_output_is_fit_in_its_own_column_order() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Hessians collected from a GGUF already sit in the converter's V-head order, so `quantize gguf --hessians` must not
+// reorder `ssm_out` a second time; checkpoint and GGUF Hessians produce the same `ssm_out`.
+#[tokio::test(flavor = "multi_thread")]
+async fn hessians_from_a_gguf_and_its_checkpoint_give_the_same_gdn_output() -> anyhow::Result<()> {
+    use inference::{ModelBuilder, ModelDType};
+    use inference_api::gguf_requantize::hessians_for_gguf;
+    use inference_quant::requantize::HessianSource;
+
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let files = Files::new(crate::hf_convert_tiny::qwen35()?)?;
+    let text = files.path("calibration.txt");
+    std::fs::write(&text, calibration_text())?;
+
+    let collect = |spec: EngineSpec, name: &str, placement: Placement| {
+        let text = text.clone();
+        let out = files.path(name);
+        async move {
+            let config = HessiansConfig {
+                chunk_size: CHUNK,
+                ..HessiansConfig::new(text, out.clone())
+            };
+            measure(
+                spec,
+                MeasureConfig::Hessians(config),
+                placement,
+                ScoringPath::Prompt,
+            )
+            .await?;
+            anyhow::Ok(out)
+        }
+    };
+
+    let (ckpt_spec, _) = ModelBuilder::new(files._checkpoint.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_load_recipes(false)
+        .with_force_cpu()
+        .into_spec();
+    let ckpt_dir = collect(ckpt_spec, "h_ckpt", Placement::Streamed).await?;
+    let gguf_streamed = collect(files.spec.clone(), "h_gguf_streamed", Placement::Streamed).await?;
+    let gguf_resident = collect(files.spec.clone(), "h_gguf_resident", Placement::Resident).await?;
+
+    let gguf = files.path(GGUF);
+    let ckpt_h = hessians_for_gguf(&ckpt_dir, &gguf)?;
+    let gguf_s_h = hessians_for_gguf(&gguf_streamed, &gguf)?;
+    let gguf_r_h = hessians_for_gguf(&gguf_resident, &gguf)?;
+
+    let ref_mat = ckpt_h
+        .hessian(GDN_OUTPUT, None)?
+        .ok_or_else(|| anyhow::anyhow!("missing {GDN_OUTPUT} in checkpoint Hessians"))?;
+    let ref_max = ref_mat.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    for (label, src) in [("streamed", &gguf_s_h), ("resident", &gguf_r_h)] {
+        let mat = src
+            .hessian(GDN_OUTPUT, None)?
+            .ok_or_else(|| anyhow::anyhow!("missing {GDN_OUTPUT} in {label} GGUF Hessians"))?;
+        let diff = ref_mat
+            .iter()
+            .zip(&mat)
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            diff <= 1e-3 * ref_max.max(1e-6),
+            "{label} GGUF Hessian diverged from checkpoint Hessian: max diff {diff} vs max {ref_max}"
+        );
+    }
+
+    let quantize_with = |out_name: &str, h: inference_api::gguf_requantize::HessianDir| {
+        let out = files.path(out_name);
+        let plan = RequantizePlan {
+            only: only(&[GDN_OUTPUT.to_string()])?,
+            hessians: Some(Box::new(h)),
+            ..plan(&GDN_RULES)?
+        };
+        requantize_gguf(&gguf, &out, &plan, |_, _, _| {})?;
+        anyhow::Ok(bytes(&out, GDN_OUTPUT)?.1)
+    };
+    let from_ckpt = quantize_with("from_ckpt.gguf", ckpt_h)?;
+    let from_gguf_s = quantize_with("from_gguf_s.gguf", gguf_s_h)?;
+    let from_gguf_r = quantize_with("from_gguf_r.gguf", gguf_r_h)?;
+    for (label, got) in [("streamed", &from_gguf_s), ("resident", &from_gguf_r)] {
+        let diff = apart(&from_ckpt, got);
+        assert!(
+            diff <= ROUNDED_APART,
+            "{label} GGUF Hessians gave a different {GDN_OUTPUT} ({diff:.3} apart)"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn each_group_is_fit_on_the_inputs_the_groups_before_it_give_it() -> anyhow::Result<()> {
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
