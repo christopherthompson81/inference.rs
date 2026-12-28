@@ -16,7 +16,9 @@ use inference_tensor::nn::VarBuilder;
 use inference_tensor::op_matrix::{Case, Entry, Inputs};
 use inference_tensor::{DType, Device, Result, Tensor};
 
-use super::{BASELINE_FACTOR, SeededWeights, check_matrix, seeded_input, seeded_unit_input};
+use super::{
+    BASELINE_FACTOR, SeededWeights, check_matrix, exact_cpu, seeded_input, seeded_unit_input,
+};
 
 const MIN_F32_TOL: f32 = 2e-3;
 const MIN_F16_TOL: f32 = 5e-3;
@@ -356,6 +358,12 @@ fn check(device: &Device, backend: &str) {
 #[test]
 fn cpu_recon_matrix_matches_its_gap_list() {
     check(&Device::Cpu, "cpu");
+}
+
+#[test]
+fn exact_cpu_recon_matrix_matches_its_gap_list() {
+    exact_cpu();
+    check(&Device::Cpu, "cpu-exact");
 }
 
 #[cfg(feature = "cuda")]

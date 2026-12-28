@@ -49,7 +49,7 @@ mod vibevoice_asr;
 #[path = "../../support/voxtral_tiny.rs"]
 mod voxtral;
 
-use super::{BASELINE_FACTOR, check_matrix, device_name, model_dtype, runtime};
+use super::{BASELINE_FACTOR, check_matrix, device_name, exact_cpu, model_dtype, runtime};
 
 const PROMPT: &str = "describe";
 // Larger than every tiny checkpoint's vocabulary so top_logprobs returns the full distribution
@@ -296,6 +296,12 @@ fn check(device: &Device, backend: &str) {
 #[test]
 fn cpu_multimodal_matrix_matches_its_gap_list() {
     check(&Device::Cpu, "cpu");
+}
+
+#[test]
+fn exact_cpu_multimodal_matrix_matches_its_gap_list() {
+    exact_cpu();
+    check(&Device::Cpu, "cpu-exact");
 }
 
 #[cfg(feature = "cuda")]

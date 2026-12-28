@@ -1,0 +1,11 @@
+# case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+eagle3_llama bf16 off
+eagle3_llama_gguf bf16 off
+qwen3_5_builtin_mtp bf16 off
+qwen3_5_builtin_mtp f16 off
+dflash_qwen3_5 bf16 off
+dflash_qwen3_5 f16 off
+dspine_qwen3_5 bf16 off
+dspine_qwen3_5 f16 off
+dflash2_glimmer bf16 off
+dflash2_glimmer f16 off

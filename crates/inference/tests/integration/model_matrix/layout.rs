@@ -14,7 +14,9 @@ use inference_tensor::nn::VarBuilder;
 use inference_tensor::op_matrix::{Case, Entry, Inputs};
 use inference_tensor::{DType, Device, Result, Shape, Tensor};
 
-use super::{BASELINE_FACTOR, SeededWeights, check_matrix, seeded_input, seeded_unit_input};
+use super::{
+    BASELINE_FACTOR, SeededWeights, check_matrix, exact_cpu, seeded_input, seeded_unit_input,
+};
 
 const YOLO_CLASSES: usize = 3;
 const YOLO_REG_MAX: usize = 16;
@@ -353,6 +355,12 @@ fn check(device: &Device, backend: &str) {
 #[test]
 fn cpu_layout_matrix_matches_its_gap_list() {
     check(&Device::Cpu, "cpu");
+}
+
+#[test]
+fn exact_cpu_layout_matrix_matches_its_gap_list() {
+    exact_cpu();
+    check(&Device::Cpu, "cpu-exact");
 }
 
 #[cfg(feature = "cuda")]

@@ -29,6 +29,8 @@ const V_SEED: u64 = 53;
 const SINK_SEED: u64 = 54;
 // gpt-oss's head, the sinks model
 const SINKS_HEAD_DIM: usize = 64;
+// an unquantized F32 cache's largest error on the exact path is 1.2e-6; K/V rounded to f16 leave 2e-4
+const EXACT_F32_TOLERANCE: f32 = 1e-5;
 // each type with its tolerance: the error its own rounding leaves at these sharp scores (CUDA and Vulkan alike), x1.6
 const CACHE_TYPES: [(&str, PagedCacheType, f32); 7] = [
     ("dense", PagedCacheType::Unquantized, 5e-3),
@@ -192,6 +194,18 @@ pub(super) fn paged_cases() -> Vec<Case> {
             )
             .with_tolerance(tolerance),
         );
+    }
+    cases
+}
+
+/// [`paged_cases`] for the exact path: unquantized caches at each dtype's own limit, quantized ones at their type's.
+pub(super) fn exact_paged_cases() -> Vec<Case> {
+    let mut cases = paged_cases();
+    for case in &mut cases {
+        if case.name.starts_with("kv_dense_") {
+            case.tolerance = None;
+            case.dtype_tolerances = vec![(DType::F32, EXACT_F32_TOLERANCE)];
+        }
     }
     cases
 }

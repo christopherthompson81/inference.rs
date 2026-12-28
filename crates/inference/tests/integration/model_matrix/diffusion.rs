@@ -24,7 +24,8 @@ use inference_tensor::{DType, Device, Module as _, Tensor};
 mod hidream;
 
 use super::{
-    BASELINE_FACTOR, SeededWeights, check_matrix, device_name, model_dtype, runtime, seeded_input,
+    BASELINE_FACTOR, SeededWeights, check_matrix, device_name, exact_cpu, model_dtype, runtime,
+    seeded_input,
 };
 
 const PROMPT: &str = "a small red cube on a table";
@@ -378,6 +379,12 @@ fn check(device: &Device, backend: &str) {
 #[test]
 fn cpu_diffusion_matrix_matches_its_gap_list() {
     check(&Device::Cpu, "cpu");
+}
+
+#[test]
+fn exact_cpu_diffusion_matrix_matches_its_gap_list() {
+    exact_cpu();
+    check(&Device::Cpu, "cpu-exact");
 }
 
 #[cfg(feature = "cuda")]

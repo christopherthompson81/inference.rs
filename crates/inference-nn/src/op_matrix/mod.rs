@@ -526,6 +526,12 @@ fn exact_cpu_quantized_op_matrix_matches_its_gap_list() {
         }
         check_gaps(&sweep(&Device::Cpu, &cases), &gap_list(list));
     }
+    if crate::utils::paged_attn_supported_on(&Device::Cpu) {
+        check_gaps(
+            &sweep(&Device::Cpu, &paged::exact_paged_cases()),
+            &gap_list("cpu-paged"),
+        );
+    }
 }
 
 #[cfg(feature = "cuda")]

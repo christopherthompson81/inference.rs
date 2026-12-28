@@ -15,6 +15,7 @@ use inference_tensor::op_matrix::{
     Case, Entry, Inputs, LIMITS_UPDATE_ENV, apply_tolerances, check_gaps, cpu_gemm_sums_in_f16,
     sweep,
 };
+use inference_tensor::quantized::cpu_exact;
 use inference_tensor::{DType, Device, Tensor};
 
 #[path = "../../support/gemma3_tiny.rs"]
@@ -42,6 +43,8 @@ const FIRST_TOKEN: u32 = 3;
 const BASELINE_FACTOR: f32 = 2.0;
 // the pinned F16 limits come from a CPU that sums f16 products in f32; one that sums in f16 measures up to 2.8x them
 const F16_SUMS_FACTOR: f32 = 3.0;
+// the exact path's F32 paged and GGUF models are within 1.7e-6 of its reference; a cache rounded to f16 leaves 4e-5 up
+const EXACT_F32_TOLERANCE: f32 = 1e-5;
 
 pub(crate) type Build = fn() -> anyhow::Result<tempfile::TempDir>;
 
@@ -225,10 +228,20 @@ pub(super) fn runtime() -> Arc<tokio::runtime::Runtime> {
     Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"))
 }
 
+/// Turns on the CPU's reference path, with an F32 cache, for the rest of this test's process.
+fn exact_cpu() {
+    crate::deepseek_v4_published_tiny::exact_cpu();
+    assert!(
+        cpu_exact(),
+        "the switch was read before this test: run it alone"
+    );
+}
+
 const LIMITS_HEADER: &str = "# Fixed per-case/dtype RMS error limits; regenerate on CPU with INFERENCE_MATRIX_LIMITS_UPDATE=1.";
 
+// the pinned limits come from the default path, so an exact run never writes them
 pub(super) fn updating_limits() -> bool {
-    let updating = std::env::var_os(LIMITS_UPDATE_ENV).is_some();
+    let updating = std::env::var_os(LIMITS_UPDATE_ENV).is_some() && !cpu_exact();
     assert!(
         !updating || !cpu_gemm_sums_in_f16(),
         "this CPU sums f16 products in f16, which widens every backend's F16 limits: write them on x86"
@@ -262,7 +275,7 @@ pub(super) fn write_limits(cases: &[Case], suite: &str) {
     std::fs::write(&path, text).unwrap_or_else(|e| panic!("writing {path}: {e}"));
 }
 
-pub(super) fn apply_limits(
+fn apply_limits(
     device: &Device,
     cases: Vec<Case>,
     suite: &str,
@@ -313,6 +326,27 @@ pub(super) fn apply_limits(
         .collect()
 }
 
+/// The suite's pinned limits. On the exact path, each dtype's own instead, and an F32 run that is not the reference
+/// itself (a paged or a quantized one) is held to [`EXACT_F32_TOLERANCE`].
+pub(super) fn held_to_limits(
+    device: &Device,
+    cases: Vec<Case>,
+    with_baseline: impl FnOnce(Vec<Case>, &[Entry]) -> Vec<Case>,
+    suite: &str,
+    key_for: impl Fn(&str) -> String,
+) -> Vec<Case> {
+    if !cpu_exact() {
+        return apply_limits(device, cases, suite, key_for);
+    }
+    let mut cases = with_baseline(cases, &[]);
+    for case in &mut cases {
+        case.dtype_tolerances.retain(|(d, _)| *d != DType::F32);
+        case.dtype_tolerances
+            .push((DType::F32, EXACT_F32_TOLERANCE));
+    }
+    cases
+}
+
 pub(super) fn check_matrix(
     device: &Device,
     cases: Vec<Case>,
@@ -330,7 +364,7 @@ pub(super) fn check_matrix(
             sweep(device, &held)
         }
     } else {
-        let held = apply_limits(device, cases, suite, str::to_string);
+        let held = held_to_limits(device, cases, with_baseline, suite, str::to_string);
         sweep(device, &held)
     };
     check_gaps(&entries, &gap_list(gap_name));
@@ -535,9 +569,9 @@ fn check(device: &Device, backend: &str) {
         };
         (eager_entries, paged)
     } else {
-        let eager = apply_limits(device, eager_cases, "model", str::to_string);
+        let eager = held_to_limits(device, eager_cases, with_baseline, "model", str::to_string);
         let paged = paged_supported.then(|| {
-            apply_limits(device, paged_cases, "model", |name| {
+            held_to_limits(device, paged_cases, with_baseline, "model", |name| {
                 let model = name.rsplit_once('_').map_or(name, |(model, _)| model);
                 format!("{model}_eager")
             })
@@ -556,6 +590,12 @@ fn check(device: &Device, backend: &str) {
 #[test]
 fn cpu_model_matrix_matches_its_gap_list() {
     check(&Device::Cpu, "cpu");
+}
+
+#[test]
+fn exact_cpu_model_matrix_matches_its_gap_list() {
+    exact_cpu();
+    check(&Device::Cpu, "cpu-exact");
 }
 
 #[cfg(feature = "cuda")]
