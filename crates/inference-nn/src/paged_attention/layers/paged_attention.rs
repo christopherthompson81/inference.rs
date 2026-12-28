@@ -192,6 +192,15 @@ fn is_cpu_row_cache(key_cache: &Tensor) -> bool {
     key_cache.device().is_cpu() && key_cache.rank() == 4 && !is_hnd_quant_cache(key_cache)
 }
 
+// A CPU row cache's prompts attend in its type, as its decode does; ALiBi's scores take the query's.
+fn gathered_kv_dtype(key_cache: &Tensor, query: &Tensor, has_alibi: bool) -> DType {
+    if is_cpu_row_cache(key_cache) && !has_alibi {
+        key_cache.dtype()
+    } else {
+        query.dtype()
+    }
+}
+
 fn cache_block_size(key_cache: &Tensor, value_cache: &Tensor) -> Result<usize> {
     if is_hnd_quant_cache(key_cache) || is_cpu_row_cache(key_cache) {
         return Ok(key_cache.dims4()?.2);
@@ -1730,7 +1739,7 @@ impl PagedAttention {
             &cu_kv,
             num_kv_tokens,
             ctx.dims.head_size,
-            tensors.query.dtype(),
+            gathered_kv_dtype(key_cache_ref, tensors.query, ctx.alibi.is_some()),
         )?;
         if let Some(alibi) = ctx.alibi {
             let output = attend_with_alibi(AlibiSequences {
@@ -2140,6 +2149,19 @@ impl PagedAttention {
             return Ok(Some(att));
         }
 
+        let cpu_rows;
+        let tensors = match key_cache.as_ref() {
+            Some(cache) if is_cpu_row_cache(cache) => {
+                let dtype = cache.dtype();
+                cpu_rows = (tensors.key.to_dtype(dtype)?, tensors.value.to_dtype(dtype)?);
+                PagedForwardTensors {
+                    key: &cpu_rows.0,
+                    value: &cpu_rows.1,
+                    ..tensors
+                }
+            }
+            _ => tensors,
+        };
         let written = tensors;
         // attention over fresh rows reads them as an NVFP4 cache would hand them back, as the model was trained
         #[cfg(all(feature = "cuda", target_family = "unix"))]
@@ -2374,7 +2396,7 @@ impl PagedAttention {
             &cu_kv,
             num_kv_tokens,
             ctx.dims.head_size,
-            query.dtype(),
+            gathered_kv_dtype(key_cache, query, ctx.alibi.is_some()),
         )?;
         let q_4d = query.reshape((query_rows, ctx.dims.attention_heads, 1, ctx.dims.head_size))?;
         if let Some(alibi) = ctx.alibi {
