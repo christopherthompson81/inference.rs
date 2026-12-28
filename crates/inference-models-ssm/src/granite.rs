@@ -2167,18 +2167,6 @@ impl MambaLayer {
 
         let a = self.scan.a.clone();
 
-        // B and C expanded from groups to heads for Metal's scan; the CPU and CUDA ones read each head's group
-        let expand = |t: &Tensor| -> Result<Tensor> {
-            t.unsqueeze(3)?
-                .expand((
-                    batch_size,
-                    seq_len,
-                    self.n_groups,
-                    self.num_heads / self.n_groups,
-                    self.ssm_state_size,
-                ))?
-                .reshape((batch_size, seq_len, self.num_heads, self.ssm_state_size))
-        };
         #[cfg(feature = "cuda")]
         let use_cuda = matches!(hidden_states.device(), Device::Cuda(_));
         #[cfg(not(feature = "cuda"))]
@@ -2186,7 +2174,9 @@ impl MambaLayer {
 
         // Metal's scan takes A per head, which Mamba 1's per-item A is not
         #[cfg(feature = "metal")]
-        let use_metal = hidden_states.device().is_metal() && self.selection.is_none();
+        let use_metal = hidden_states.device().is_metal()
+            && self.selection.is_none()
+            && self.ssm_state_size <= crate::metal::ssm::SCAN_MAX_STATE;
         #[cfg(not(feature = "metal"))]
         let use_metal = false;
 
@@ -2213,25 +2203,21 @@ impl MambaLayer {
             cache.ssm_state = ssm_state.to_dtype(cache.ssm_state.dtype())?;
             y.reshape((batch_size, seq_len, self.intermediate_size))
         } else if use_metal {
-            // Metal kernel handles dt_bias + softplus + clamp internally
-            let dt_f32 = dt.to_dtype(inference_tensor::DType::F32)?;
-            let dt_bias_f32 = self.dt_bias.to_dtype(inference_tensor::DType::F32)?;
-            let d_f32 = self.d.to_dtype(inference_tensor::DType::F32)?;
-            let mut ssm_state = cache.ssm_state.to_dtype(inference_tensor::DType::F32)?;
-
+            let ssm_state = cache.ssm_state.to_dtype(inference_tensor::DType::F32)?;
             let y = crate::metal::ssm::selective_scan_metal(
-                &hidden_states,
-                &dt_f32,
-                &a,
-                &expand(&b)?,
-                &expand(&c)?,
-                &d_f32,
-                &dt_bias_f32,
-                &mut ssm_state,
-                self.time_step_min as f32,
-                self.time_step_max as f32,
+                crate::ops::SelectiveScan {
+                    x: &hidden_states,
+                    dt: &dt.to_dtype(inference_tensor::DType::F32)?,
+                    a: &a,
+                    b: &b,
+                    c: &c,
+                    d: &self.scan.d,
+                    dt_bias: &self.scan.dt_bias,
+                    dt_min: self.time_step_min as f32,
+                    dt_max: self.time_step_max as f32,
+                },
+                &ssm_state,
             )?;
-
             cache.ssm_state = ssm_state.to_dtype(cache.ssm_state.dtype())?;
             y.reshape((batch_size, seq_len, self.intermediate_size))
         } else if hidden_states.device().is_vulkan()
