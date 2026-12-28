@@ -1,13 +1,4 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-f32_1_rows f32 off
-f32_1_rows bf16 off
-f32_1_rows f16 off
-f16_1_rows f32 off
-f16_1_rows bf16 off
-f16_1_rows f16 off
-bf16_1_rows f32 error
-bf16_1_rows bf16 error
-bf16_1_rows f16 error
 nvfp4_1_rows f32 error
 nvfp4_1_rows bf16 error
 nvfp4_1_rows f16 error
