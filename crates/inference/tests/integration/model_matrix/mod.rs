@@ -12,7 +12,8 @@ use inference::{
     TextModelBuilder,
 };
 use inference_tensor::op_matrix::{
-    Case, Entry, Inputs, LIMITS_UPDATE_ENV, apply_tolerances, check_gaps, sweep,
+    Case, Entry, Inputs, LIMITS_UPDATE_ENV, apply_tolerances, check_gaps, cpu_gemm_sums_in_f16,
+    sweep,
 };
 use inference_tensor::{DType, Device, Tensor};
 
@@ -39,6 +40,8 @@ const FIRST_TOKEN: u32 = 3;
 // a random tiny model amplifies rounding by its own measure, so each backend is held to a multiple of the CPU's error
 // for the same model and dtype; F32 to the CPU's F16 error (Vulkan's F32 multiplies f16 operands on matrix cores)
 const BASELINE_FACTOR: f32 = 2.0;
+// the pinned F16 limits come from a CPU that sums f16 products in f32; one that sums in f16 measures up to 2.8x them
+const F16_SUMS_FACTOR: f32 = 3.0;
 
 pub(crate) type Build = fn() -> anyhow::Result<tempfile::TempDir>;
 
@@ -225,7 +228,12 @@ pub(super) fn runtime() -> Arc<tokio::runtime::Runtime> {
 const LIMITS_HEADER: &str = "# Fixed per-case/dtype RMS error limits; regenerate on CPU with INFERENCE_MATRIX_LIMITS_UPDATE=1.";
 
 pub(super) fn updating_limits() -> bool {
-    std::env::var_os(LIMITS_UPDATE_ENV).is_some()
+    let updating = std::env::var_os(LIMITS_UPDATE_ENV).is_some();
+    assert!(
+        !updating || !cpu_gemm_sums_in_f16(),
+        "this CPU sums f16 products in f16, which widens every backend's F16 limits: write them on x86"
+    );
+    updating
 }
 
 pub(super) fn limits_path(suite: &str) -> String {
@@ -255,6 +263,7 @@ pub(super) fn write_limits(cases: &[Case], suite: &str) {
 }
 
 pub(super) fn apply_limits(
+    device: &Device,
     cases: Vec<Case>,
     suite: &str,
     key_for: impl Fn(&str) -> String,
@@ -279,6 +288,11 @@ pub(super) fn apply_limits(
             .unwrap_or_else(|e| panic!("bad limit `{val}` in {path}: {e}"));
         table.insert((case.to_string(), dtype.to_string()), limit);
     }
+    let f16_factor = if device.is_cpu() && cpu_gemm_sums_in_f16() {
+        F16_SUMS_FACTOR
+    } else {
+        1.0
+    };
     cases
         .into_iter()
         .map(|mut case| {
@@ -291,7 +305,8 @@ pub(super) fn apply_limits(
                         dtype.as_str()
                     );
                 };
-                case = case.with_dtype_tolerance(dtype, limit);
+                let factor = if dtype == DType::F16 { f16_factor } else { 1.0 };
+                case = case.with_dtype_tolerance(dtype, factor * limit);
             }
             case
         })
@@ -315,7 +330,7 @@ pub(super) fn check_matrix(
             sweep(device, &held)
         }
     } else {
-        let held = apply_limits(cases, suite, str::to_string);
+        let held = apply_limits(device, cases, suite, str::to_string);
         sweep(device, &held)
     };
     check_gaps(&entries, &gap_list(gap_name));
@@ -520,9 +535,9 @@ fn check(device: &Device, backend: &str) {
         };
         (eager_entries, paged)
     } else {
-        let eager = apply_limits(eager_cases, "model", str::to_string);
+        let eager = apply_limits(device, eager_cases, "model", str::to_string);
         let paged = paged_supported.then(|| {
-            apply_limits(paged_cases, "model", |name| {
+            apply_limits(device, paged_cases, "model", |name| {
                 let model = name.rsplit_once('_').map_or(name, |(model, _)| model);
                 format!("{model}_eager")
             })

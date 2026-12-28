@@ -848,7 +848,7 @@ fn check(device: &Device, backend: &str) {
             write_limits(&drafters, "drafters");
             drafters
         } else {
-            apply_limits(drafter_cases, "drafters", str::to_string)
+            apply_limits(device, drafter_cases, "drafters", str::to_string)
         };
         check_gaps(
             &sweep(device, &drafters),
