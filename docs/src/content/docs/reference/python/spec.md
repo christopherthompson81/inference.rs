@@ -874,6 +874,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.HY_V3` | `'hy_v3'` |
 | `NormalLoaderType.HY_V4` | `'hy_v4'` |
 | `NormalLoaderType.HY_V4_FLASH` | `'hy_v4_flash'` |
+| `NormalLoaderType.XING4_0` | `'xing4_0'` |
 | `NormalLoaderType.QWEN3NEXT` | `'qwen3next'` |
 | `NormalLoaderType.QWEN3_5` | `'qwen3_5'` |
 | `NormalLoaderType.QWEN3_5MOE` | `'qwen3_5moe'` |

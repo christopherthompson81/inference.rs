@@ -9,7 +9,7 @@ use inference_nn::{
     decoder::{LayerActs, MtpPlace, MtpSpec, NormNames, OutputGate, PreLayerHook},
     dsa::{DsaConfig, DsaNames},
     layers::{Activation, DeepSeekV2RopeScaling},
-    mhc::StreamSpec,
+    mhc::{StreamHead, StreamMixing, StreamSpec},
     model::NormalLoadingMetadata,
     paged_attention::AttentionImplementation,
 };
@@ -394,13 +394,17 @@ impl Config {
             .map(|sections| DeepSeekV2RopeScaling::MropeInterleaved { sections });
         let streams = Some(StreamSpec {
             count: self.hc_mult,
-            magnitude: self.hc_magnitude,
+            mixing: StreamMixing::Independent {
+                magnitude: self.hc_magnitude,
+            },
             eps: self.hc_eps,
             attn: ["hc_attn_layer", "hc_pre"],
             ffn: ["hc_mlp_layer", "hc_pre"],
             param: "hc",
-            head: "hc_head",
-            head_param: "hc_head",
+            head: StreamHead::Learned {
+                module: "hc_head",
+                param: "hc_head",
+            },
         });
         let moe = Some(MoeSpec {
             n_routed_experts: self.n_routed_experts,

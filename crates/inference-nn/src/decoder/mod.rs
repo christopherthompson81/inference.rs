@@ -27,7 +27,7 @@ use crate::{
         embedding_with_legacy_tied_uqff, layer_norm, masker::CausalMaskConfig,
         masker::PastKvLenCache,
     },
-    mhc::{HyperConnection, HyperHead, StreamSpec},
+    mhc::{HyperConnection, HyperHead, StreamHead, StreamSpec},
     model::{IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
     moe::ExpertProjNames,
     paged_attention::{
@@ -2615,8 +2615,12 @@ impl LayerStreams {
     ) -> Result<Self> {
         let vb = load.mapper.set_device(load.layer_idx, vb.clone(), false);
         let connection = |path: [&str; 2]| {
-            let vb = vb.pp(path[0]).pp(path[1]);
-            HyperConnection::load_independent(shape.hidden_size, spec, shape.rms_norm_eps, &vb)
+            let vb = if path[1].is_empty() {
+                vb.pp(path[0])
+            } else {
+                vb.pp(path[0]).pp(path[1])
+            };
+            HyperConnection::load_from_spec(shape.hidden_size, spec, shape.rms_norm_eps, &vb)
         };
         Ok(Self {
             attn: connection(spec.attn)?,
@@ -2628,7 +2632,7 @@ impl LayerStreams {
 
 struct StackStreams {
     spec: StreamSpec,
-    head: HyperHead,
+    head: Option<HyperHead>,
 }
 
 thread_local! {
@@ -3292,15 +3296,20 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
         let streams = shape
             .streams
             .map(|spec| {
-                let vb = mapper.set_nm_device(vb_m.pp(spec.head), false);
-                let head = HyperHead::load(
-                    shape.hidden_size,
-                    spec.count,
-                    spec.eps,
-                    shape.rms_norm_eps,
-                    &vb,
-                    Some(spec.head_param),
-                )?;
+                let head = match spec.head {
+                    StreamHead::Learned { module, param } => {
+                        let vb = mapper.set_nm_device(vb_m.pp(module), false);
+                        Some(HyperHead::load(
+                            shape.hidden_size,
+                            spec.count,
+                            spec.eps,
+                            shape.rms_norm_eps,
+                            &vb,
+                            Some(param),
+                        )?)
+                    }
+                    StreamHead::Mean => None,
+                };
                 Ok::<_, inference_tensor::Error>(StackStreams { spec: *spec, head })
             })
             .transpose()?;
@@ -3560,7 +3569,11 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
     fn collapse_and_norm(&self, xs: &Tensor) -> Result<Tensor> {
         match &self.streams {
             Some(streams) => {
-                let xs = streams.head.forward(xs)?.to_dtype(self.dtype)?;
+                let xs = match &streams.head {
+                    Some(head) => head.forward(xs)?,
+                    None => xs.mean(2)?,
+                }
+                .to_dtype(self.dtype)?;
                 self.norm.forward(&xs)
             }
             None => self.norm.forward(xs),
@@ -3580,8 +3593,16 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
             uvb_m.pp(table.name).add_tensor(WEIGHT, weight.clone());
         }
         self.norm.add_residual(&uvb_m.pp(self.norm_names.last));
-        if let Some(StackStreams { spec, head }) = &self.streams {
-            head.add_residual(&uvb_m.pp(spec.head), spec.head_param);
+        if let Some(StackStreams {
+            spec:
+                StreamSpec {
+                    head: StreamHead::Learned { module, param },
+                    ..
+                },
+            head: Some(head),
+        }) = &self.streams
+        {
+            head.add_residual(&uvb_m.pp(module), param);
         }
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let uvb_l = uvb_m.pp(modules.layers).pp(layer_idx);
@@ -3590,7 +3611,12 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
                 (&self.streams, &layer.streams)
             {
                 for (path, connection) in [(spec.attn, &streams.attn), (spec.ffn, &streams.ffn)] {
-                    connection.add_residual(&uvb_l.pp(path[0]).pp(path[1]), Some(spec.param));
+                    let sub = if path[1].is_empty() {
+                        uvb_l.pp(path[0])
+                    } else {
+                        uvb_l.pp(path[0]).pp(path[1])
+                    };
+                    connection.add_residual(&sub, Some(spec.param));
                 }
             }
             if let (Some(input), Some(name)) = (&layer.norms.input, names.input) {

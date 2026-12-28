@@ -58,6 +58,7 @@ mod recurrent_pass;
 #[cfg(test)]
 mod resize_tests;
 pub mod sarvam_mla;
+pub mod xing4_0;
 pub mod youtu_vl;
 
 inference_nn::json_config!(
@@ -80,5 +81,6 @@ inference_nn::json_config!(
     mistral4::Mistral4Config,
     mistral4::MistralSmall4Config,
     plm::PlmConfig,
+    xing4_0::Xing4_0Config,
     youtu_vl::YoutuVlConfig,
 );

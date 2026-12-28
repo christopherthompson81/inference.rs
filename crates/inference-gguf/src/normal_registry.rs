@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 140;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 141;
 
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 138;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 139;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -62,6 +62,7 @@ pub enum CanonicalGgufArchitecture {
     HyV3,
     HyV4,
     HyV4Flash,
+    Xing4_0,
     Step35,
     Mimo2,
     Lfm2,
@@ -216,6 +217,7 @@ impl CanonicalGgufArchitecture {
             Self::HyV3 => "hy_v3",
             Self::HyV4 => "hy_v4",
             Self::HyV4Flash => "hy_v4_flash",
+            Self::Xing4_0 => "xing4_0",
             Self::Step35 => "step35",
             Self::Mimo2 => "mimo2",
             Self::CommandR => "command-r",
@@ -369,6 +371,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "hy_v3" => Ok(Self::HyV3),
             "hy_v4" => Ok(Self::HyV4),
             "hy_v4_flash" => Ok(Self::HyV4Flash),
+            "xing4_0" => Ok(Self::Xing4_0),
             "step35" => Ok(Self::Step35),
             "mimo2" => Ok(Self::Mimo2),
             "command-r" => Ok(Self::CommandR),
@@ -965,6 +968,7 @@ const EXAONE4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Exaone4];
 const HY3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Hy3];
 const HY4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Hy4];
 const HY4_FLASH_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Hy4Flash];
+const XING4_0_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Xing4_0];
 const STEP35_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Step3p5];
 const MIMO2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MimoV2];
 const EXAONE_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::ExaoneMoe];
@@ -2038,6 +2042,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
+        architecture: CanonicalGgufArchitecture::Xing4_0,
+        compatible_loaders: XING4_0_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: MLA_METADATA,
+        required_tensors: MLA_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
         architecture: CanonicalGgufArchitecture::Step35,
         compatible_loaders: STEP35_LOADERS,
         rope_pairing: RopePairing::HalfSplit,
@@ -2982,6 +2994,15 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
         ],
     },
     NativeModelAdapter {
+        loader: NormalLoaderType::Xing4_0,
+        architectures: &[CanonicalGgufArchitecture::Xing4_0],
+        layouts: &[
+            GgufLayout::Direct,
+            GgufLayout::SplitMlaKvB,
+            GgufLayout::StackedExperts,
+        ],
+    },
+    NativeModelAdapter {
         loader: NormalLoaderType::Step3p5,
         architectures: &[CanonicalGgufArchitecture::Step35],
         layouts: &[GgufLayout::Direct, GgufLayout::StackedExperts],
@@ -3465,6 +3486,7 @@ mod tests {
             CanonicalGgufArchitecture::NemoChonk,
             CanonicalGgufArchitecture::HyV4,
             CanonicalGgufArchitecture::HyV4Flash,
+            CanonicalGgufArchitecture::Xing4_0,
             CanonicalGgufArchitecture::SmolLm3,
             CanonicalGgufArchitecture::Granite,
             CanonicalGgufArchitecture::GraniteMoe,
@@ -3520,6 +3542,7 @@ mod tests {
             (NormalLoaderType::Dots3Note, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::Hy4, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::Hy4Flash, GgufLayout::SplitMlaKvB),
+            (NormalLoaderType::Xing4_0, GgufLayout::SplitMlaKvB),
             (
                 NormalLoaderType::GraniteMoeHybrid,
                 GgufLayout::GraniteSplitGateUp,

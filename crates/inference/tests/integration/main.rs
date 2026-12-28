@@ -148,4 +148,5 @@ mod voxlingua_tiny;
 mod voxtral_chat_tiny;
 mod voxtral_tiny;
 mod whisper_tiny;
+mod xing4_0_tiny;
 mod zaya1_tiny;
