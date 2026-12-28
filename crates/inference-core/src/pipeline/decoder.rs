@@ -314,19 +314,19 @@ impl DecoderPipeline {
             return false;
         };
         let devices = self.core.mapper.get_unique_devices();
-        if self.model.device().is_cpu()
-            || inference_nn::utils::paged_attn_splits_to_cpu(false)
-            || !devices.iter().any(Device::is_cpu)
-        {
+        if self.model.device().is_cpu() || !devices.iter().any(Device::is_cpu) {
             return false;
         }
         self.core.metadata.cache_engine.is_none()
-            || (0..config.num_layers()).any(|layer| {
-                let layout = config.kv_cache_layout_for_layer(layer);
-                let latents = matches!(layout, crate::paged_attention::KvCacheLayout::Mla { .. });
-                latents
-                    || config.layer_has_paged_kv_cache(layer) && !config.layer_is_attended(layer)
-            })
+            || (self.model.device().is_cuda()
+                && (0..config.num_layers()).any(|layer| {
+                    let layout = config.kv_cache_layout_for_layer(layer);
+                    let latents =
+                        matches!(layout, crate::paged_attention::KvCacheLayout::Mla { .. });
+                    latents
+                        || config.layer_has_paged_kv_cache(layer)
+                            && !config.layer_is_attended(layer)
+                }))
     }
 
     // how many tokens before each chunk the model reads from the token window

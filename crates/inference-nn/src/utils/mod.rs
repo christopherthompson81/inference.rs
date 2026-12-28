@@ -39,25 +39,19 @@ pub const fn paged_attn_supported() -> bool {
     true
 }
 
-/// Whether this build's PagedAttention kernels serve `device`. A CUDA build has the CPU's, for the CPU layers of a model
-/// that drafts ([`paged_attn_splits_to_cpu`]).
+/// Whether this build's PagedAttention kernels serve `device`.
 pub fn paged_attn_supported_on(device: &inference_tensor::Device) -> bool {
     match device {
-        inference_tensor::Device::Cpu => !CUDA_BUILD,
+        inference_tensor::Device::Cpu => true,
         inference_tensor::Device::Cuda(_) => CUDA_BUILD,
         inference_tensor::Device::Metal(_) => cfg!(feature = "metal"),
         inference_tensor::Device::Vulkan(_) => cfg!(feature = "vulkan"),
     }
 }
 
-/// Whether PagedAttention serves a model with layers on the CPU beside a GPU's: in a CUDA build only one that drafts,
-/// and none beside Metal's.
-pub fn paged_attn_splits_to_cpu(drafts: bool) -> bool {
-    if CUDA_BUILD {
-        drafts
-    } else {
-        cfg!(not(feature = "metal"))
-    }
+/// Whether PagedAttention serves a model with layers on the CPU beside a GPU's (CUDA and Vulkan yes, Metal no).
+pub fn paged_attn_splits_to_cpu(_drafts: bool) -> bool {
+    cfg!(not(feature = "metal"))
 }
 
 /// Set, a load that cannot run the PagedAttention it was asked for fails instead of going on without it.

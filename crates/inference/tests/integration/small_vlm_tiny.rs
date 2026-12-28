@@ -1369,14 +1369,13 @@ fn count_stored_prefix_entries(dir: &Path) -> usize {
 
 // More image chats than the recurrent pool has spare slots: evicted snapshots restore from the host prefix store so
 // every second turn still hits the first turn's full blocks and matches an uncached answer.
-#[tokio::test]
-async fn lfm3_vl_restores_evicted_image_prefixes_from_store() -> anyhow::Result<()> {
+async fn check_lfm3_vl_restores_evicted_image_prefixes(on_cpu: bool) -> anyhow::Result<()> {
     const CHATS: usize = 6;
     const MAX_SEQS: usize = 4;
     const BLOCK_SIZE: usize = 32;
     const REPLY_LEN: usize = 3;
 
-    if !cfg!(feature = "cuda") || Device::new_cuda(0).is_err() {
+    if !on_cpu && (!cfg!(feature = "cuda") || Device::new_cuda(0).is_err()) {
         return Ok(());
     }
     let fixture = Path::new(FIXTURES).join("lfm3_vl");
@@ -1384,14 +1383,17 @@ async fn lfm3_vl_restores_evicted_image_prefixes_from_store() -> anyhow::Result<
     let store = tempfile::tempdir()?;
     let build = |with_store: bool| {
         let mut builder = MultimodalModelBuilder::new(checkpoint.path().to_string_lossy())
-            .with_dtype(ModelDType::BF16)
-            .with_device("cuda:0")
             .with_max_num_seqs(MAX_SEQS)
             .with_paged_attn(
                 PagedAttentionMetaBuilder::default()
                     .with_block_size(BLOCK_SIZE)
                     .build()?,
             );
+        builder = if on_cpu {
+            builder.with_dtype(ModelDType::F32).with_force_cpu()
+        } else {
+            builder.with_dtype(ModelDType::BF16).with_device("cuda:0")
+        };
         if with_store {
             builder = builder.with_prefix_cache_dir(store.path().to_string_lossy(), None);
         } else {
@@ -1467,6 +1469,7 @@ async fn lfm3_vl_restores_evicted_image_prefixes_from_store() -> anyhow::Result<
         count_stored_prefix_entries(store.path())
     );
 
+    let tol = if on_cpu { CPU_TOL } else { CUDA_TOL };
     for (i, &first_tokens) in first_prompt_tokens.iter().enumerate() {
         let (cached_trace, cached) = traces::greedy(&stored, second_turn(i), REPLY_LEN).await?;
         let (plain_trace, _) = traces::greedy(&plain, second_turn(i), REPLY_LEN).await?;
@@ -1476,11 +1479,21 @@ async fn lfm3_vl_restores_evicted_image_prefixes_from_store() -> anyhow::Result<
             "chat {i} second turn cached {cached} tokens, expected at least {expected_blocks} (first turn {first_tokens})"
         );
         anyhow::ensure!(
-            traces::close(&cached_trace, &plain_trace, CUDA_TOL),
+            traces::close(&cached_trace, &plain_trace, tol),
             "chat {i} restored prefix diverged from uncached: {cached_trace:?} vs {plain_trace:?}"
         );
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn lfm3_vl_restores_evicted_image_prefixes_from_store() -> anyhow::Result<()> {
+    check_lfm3_vl_restores_evicted_image_prefixes(false).await
+}
+
+#[tokio::test]
+async fn lfm3_vl_restores_evicted_image_prefixes_from_store_on_cpu() -> anyhow::Result<()> {
+    check_lfm3_vl_restores_evicted_image_prefixes(true).await
 }
 
 #[tokio::test]

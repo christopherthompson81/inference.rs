@@ -178,7 +178,6 @@ async fn swept(
 async fn cpu_faults(model: TinyModel) -> Vec<Fault> {
     let dir = (model.build)().expect("a checkpoint");
     let (mut faults, _) = swept(&model, &dir, Load::default(), TOLERANCE).await;
-    // a CUDA build has no paged attention on the CPU
     if inference_nn::utils::paged_attn_supported_on(&inference_tensor::Device::Cpu) {
         faults.extend(swept(&model, &dir, Load::paged(None), TOLERANCE).await.0);
     }

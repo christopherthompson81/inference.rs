@@ -572,7 +572,7 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
 
     let devices = inference_nn::device_map::get_all_similar_devices(&req.device)?;
     let backend = backend_from_devices(&devices);
-    let paged_attn = backend != TuneBackend::Cpu && paged_attn_supported();
+    let paged_attn = paged_attn_supported();
 
     let topology = topology_from_model(&req.model)?;
 

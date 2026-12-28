@@ -154,7 +154,7 @@ pub mod defaults {
     pub const PAGED_CTXT_LEN: Option<usize> = None;
     pub const PAGED_ATTN_BLOCK_SIZE: Option<usize> = None;
     pub const PAGED_ATTN: Option<bool> = None;
-    pub const PAGED_ATTN_CPU: bool = false;
+    pub const PAGED_ATTN_CPU: bool = true;
     pub const PAGED_ATTN_CUDA: bool = true;
     pub const PAGED_ATTN_METAL: bool = false;
     pub const CPU: bool = false;
@@ -1326,7 +1326,7 @@ fn configure_paged_attn(device: &Device, paged_attn: Option<bool>) -> Result<boo
     } else if device.is_cpu() {
         let supported = inference_core::paged_attn_supported_on(device);
         if paged_attn == Some(true) && !supported {
-            inference_core::drop_paged_attn("A CUDA build has no paged attention on the CPU.")?;
+            inference_core::drop_paged_attn("This build has no paged attention on the CPU.")?;
         }
         supported && paged_attn.unwrap_or(defaults::PAGED_ATTN_CPU)
     } else if device.is_cuda() {

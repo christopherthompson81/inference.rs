@@ -1352,15 +1352,30 @@ async fn a_dflash_reply_ending_on_a_block_boundary_snapshots_there() -> anyhow::
 const STORE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 const STORE_POLLS: usize = 200;
 
-async fn stored_model(
+#[derive(Clone, Copy)]
+enum RestartPlacement {
+    Gpu,
+    Cpu,
+    GpuCpuSplit,
+}
+
+async fn stored_model_on(
     checkpoint: &std::path::Path,
     drafter: Option<&std::path::Path>,
     store: Option<&std::path::Path>,
+    placement: RestartPlacement,
 ) -> anyhow::Result<Model> {
     let mut builder = TextModelBuilder::new(checkpoint.to_string_lossy())
-        .with_dtype(ModelDType::BF16)
         .with_prefix_cache_n(Some(PREFIX_CACHE_SEQS))
         .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?);
+    builder = match placement {
+        RestartPlacement::Gpu => builder.with_dtype(ModelDType::BF16),
+        RestartPlacement::Cpu => builder.with_dtype(ModelDType::F32).with_force_cpu(),
+        RestartPlacement::GpuCpuSplit => builder
+            .with_dtype(ModelDType::F32)
+            .with_device("cuda:0")
+            .with_device_layers(vec![format!("0:{}", NUM_LAYERS / 2)]),
+    };
     if let Some(drafter) = drafter {
         builder = builder.with_mtp_model(drafter.to_string_lossy(), Some(DFLASH_N_PREDICT));
     }
@@ -1368,6 +1383,14 @@ async fn stored_model(
         builder = builder.with_prefix_cache_dir(store.to_string_lossy(), None);
     }
     Ok(builder.build().await?)
+}
+
+async fn stored_model(
+    checkpoint: &std::path::Path,
+    drafter: Option<&std::path::Path>,
+    store: Option<&std::path::Path>,
+) -> anyhow::Result<Model> {
+    stored_model_on(checkpoint, drafter, store, RestartPlacement::Gpu).await
 }
 
 fn stored_entries(store: &std::path::Path) -> usize {
@@ -1391,14 +1414,18 @@ fn walkdir_count(dir: &std::path::Path, name: &str) -> usize {
 }
 
 // A prefix written to the disk store restores in a fresh engine (a restart), and the next turn decodes as a cold run
-async fn check_restart_restores(drafter: Option<&std::path::Path>) -> anyhow::Result<()> {
+async fn check_restart_restores_on(
+    drafter: Option<&std::path::Path>,
+    placement: RestartPlacement,
+) -> anyhow::Result<()> {
     let checkpoint = tiny_qwen3_5_text(GRAPH_HEAD_DIM, false)?;
     let store = tempfile::tempdir()?;
     let first = agent_tokens(AGENT_PROMPT_LEN, 0);
     let mut next = first.clone();
     next.extend(agent_tokens(AGENT_FOLLOW_UP_LEN, 1));
     {
-        let model = stored_model(checkpoint.path(), drafter, Some(store.path())).await?;
+        let model =
+            stored_model_on(checkpoint.path(), drafter, Some(store.path()), placement).await?;
         agent_turn(&model, &first, PREFIX_MAX_LEN).await?;
         for _ in 0..STORE_POLLS {
             if stored_entries(store.path()) > 0 {
@@ -1411,10 +1438,11 @@ async fn check_restart_restores(drafter: Option<&std::path::Path>) -> anyhow::Re
         stored_entries(store.path()) > 0,
         "no prefix reached the disk store"
     );
-    let restarted = stored_model(checkpoint.path(), drafter, Some(store.path())).await?;
+    let restarted =
+        stored_model_on(checkpoint.path(), drafter, Some(store.path()), placement).await?;
     let (warm, cached) = agent_turn(&restarted, &next, PREFIX_MAX_LEN).await?;
     drop(restarted);
-    let cold_model = stored_model(checkpoint.path(), drafter, None).await?;
+    let cold_model = stored_model_on(checkpoint.path(), drafter, None, placement).await?;
     let (cold, _) = agent_turn(&cold_model, &next, PREFIX_MAX_LEN).await?;
     anyhow::ensure!(cached > 0, "the restarted engine found no cached prefix");
     anyhow::ensure!(
@@ -1424,11 +1452,26 @@ async fn check_restart_restores(drafter: Option<&std::path::Path>) -> anyhow::Re
     Ok(())
 }
 
+async fn check_restart_restores(drafter: Option<&std::path::Path>) -> anyhow::Result<()> {
+    check_restart_restores_on(drafter, RestartPlacement::Gpu).await
+}
+
 async fn a_stored_prefix_restores_after_a_restart() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") {
         return Ok(());
     }
     check_restart_restores(None).await
+}
+
+async fn a_stored_prefix_restores_on_cpu_after_a_restart() -> anyhow::Result<()> {
+    check_restart_restores_on(None, RestartPlacement::Cpu).await
+}
+
+async fn a_stored_prefix_restores_on_a_gpu_cpu_split_after_a_restart() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    check_restart_restores_on(None, RestartPlacement::GpuCpuSplit).await
 }
 
 async fn a_stored_prefix_restores_with_its_dflash_checkpoint_after_a_restart() -> anyhow::Result<()>
@@ -2022,6 +2065,8 @@ concurrent_cases!(
         a_dflash_agent_turn_resumes_at_the_previous_prompt_snapshot: 454,
         a_dflash_reply_ending_on_a_block_boundary_snapshots_there: 420,
         a_stored_prefix_restores_after_a_restart: 388,
+        a_stored_prefix_restores_on_cpu_after_a_restart: 0,
+        a_stored_prefix_restores_on_a_gpu_cpu_split_after_a_restart: 388,
         a_stored_prefix_restores_with_its_dflash_checkpoint_after_a_restart: 422,
         a_stored_prefix_restores_with_a_full_attention_drafter_after_a_restart: 422,
         a_new_final_message_resumes_at_the_previous_one: 354,
