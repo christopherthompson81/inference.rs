@@ -92,8 +92,8 @@ pub(crate) fn materialize_device_mapper(
     })
 }
 
-/// Turns PagedAttention off when a CPU layer would run a layout that only GPU paged kernels serve (MLA latents or
-/// unattended sparse-attention indexer caches).
+/// Turns PagedAttention off when a GPU+CPU split puts a CPU layer beside a GPU on a layout that only GPU paged
+/// kernels serve in a split (MLA latents or unattended sparse-attention indexer caches). Pure-CPU models keep paging.
 fn drop_paged_attention_cpu_lacks(
     layer_devices: &[Option<Device>],
     model: &dyn ModelConfigLike,
@@ -102,7 +102,10 @@ fn drop_paged_attention_cpu_lacks(
     let any_cpu = layer_devices
         .iter()
         .any(|d| d.as_ref().is_some_and(Device::is_cpu));
-    if !any_cpu {
+    let any_gpu = layer_devices
+        .iter()
+        .any(|d| d.as_ref().is_some_and(|dev| !dev.is_cpu()));
+    if !(any_cpu && any_gpu) {
         return Ok(());
     }
     let unsupported = (0..model.num_layers()).any(|layer| {

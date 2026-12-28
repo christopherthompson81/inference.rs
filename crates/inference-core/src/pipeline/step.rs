@@ -380,14 +380,16 @@ impl dyn Pipeline {
             && !metadata.is_final_prompt_chunk
             && metadata.final_prompt_rows.contains(&true))
         .then(|| metadata.final_prompt_rows.clone());
-        // Later chunks attend over the paged cache in place (CUDA, Vulkan, CPU); an iGPU chunks too, since a whole long
-        // prompt's dispatches outrun the driver's job timeout, and hybrid models split at full blocks to checkpoint
-        // recurrent prefixes. Raw logits arrive a forward at a time too; a layer capture stays whole, as it hands back
-        // one forward's layer outputs.
+        // Later chunks attend over the paged cache in place (CUDA, Vulkan); an iGPU chunks too, since a whole long
+        // prompt's dispatches outrun the driver's job timeout, and hybrid models on the CPU split at full blocks to
+        // checkpoint recurrent prefixes. Raw logits arrive a forward at a time too; a layer capture stays whole, as it
+        // hands back one forward's layer outputs.
         let chunk_size = if !scheduler_visible_prompt_step
             && is_prompt
             && !input_seqs.iter().any(|seq| seq.capture_layer_outputs)
-            && (self.device().is_cuda() || self.device().is_vulkan() || self.device().is_cpu())
+            && (self.device().is_cuda()
+                || self.device().is_vulkan()
+                || (self.device().is_cpu() && self.cache().is_hybrid()))
         {
             metadata.prompt_chunk_size
         } else {
