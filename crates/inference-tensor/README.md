@@ -43,6 +43,7 @@ Derived from [candle](https://github.com/huggingface/candle) 0.11.0 at rev `e65e
   for the whole batch. Those compute whole groups of rows (upstream wrote past the output and read past the weight), so
   leftover rows run as the weight's last full group, and a weight smaller than a group goes to the matrix kernel, which
   now starts at the input's offset (upstream started at its buffer's).
+  An f32 weight, or a 16-bit one whose columns the matrix kernel cannot take, runs the dense matmul instead.
 
 ## Changes from candle-nn
 

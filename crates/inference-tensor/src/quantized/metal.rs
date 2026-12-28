@@ -8,6 +8,9 @@ use candle_metal_kernels::{Output, set_params};
 use objc2_metal::MTLSize;
 use std::sync::Arc;
 
+// columns the matrix kernel reads in one step
+const MAT_MAT_COLS: usize = 32;
+
 // candle's matvec kernel for a type, and the rows and threads of its threadgroup
 struct MatVecKernel {
     name: &'static str,
@@ -323,6 +326,10 @@ impl QMetalStorage {
         }
         dst_shape.push(n);
         let dst_shape = Shape::from(dst_shape);
+        if let Some(weight) = self.dense_for(self_shape)? {
+            let product = self.dense_matmul(weight, self_shape, storage, layout)?;
+            return Ok((product, dst_shape));
+        }
         let device = storage.device().clone();
         let dst = device
             .new_buffer_builder()
@@ -332,6 +339,42 @@ impl QMetalStorage {
         self.encode_matmul(self_shape, storage, layout, &dst_shape, &dst)?;
         let dst_storage = MetalStorage::new(dst, device, dst_shape.elem_count(), DType::F32);
         Ok((dst_storage, dst_shape))
+    }
+
+    // The matrix kernel rounds weights to 16 bits and reads its columns in whole steps: other float weights run dense.
+    fn dense_for(&self, self_shape: &Shape) -> Result<Option<DType>> {
+        let whole_steps = self_shape.dim(D::Minus1)?.is_multiple_of(MAT_MAT_COLS);
+        Ok(match self.dtype {
+            GgmlDType::F32 if self_shape.rank() == 2 || !whole_steps => Some(DType::F32),
+            GgmlDType::F16 if !whole_steps => Some(DType::F16),
+            GgmlDType::BF16 if !whole_steps => Some(DType::BF16),
+            _ => None,
+        })
+    }
+
+    fn dense_matmul(
+        &self,
+        dtype: DType,
+        self_shape: &Shape,
+        storage: &MetalStorage,
+        layout: &Layout,
+    ) -> Result<MetalStorage> {
+        let (n, k) = self_shape.dims2()?;
+        let vectors = layout.shape().elem_count() / k;
+        let weight_l = Layout::contiguous((n, k));
+        let weight = MetalStorage::new(self.buffer.clone(), self.device.clone(), n * k, dtype);
+        let weight = if dtype == DType::F32 {
+            weight
+        } else {
+            weight.to_dtype(&weight_l, DType::F32)?
+        };
+        let x_l = Layout::contiguous_with_offset((vectors, k), layout.start_offset());
+        storage.matmul(
+            &weight,
+            (1, vectors, n, k),
+            &x_l,
+            &weight_l.transpose(0, 1)?,
+        )
     }
 
     fn encode_matmul(
@@ -632,6 +675,39 @@ mod tests {
                             "{label}: {i} off by {off} of {scale}"
                         );
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn float_weights_match_their_values() -> Result<()> {
+        const TOLERANCE: f32 = 1e-5;
+        let metal = Device::new_metal(0)?;
+        for dtype in [GgmlDType::F32, GgmlDType::F16, GgmlDType::BF16] {
+            for (rows, cols) in [(64, 512), (70, 96), (7, 50), (1, 32), (33, 1)] {
+                let w = Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?;
+                let q = QTensor::quantize_onto(&w, dtype, &metal)?;
+                let dense = q.dequantize(&metal)?.to_device(&Device::Cpu)?;
+                for x_dims in [
+                    vec![1, cols],
+                    vec![5, 1, cols],
+                    vec![3, cols],
+                    vec![2, 3, cols],
+                ] {
+                    let mut wide = x_dims.clone();
+                    wide[0] += 1;
+                    let wide = Tensor::randn(0f32, 1., wide, &Device::Cpu)?;
+                    let flat = wide.i(1..)?.reshape(((), cols))?;
+                    let want = flat.matmul(&dense.t()?)?;
+                    let most = flat.abs()?.matmul(&dense.abs()?.t()?)?;
+                    let got = wide.to_device(&metal)?.i(1..)?.apply_op1_no_bwd(&q)?;
+                    let got = got.to_device(&Device::Cpu)?.reshape(want.shape())?;
+                    let off = (got - want)?.abs()?.broadcast_div(&most)?.max_all()?;
+                    let off = off.to_scalar::<f32>()?;
+                    let label = format!("{dtype:?}, {rows}x{cols}, x {x_dims:?}");
+                    assert!(off <= TOLERANCE, "{label}: off by {off}");
                 }
             }
         }
