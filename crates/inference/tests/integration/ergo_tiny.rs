@@ -6,10 +6,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use inference::{
-    GgufModelBuilder, MemoryGpuConfig, ModelDType, PagedAttentionMetaBuilder, PagedCacheType,
-    TextModelBuilder,
-};
+use inference::{GgufModelBuilder, ModelDType, TextModelBuilder};
+#[cfg(feature = "cuda")]
+use inference::{MemoryGpuConfig, PagedAttentionMetaBuilder, PagedCacheType};
 #[cfg(feature = "cuda")]
 use inference_tensor::Device;
 use inference_tensor::Tensor;
