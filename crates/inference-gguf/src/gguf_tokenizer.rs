@@ -95,12 +95,9 @@ const SPARK2_5_REGEXES: &[&str] = &[
     DEEPSEEK_V3_CJK,
     r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+|[\r\n]|\s+(?!\S)|\s+"##,
 ];
-// Command A Plus and North Mini Code: digits in threes counted from the right, then GPT-4o's split with marks in its words
-const COHERE2_MOE_REGEXES: &[&str] = &[
-    r"\d{1,3}(?=(?:\d{3})*\b)",
-    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-];
-const GPT4O_REGEX: &str = "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+// Command A Plus and North Mini Code: digits in threes counted from the right, then GPT-4o's split
+const COHERE2_MOE_REGEXES: &[&str] = &[r"\d{1,3}(?=(?:\d{3})*\b)", GPT4O_REGEX];
+const GPT4O_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const YOUTU_REGEXES: &[&str] = &[
     r"\p{Hangul}+|[\x{ff01}\x{2026}\x{201c}\x{201d}\x{2018}\x{2019}\x{2014}\x{ff1a}\x{ff1b}\x{ff0c}\x{3001}-\x{303f}\x{fe30}-\x{fe4f}]+|[\x{3105}-\x{312f}]+|[\x{4e00}-\x{9fa5}\x{3040}-\x{309f}\x{30a0}-\x{30ff}]+",
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
@@ -348,19 +345,16 @@ pub fn convert_gguf_metadata_to_hf_tokenizer(
     }
 
     let mut props = PropsGGUF::try_from(metadata)?;
-    let architecture = values.get("general.architecture");
+    let architecture = values
+        .get("general.architecture")
+        .and_then(|value| value.to_string().ok());
+    let is_aion = architecture.is_some_and(|name| name == AION_ARCHITECTURE);
     if props.pre.is_none()
-        && architecture
-            .and_then(|value| value.to_string().ok())
-            .is_some_and(|name| LLAMA3_VOCAB_ARCHITECTURES.contains(&name.as_str()))
+        && architecture.is_some_and(|name| LLAMA3_VOCAB_ARCHITECTURES.contains(&name.as_str()))
     {
         props.pre = Some("llama-bpe".to_string());
     }
-    if props.scores.is_none()
-        && architecture
-            .and_then(|value| value.to_string().ok())
-            .is_some_and(|name| name == "xverse")
-    {
+    if props.scores.is_none() && architecture.is_some_and(|name| name == "xverse") {
         // the converter drops the merges, whose results the vocabulary holds in order, and the missing space prefix
         #[allow(clippy::cast_precision_loss)]
         let by_id = (0..props.tokens.len()).map(|id| -(id as f32));
@@ -407,12 +401,15 @@ pub fn convert_gguf_metadata_to_hf_tokenizer(
     let mut user_defined = Vec::new();
     if token_types.len() == props.tokens.len() {
         for (token, &ty) in props.tokens.iter().zip(&token_types) {
+            let strips = is_aion && AION_STRIPPING_TOKENS.contains(&token.as_str());
             match added_token_kind(&props.model, ty) {
-                Some(AddedTokenKind::Text) => {
-                    user_defined.push(AddedToken::from(token.clone(), false).normalized(false))
-                }
+                Some(AddedTokenKind::Text) => user_defined.push(
+                    AddedToken::from(token.clone(), false)
+                        .normalized(false)
+                        .rstrip(strips),
+                ),
                 Some(AddedTokenKind::Special) => {
-                    special.push(AddedToken::from(token.clone(), true))
+                    special.push(AddedToken::from(token.clone(), true).rstrip(strips))
                 }
                 None => {}
             }
@@ -586,6 +583,21 @@ fn wordpiece_tokenizer(
 const SPM_UNIGRAM_TOKENIZER_MODEL: &str = "t5";
 // BitNet b1.58 2B's files predate `tokenizer.ggml.pre`; its tokenizer.json is Llama 3's
 const LLAMA3_VOCAB_ARCHITECTURES: [&str; 2] = ["bitnet-b1.58", "bitnet-25"];
+
+// Aion's tokenizer.json has these take the whitespace after them, which no GGUF key says: llama.cpp goes by the architecture
+const AION_ARCHITECTURE: &str = "aion";
+const AION_STRIPPING_TOKENS: [&str; 10] = [
+    "<|assistant|>",
+    "<|end|>",
+    "<|user|>",
+    "<|system|>",
+    "<|tool|>",
+    "<|/tool|>",
+    "<|tool_call|>",
+    "<|/tool_call|>",
+    "<|tool_response|>",
+    "<|tag|>",
+];
 const CHARSMAP_KEY: &str = "tokenizer.ggml.precompiled_charsmap";
 const REMOVE_EXTRA_WHITESPACES_KEY: &str = "tokenizer.ggml.remove_extra_whitespaces";
 const ADD_EOS_KEY: &str = "tokenizer.ggml.add_eos_token";
@@ -2248,7 +2260,11 @@ mod tests {
     fn splits_as_the_published_tokenizers_do() -> Result<()> {
         use tokenizers::{OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer};
         const TEXT: &str = "It's 1234567!\n\n\r a..b \u{e44}\u{e17}\u{e22}ab e\u{301}x";
-        const PUBLISHED: [(&str, &str); 4] = [
+        const PUBLISHED: [(&str, &str); 5] = [
+            (
+                "gpt-4o",
+                "It's| |123|456|7|!\n\n\r| a|..|b| \u{e44}\u{e17}\u{e22}ab| e\u{301}x",
+            ),
             (
                 "afmoe",
                 "It|'s| |1|234|567|!\n\n\r| a|..|b| |\u{e44}\u{e17}\u{e22}|ab| e\u{301}x",
@@ -2378,6 +2394,36 @@ mod tests {
             .map_err(anyhow::Error::msg)?;
         // digits go in threes, and `ignore_merges` keeps whole vocabulary words
         assert_eq!(encoding.get_ids(), &[8, 6, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn aions_chat_tokens_take_the_whitespace_after_them() -> Result<()> {
+        const CONTROL: i32 = 3;
+        let tokens = ["<|end|>", "<b>", "<u>", "<|user|>", "a", "\u{120}"];
+        let mut values = tokenizer_metadata(&tokens);
+        let types = [CONTROL, CONTROL, CONTROL, CONTROL, 1, 1].map(Value::I32);
+        for (key, value) in [
+            ("tokenizer.ggml.model", Value::String("gpt2".into())),
+            ("tokenizer.ggml.pre", Value::String("gpt-4o".into())),
+            ("tokenizer.ggml.merges", Value::Array(Vec::new())),
+            ("tokenizer.ggml.token_type", Value::Array(types.into())),
+        ] {
+            values.insert(key.into(), value);
+        }
+        // the second is the EOS token, which is registered twice
+        for (architecture, ids) in [
+            ("aion", vec![3, 4, 0, 4]),
+            ("llama", vec![3, 5, 4, 0, 5, 4]),
+        ] {
+            let name = Value::String(architecture.into());
+            values.insert("general.architecture".into(), name);
+            let tokenizer = convert_gguf_metadata_to_hf_tokenizer(&values)?.tokenizer;
+            let encoding = tokenizer
+                .encode_fast("<|user|> a<|end|> a", false)
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(encoding.get_ids(), ids, "{architecture}");
+        }
         Ok(())
     }
 

@@ -621,6 +621,8 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "baichuan_13b",
         "flint",
         "mellum",
+        "aion",
+        "relic",
         "laguna",
         "k2_horizon_moe",
         "k2_horizon_mova",
@@ -1717,6 +1719,76 @@ async fn mellum() -> anyhow::Result<()> {
         ],
     })
     .await
+}
+
+#[tokio::test]
+async fn aion() -> anyhow::Result<()> {
+    let plain = json!({"rope_theta": 32_000.0, "rope_type": "default"});
+    let yarn = json!({
+        "factor": 16.0, "original_max_position_embeddings": 32, "rope_theta": 32_000.0, "rope_type": "yarn",
+    });
+    check_published(Published {
+        name: "aion",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"sliding_window": 5}),
+            json!({"sliding_window": 7}),
+            json!({"layer_types": vec!["full_attention"; 4]}),
+            json!({"layer_types": vec!["sliding_attention"; 4]}),
+            json!({"rope_parameters": {"full_attention": plain, "sliding_attention": plain}}),
+            json!({"rope_parameters": {"full_attention": yarn, "sliding_attention": yarn}}),
+        ],
+    })
+    .await
+}
+
+#[tokio::test]
+async fn relic() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "relic",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"sliding_window": 5}),
+            json!({"sliding_window": 7}),
+            json!({"layer_types": vec!["full_attention"; 5]}),
+            json!({"rope_theta": 10_000.0}),
+            json!({"rope_local_base_freq": 1_000_000.0}),
+        ],
+    })
+    .await
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn aion_and_relic_match_on_vulkan() -> anyhow::Result<()> {
+    if Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    let device = Some("vulkan:0");
+    for name in ["aion", "relic"] {
+        let golden = golden(name)?;
+        let dir = checkpoint(name, None)?;
+        let gguf = Path::new(FIXTURES).join(name);
+        for paged in [false, true] {
+            for (format, model) in [
+                (
+                    "safetensors",
+                    load_safetensors(dir.path(), device, paged).await?,
+                ),
+                ("gguf", load_gguf(&gguf, device, paged).await?),
+            ] {
+                let label = format!("{name} {format} on Vulkan, paged={paged}");
+                let (prompt, reference) = (&golden.prompt, &golden.reference);
+                assert_matches_reference_logits(&label, &model, prompt, reference, VULKAN_TOL)
+                    .await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The FP8 files of Kolibri-1, Laguna and Spark 2.5, which name their scales and the modules left plain each its own way.

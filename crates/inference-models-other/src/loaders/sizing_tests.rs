@@ -121,12 +121,14 @@ const LOADED_AS: [(&str, &str); 11] = [
 /// projection quantized but the routers and the embeddings.
 #[test]
 fn decoder_specs_account_for_their_checkpoints() {
-    let loaders: [(&str, &dyn NormalModelLoader); 38] = [
+    let loaders: [(&str, &dyn NormalModelLoader); 40] = [
         ("hy3", &Hy3Loader),
         ("step3p5", &Step3p5Loader),
         ("kolibri", &AfmoeLoader),
         ("flint", &FlintLoader),
         ("mellum", &MellumLoader),
+        ("aion", &AionLoader),
+        ("relic", &AionLoader),
         ("gpt2", &Gpt2Loader),
         ("rugpt3xl", &Gpt2Loader),
         ("gpt_neox", &GptNeoXLoader),

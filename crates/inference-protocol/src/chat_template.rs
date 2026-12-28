@@ -24,7 +24,7 @@ use crate::{
     },
     tools::{
         ToolCallFormat,
-        parsers::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN, has_bare_values},
+        parsers::{SEED_TOOL_CALL_CLOSE, SEED_TOOL_CALL_OPEN, has_aion_calls, has_bare_values},
     },
 };
 
@@ -522,6 +522,8 @@ pub(crate) fn template_tool_call_format(template: &str) -> Option<ToolCallFormat
         Some(ToolCallFormat::DeepSeek)
     } else if template.contains(SEED_TOOL_CALL_OPEN) && template.contains(SEED_TOOL_CALL_CLOSE) {
         Some(ToolCallFormat::Seed)
+    } else if has_aion_calls(template) {
+        Some(ToolCallFormat::Aion)
     } else if template.contains("</tool_call>") && has_bare_values(template) {
         Some(ToolCallFormat::MiMo)
     } else if template.contains("<tool_call>") && template.contains("</tool_call>") {
@@ -1945,6 +1947,10 @@ mod tests {
                 ToolCallFormat::Seed,
             ),
             (
+                r#"<|tool_call|>{\"name\": \"<function-name>\", \"arguments\": <json-args>}<|/tool_call|>"#,
+                ToolCallFormat::Aion,
+            ),
+            (
                 "<ifm|tool_calls>{{ tool }}</ifm|tool_calls>",
                 ToolCallFormat::K2Horizon,
             ),
@@ -1995,6 +2001,14 @@ mod tests {
 
         for (template, expected) in cases {
             assert_eq!(template_tool_call_format(template), Some(expected));
+        }
+        // Granite 3's, which close with the turn, and a list between both tags as Phi-4-mini writes it
+        for template in [
+            "respond only with <|tool_call|> followed by a JSON list of tools used",
+            "<|tool_call|>{{ message['content'] }}<|end_of_text|>",
+            "<|tool_call|>[{{ calls }}]<|/tool_call|>",
+        ] {
+            assert_eq!(template_tool_call_format(template), None, "{template}");
         }
     }
 

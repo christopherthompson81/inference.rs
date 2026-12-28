@@ -33,10 +33,6 @@ pub type ToolCallbacks = HashMap<String, Arc<ToolCallback>>;
 /// Collection of callbacks with their tool definitions keyed by tool name.
 pub type ToolCallbacksWithTools = HashMap<String, ToolCallbackWithTool>;
 
-fn contains_tool_call_prefix(prefix: &str) -> bool {
-    parsers::contains_tool_call_prefix(prefix)
-}
-
 pub struct ToolCallingMatcher {
     tool_choice: ToolChoice,
     known_tool_names: Option<std::collections::HashSet<String>>,
@@ -221,7 +217,7 @@ impl ToolCallingMatcher {
             }
         })
         .unwrap_or_else(|| {
-            let could_be_tool = contains_tool_call_prefix(&message_prefix)
+            let could_be_tool = parsers::contains_tool_call_prefix(&message_prefix, self.format)
                 || parsers::ends_in_tool_call_start(raw_prefix);
             (could_be_tool, false)
         });

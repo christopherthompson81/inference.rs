@@ -425,6 +425,7 @@ class NormalLoaderType(str, Enum):
     GPT_NEOX = "gpt_neox"
     FLINT = "flint"
     MELLUM = "mellum"
+    AION = "aion"
     K2_HORIZON = "k2_horizon"
     PLAMO = "plamo"
     PLAMO2 = "plamo2"

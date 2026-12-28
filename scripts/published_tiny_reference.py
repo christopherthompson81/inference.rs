@@ -1709,6 +1709,43 @@ def mellum_model(checkpoint):
     return model.eval()
 
 
+AION = IDS | {
+    "architectures": ["AionInstructForCausalLM"], "attention_bias": False, "attention_dropout": 0.0,
+    "auto_map": {"AutoConfig": "configuration_aion_instruct.AionInstructConfig",
+                 "AutoModel": "modeling_aion_instruct.AionInstructModel",
+                 "AutoModelForCausalLM": "modeling_aion_instruct.AionInstructForCausalLM"},
+    "dtype": "bfloat16", "head_dim": 16, "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02,
+    "intermediate_size": 96, "layer_types": [SLIDING, FULL, SLIDING, FULL], "max_position_embeddings": 512,
+    "model_type": "aion_instruct", "num_attention_heads": 6, "num_hidden_layers": 4, "num_key_value_heads": 2,
+    "rms_norm_eps": 1e-06,
+    "rope_parameters": {
+        FULL: {"beta_fast": 32.0, "beta_slow": 1.0, "factor": 16.0, "original_max_position_embeddings": 32,
+               "rope_theta": 32000, "rope_type": "yarn"},
+        SLIDING: {"rope_theta": 32000, "rope_type": "default"}},
+    "sliding_window": 6, "tie_word_embeddings": True, "use_cache": True,
+}
+RELIC = IDS | {
+    "architectures": ["Y2kSwaForCausalLM"], "attention_bias": False,
+    "auto_map": {"AutoModelForCausalLM": "modeling_relic.RelicForCausalLM"}, "head_dim": 16, "hidden_act": "silu",
+    "hidden_size": HIDDEN, "intermediate_size": 160, "layer_types": [SLIDING] * 4 + [FULL],
+    "max_position_embeddings": 512, "max_window_layers": 5, "model_type": "qwen3", "num_attention_heads": 4,
+    "num_hidden_layers": 5, "num_key_value_heads": 2, "rms_norm_eps": 1e-06, "rope_local_base_freq": 10000.0,
+    "rope_scaling": None, "rope_theta": 1000000.0, "sliding_window": 6, "tie_word_embeddings": False,
+    "torch_dtype": "bfloat16", "use_cache": True, "use_sliding_window": True,
+}
+
+
+def aion_weights(c):
+    hidden, tensors = c["hidden_size"], model_ends(c)
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        tensors |= norms(p, hidden, PRE_NORMS)
+        tensors |= split_attention(
+            f"{p}.self_attn", hidden, c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"])
+        tensors |= gated_mlp(f"{p}.mlp", hidden, c["intermediate_size"])
+    return tensors
+
+
 def k2_auto_map():
     return {"AutoConfig": "configuration_k2_horizon.K2HorizonConfig", "AutoModel": "modeling_k2_horizon.K2HorizonModel",
             "AutoModelForCausalLM": "modeling_k2_horizon.K2HorizonForCausalLM"}
@@ -3453,6 +3490,8 @@ CASES = {
     "gpt_neox_sequential": (GPT_NEOX | {"use_parallel_residual": False}, gpt_neox_weights, transformers_model, "olmo"),
     "flint": (FLINT, flint_weights, flint_model, "flint"),
     "mellum": (MELLUM, mellum_weights, mellum_model, "mellum2"),
+    "aion": (AION, aion_weights, remote_model, "gpt-4o"),
+    "relic": (RELIC, aion_weights, remote_model, "gpt-2"),
     "laguna": (LAGUNA, laguna_weights, transformers_model, "laguna"),
     "laguna_m": (LAGUNA_M, laguna_weights, transformers_model, "laguna"),
     "k2_horizon": (K2_HORIZON, k2_horizon_weights, remote_model, "k2-horizon"),

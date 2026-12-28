@@ -21,6 +21,7 @@ use regex::Regex;
 use crate::paddleocr_vl::{PaddleOcrVlModel, config::Config as PaddleOcrVlConfig};
 
 mod afmoe;
+mod aion;
 mod arctic;
 mod baichuan;
 mod bailing_moe;
@@ -89,6 +90,7 @@ mod xverse;
 mod sizing_tests;
 
 pub use afmoe::*;
+pub use aion::*;
 pub use arctic::*;
 pub use baichuan::*;
 pub use bailing_moe::*;
@@ -156,6 +158,7 @@ pub use xverse::*;
 inference_nn::boxed_loaders!(
     NormalModelLoader:
     AfmoeLoader,
+    AionLoader,
     BailingMoeLoader,
     BailingMoeV2Loader,
     BeamLoader,

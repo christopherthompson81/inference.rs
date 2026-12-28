@@ -1,5 +1,5 @@
-//! Kolibri, Laguna, Flint, Mellum 2, Ling 3, MiMo V2 and Spark X2.5 HF-to-GGUF converters matching llama.cpp's
-//! `conversion/{bienenelfe1,laguna,flint,mellum,bailingmoe3,mimo,spark2_5}.py`.
+//! Kolibri, Laguna, Flint, Mellum 2, Aion, Ling 3, MiMo V2 and Spark X2.5 HF-to-GGUF converters matching llama.cpp's
+//! `conversion/{bienenelfe1,laguna,flint,mellum,aion,bailingmoe3,mimo,spark2_5}.py`.
 
 use std::collections::BTreeMap;
 
@@ -126,6 +126,7 @@ pub(super) enum GatedFamily {
     Laguna,
     Flint,
     Mellum,
+    Aion,
     Ling3,
     MimoV2,
     Spark25,
@@ -138,6 +139,7 @@ impl GatedFamily {
             Self::Laguna => "laguna",
             Self::Flint => "flint",
             Self::Mellum => "mellum",
+            Self::Aion => "aion",
             Self::Ling3 => "bailingmoe3",
             Self::MimoV2 => "mimo2",
             Self::Spark25 => "spark2_5",
@@ -191,6 +193,7 @@ pub(super) fn convert(
         GatedFamily::Laguna => decoder.laguna(&mut w)?,
         GatedFamily::Flint => decoder.flint(&mut w)?,
         GatedFamily::Mellum => decoder.mellum(&mut w)?,
+        GatedFamily::Aion => decoder.aion(&mut w)?,
         GatedFamily::Ling3 => decoder.ling3(&mut w)?,
         GatedFamily::MimoV2 => decoder.mimo(&mut w)?,
         GatedFamily::Spark25 => decoder.spark(&mut w)?,
@@ -346,6 +349,20 @@ impl Decoder<'_> {
         let no_rope = self.indices("no_rope_layer_indices")?;
         let rotates: Vec<_> = (0..self.layers).map(|i| !no_rope.contains(&i)).collect();
         w.bool_array(self.key("attention.rope_pattern"), &rotates);
+        Ok(())
+    }
+
+    fn aion(&self, w: &mut MetadataWriter) -> Result<()> {
+        let ropes = self.hp.get("rope_parameters").unwrap_or(Json::Null);
+        let kind = ropes[SLIDING]["rope_type"].as_str().unwrap_or("default");
+        anyhow::ensure!(
+            kind == "default",
+            "Aion's GGUF layout scales no RoPE of its sliding layers, and the config's is `{kind}`"
+        );
+        let window = self.hp.count("sliding_window")?;
+        w.u32(self.key("attention.sliding_window"), window)?;
+        let sliding = self.sliding_layers()?;
+        w.bool_array(self.key("attention.sliding_window_pattern"), &sliding);
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-//! Models from other families: BERT-family, Jina v3, ModernBERT, NeoBERT and Nomic BERT encoders; Baichuan, ChatGLM, Bloom, CodeShell, Falcon 1, MPT, Orion, Refact, StableLM, StarCoder 1, XVERSE; MiniMax-Text-01/M1/M2/M3/M3-VL; ERNIE 4.5, EXAONE 3.x/4.0/K-EXAONE, Flint, GPT-2, GPT-NeoX, GPT-OSS, Hunyuan, Mellum 2, OLMo/OLMoE, PaddleOCR-VL, Seed-OSS, and StarCoder2.
+//! Models from other families: BERT-family, Jina v3, ModernBERT, NeoBERT and Nomic BERT encoders; Aion and Relic-Y2K, Baichuan, ChatGLM, Bloom, CodeShell, Falcon 1, MPT, Orion, Refact, StableLM, StarCoder 1, XVERSE; MiniMax-Text-01/M1/M2/M3/M3-VL; ERNIE 4.5, EXAONE 3.x/4.0/K-EXAONE, Flint, GPT-2, GPT-NeoX, GPT-OSS, Hunyuan, Mellum 2, OLMo/OLMoE, PaddleOCR-VL, Seed-OSS, and StarCoder2.
 #![deny(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
 use inference_nn::serde_default_fn;
@@ -8,6 +8,7 @@ use inference_nn::{
 };
 
 pub mod afmoe;
+pub mod aion;
 pub mod arctic;
 pub mod baichuan;
 pub mod bailing_moe;
@@ -86,6 +87,7 @@ inference_nn::json_config!(
     afmoe::AfmoeConfig,
     afmoe::KolibriConfig,
     afmoe::LagunaConfig,
+    aion::AionConfig,
     bailing_moe::BailingMoeConfig,
     beam::BeamConfig,
     bert::Config,
