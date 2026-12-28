@@ -82,6 +82,11 @@ not (
 filter = 'package(inference-vulkan) & test(every_prompt_attention_build_matches_its_reference)'
 threads-required = 'num-test-threads'
 
+# Beside three other GPU processes its matrix-core prefill times a compute ring out on a 780M: it runs alone
+[[profile.igpu.overrides]]
+filter = 'package(inference-paged-attn) & test(=cpu::tests::vulkan_matrix_core_paged_prefill_matches_each_row_scored_alone)'
+threads-required = 'num-test-threads'
+
 # A sweep loads its checkpoints one after another here
 [[profile.igpu.overrides]]
 filter = 'package(inference) & test(/^(batches|chunks|kept_prefix|measure)_tiny::.*_on_vulkan$/)'
