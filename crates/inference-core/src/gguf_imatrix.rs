@@ -11,7 +11,36 @@ use inference_quant::requantize::RequantizeSource;
 const UNSEEN_EXPERT_IMPORTANCE: f32 = 1.0;
 // an engine Hessian dump's file extension, the tensor each holds, and the head's key
 const HESSIAN_EXTENSION: &str = "safetensors";
+const HESSIAN_META_FILE: &str = "metadata.json";
 pub(crate) const HESSIAN_TENSOR: &str = "hin";
+
+/// Which weight layout a Hessian directory's `ssm_out` columns were collected in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HessianColumnOrder {
+    Checkpoint,
+    Gguf,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct HessianMeta {
+    column_order: HessianColumnOrder,
+}
+
+pub(crate) fn write_hessian_meta(dir: &Path, column_order: HessianColumnOrder) -> Result<()> {
+    let body = serde_json::to_string_pretty(&HessianMeta { column_order })?;
+    std::fs::write(dir.join(HESSIAN_META_FILE), body)?;
+    Ok(())
+}
+
+fn read_hessian_meta(dir: &Path) -> Result<Option<HessianColumnOrder>> {
+    let path = dir.join(HESSIAN_META_FILE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let meta: HessianMeta = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    Ok(Some(meta.column_order))
+}
 // a symmetric Hessian stored as its packed upper triangle, row-major
 pub(crate) const HESSIAN_UPPER_TENSOR: &str = "hin_upper";
 // GPTAQ's cross moment `(X_fp - X_q)^T X_q` beside a Hessian over the quantized model's inputs
@@ -146,6 +175,7 @@ pub struct HessianDir {
     dense: HashMap<String, PathBuf>,
     experts: HashMap<String, BTreeMap<usize, PathBuf>>,
     linears: LinearTensors,
+    column_order: HessianColumnOrder,
     /// Files no GGUF tensor binds to.
     pub unmatched: Vec<String>,
 }
@@ -217,9 +247,10 @@ impl inference_quant::requantize::HessianSource for HessianDir {
         expert: Option<usize>,
     ) -> inference_tensor::Result<Option<Vec<f32>>> {
         let hessian = self.file(name, expert).map(|path| load_hessian(path));
-        Ok(hessian
-            .transpose()?
-            .map(|values| self.linears.in_column_order(name, values)))
+        Ok(hessian.transpose()?.map(|values| match self.column_order {
+            HessianColumnOrder::Checkpoint => self.linears.in_column_order(name, values),
+            HessianColumnOrder::Gguf => values,
+        }))
     }
 
     fn cross(
@@ -240,7 +271,10 @@ impl inference_quant::requantize::HessianSource for HessianDir {
             .to_dtype(inference_tensor::DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
-        Ok(Some(self.linears.in_column_order(name, values)))
+        Ok(Some(match self.column_order {
+            HessianColumnOrder::Checkpoint => self.linears.in_column_order(name, values),
+            HessianColumnOrder::Gguf => values,
+        }))
     }
 }
 
@@ -272,10 +306,12 @@ pub fn hessians_for_checkpoint(dir: &Path, source: &HfGgufSource) -> Result<Hess
 
 fn hessians_for_archive(dir: &Path, archive: &inference_quant::GgufArchive) -> Result<HessianDir> {
     let tensors = archive.tensors();
+    let recorded = read_hessian_meta(dir)?;
     let mut out = HessianDir {
         dense: HashMap::new(),
         experts: HashMap::new(),
         linears: LinearTensors::of(archive)?,
+        column_order: recorded.unwrap_or(HessianColumnOrder::Checkpoint),
         unmatched: Vec::new(),
     };
     let mut entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
@@ -335,6 +371,16 @@ fn hessians_for_archive(dir: &Path, archive: &inference_quant::GgufArchive) -> R
         if let Some(entries) = names.get(&gate).and_then(|g| out.experts.get(g)).cloned() {
             out.experts.insert(gguf_name.clone(), entries);
         }
+    }
+    if recorded.is_none()
+        && out.linears.ssm_out_order.is_some()
+        && out.dense.keys().any(|name| name.ends_with(SSM_OUT_SUFFIX))
+    {
+        tracing::warn!(
+            "Hessian directory `{}` does not record its source column order; assuming checkpoint \
+             order for `ssm_out` (re-collect with `quantize hessians` if collected from a GGUF)",
+            dir.display()
+        );
     }
     Ok(out)
 }
