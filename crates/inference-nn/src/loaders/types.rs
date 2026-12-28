@@ -676,6 +676,13 @@ macro_rules! normal_loader_table {
                 loader: AionLoader,
                 feature: "models-other",
             },
+            Ricursive {
+                cli: "ricursive",
+                hf: "RicursiveForCausalLM",
+                model_type: "ricursive",
+                loader: RicursiveLoader,
+                feature: "models-other",
+            },
             K2Horizon {
                 cli: "k2_horizon",
                 hf: "K2HorizonForCausalLM",

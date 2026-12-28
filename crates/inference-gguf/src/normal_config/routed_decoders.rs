@@ -446,6 +446,72 @@ pub(super) fn build_aion(metadata: &MetadataView<'_>) -> SynthesisResult<JsonVal
     Ok(JsonValue::Object(config))
 }
 
+pub(super) fn build_ricursive(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let head_dim = fields.head_dim;
+    let layers = fields.num_hidden_layers;
+    let Some(sliding_window) = metadata
+        .optional_usize("attention.sliding_window")?
+        .filter(|&w| w > 0)
+    else {
+        return error("ricursive: attention.sliding_window must be > 0".to_string());
+    };
+    let slides = match metadata.sliding_pattern(layers)? {
+        Some(slides) => slides,
+        None => (0..layers).map(|i| i % 5 != 4).collect(),
+    };
+    if !slides.iter().any(|&s| s) {
+        return error("ricursive: no sliding window layer".to_string());
+    }
+    if let Some(rope_pat) = metadata.bool_array("attention.rope_pattern", layers)?
+        && rope_pat != slides
+    {
+        return error(
+            "ricursive: attention.rope_pattern must match sliding_window_pattern".to_string(),
+        );
+    }
+    let rope_theta = metadata
+        .optional_f64("rope.freq_base_swa")?
+        .or(metadata.optional_f64("rope.freq_base")?)
+        .unwrap_or(10_000.0);
+    let clamp_key = format!("{}.swiglu_clamp", metadata.architecture.as_str());
+    let swiglu_clamp: Option<Vec<f64>> = match metadata.optional_raw_f64_values(&clamp_key)? {
+        Some(arr) => Some(arr),
+        None => metadata
+            .optional_f64("swiglu_clamp")?
+            .filter(|&v| v > 0.0)
+            .map(|v| vec![v; layers]),
+    };
+    let mut config = fields.rms_json();
+    extend(
+        &mut config,
+        [
+            ("hidden_act", json!("silu")),
+            ("head_dim", json!(head_dim)),
+            ("sliding_window", json!(sliding_window)),
+            ("layer_types", json!(layer_type_names(slides))),
+            ("rope_theta", json!(rope_theta)),
+            (
+                "use_gated_attention",
+                json!(metadata.has_tensor_marker(".attn_gate.")),
+            ),
+            (
+                "use_valres",
+                json!(metadata.has_tensor_marker(".attn_vres_lambda.")),
+            ),
+        ],
+    );
+    if let Some(scale) = metadata.optional_f64("embedding_scale")?
+        && scale != 0.0
+    {
+        config.insert("embed_scale".to_string(), json!(scale));
+    }
+    if let Some(clamp) = swiglu_clamp {
+        config.insert("swiglu_clamp".to_string(), json!(clamp));
+    }
+    Ok(JsonValue::Object(config))
+}
+
 pub(super) fn build_mellum(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     if metadata.expert_gating()? == Some(ExpertGating::Sigmoid) {

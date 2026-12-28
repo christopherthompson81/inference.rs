@@ -309,6 +309,8 @@ pub struct DFlashConfig {
     pub num_target_layers: Option<usize>,
     pub sliding_window: Option<usize>,
     pub layer_types: Option<Vec<String>>,
+    pub rope_pattern: Option<Vec<bool>>,
+    pub no_rope_layers: Option<Vec<usize>>,
     pub is_causal: Option<bool>,
     // v1 checkpoints keep some fields at the top level instead of inside `dflash_config`
     pub block_size: Option<usize>,
@@ -753,6 +755,19 @@ impl DFlashConfig {
             .unwrap_or(sliding);
         let window = self.dflash_config.swa_window_size.or(self.sliding_window);
         (is_causal, sliding.then_some(window).flatten())
+    }
+
+    fn layer_has_rope(&self, layer_idx: usize) -> bool {
+        if let Some(pattern) = &self.rope_pattern {
+            return pattern.get(layer_idx).copied().unwrap_or(true);
+        }
+        if let Some(no_rope) = &self.no_rope_layers {
+            if no_rope.len() == self.num_hidden_layers {
+                return no_rope[layer_idx] != 0;
+            }
+            return !no_rope.contains(&layer_idx);
+        }
+        true
     }
 }
 
@@ -1683,6 +1698,7 @@ struct DFlashLayer {
     mlp_conv: Option<DynamicConv>,
     is_causal: bool,
     sliding_window: Option<usize>,
+    has_rope: bool,
     // per-head f32 attention sinks `[heads]`: a logit that takes softmax mass and adds no value
     sinks: Option<Tensor>,
 }
@@ -3563,6 +3579,7 @@ impl DFlashDraftModel {
                     .transpose()?,
                 is_causal,
                 sliding_window,
+                has_rope: cfg.layer_has_rope(i),
             });
         }
         let context = if cfg.is_inkling() {
@@ -4914,7 +4931,11 @@ impl DFlashDraftModel {
                     Some(norm) => norm.forward(&raw)?,
                     None => raw,
                 };
-                let k = self.rope(&k, &cos, &sin)?;
+                let k = if self.layers[i].has_rope {
+                    self.rope(&k, &cos, &sin)?
+                } else {
+                    k.contiguous()?
+                };
                 ks.push(k.squeeze(0)?);
             }
             Tensor::stack(&ks, 0)?
@@ -5702,7 +5723,9 @@ impl DFlashDraftModel {
                 .reshape((batch, block, self.num_kv_heads, self.head_dim))?
                 .transpose(1, 2)?;
             #[cfg(feature = "cuda")]
-            let fused_qk = if let Some((q_norm, k_norm)) = &layer.qk_norms {
+            let fused_qk = if layer.has_rope
+                && let Some((q_norm, k_norm)) = &layer.qk_norms
+            {
                 let cos = q_cos.reshape((batch * block, ()))?;
                 let sin = q_sin.reshape((batch * block, ()))?;
                 let output_layout = match attention_layout {
@@ -5741,9 +5764,13 @@ impl DFlashDraftModel {
                         }
                         None => (q_input.contiguous()?, k_input.contiguous()?),
                     };
-                    let (q, k) = inference_quant::rotary::apply_rotary_qk_preselected(
-                        &q, &k, q_cos, q_sin, true,
-                    )?;
+                    let (q, k) = if layer.has_rope {
+                        inference_quant::rotary::apply_rotary_qk_preselected(
+                            &q, &k, q_cos, q_sin, true,
+                        )?
+                    } else {
+                        (q, k)
+                    };
                     match attention_layout {
                         DraftAttentionLayout::HeadsFirst => (q.contiguous()?, k.contiguous()?),
                         #[cfg(all(feature = "cuda", target_family = "unix"))]
@@ -7801,5 +7828,54 @@ mod rope_order_tests {
             assert!((want - got).abs() < 1e-5, "{got} vs {want}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn layer_has_rope_respects_rope_pattern_and_no_rope_layers() {
+        let base = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "rms_norm_eps": 1e-6,
+            "vocab_size": 128
+        });
+        let parse = |extra: serde_json::Value| -> DFlashConfig {
+            let mut obj = base.clone();
+            obj.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(obj).unwrap()
+        };
+        let default_cfg = parse(serde_json::json!({}));
+        assert_eq!(
+            (0..4)
+                .map(|i| default_cfg.layer_has_rope(i))
+                .collect::<Vec<_>>(),
+            vec![true, true, true, true]
+        );
+        let pat_cfg = parse(serde_json::json!({ "rope_pattern": [true, false, true, false] }));
+        assert_eq!(
+            (0..4)
+                .map(|i| pat_cfg.layer_has_rope(i))
+                .collect::<Vec<_>>(),
+            vec![true, false, true, false]
+        );
+        let mask_cfg = parse(serde_json::json!({ "no_rope_layers": [1, 0, 1, 0] }));
+        assert_eq!(
+            (0..4)
+                .map(|i| mask_cfg.layer_has_rope(i))
+                .collect::<Vec<_>>(),
+            vec![true, false, true, false]
+        );
+        let idx_cfg = parse(serde_json::json!({ "no_rope_layers": [1, 3] }));
+        assert_eq!(
+            (0..4)
+                .map(|i| idx_cfg.layer_has_rope(i))
+                .collect::<Vec<_>>(),
+            vec![true, false, true, false]
+        );
     }
 }
