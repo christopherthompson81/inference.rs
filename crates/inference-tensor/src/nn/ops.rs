@@ -1741,6 +1741,16 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn layer_norm_on_vulkan_rounds_once() -> Result<()> {
+        let Ok(vulkan) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        check_layer_norm_rounds_once(&vulkan)?;
+        check_layer_norm_of_equal_values(&vulkan)
+    }
+
     // A half-precision running sum of a long row's exponentials stalls once it dwarfs each term
     #[test]
     fn half_precision_softmax_and_sum_accumulate_in_f32() -> Result<()> {

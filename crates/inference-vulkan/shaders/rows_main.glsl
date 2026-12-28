@@ -130,20 +130,26 @@ void main() {
             o[pc.o_off + row * pc.cols + c] = STORE(LOAD(x[base + c]) * scale * LOAD(alpha[pc.alpha_off + c]));
         }
     } else if (pc.op == LAYER_NORM) {
-        // the variance as E[x^2] - mean^2, as the CPU's
         float s = 0.0;
+        for (uint c = t; c < pc.cols; c += THREADS) {
+            s += LOAD(x[base + c]);
+        }
+        // sums about a rounded mean, since far from zero the squares cancel the variance's digits
+        float near = reduce(s, 0, SUM) / float(pc.cols);
+        s = 0.0;
         float s2 = 0.0;
         for (uint c = t; c < pc.cols; c += THREADS) {
-            float v = LOAD(x[base + c]);
+            float v = LOAD(x[base + c]) - near;
             s += v;
             s2 += v * v;
         }
         float mean = reduce(s, 0, SUM) / float(pc.cols);
-        float var = reduce(s2, 0, SUM) / float(pc.cols) - mean * mean;
+        float var = max(reduce(s2, 0, SUM) / float(pc.cols) - mean * mean, 0.0);
         float inv_std = 1.0 / sqrt(var + pc.eps);
         for (uint c = t; c < pc.cols; c += THREADS) {
             uint o_at = pc.o_off + row * pc.cols + c;
-            o[o_at] = STORE((LOAD(x[base + c]) - mean) * inv_std * LOAD(alpha[pc.alpha_off + c]) + LOAD(beta[pc.beta_off + c]));
+            float v = LOAD(x[base + c]) - near - mean;
+            o[o_at] = STORE(v * inv_std * LOAD(alpha[pc.alpha_off + c]) + LOAD(beta[pc.beta_off + c]));
         }
     } else if (pc.op == SOFTMAX) {
         // each thread's running max and sum of exp(x - max), rescaled to the row's max: one read before the write
