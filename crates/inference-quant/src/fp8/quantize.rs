@@ -1,6 +1,6 @@
 use float8::F8E4M3;
 use inference_tensor::nn::Linear;
-use inference_tensor::{DType, Result, Tensor};
+use inference_tensor::{D, DType, Result, Tensor};
 
 use super::FP8Linear;
 
@@ -42,6 +42,23 @@ impl FP8Linear {
             quantize_scale: scale.clone(),
             dequantize_scale: scale.recip()?,
         })
+    }
+
+    /// Quantizes each row along the last dimension with its own absmax, so rows never share a scale.
+    pub(super) fn quantize_per_row(data: &Tensor, dtype: DType) -> Result<(Tensor, Tensor)> {
+        let data = data.to_dtype(DType::BF16)?;
+        let absmax = data.abs()?.max_keepdim(D::Minus1)?;
+        let max_v = F8E4M3::MAX.to_f64();
+        let scale = (max_v / absmax)?
+            .clamp(F8E4M3::MIN.to_f32(), F8E4M3::MAX.to_f32())?
+            .to_dtype(DType::F32)?;
+        let to_cast = data.broadcast_mul(&scale.to_dtype(data.dtype())?)?;
+        let qw = if dtype == DType::F8E4M3 {
+            crate::scalar_fp8::ops::dtype_to_fp8(&to_cast)?
+        } else {
+            to_cast.to_dtype(dtype)?
+        };
+        Ok((qw, scale.recip()?))
     }
 
     pub(super) fn dequantize(&self, dtype: DType) -> Result<Linear> {
