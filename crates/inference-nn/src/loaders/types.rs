@@ -178,6 +178,13 @@ macro_rules! normal_loader_table {
                 loader: Mistral4Loader,
                 feature: "models-deepseek",
             },
+            MistralLarge4 {
+                cli: "mistral_large4",
+                hf: "MistralLarge4ForConditionalGeneration",
+                model_type: "mistral_large4",
+                loader: MistralLarge4Loader,
+                feature: "models-deepseek",
+            },
             NemoChonk {
                 cli: "nemochonk",
                 hf: "MistralLarge5ForCausalLM",
@@ -1062,6 +1069,7 @@ impl NormalLoaderType {
                 | Self::MinimaxM3
                 | Self::Beam
                 | Self::Mistral4
+                | Self::MistralLarge4
                 | Self::Dots1
                 | Self::Dots3Note
                 | Self::Rnd1

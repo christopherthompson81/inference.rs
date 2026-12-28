@@ -127,6 +127,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_mistral4,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::MistralLarge4,
+        build: build_mistral_large4,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::DeepSeekV3,
         build: build_deepseek_v3,
     },
@@ -3533,6 +3537,99 @@ fn build_mistral4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     }
     config["rope_parameters"] = rope;
     Ok(config)
+}
+
+fn build_mistral_large4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(1_000_000.0))?;
+    let num_layers = fields.num_hidden_layers;
+    let kv_lora_rank = metadata.required_usize("attention.kv_lora_rank")?;
+    let qk_rope_head_dim = metadata.required_usize("rope.dimension_count")?;
+    let key_len_mla = metadata.required_usize("attention.key_length_mla")?;
+    let v_head_dim = metadata.required_usize("attention.value_length_mla")?;
+    let qk_nope_head_dim = key_len_mla.saturating_sub(qk_rope_head_dim);
+    let moe_inter = metadata.required_uniform_usize("expert_feed_forward_length")?;
+    let n_experts = metadata.optional_usize("expert_count")?;
+    let top_k = metadata.optional_usize("expert_used_count")?;
+    let n_shared = metadata.optional_usize("expert_shared_count")?.unwrap_or(1);
+    let leading_dense = metadata
+        .optional_usize("leading_dense_block_count")?
+        .unwrap_or(0);
+    let routed_scaling = metadata
+        .optional_f64("expert_weights_scale")?
+        .unwrap_or(1.0);
+    let norm_topk_prob = metadata
+        .optional_bool("expert_weights_norm")?
+        .unwrap_or(true);
+
+    let dsa_heads = metadata.required_usize("attention.indexer.head_count")?;
+    let dsa_head_dim = metadata.required_usize("attention.indexer.key_length")?;
+    let dsa_topk = metadata.required_usize("attention.indexer.top_k")?;
+    let dsa_norm_eps = metadata
+        .optional_f64("attention.layer_norm_epsilon")?
+        .unwrap_or(1e-6);
+    let indexer_types = metadata
+        .bool_array("attention.indexer.types", num_layers)?
+        .unwrap_or_else(|| vec![true; num_layers]);
+    let rope_pattern = metadata
+        .bool_array("attention.rope_pattern", num_layers)?
+        .unwrap_or_else(|| vec![true; num_layers]);
+    let kv_source_map = match metadata.optional_usize_values("attention.kv_source_map")? {
+        Some(vals) if vals.len() == num_layers => vals,
+        _ => (0..num_layers).collect(),
+    };
+
+    let mut config = serde_json::Map::new();
+    config.insert("vocab_size".into(), json!(fields.vocab_size));
+    config.insert("hidden_size".into(), json!(fields.hidden_size));
+    config.insert("intermediate_size".into(), json!(fields.intermediate_size));
+    config.insert("moe_intermediate_size".into(), json!(moe_inter));
+    config.insert("num_hidden_layers".into(), json!(num_layers));
+    config.insert(
+        "num_attention_heads".into(),
+        json!(fields.num_attention_heads),
+    );
+    config.insert(
+        "max_position_embeddings".into(),
+        json!(fields.max_position_embeddings),
+    );
+    config.insert("rms_norm_eps".into(), json!(fields.norm_epsilon));
+    config.insert(
+        "tie_word_embeddings".into(),
+        json!(fields.tie_word_embeddings),
+    );
+    config.insert("rope_theta".into(), json!(fields.rope_theta));
+    config.insert("kv_lora_rank".into(), json!(kv_lora_rank));
+    config.insert("qk_nope_head_dim".into(), json!(qk_nope_head_dim));
+    config.insert("qk_rope_head_dim".into(), json!(qk_rope_head_dim));
+    config.insert("v_head_dim".into(), json!(v_head_dim));
+    config.insert(
+        "dsa".into(),
+        json!({
+            "n_heads": dsa_heads,
+            "head_dim": dsa_head_dim,
+            "topk": dsa_topk,
+            "norm_eps": dsa_norm_eps,
+            "match_nope": true,
+            "ssmax_scaling": true,
+        }),
+    );
+    config.insert("indexer_types".into(), json!(indexer_types));
+    config.insert("rope_pattern".into(), json!(rope_pattern));
+    config.insert("kv_source_map".into(), json!(kv_source_map));
+    config.insert("first_k_dense_replace".into(), json!(leading_dense));
+    if let Some(n) = n_experts {
+        config.insert("n_routed_experts".into(), json!(n));
+    }
+    if let Some(k) = top_k {
+        config.insert("num_experts_per_tok".into(), json!(k));
+    }
+    config.insert("n_shared_experts".into(), json!(n_shared));
+    config.insert("routed_scaling_factor".into(), json!(routed_scaling));
+    config.insert("norm_topk_prob".into(), json!(norm_topk_prob));
+    if let Some(cap) = metadata.optional_f64("final_logit_softcapping")? {
+        config.insert("softmax_tanh_gating".into(), json!(cap));
+    }
+    Ok(JsonValue::Object(config))
 }
 
 fn build_deepseek_v3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
@@ -7352,8 +7449,8 @@ mod tests {
     mod models {
         pub use inference_models_deepseek::{
             bailing_moe_v3, deepseek, deepseek_v4, dots3_note, glm_loop, glm_moe_dsa, glm4,
-            glm4_moe, glm4_moe_lite, hy4, hy4_flash, kimi_k3, kimi_linear, minicpm3, mistral4, plm,
-            sarvam_mla,
+            glm4_moe, glm4_moe_lite, hy4, hy4_flash, kimi_k3, kimi_linear, minicpm3,
+            mistral_large4, mistral4, plm, sarvam_mla,
         };
         pub use inference_models_gemma::{gemma, gemma2};
         pub use inference_models_llama::{
@@ -7452,6 +7549,7 @@ mod tests {
                 | NormalLoaderType::Phi3_5MoE
                 | NormalLoaderType::DeepSeekV2
                 | NormalLoaderType::Mistral4
+                | NormalLoaderType::MistralLarge4
                 | NormalLoaderType::Hy4
                 | NormalLoaderType::BailingMoe
                 | NormalLoaderType::BailingMoeV2
@@ -7820,6 +7918,7 @@ mod tests {
             loader,
             NormalLoaderType::DeepSeekV2
                 | NormalLoaderType::Mistral4
+                | NormalLoaderType::MistralLarge4
                 | NormalLoaderType::Hy4
                 | NormalLoaderType::Hy4Flash
                 | NormalLoaderType::BailingMoeV3
@@ -7852,6 +7951,7 @@ mod tests {
             if matches!(
                 loader,
                 NormalLoaderType::DeepSeekV32
+                    | NormalLoaderType::MistralLarge4
                     | NormalLoaderType::GlmMoeDsa
                     | NormalLoaderType::GlmLoop
                     | NormalLoaderType::Glm5Next
@@ -8359,6 +8459,11 @@ mod tests {
             NormalLoaderType::Mistral4 => {
                 assert_deserializes(loader, config, models::mistral4::Mistral4Config::from_json)
             }
+            NormalLoaderType::MistralLarge4 => assert_deserializes(
+                loader,
+                config,
+                models::mistral_large4::MistralLarge4Config::from_json,
+            ),
             NormalLoaderType::Hy4 => {
                 assert_deserializes(loader, config, models::hy4::Config::from_json)
             }
