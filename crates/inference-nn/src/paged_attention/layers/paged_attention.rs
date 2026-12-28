@@ -909,31 +909,26 @@ fn prefix_gather_causal_mask(
     device: &Device,
 ) -> Result<AttentionMask> {
     let batch = query_lens.len();
-    let mut mask = Vec::with_capacity(batch * q_max * kv_max);
-    for (batch_idx, (&q_len, &kv_len)) in query_lens.iter().zip(kv_lens.iter()).enumerate() {
-        let prefix_len = kv_len.saturating_sub(q_len);
-        for q_idx in 0..q_max {
-            for kv_idx in 0..kv_max {
-                let masked = if q_idx >= q_len {
-                    kv_idx != 0
-                } else if kv_idx >= kv_len {
-                    true
-                } else {
-                    let q_pos = prefix_len + q_idx;
-                    let future = kv_idx > q_pos;
-                    let too_old = sliding_window
-                        .is_some_and(|window| q_pos >= window && kv_idx <= q_pos - window)
-                        && !keep.is_some_and(|keep| kv_idx < keep[batch_idx]);
-                    let mm_prefix = mm_prefix_ranges
-                        .and_then(|ranges| ranges.get(batch_idx))
-                        .is_some_and(|ranges| {
-                            ranges.iter().any(|&(start, end)| {
-                                q_pos >= start && q_pos < end && kv_idx >= start && kv_idx < end
-                            })
-                        });
-                    (future || too_old) && !mm_prefix
-                };
-                mask.push(if masked { f32::NEG_INFINITY } else { 0.0 });
+    let mut mask = vec![f32::NEG_INFINITY; batch * q_max * kv_max];
+    // whole ranges at a time: a long prompt's chunk has tens of millions of cells, in every layer
+    for (row_idx, row) in mask.chunks_exact_mut(kv_max.max(1)).enumerate() {
+        let (batch_idx, q_idx) = (row_idx / q_max, row_idx % q_max);
+        let (q_len, kv_len) = (query_lens[batch_idx], kv_lens[batch_idx]);
+        if q_idx >= q_len {
+            row[0] = 0.0;
+            continue;
+        }
+        let q_pos = kv_len.saturating_sub(q_len) + q_idx;
+        let seen = (q_pos + 1).min(kv_len);
+        let oldest = sliding_window.map_or(0, |window| (q_pos + 1).saturating_sub(window));
+        row[oldest.min(seen)..seen].fill(0.0);
+        if let Some(keep) = keep {
+            row[..keep[batch_idx].min(seen)].fill(0.0);
+        }
+        let ranges = mm_prefix_ranges.and_then(|ranges| ranges.get(batch_idx));
+        for &(start, end) in ranges.into_iter().flatten() {
+            if (start..end).contains(&q_pos) {
+                row[start.min(kv_len)..end.min(kv_len)].fill(0.0);
             }
         }
     }
