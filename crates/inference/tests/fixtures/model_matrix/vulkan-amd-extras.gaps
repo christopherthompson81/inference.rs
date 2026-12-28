@@ -13,9 +13,8 @@ gguf_llama_iq4_kt bf16 widened:convert_bf16
 gguf_llama_iq4_kt f16 off widened:convert_f16,widen_f16
 gguf_llama_mxfp4 bf16 widened:convert_bf16
 gguf_llama_mxfp4 f16 widened:convert_f16,widen_f16
-gguf_llama_nvfp4 f32 off
 gguf_llama_nvfp4 bf16 widened:convert_bf16
-gguf_llama_nvfp4 f16 off widened:convert_f16,widen_f16
+gguf_llama_nvfp4 f16 widened:convert_f16,widen_f16
 isq_llama_q8_0 bf16 widened:convert_bf16
 isq_llama_q8_0 f16 widened:convert_f16,widen_f16
 isq_llama_q4_k bf16 widened:convert_bf16
@@ -34,11 +33,11 @@ jamba bf16 off widened:convert_bf16
 jamba f16 widened:convert_f16,widen_f16
 granite_moe bf16 widened:convert_bf16
 granite_moe f16 widened:convert_f16,widen_f16
-olmoe bf16 off widened:convert_bf16
+olmoe bf16 widened:convert_bf16
 olmoe f16 widened:convert_f16,widen_f16
 inkling2 bf16 widened:convert_bf16
 inkling2 f16 widened:convert_f16,widen_f16
 nemotron_omni bf16 widened:convert_bf16
 nemotron_omni f16 widened:convert_f16,widen_f16
-voxtral_realtime bf16 widened:convert_bf16
+voxtral_realtime bf16 off widened:convert_bf16
 voxtral_realtime f16 widened:convert_f16,widen_f16
