@@ -3224,6 +3224,7 @@ pub struct Mlp {
     merged_gate_up: Option<crate::ops::MergedDenseProjection>,
     act: Activation,
     swiglu_clamp: Option<f64>,
+    has_bias: bool,
     params: Vec<usize>,
 }
 
@@ -3355,6 +3356,7 @@ impl Mlp {
             merged_gate_up,
             act: hidden_act,
             swiglu_clamp: None,
+            has_bias: bias,
             params: vec![hidden_size, intermediate_size],
         })
     }
@@ -3440,6 +3442,7 @@ impl Mlp {
             merged_gate_up,
             act: hidden_act,
             swiglu_clamp: None,
+            has_bias: false,
             params: vec![hidden_size, intermediate_size],
         })
     }
@@ -3558,6 +3561,50 @@ impl Mlp {
         }
     }
 
+    /// Computes `down(act(gate(xs)) * up(xs))` in F32 without overflowing F16, keeping `down`'s
+    /// weights in F16 by per-row rescaling the F32 gated intermediate before `down` and restoring
+    /// the scale in F32 afterwards.
+    pub fn forward_f16_wide(&self, xs: &Tensor) -> Result<Option<Tensor>> {
+        if xs.dtype() != DType::F16 || self.has_bias {
+            return Ok(None);
+        }
+        let (gate, up) = if let Some(merged_gate_up) = &self.merged_gate_up {
+            match merged_gate_up.forward_packed(xs)? {
+                Some(gate_up) => {
+                    let split = gate_up.dim(D::Minus1)? / 2;
+                    (
+                        gate_up.narrow(D::Minus1, 0, split)?,
+                        gate_up.narrow(D::Minus1, split, split)?,
+                    )
+                }
+                None => {
+                    let mut gate_up = merged_gate_up.forward(xs)?.into_iter();
+                    (gate_up.next().unwrap(), gate_up.next().unwrap())
+                }
+            }
+        } else {
+            inference_quant::with_shared_input(|| {
+                Ok((self.gate.forward(xs)?, self.up.forward(xs)?))
+            })?
+        };
+        let (mut gate, mut up) = (gate.to_dtype(DType::F32)?, up.to_dtype(DType::F32)?);
+        if let Some(limit) = self.swiglu_clamp {
+            gate = gate.minimum(limit)?;
+            up = up.clamp(-limit, limit)?;
+        }
+        let inter = (self.act.forward(&gate)? * up)?;
+        // Cap each row's peak entering F16 `down` so the matmul cannot exceed f16::MAX (65504).
+        const F16_DOWN_CAP: f64 = 32.0;
+        let scale = (inter.abs()?.max_keepdim(D::Minus1)? / F16_DOWN_CAP)?.maximum(1.0f64)?;
+        let inter_f16 = inter.broadcast_div(&scale)?.to_dtype(DType::F16)?;
+        let out_f32 = self
+            .down
+            .forward(&inter_f16)?
+            .to_dtype(DType::F32)?
+            .broadcast_mul(&scale)?;
+        Ok(Some(out_f32))
+    }
+
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let res = if let Some(merged_gate_up) = &self.merged_gate_up {
             match merged_gate_up.forward_packed(xs)? {
@@ -3586,6 +3633,9 @@ impl MlpLayer for Mlp {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let res = self.forward(xs)?;
         Ok(res)
+    }
+    fn forward_f16_wide(&self, xs: &Tensor) -> Result<Option<Tensor>> {
+        self.forward_f16_wide(xs)
     }
     fn clone(&self) -> Box<dyn MlpLayer> {
         Box::new(Clone::clone(self))
@@ -3635,6 +3685,7 @@ impl MlpLayer for Mlp {
             merged_gate_up: None,
             act: self.act,
             swiglu_clamp: self.swiglu_clamp,
+            has_bias: self.has_bias,
             params: self.params.clone(),
         }))
     }

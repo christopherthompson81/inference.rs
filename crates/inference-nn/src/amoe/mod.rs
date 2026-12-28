@@ -243,6 +243,10 @@ fn install_anymoe_layers(
 
 pub trait MlpLayer: Send + Sync + AnyMoeTrainableLayer {
     fn forward(&self, xs: &Tensor) -> Result<Tensor>;
+    /// Overflow-safe F32 output for F16 inputs (used by post-norm layers before their RMS norm).
+    fn forward_f16_wide(&self, _xs: &Tensor) -> Result<Option<Tensor>> {
+        Ok(None)
+    }
     fn clone(&self) -> Box<dyn MlpLayer>;
     /// WARNING: The deltas are not a struct but are instead assumed to
     /// be correctly ordered! for that model and it's implementation details

@@ -6,8 +6,11 @@ deepseek_ocr bf16 5.4602e-2
 deepseek_ocr f16 3.5796e-3
 deepseek_ocr f32 3.5796e-3
 exaone4_5_vl bf16 1.9647e-2
-exaone4_5_vl f16 2.2272e-3
-exaone4_5_vl f32 2.2272e-3
+exaone4_5_vl f16 2.2292e-3
+exaone4_5_vl f32 2.2292e-3
+exaone4_5_vl_stripes bf16 1.8259e-2
+exaone4_5_vl_stripes f16 2.7243e-3
+exaone4_5_vl_stripes f32 2.7243e-3
 fish_realtime bf16 4.9763e-2
 fish_realtime f16 6.2968e-3
 fish_realtime f32 6.2968e-3
