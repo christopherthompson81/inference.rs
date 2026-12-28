@@ -105,15 +105,30 @@ pub fn write_tiny_gguf_with_head(
     extra: &[(&str, gguf_file::Value)],
     head: GgmlDType,
 ) -> anyhow::Result<()> {
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(checkpoint.join("config.json"))?)?;
+    let dim = |key: &str, default: usize| {
+        config
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .map_or(default, |v| v as usize)
+    };
+    let hidden = dim("hidden_size", HIDDEN);
+    let layers = dim("num_hidden_layers", LAYERS);
+    let intermediate = dim("intermediate_size", INTERMEDIATE as usize);
+    let heads = dim("num_attention_heads", HEADS);
+    let kv_heads = dim("num_key_value_heads", KV_HEADS);
+    let head_dim = hidden / heads;
+
     let weights =
         inference_tensor::safetensors::load(checkpoint.join("model.safetensors"), &Device::Cpu)?;
     let mut tensors = Vec::new();
     for (name, tensor) in &weights {
         let gguf = gguf_name(name).ok_or_else(|| anyhow::anyhow!("no GGUF name for `{name}`"))?;
         let tensor = if gguf.ends_with("attn_q.weight") {
-            to_adjacent_rope_rows(tensor, HEADS)?
+            to_adjacent_rope_rows(tensor, heads)?
         } else if gguf.ends_with("attn_k.weight") {
-            to_adjacent_rope_rows(tensor, KV_HEADS)?
+            to_adjacent_rope_rows(tensor, kv_heads)?
         } else {
             tensor.clone()
         };
@@ -133,20 +148,20 @@ pub fn write_tiny_gguf_with_head(
         ("llama.vocab_size", gguf_file::Value::U32(VOCAB)),
         (
             "llama.embedding_length",
-            gguf_file::Value::U32(HIDDEN as u32),
+            gguf_file::Value::U32(hidden as u32),
         ),
-        ("llama.block_count", gguf_file::Value::U32(LAYERS as u32)),
+        ("llama.block_count", gguf_file::Value::U32(layers as u32)),
         (
             "llama.feed_forward_length",
-            gguf_file::Value::U32(INTERMEDIATE),
+            gguf_file::Value::U32(intermediate as u32),
         ),
         (
             "llama.attention.head_count",
-            gguf_file::Value::U32(HEADS as u32),
+            gguf_file::Value::U32(heads as u32),
         ),
         (
             "llama.attention.head_count_kv",
-            gguf_file::Value::U32(KV_HEADS as u32),
+            gguf_file::Value::U32(kv_heads as u32),
         ),
         (
             "llama.attention.layer_norm_rms_epsilon",
@@ -155,7 +170,7 @@ pub fn write_tiny_gguf_with_head(
         ("llama.rope.freq_base", gguf_file::Value::F32(ROPE_THETA)),
         (
             "llama.rope.dimension_count",
-            gguf_file::Value::U32(HEAD_DIM as u32),
+            gguf_file::Value::U32(head_dim as u32),
         ),
         (
             "tokenizer.ggml.tokens",

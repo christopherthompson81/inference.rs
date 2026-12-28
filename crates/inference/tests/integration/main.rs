@@ -128,6 +128,8 @@ mod sortformer_tiny;
 mod speech_drawn;
 mod speech_published;
 mod t5_tiny;
+#[cfg(all(feature = "cuda", feature = "nccl"))]
+mod tensor_parallel_tiny;
 mod tiny_harness;
 mod tiny_models;
 mod tool_definitions_tiny;

@@ -173,6 +173,12 @@ pub fn is_daemon() -> bool {
 }
 
 pub fn nccl_daemon_replicator(request_sender: Sender<Request>) {
+    let _ = nccl_daemon_replicator_handle(request_sender);
+}
+
+pub(crate) fn nccl_daemon_replicator_handle(
+    request_sender: Sender<Request>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let rt = Runtime::new().unwrap();
         rt.block_on(async move {
@@ -211,14 +217,24 @@ pub fn nccl_daemon_replicator(request_sender: Sender<Request>) {
                             continue;
                         }
                     };
+                    let terminate = matches!(req, Request::Terminate);
                     handle_daemon_request(req, &dispatch).await;
+                    if terminate {
+                        break;
+                    }
                 }
             }
         });
-    });
+    })
 }
 
 pub fn nccl_daemon_replicator_inference(inference: Arc<crate::InferenceRs>) {
+    let _ = nccl_daemon_replicator_inference_handle(inference);
+}
+
+pub(crate) fn nccl_daemon_replicator_inference_handle(
+    inference: Arc<crate::InferenceRs>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let rt = Runtime::new().unwrap();
         rt.block_on(async move {
@@ -257,14 +273,24 @@ pub fn nccl_daemon_replicator_inference(inference: Arc<crate::InferenceRs>) {
                             continue;
                         }
                     };
+                    let terminate = matches!(req, Request::Terminate);
                     handle_daemon_request(req, &dispatch).await;
+                    if terminate {
+                        break;
+                    }
                 }
             }
         });
-    });
+    })
 }
 
 pub fn ring_daemon_replicator(request_sender: Sender<Request>) {
+    let _ = ring_daemon_replicator_handle(request_sender);
+}
+
+pub(crate) fn ring_daemon_replicator_handle(
+    request_sender: Sender<Request>,
+) -> std::thread::JoinHandle<()> {
     let ring_config = RingConfig::load();
 
     let master_ip = ring_config.master_ip();
@@ -297,14 +323,24 @@ pub fn ring_daemon_replicator(request_sender: Sender<Request>) {
                             continue;
                         }
                     };
+                    let terminate = matches!(req, Request::Terminate);
                     handle_daemon_request(req, &dispatch).await;
+                    if terminate {
+                        break;
+                    }
                 }
             }
         });
-    });
+    })
 }
 
 pub fn ring_daemon_replicator_inference(inference: Arc<crate::InferenceRs>) {
+    let _ = ring_daemon_replicator_inference_handle(inference);
+}
+
+pub(crate) fn ring_daemon_replicator_inference_handle(
+    inference: Arc<crate::InferenceRs>,
+) -> std::thread::JoinHandle<()> {
     let ring_config = RingConfig::load();
 
     let master_ip = ring_config.master_ip();
@@ -337,11 +373,15 @@ pub fn ring_daemon_replicator_inference(inference: Arc<crate::InferenceRs>) {
                             continue;
                         }
                     };
+                    let terminate = matches!(req, Request::Terminate);
                     handle_daemon_request(req, &dispatch).await;
+                    if terminate {
+                        break;
+                    }
                 }
             }
         });
-    });
+    })
 }
 
 // Boxed so the request handling below compiles once for all four replicators.

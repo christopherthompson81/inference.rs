@@ -860,18 +860,16 @@ impl InferenceRs {
         };
 
         if distributed::is_daemon() && !defer_daemon_start {
+            let mut engine_instance = engine_instance;
             let request_sender = engine_instance.sender.clone();
-
-            if cfg!(feature = "ring") {
-                // Ring daemon replicator
-                distributed::ring_daemon_replicator(request_sender);
+            let handle = if cfg!(feature = "ring") {
+                distributed::ring_daemon_replicator_handle(request_sender)
             } else {
-                // NCCL daemon replicator
-                distributed::nccl_daemon_replicator(request_sender);
-            }
-
-            #[allow(clippy::empty_loop)]
-            loop {}
+                distributed::nccl_daemon_replicator_handle(request_sender)
+            };
+            let _ = handle.join();
+            engine_instance.join();
+            std::process::exit(0);
         }
 
         // Determine if the current runtime is multi-threaded, as blocking operations are not allowed in single-threaded mode
@@ -1164,14 +1162,14 @@ impl InferenceRs {
     }
 
     pub fn run_daemon_replicator_forever(self: Arc<Self>) -> ! {
-        if cfg!(feature = "ring") {
-            distributed::ring_daemon_replicator_inference(self);
+        let handle = if cfg!(feature = "ring") {
+            distributed::ring_daemon_replicator_inference_handle(self.clone())
         } else {
-            distributed::nccl_daemon_replicator_inference(self);
-        }
-
-        #[allow(clippy::empty_loop)]
-        loop {}
+            distributed::nccl_daemon_replicator_inference_handle(self.clone())
+        };
+        let _ = handle.join();
+        drop(self);
+        std::process::exit(0);
     }
 
     pub fn maybe_log_request(this: Arc<Self>, repr: String) {

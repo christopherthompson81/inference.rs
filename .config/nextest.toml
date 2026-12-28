@@ -104,9 +104,9 @@ not (
 """
 
 # These read the device's free memory (a load's footprint, and filling the card to force an eviction), which other
-# tests' allocations would move, so each runs alone.
+# tests' allocations would move, so each runs alone. NCCL tests share a fixed daemon socket and both GPUs.
 [[profile.cuda.overrides]]
-filter = 'package(inference) & test(/^llama_tiny::(a_cuda_model_reports_its_memory|a_full_device_evicts_the_idle_model|a_removed_cuda_model_frees_its_memory_before_returning)$/)'
+filter = 'package(inference) & test(/^llama_tiny::(a_cuda_model_reports_its_memory|a_full_device_evicts_the_idle_model|a_removed_cuda_model_frees_its_memory_before_returning)$|^tensor_parallel_tiny::/)'
 threads-required = 'num-test-threads'
 
 # The longest tests of the crates that run last: started in turn, each would run on alone after the rest.

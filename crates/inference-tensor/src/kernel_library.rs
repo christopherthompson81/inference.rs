@@ -160,15 +160,29 @@ pub(crate) fn runs_on(arch: &str, cc: usize) -> bool {
     }
 }
 
+#[cfg(unix)]
+static PROCESS_ARCH_DIR: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+
+/// Pins the process's kernel arch dir (`sm86`) to the compute capabilities of the devices it will use.
+#[cfg(unix)]
+pub fn select_arch_for_caps(caps: &[usize]) -> Result<&'static str, String> {
+    PROCESS_ARCH_DIR
+        .get_or_init(|| {
+            pick_arch(built_archs(), caps).map(|arch| format!("{ARCH_DIR_PREFIX}{arch}"))
+        })
+        .as_deref()
+        .map_err(Clone::clone)
+}
+
 /// The arch dir (`sm86`) this process opens kernel libraries from, or why there is none.
 #[cfg(unix)]
 pub fn process_arch_dir() -> Result<&'static str, String> {
-    static DIR: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        pick_arch(built_archs(), device_caps()).map(|arch| format!("{ARCH_DIR_PREFIX}{arch}"))
-    })
-    .as_deref()
-    .map_err(Clone::clone)
+    PROCESS_ARCH_DIR
+        .get_or_init(|| {
+            pick_arch(built_archs(), device_caps()).map(|arch| format!("{ARCH_DIR_PREFIX}{arch}"))
+        })
+        .as_deref()
+        .map_err(Clone::clone)
 }
 
 /// Where `lib<name>.so` is looked for, under `arch_dir` (`sm86`) of: the override, this code's dir, its `kernels/`, the build's.
