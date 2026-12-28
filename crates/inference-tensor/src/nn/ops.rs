@@ -878,7 +878,9 @@ impl crate::CustomOp2 for RmsNorm {
         if !(l1.is_contiguous() && l2.is_contiguous()) {
             crate::bail!("Non contiguous rmsnorm is not implemented");
         }
-        Ok((s1.rms_norm(l1, s2, l2, self.eps)?, l1.shape().clone()))
+        const NAMES: [&str; 3] = ["rms_norm_f32", "rms_norm_f16", "rms_norm_bf16"];
+        let out = s1.row_norm(NAMES, l1, &[(s2, l2)], self.eps)?;
+        Ok((out, l1.shape().clone()))
     }
 }
 
@@ -1022,16 +1024,18 @@ impl crate::CustomOp3 for LayerNorm {
             src.par_chunks(dim_m1)
                 .zip(dst.par_chunks_mut(dim_m1))
                 .for_each(|(src, dst)| {
-                    let mut sum = 0f32;
-                    let mut sum2 = 0f32;
+                    // f64, or a mean far from zero cancels the variance's digits
+                    let mut sum = 0f64;
+                    let mut sum2 = 0f64;
                     for v in src {
-                        let v = v.as_();
+                        let v = f64::from(v.as_());
                         sum += v;
                         sum2 += v * v;
                     }
-                    let mean = sum / dim_m1 as f32;
-                    let var = sum2 / dim_m1 as f32 - mean * mean;
-                    let inv_std = (var + eps).sqrt().recip();
+                    let mean = sum / dim_m1 as f64;
+                    let var = (sum2 / dim_m1 as f64 - mean * mean).max(0.);
+                    let inv_std = (var + f64::from(eps)).sqrt().recip() as f32;
+                    let mean = mean as f32;
                     for ((d, s), (alpha, beta)) in
                         dst.iter_mut().zip(src.iter()).zip(alpha.iter().zip(beta))
                     {
@@ -1145,50 +1149,12 @@ impl crate::CustomOp3 for LayerNorm {
         s3: &crate::MetalStorage,
         l3: &Layout,
     ) -> Result<(crate::MetalStorage, Shape)> {
-        use crate::backend::BackendStorage;
-        let device = s1.device();
-        let encoder = device.command_encoder()?;
-        encoder.set_label("layernorm");
-        let kernels = device.kernels();
-        let name = match (s1.dtype(), s2.dtype(), s3.dtype()) {
-            (DType::F32, DType::F32, DType::F32) => "layernorm_f32",
-            (DType::F16, DType::F16, DType::F16) => "layernorm_f16",
-            (DType::BF16, DType::BF16, DType::BF16) => "layernorm_bf16",
-            (dt1, dt2, dt3) => {
-                crate::bail!("layernorm is not implemented for {dt1:?} {dt2:?} {dt3:?}")
-            }
-        };
-
         if !(l1.is_contiguous() && l2.is_contiguous() && l3.is_contiguous()) {
             crate::bail!("Non contiguous layernorm is not implemented");
         }
-
-        let last_dim = l1.dims()[l1.shape().rank() - 1];
-        let elem_count = l1.shape().elem_count();
-        let output = device
-            .new_buffer_builder()
-            .with_size_for(elem_count, s1.dtype())
-            .with_label("layernorm")
-            .build()?;
-        candle_metal_kernels::call_layer_norm(
-            device.metal_device(),
-            &encoder,
-            kernels,
-            name,
-            elem_count,
-            last_dim,
-            self.eps,
-            s1.buffer(),
-            l1.start_offset() * s1.dtype().size_in_bytes(),
-            s2.buffer(),
-            l2.start_offset() * s2.dtype().size_in_bytes(),
-            s3.buffer(),
-            l3.start_offset() * s3.dtype().size_in_bytes(),
-            &output,
-        )
-        .map_err(crate::Error::wrap)?;
-        let newstorage = crate::MetalStorage::new(output, device.clone(), elem_count, s1.dtype());
-        Ok((newstorage, l1.shape().clone()))
+        const NAMES: [&str; 3] = ["layer_norm_f32", "layer_norm_f16", "layer_norm_bf16"];
+        let out = s1.row_norm(NAMES, l1, &[(s2, l2), (s3, l3)], self.eps)?;
+        Ok((out, l1.shape().clone()))
     }
 }
 
@@ -1571,7 +1537,8 @@ fn from_start(mask: &Tensor) -> Result<Tensor> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{D, DType, Device, Result, Tensor};
+    use crate::nn::LayerNorm;
+    use crate::{D, DType, Device, Module, Result, Tensor};
 
     #[cfg(feature = "metal")]
     #[test]
@@ -1686,6 +1653,91 @@ mod tests {
         let empty = Tensor::zeros((0, 8), DType::BF16, &metal)?;
         let alpha = Tensor::ones(8, DType::BF16, &metal)?;
         assert_eq!(super::rms_norm(&empty, &alpha, 1e-6)?.dims(), [0, 8]);
+        Ok(())
+    }
+
+    fn check_layer_norm_rounds_once(device: &Device) -> Result<()> {
+        const ROWS: usize = 40;
+        const EPS: f64 = 1e-5;
+        const SLACK: f64 = 1.05;
+        // the last is wider than one pass of Metal's largest threadgroup
+        for dim in [1, 7, 64, 130, 700, 2048, 9001] {
+            for mean in [0f32, 5., 100.] {
+                // a few of f32's roundings of the mean, which dividing by the deviation scales
+                let mean_error = f64::from(mean) * 4e-6 + 1e-6;
+                // the rows start inside a larger buffer
+                let xs = Tensor::randn(mean, 1., (ROWS + 1, dim), &Device::Cpu)?;
+                let alpha = Tensor::rand(0.5f32, 2., dim, &Device::Cpu)?;
+                let beta = Tensor::randn(0f32, 0.1, dim, &Device::Cpu)?;
+                for (dtype, half_ulp) in [
+                    (DType::F32, 1e-5),
+                    (DType::F16, f64::powi(2., -11)),
+                    (DType::BF16, f64::powi(2., -8)),
+                ] {
+                    let xs = xs.to_dtype(dtype)?.narrow(0, 1, ROWS)?;
+                    let (alpha, beta) = (alpha.to_dtype(dtype)?, beta.to_dtype(dtype)?);
+                    let (a, b) = (alpha.to_dtype(DType::F64)?, beta.to_dtype(DType::F64)?);
+                    let x = xs.to_dtype(DType::F64)?;
+                    let x = x.broadcast_sub(&x.mean_keepdim(1)?)?;
+                    let std = (x.sqr()?.mean_keepdim(1)? + EPS)?.sqrt()?;
+                    let scaled = x.broadcast_div(&std)?.broadcast_mul(&a)?;
+                    let floor = (std.recip()? * mean_error)?;
+                    let (alpha, beta) = (alpha.to_device(device)?, beta.to_device(device)?);
+                    let biased = LayerNorm::new(alpha.clone(), beta, EPS);
+                    let unbiased = LayerNorm::new_no_bias(alpha, EPS);
+                    for (norm, want) in [(biased, scaled.broadcast_add(&b)?), (unbiased, scaled)] {
+                        let got = norm.forward(&xs.to_device(device)?)?;
+                        assert_eq!(got.dtype(), dtype);
+                        let got = got.to_device(&Device::Cpu)?.to_dtype(DType::F64)?;
+                        let allowed = (want.abs()? * (half_ulp * SLACK))?.broadcast_add(&floor)?;
+                        let worst = (got - &want)?.abs()?.div(&allowed)?.max_all()?;
+                        let worst = worst.to_scalar::<f64>()?;
+                        let bias = norm.bias().is_some();
+                        assert!(
+                            worst <= 1.,
+                            "{dtype:?} dim {dim} mean {mean} bias {bias}: {worst} of one rounding"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // their variance is 0, and a rounding below it had no square root
+    fn check_layer_norm_of_equal_values(device: &Device) -> Result<()> {
+        for dim in [768, 4096] {
+            let alpha = Tensor::ones(dim, DType::F32, device)?;
+            let beta = Tensor::full(0.5f32, dim, device)?.contiguous()?;
+            for value in [3.7f32, 100.1, 1000.3] {
+                let xs = Tensor::full(value, (1, dim), device)?.contiguous()?;
+                let got = super::layer_norm(&xs, &alpha, &beta, 1e-5)?.to_vec2::<f32>()?;
+                assert!(got[0].iter().all(|&y| y == 0.5), "{value} dim {dim}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn layer_norm_rounds_once() -> Result<()> {
+        check_layer_norm_rounds_once(&Device::Cpu)?;
+        check_layer_norm_of_equal_values(&Device::Cpu)
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn layer_norm_on_metal_rounds_once() -> Result<()> {
+        let Ok(metal) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        check_layer_norm_rounds_once(&metal)?;
+        check_layer_norm_of_equal_values(&metal)?;
+        let empty = Tensor::zeros((0, 8), DType::BF16, &metal)?;
+        let ones = Tensor::ones(8, DType::BF16, &metal)?;
+        assert_eq!(
+            super::layer_norm(&empty, &ones, &ones, 1e-5)?.dims(),
+            [0, 8]
+        );
         Ok(())
     }
 

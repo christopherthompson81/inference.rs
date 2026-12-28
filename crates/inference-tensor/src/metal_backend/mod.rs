@@ -1992,62 +1992,75 @@ struct GroupedConv1dParams {
     kernel_strides: [u32; 3],
 }
 
-// `RmsNormParams` in rms_norm.metal
+// `RmsNormParams` in rms_norm.metal and `LayerNormParams` in layer_norm.metal
 #[repr(C)]
-struct RmsNormParams {
+struct RowNormParams {
     dim: u32,
     eps: f32,
 }
 
-// `READS` in rms_norm.metal
-const RMS_NORM_READS: usize = 8;
+// `READS` in rms_norm.metal and layer_norm.metal
+const ROW_NORM_READS: usize = 8;
 const SIMD_WIDTH: usize = 32;
 
 impl MetalStorage {
-    // contiguous rows of `weight`'s length
-    pub(crate) fn rms_norm(
+    // contiguous rows of the scales' length; `names` are the kernel's in f32, f16 and bf16
+    pub(crate) fn row_norm(
         &self,
+        names: [&'static str; 3],
         layout: &Layout,
-        weight: &Self,
-        weight_l: &Layout,
+        scales: &[(&Self, &Layout)],
         eps: f32,
     ) -> Result<Self> {
-        let name = match (self.dtype, weight.dtype) {
-            (DType::F32, DType::F32) => "rms_norm_f32",
-            (DType::F16, DType::F16) => "rms_norm_f16",
-            (DType::BF16, DType::BF16) => "rms_norm_bf16",
-            (dt1, dt2) => crate::bail!("rmsnorm is not implemented for {dt1:?} {dt2:?}"),
+        let name = match self.dtype {
+            _ if scales.iter().any(|(scale, _)| scale.dtype != self.dtype) => None,
+            DType::F32 => Some(names[0]),
+            DType::F16 => Some(names[1]),
+            DType::BF16 => Some(names[2]),
+            _ => None,
         };
-        let (count, dim) = (layout.shape().elem_count(), weight_l.shape().elem_count());
+        let Some(name) = name else {
+            let dtypes: Vec<_> = scales.iter().map(|(scale, _)| scale.dtype).collect();
+            crate::bail!(
+                "{} is not implemented for {:?} {dtypes:?}",
+                names[0],
+                self.dtype
+            )
+        };
+        let (count, dim) = (
+            layout.shape().elem_count(),
+            scales[0].1.shape().elem_count(),
+        );
         let dst = self
             .device
             .new_buffer_builder()
             .with_size_for(count, self.dtype)
-            .with_label("rmsnorm")
+            .with_label(name)
             .build()?;
         let pipeline = kernels::pipeline(&self.device.device, name)?;
         let threads = dim
-            .div_ceil(RMS_NORM_READS)
+            .div_ceil(ROW_NORM_READS)
             .next_multiple_of(SIMD_WIDTH)
             .min(pipeline.max_total_threads_per_threadgroup());
         let guard = self.device.command_encoder()?;
-        guard.set_label("rmsnorm");
+        guard.set_label(name);
         let encoder: &ComputeCommandEncoder = guard.as_ref();
-        let (src, scale) = (
-            buffer_o(&self.buffer, layout, self.dtype),
-            buffer_o(&weight.buffer, weight_l, self.dtype),
-        );
         encoder.set_compute_pipeline_state(&pipeline);
-        encoder.set_input_buffer(0, Some(src.buffer), src.offset_in_bytes);
-        encoder.set_input_buffer(1, Some(scale.buffer), scale.offset_in_bytes);
-        encoder.set_output_buffer(2, Some(&dst), 0);
+        let inputs = std::iter::once((self, layout)).chain(scales.iter().copied());
+        for (i, (storage, layout)) in inputs.enumerate() {
+            let input = buffer_o(&storage.buffer, layout, self.dtype);
+            encoder.set_input_buffer(i, Some(input.buffer), input.offset_in_bytes);
+        }
+        let outputs = scales.len() + 1;
+        encoder.set_output_buffer(outputs, Some(&dst), 0);
         encoder.set_bytes(
-            3,
-            &RmsNormParams {
+            outputs + 1,
+            &RowNormParams {
                 dim: dim as u32,
                 eps,
             },
         );
+        // the kernels keep up to 16 bytes a simdgroup
         encoder.set_threadgroup_memory_length(0, threads * size_of::<f32>());
         let groups = MTLSize {
             width: count / dim,
