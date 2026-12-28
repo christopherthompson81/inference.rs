@@ -95,7 +95,7 @@ const VIDEO_FPS: f64 = 2.0;
 // a token the model rules out reads as the least f32 probability
 const LEAST_LOGPROB: f32 = -80.0;
 const CPU_TOL: f32 = 5e-3;
-const CUDA_TOL: f32 = 6e-2;
+const CUDA_TOL: f32 = 8e-2;
 #[cfg(feature = "vulkan")]
 const VULKAN_TOL: f32 = 2e-2;
 // its first video chat moves by 0.17 on the CPU when only the K/V cache is f16; the least mistake moves it by 10

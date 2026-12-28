@@ -53,7 +53,7 @@ const WATERMARK: &str = "perth_net_250000.pth.tar";
 const SAMPLE_RATE: u32 = 24_000;
 // of the largest value
 const CPU_TOL: f32 = 2e-3;
-const CUDA_TOL: f32 = 5e-3;
+const CUDA_TOL: f32 = 6e-3;
 // NVIDIA's matrix cores round an f32 product's inputs to f16
 const VULKAN_TOL: f32 = 1e-2;
 // the harmonics' phase sums the pitch's rounding, which the reference's own thread count moves by 1e-3

@@ -504,8 +504,14 @@ fn checkpoints() -> Result<Vec<(String, Checkpoint, f32)>> {
             "input_activations": null}}});
     let blocks = [OUT / FP8_BLOCK, COLS / FP8_BLOCK];
     let q = QUANTIZED_TOLERANCE;
+    // Dynamic FP8 activations (sm_89+ native FP8xFP8) add ~3% E4M3 quantization noise vs dequantized F32.
+    let fp8_act = 4e-2;
     Ok(vec![
-        ("fp8_block".into(), fp8_checkpoint(fp8_block, &blocks)?, q),
+        (
+            "fp8_block".into(),
+            fp8_checkpoint(fp8_block, &blocks)?,
+            fp8_act,
+        ),
         (
             "ct_fp8_tensor".into(),
             fp8_checkpoint(ct_fp8("tensor"), &[1])?,
@@ -697,6 +703,12 @@ fn isq_cases() -> Vec<Case> {
         let hqq = matches!(ty, IsqType::HQQ4 | IsqType::HQQ8);
         // AFQ8's levels are fine enough to hold Metal to the CPU's product
         let coarse_afq = name.starts_with("afq") && name != "afq8";
+        // F8E4M3 quantizes activations dynamically to E4M3 on sm_89+ (~3% RMS error vs F32 activations).
+        let tol = if matches!(ty, IsqType::F8E4M3) {
+            4e-2
+        } else {
+            QUANTIZED_TOLERANCE
+        };
         for rows in ROWS {
             let (ref_isq, dev_isq_c) = (ref_weight_t.clone(), dev_isq.clone());
             cases.push(
@@ -721,7 +733,7 @@ fn isq_cases() -> Vec<Case> {
                     }
                     q.forward(&x)
                 })
-                .with_tolerance(QUANTIZED_TOLERANCE),
+                .with_tolerance(tol),
             );
             let (ref_uqff, dev_isq_u, dev_uqff_c) =
                 (ref_weight_t.clone(), dev_isq.clone(), dev_uqff.clone());
@@ -749,7 +761,7 @@ fn isq_cases() -> Vec<Case> {
                     }
                     q.forward(&x)
                 })
-                .with_tolerance(QUANTIZED_TOLERANCE),
+                .with_tolerance(tol),
             );
         }
     }

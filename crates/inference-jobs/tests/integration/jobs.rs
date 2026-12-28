@@ -179,23 +179,11 @@ async fn a_cancelled_job_stops_and_a_cancelled_queued_job_never_starts() -> anyh
 // a job fail instead.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_job_evicts_the_idle_model_and_holds_the_device() -> anyhow::Result<()> {
-    if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
+    let Some((model, checkpoint, id)) = cuda_model().await? else {
         return Ok(());
-    }
-    let checkpoint = tiny_llama_checkpoint()?;
-    let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
-        .with_dtype(ModelDType::BF16)
-        .build()
-        .await?;
+    };
     let queue = JobQueue::default();
     let _jobs = use_dir(&queue)?;
-    let id = model
-        .models()?
-        .data
-        .into_iter()
-        .find(|m| m.default == Some(true))
-        .map(|m| m.id)
-        .ok_or_else(|| anyhow::anyhow!("no default model"))?;
     let request =
         || RequestBuilder::from(TextMessages::new().add_message(TextMessageRole::User, "hello"));
     greedy(&model, request(), MAX_LEN).await?;
@@ -246,12 +234,21 @@ async fn a_device_job_evicts_the_idle_model_and_holds_the_device() -> anyhow::Re
 }
 
 async fn cuda_model() -> anyhow::Result<Option<(Model, tempfile::TempDir, String)>> {
-    if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
+    if !cfg!(feature = "cuda") {
+        return Ok(None);
+    }
+    // Single-GPU placement/eviction tests expect one visible GPU even on multi-GPU hosts.
+    // SAFETY: each integration test runs in its own process under nextest before CUDA init.
+    if std::env::var_os("CUDA_VISIBLE_DEVICES").is_none() {
+        unsafe { std::env::set_var("CUDA_VISIBLE_DEVICES", "0") };
+    }
+    if inference_tensor::Device::new_cuda(0).is_err() {
         return Ok(None);
     }
     let checkpoint = tiny_llama_checkpoint()?;
     let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
         .with_dtype(ModelDType::BF16)
+        .with_device("cuda:0")
         .build()
         .await?;
     let id = model
@@ -294,7 +291,7 @@ async fn a_sized_job_runs_beside_the_resident_model() -> anyhow::Result<()> {
         done.report["loaded"], true,
         "the resident model was unloaded"
     );
-    assert_eq!(done.device, Some(0));
+    assert!(done.device.is_some());
     assert_eq!(
         model
             .model_status(ModelOperationRequest { model_id: id })?

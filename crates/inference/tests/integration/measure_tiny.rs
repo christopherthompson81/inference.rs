@@ -44,8 +44,8 @@ const KLD_TOLERANCE: f32 = 1e-4;
 #[cfg(feature = "cuda")]
 const CUDA_TOLERANCES: Tolerances = &[
     (2e-3, &["gemma4", "small_vlm/glm5v", "small_vlm/muse_spark"]),
-    // the int8 activations of its MXFP4 experts widen the attention's rounding
-    (1e-3, &["nemochonk", "nemochonk_vl"]),
+    // the int8 activations of their MXFP4 experts widen the attention's rounding
+    (1e-3, &["nemochonk", "nemochonk_vl", "mimo_v2_fp8"]),
 ];
 // a Hessian's largest difference as a share of its largest entry
 const HESSIAN_TOLERANCE: f32 = 1e-3;

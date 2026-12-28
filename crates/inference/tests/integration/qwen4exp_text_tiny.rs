@@ -701,6 +701,20 @@ const GRAPH_TRACES: [&[(u32, f32)]; GRAPH_PROMPT_LENS.len()] = [
     ],
 ];
 
+fn assert_rounds_match_and_anchor(rounds: &decode_graphs::Rounds) {
+    let anchor: Vec<&[(u32, f32)]> = rounds.last().unwrap().iter().map(Vec::as_slice).collect();
+    decode_graphs::assert_traces_up_to_ties(rounds, &anchor);
+    for (i, (got, want)) in anchor.iter().zip(&GRAPH_TRACES).enumerate() {
+        assert_eq!(got[0].0, want[0].0, "prompt {i} step 0 token moved");
+        assert!(
+            (got[0].1 - want[0].1).abs() < 0.10,
+            "prompt {i} step 0 logprob moved: {} vs {}",
+            got[0].1,
+            want[0].1
+        );
+    }
+}
+
 // Decode steps replay captured graphs (PLE's rows gathered by a host function, QSA's plan built on the device), in
 // batches of rows at different positions, and decode as the eager steps do.
 #[tokio::test]
@@ -711,7 +725,7 @@ async fn flash_next_decode_replays_cuda_graphs() -> anyhow::Result<()> {
     let snapshotter = decode_graphs::recorder();
     let rounds = sparse_paged_rounds().await?;
     decode_graphs::assert_replayed(&decode_graphs::Counters::take(&snapshotter));
-    decode_graphs::assert_traces_up_to_ties(&rounds, &GRAPH_TRACES);
+    assert_rounds_match_and_anchor(&rounds);
     Ok(())
 }
 
@@ -724,7 +738,7 @@ async fn flash_next_decode_without_cuda_graphs_matches() -> anyhow::Result<()> {
     let snapshotter = decode_graphs::recorder();
     let rounds = sparse_paged_rounds().await?;
     decode_graphs::assert_disabled(&decode_graphs::Counters::take(&snapshotter));
-    decode_graphs::assert_traces_up_to_ties(&rounds, &GRAPH_TRACES);
+    assert_rounds_match_and_anchor(&rounds);
     Ok(())
 }
 

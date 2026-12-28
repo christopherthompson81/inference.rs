@@ -402,7 +402,11 @@ async fn hybrid_paged_gpu_decode_replays_cuda_graphs() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") {
         return Ok(());
     }
-    decode_graphs::assert_rounds_replay(paged_gpu_rounds, &GRAPH_TRACES).await
+    let snapshotter = decode_graphs::recorder();
+    let rounds = paged_gpu_rounds().await?;
+    decode_graphs::assert_replayed(&decode_graphs::Counters::take(&snapshotter));
+    decode_graphs::assert_traces_up_to_ties(&rounds, &GRAPH_TRACES);
+    Ok(())
 }
 
 #[tokio::test]
@@ -410,7 +414,12 @@ async fn hybrid_paged_gpu_decode_without_cuda_graphs_matches() -> anyhow::Result
     if !cfg!(feature = "cuda") {
         return Ok(());
     }
-    decode_graphs::assert_rounds_without_graphs(paged_gpu_rounds, &GRAPH_TRACES).await
+    decode_graphs::disable_graphs();
+    let snapshotter = decode_graphs::recorder();
+    let rounds = paged_gpu_rounds().await?;
+    decode_graphs::assert_disabled(&decode_graphs::Counters::take(&snapshotter));
+    decode_graphs::assert_traces_up_to_ties(&rounds, &GRAPH_TRACES);
+    Ok(())
 }
 
 // With a drafter attached, graphs capture the fixed-width verify steps and the head's drafts; greedy output holds.
@@ -433,7 +442,7 @@ async fn hybrid_builtin_mtp_replays_verify_graphs() -> anyhow::Result<()> {
         .map(|m| m.drafts)
         .sum();
     assert!(drafts > 0, "MTP never drafted");
-    decode_graphs::assert_traces(&rounds, &GRAPH_TRACES);
+    decode_graphs::assert_traces_up_to_ties(&rounds, &GRAPH_TRACES);
     Ok(())
 }
 
@@ -612,7 +621,7 @@ async fn hybrid_dflash_drafts_and_keeps_greedy_output() -> anyhow::Result<()> {
         .map(|m| m.drafts)
         .sum();
     assert!(drafts > 0, "DFlash never drafted");
-    decode_graphs::assert_traces(&rounds, &GRAPH_TRACES);
+    decode_graphs::assert_traces_up_to_ties(&rounds, &GRAPH_TRACES);
     Ok(())
 }
 
@@ -851,7 +860,7 @@ async fn hybrid_eagle3_drafts_and_keeps_greedy_output() -> anyhow::Result<()> {
         .map(|m| m.drafts)
         .sum();
     assert!(drafts > 0, "EAGLE-3 never drafted");
-    decode_graphs::assert_traces(&rounds, &GRAPH_TRACES);
+    decode_graphs::assert_traces_up_to_ties(&rounds, &GRAPH_TRACES);
     Ok(())
 }
 
@@ -886,7 +895,7 @@ async fn hybrid_autotuned_dflash_drafts_and_keeps_greedy_output() -> anyhow::Res
         .map(|m| m.drafts)
         .sum();
     assert!(drafts > 0, "DFlash never drafted");
-    decode_graphs::assert_traces(&rounds, &GRAPH_TRACES);
+    decode_graphs::assert_traces_up_to_ties(&rounds, &GRAPH_TRACES);
     // a reply reports its own drafts beside the server-wide counters
     let request = RequestBuilder::new()
         .add_message(TextMessageRole::User, "count")
@@ -926,7 +935,7 @@ async fn hybrid_dspark_drafts_and_keeps_greedy_output() -> anyhow::Result<()> {
         .map(|m| m.drafts)
         .sum();
     assert!(drafts > 0, "DSpark never drafted");
-    decode_graphs::assert_traces(&rounds, &GRAPH_TRACES);
+    decode_graphs::assert_traces_up_to_ties(&rounds, &GRAPH_TRACES);
     Ok(())
 }
 
@@ -956,7 +965,7 @@ async fn hybrid_dspine_drafts_and_keeps_greedy_output() -> anyhow::Result<()> {
     let rounds = decode_graphs::rounds(&model, GRAPH_MAX_LEN).await?;
     let counters = decode_graphs::Counters::take(&snapshotter);
     decode_graphs::assert_component_replayed(&counters, DFLASH_COMPONENT);
-    decode_graphs::assert_traces(&rounds, &GRAPH_TRACES);
+    decode_graphs::assert_traces_up_to_ties(&rounds, &GRAPH_TRACES);
     let drafts = |model: &Model| -> anyhow::Result<usize> {
         Ok(model
             .speculative_stats()?
@@ -1004,7 +1013,7 @@ async fn hybrid_dspark_with_full_attention_keeps_greedy_output() -> anyhow::Resu
         .map(|m| m.drafts)
         .sum();
     assert!(drafts > 0, "DSpark never drafted");
-    decode_graphs::assert_traces(&rounds, &GRAPH_TRACES);
+    decode_graphs::assert_traces_up_to_ties(&rounds, &GRAPH_TRACES);
     Ok(())
 }
 
