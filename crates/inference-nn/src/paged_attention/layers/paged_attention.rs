@@ -192,6 +192,16 @@ fn is_cpu_row_cache(key_cache: &Tensor) -> bool {
     key_cache.device().is_cpu() && key_cache.rank() == 4 && !is_hnd_quant_cache(key_cache)
 }
 
+/// A step's fresh rows as `cache` hands them back, for a model that reads them in place of its cache on a first prompt:
+/// a half CPU cache rounds them, and unrounded ones would select and score otherwise than a kept prefix's.
+pub fn as_cached(rows: &Tensor, cache: &Tensor) -> Result<Tensor> {
+    if is_cpu_row_cache(cache) {
+        rows.to_dtype(cache.dtype())
+    } else {
+        Ok(rows.clone())
+    }
+}
+
 // A CPU row cache's prompts attend in its type, as its decode does; ALiBi's scores take the query's.
 fn gathered_kv_dtype(key_cache: &Tensor, query: &Tensor, has_alibi: bool) -> DType {
     if is_cpu_row_cache(key_cache) && !has_alibi {

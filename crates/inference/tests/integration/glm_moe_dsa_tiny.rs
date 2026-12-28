@@ -65,6 +65,8 @@ const F16_KV_TOL: f32 = 5e-3;
 const VULKAN_LOGPROB_TOL: f32 = 2e-2;
 
 const SPARSE_PROMPT: [u32; 14] = [11, 57, 203, 4, 98, 140, 33, 77, 19, 64, 222, 5, 180, 91];
+// SPARSE_PROMPT routes a token by a margin (5e-5) that rounding the cache to f16 can turn; this one's margins are 3e-3 up
+const CPU_SPARSE_PROMPT: [u32; 14] = [11, 57, 203, 4, 98, 140, 33, 85, 19, 64, 222, 5, 180, 91];
 const CROSSING_PROMPT: [u32; 4] = [11, 57, 203, 4];
 
 #[cfg(feature = "cuda")]
@@ -355,8 +357,8 @@ async fn glm_moe_dsa_tiny_cpu_full_and_shared_indexers() -> anyhow::Result<()> {
             .build()
             .await?;
 
-        let np_lp = prompt_logprobs(&non_paged, &SPARSE_PROMPT).await?;
-        let pg_lp = prompt_logprobs(&paged, &SPARSE_PROMPT).await?;
+        let np_lp = prompt_logprobs(&non_paged, &CPU_SPARSE_PROMPT).await?;
+        let pg_lp = prompt_logprobs(&paged, &CPU_SPARSE_PROMPT).await?;
         assert_logprobs_close(
             &format!("cpu shared={shared} sparse prefill"),
             &np_lp,
@@ -364,8 +366,8 @@ async fn glm_moe_dsa_tiny_cpu_full_and_shared_indexers() -> anyhow::Result<()> {
             F16_KV_TOL,
         )?;
 
-        let np_dec = greedy_decode(&non_paged, &SPARSE_PROMPT, 4).await?;
-        let pg_dec = greedy_decode(&paged, &SPARSE_PROMPT, 4).await?;
+        let np_dec = greedy_decode(&non_paged, &CPU_SPARSE_PROMPT, 4).await?;
+        let pg_dec = greedy_decode(&paged, &CPU_SPARSE_PROMPT, 4).await?;
         assert_decode_close(
             &format!("cpu shared={shared} sparse decode"),
             &np_dec,
@@ -389,7 +391,7 @@ async fn glm_moe_dsa_tiny_cpu_full_and_shared_indexers() -> anyhow::Result<()> {
                 .with_force_cpu()
                 .build()
                 .await?;
-            let dense_lp = prompt_logprobs(&dense, &SPARSE_PROMPT).await?;
+            let dense_lp = prompt_logprobs(&dense, &CPU_SPARSE_PROMPT).await?;
             assert_logprobs_close(
                 "early dense prefix",
                 &np_lp[..SPARSE_TOPK - 1],

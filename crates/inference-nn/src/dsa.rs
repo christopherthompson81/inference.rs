@@ -13,7 +13,7 @@ use crate::{
     layers::{DeepSeekV2RotaryEmbedding, RmsNorm, layer_norm},
     mla::{MlaKvBProjection, MlaWeights},
     paged_attention::{
-        _PAD_SLOT_ID, AuxiliaryPagedLayers, PagedAttention, PagedAttentionInputMetadata,
+        _PAD_SLOT_ID, AuxiliaryPagedLayers, PagedAttention, PagedAttentionInputMetadata, as_cached,
         gather_quantized_kv,
     },
     utils::unvarbuilder::UnVarBuilder,
@@ -1175,16 +1175,17 @@ impl DsaIndexer {
             let q_idx_b = step.q.i((b, 0..cur_len))?;
             let w_idx_b = step.weights.i((b, 0..cur_len))?;
             let k_idx_seq = if cached_len == 0 {
-                step.k.i((b, 0..cur_len))?
+                as_cached(&step.k.i((b, 0..cur_len))?, aux_key_cache)?
             } else {
                 self.gather_paged_indexer_keys(aux_key_cache, aux_value_cache, batch, b, total_len)?
             };
             let topk_b = if self.cfg.uses_kpool() {
                 let g_idx_seq = if cached_len == 0 {
-                    step.gate
+                    let gate = step
+                        .gate
                         .as_ref()
-                        .ok_or_else(|| inference_tensor::Error::msg("DSA k-pool gate missing"))?
-                        .i((b, 0..cur_len))?
+                        .ok_or_else(|| inference_tensor::Error::msg("DSA k-pool gate missing"))?;
+                    as_cached(&gate.i((b, 0..cur_len))?, aux_value_cache)?
                 } else {
                     self.gather_paged_indexer_gates(
                         aux_key_cache,
@@ -1471,14 +1472,11 @@ pub fn sparse_standard_paged_attend(
             topk_b.to_device(device)?
         };
         let (k_seq_thd, v_seq_thd) = if cached_len == 0 {
-            (
-                k.i((b, .., 0..cur_len, ..))?
-                    .transpose(0, 1)?
-                    .contiguous()?,
-                v.i((b, .., 0..cur_len, ..))?
-                    .transpose(0, 1)?
-                    .contiguous()?,
-            )
+            let rows = |t: &Tensor, cache: &Tensor| {
+                let rows = t.i((b, .., 0..cur_len, ..))?.transpose(0, 1)?;
+                as_cached(&rows, cache)?.contiguous()
+            };
+            (rows(k, key_cache)?, rows(v, value_cache)?)
         } else {
             gather_standard_paged_kv(
                 (key_cache, value_cache),
@@ -2059,6 +2057,90 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    // Index keys that tie once rounded to the cache's f16: a cold prompt that scored them unrounded would keep others.
+    #[test]
+    fn a_kept_prefix_attends_as_a_cold_prompt_over_a_half_cache() -> Result<()> {
+        const TOKENS: usize = 40;
+        const KEPT: usize = 32;
+        const BLOCK: usize = 8;
+        const HEADS: usize = 2;
+        const DIM: usize = 8;
+        const NEAR_TIE: f64 = 1e-5;
+        const TOLERANCE: f32 = 1e-5;
+        let dev = &Device::Cpu;
+        let cfg = DsaConfig {
+            index_n_heads: 2,
+            index_head_dim: DIM,
+            index_topk: 6,
+            qk_rope_head_dim: 4,
+            interleaved_rope: false,
+            index_kpool: 0,
+            index_kpool_always_select_tail: false,
+            ..DsaConfig::DEEPSEEK
+        };
+        let indexer = make_test_indexer(cfg)?;
+        let paged_attn = PagedAttention::new(dev)?;
+        let index_keys = Tensor::ones((1, TOKENS, DIM), DType::F32, dev)?;
+        let index_keys =
+            (index_keys + (Tensor::randn(0f32, 1.0, (1, TOKENS, DIM), dev)? * NEAR_TIE)?)?;
+        let step = DsaStepInputs {
+            q: Tensor::ones((1, TOKENS, 2, DIM), DType::F32, dev)?,
+            k: index_keys,
+            weights: Tensor::ones((1, TOKENS, 2), DType::F32, dev)?,
+            gate: None,
+            rotary_emb: None,
+            mrope: None,
+        };
+        let [q, k, v] = [(); 3].map(|()| Tensor::randn(0f32, 1.0, (1, HEADS, TOKENS, DIM), dev));
+        let (q, k, v) = (q?, k?, v?);
+        let cache = |heads| Tensor::zeros((TOKENS / BLOCK, heads, BLOCK, DIM), DType::F16, dev);
+        let (keys, values, aux_keys, aux_values) =
+            (cache(HEADS)?, cache(HEADS)?, cache(1)?, cache(1)?);
+        let slots = Tensor::arange(0i64, TOKENS as i64, dev)?;
+        paged_attn.write_rows(&k, &v, &keys, &values, &slots)?;
+        let index_rows = step.k.unsqueeze(1)?;
+        paged_attn.write_rows(&index_rows, &index_rows, &aux_keys, &aux_values, &slots)?;
+
+        let attend = |cached: usize| -> Result<Tensor> {
+            let len = TOKENS - cached;
+            let step = DsaStepInputs {
+                q: step.q.narrow(1, cached, len)?,
+                k: step.k.narrow(1, cached, len)?,
+                weights: step.weights.narrow(1, cached, len)?,
+                gate: None,
+                rotary_emb: None,
+                mrope: None,
+            };
+            let batch = DsaPagedBatch {
+                cached_lens: vec![cached],
+                cur_lens: vec![len],
+                block_size: BLOCK,
+                block_tables: Some(vec![(0..(TOKENS / BLOCK) as u32).collect()]),
+            };
+            let rows = |t: &Tensor| t.narrow(2, cached, len)?.contiguous();
+            indexer.sparse_standard_paged_forward(
+                &rows(&q)?,
+                &rows(&k)?,
+                &rows(&v)?,
+                &step,
+                &keys,
+                &values,
+                &aux_keys,
+                &aux_values,
+                &batch,
+                DIM,
+                1.0,
+            )
+        };
+        let cold = attend(0)?.narrow(2, KEPT, TOKENS - KEPT)?;
+        let diff = (cold - attend(KEPT)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(diff < TOLERANCE, "{diff}");
         Ok(())
     }
 

@@ -28,6 +28,7 @@ use inference_nn::{
     ops::{TopKLastDimOp, clamped_silu_mul},
     paged_attention::{
         AttentionImplementation, ModelConfigMetadata, PagedAttention, PagedAttentionInputMetadata,
+        as_cached,
     },
     serde_default_fn,
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
@@ -1522,7 +1523,7 @@ impl DeepseekV4Attention {
                 let total = past + s;
                 if past == 0 {
                     let seq_kv = kv.narrow(0, bi, 1)?.squeeze(0)?.squeeze(0)?;
-                    out.push((seq_kv, 0));
+                    out.push((as_cached(&seq_kv, kc)?.to_dtype(q.dtype())?, 0));
                 } else {
                     let mut win_start = past.saturating_sub(self.sliding_window.saturating_sub(1));
                     if let Some(spans) = image_spans.and_then(|all| all.get(bi)) {
