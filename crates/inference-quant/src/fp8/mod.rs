@@ -9,8 +9,8 @@ mod quantize;
 
 use crate::uqff::{UqffHeaderMatch, UqffLayerHeaderView};
 use crate::{
-    IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedSerde, QuantizedSerdeType,
-    Shard, UqffReader, UqffTensor,
+    ImatrixLayerStats, IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedSerde,
+    QuantizedSerdeType, Shard, UqffReader, UqffTensor,
     cublaslt::{CUBLASLT_CONTROLLER, maybe_init_cublas_lt_wrapper},
     utils::{dtype_to_uqff_code, uqff_code_to_dtype},
 };
@@ -23,6 +23,7 @@ pub struct FP8Linear {
     quant_scale: Tensor,
     /// Quantized type
     dtype: DType,
+    stats: ImatrixLayerStats,
 }
 
 impl FP8Linear {
@@ -68,6 +69,7 @@ impl FP8Linear {
             dequant_x_scale,
             quant_scale,
             dtype,
+            stats: ImatrixLayerStats::empty(),
         }
     }
 
@@ -177,6 +179,7 @@ impl QuantMethod for FP8Linear {
                     dequant_w_scale: dequantize_scale,
                     quant_scale: quantize_scale,
                     dtype,
+                    stats: ImatrixLayerStats::empty(),
                 })
             }
         }
@@ -201,6 +204,7 @@ impl QuantMethod for FP8Linear {
     }
 
     fn forward_raw(&self, x: &Tensor) -> Result<Tensor> {
+        self.stats.process(x)?;
         if let Some(out) = self.try_vulkan(x)? {
             return Ok(out);
         }
@@ -293,6 +297,45 @@ impl QuantMethod for FP8Linear {
 
     fn has_bias(&self) -> bool {
         self.lin.bias().is_some()
+    }
+
+    fn begin_track_stats(&self) -> Result<()> {
+        let dims = self.lin.weight().dims();
+        self.stats
+            .enable(dims[dims.len() - 1], self.lin.weight().device())
+    }
+
+    fn begin_capture_inputs(&self) -> Result<()> {
+        self.stats.enable_capture();
+        Ok(())
+    }
+
+    fn take_captured_inputs(&self) -> Result<Vec<Tensor>> {
+        self.stats.take_captured()
+    }
+
+    fn begin_track_hessian(&self) -> Result<()> {
+        let dims = self.lin.weight().dims();
+        self.stats
+            .enable_hessian(dims[dims.len() - 1], self.lin.weight().device())
+    }
+
+    fn process_routed_stats(&self, x: &Tensor, ids: &Tensor) -> Result<()> {
+        self.stats.process_routed(x, ids)
+    }
+
+    fn stats_snapshot(&self) -> Option<(usize, usize)> {
+        self.stats.snapshot()
+    }
+
+    fn end_track_stats(&self) -> Result<Tensor> {
+        if self.stats.is_enabled() {
+            let stats = self.stats.compute_imatrix();
+            self.stats.clear()?;
+            stats
+        } else {
+            inference_tensor::bail!("`{}` is not tracking stats.", self.name())
+        }
     }
 
     fn plan_isq(&self, request: &crate::IsqRequest) -> Result<crate::IsqPlanParams> {

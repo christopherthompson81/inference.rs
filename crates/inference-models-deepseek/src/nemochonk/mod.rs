@@ -253,9 +253,9 @@ impl Layer {
         };
         let block = cfg.blocks()?[layer_idx];
         let layer = Self::load(&load, block, None, &on.vb_l)?;
+        let dtype = on.vb_l.dtype();
         let gdp = cfg.gdp();
         Ok(Box::new(move |xs, run| {
-            let dtype = run.dtype;
             layer.forward(xs, dtype, |mixer, xs| mixer.forward_alone(xs, &gdp, run))
         }))
     }
