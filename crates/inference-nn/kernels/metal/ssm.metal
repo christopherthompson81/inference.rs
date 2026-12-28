@@ -14,6 +14,8 @@ struct ScanDims {
   int head_dim;
   int d_state;
   int seq_len;
+  // Mamba 1's A, one per state item
+  int a_per_state;
   float dt_min;
   float dt_max;
 };
@@ -21,12 +23,12 @@ struct ScanDims {
 #define SIMD_SIZE 32
 
 // One simdgroup scans one channel (head, head_offset) of one batch row, each lane `lane_items` of the d_state items.
-// `whole` kernels take a d_state of SIMD_SIZE * lane_items; the others check each item and are slower.
+// `whole` kernels take a d_state of SIMD_SIZE * lane_items and A by head; the others check each item and are slower.
 template <int lane_items, bool whole>
 [[kernel]] void ssm_scan_kernel(
     const device float *x [[buffer(0)]], // (batch, seq_len, n_heads, head_dim)
     const device float *dt [[buffer(1)]], // (batch, seq_len, n_heads)
-    const device float *A [[buffer(2)]],  // (n_heads,)
+    const device float *A [[buffer(2)]],  // (n_heads,) or (n_heads, d_state)
     const device float *B [[buffer(3)]],  // (batch, seq_len, n_groups, d_state)
     const device float *C [[buffer(4)]],  // (batch, seq_len, n_groups, d_state)
     const device float *D [[buffer(5)]],  // (n_heads,)
@@ -44,10 +46,12 @@ template <int lane_items, bool whole>
   const int first = lane * lane_items;
   const int items =
       whole ? lane_items : clamp(d_state - first, 0, lane_items);
+  const bool a_per_state = !whole && dims.a_per_state;
 
   const float d_val = D[head];
   const float dt_bias_val = dt_bias[head];
-  const float a_val = A[head];
+  const float a_head = a_per_state ? 0.0f : A[head];
+  const device float *a_items = A + head * d_state;
   device float *channel_state =
       state + ((long)tgpig.y * d_inner + channel) * d_state;
 
@@ -71,12 +75,14 @@ template <int lane_items, bool whole>
     dt_val = (dt_val > 20.0f) ? dt_val : log(1.0f + exp(dt_val));
     dt_val = min(max(dt_val, dims.dt_min), dims.dt_max);
 
-    const float decay = exp(dt_val * a_val);
+    const float decay_head = exp(dt_val * a_head);
     const float x_val = *x_t;
     const float x_dt = x_val * dt_val;
 
     float carried = 0.0f;
     for (int j = 0; j < items; j++) {
+      const float decay =
+          a_per_state ? exp(dt_val * a_items[first + j]) : decay_head;
       const float s = row[j] * decay + b[j] * x_dt;
       row[j] = s;
       carried += s * c[j];

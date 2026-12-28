@@ -108,11 +108,12 @@ struct ScanDims {
     head_dim: i32,
     d_state: i32,
     seq_len: i32,
+    a_per_state: i32,
     dt_min: f32,
     dt_max: f32,
 }
 
-/// The selective scan on Metal, over the inputs [`crate::ops::SelectiveScan`] describes (f32, B and C by group, A by head).
+/// The selective scan on Metal, over the inputs [`crate::ops::SelectiveScan`] describes (f32, B and C by group).
 /// `state` `(batch, heads, head_dim, d_state)`, f32 and contiguous, is advanced in place. Returns `y`
 /// `(batch, seq_len, heads, head_dim)`, f32.
 #[cfg(feature = "metal")]
@@ -134,12 +135,14 @@ fn scan_into(scan: crate::ops::SelectiveScan<'_>, state: &Tensor, y: &Tensor) ->
     if d_state > SCAN_MAX_STATE {
         inference_tensor::bail!("selective_scan_metal: {d_state} states, over {SCAN_MAX_STATE}");
     }
+    let a_per_state = d_state > 1 && scan.a.elem_count() == n_heads * d_state;
     let dims = ScanDims {
         n_heads: n_heads as i32,
         n_groups: n_groups as i32,
         head_dim: head_dim as i32,
         d_state: d_state as i32,
         seq_len: seq_len as i32,
+        a_per_state: i32::from(a_per_state),
         dt_min: scan.dt_min,
         // fast math takes no infinities
         dt_max: scan.dt_max.min(f32::MAX),
@@ -147,7 +150,7 @@ fn scan_into(scan: crate::ops::SelectiveScan<'_>, state: &Tensor, y: &Tensor) ->
 
     let dev = scan.x.device().as_metal_device()?;
     let lane_items = d_state.div_ceil(SCAN_LANES).next_power_of_two();
-    let kernel = if d_state == SCAN_LANES * lane_items {
+    let kernel = if d_state == SCAN_LANES * lane_items && !a_per_state {
         "ssm_scan"
     } else {
         "ssm_scan_any"
@@ -244,13 +247,22 @@ mod tests {
     }
 
     // the scan runs on the middle rows of a wider state and output, whose other rows must stay as they were
-    fn check([heads, groups, head_dim, d_state]: [usize; 4], dt_range: [f32; 2]) -> Result<()> {
+    fn check(
+        [heads, groups, head_dim, d_state]: [usize; 4],
+        a_per_state: bool,
+        dt_range: [f32; 2],
+    ) -> Result<()> {
         let label = format!("{heads} heads, {groups} groups, {d_state} states");
         let metal = Device::new_metal(0)?;
+        let a = if a_per_state {
+            rand(&[heads, d_state])?
+        } else {
+            rand(&[heads])?
+        };
         let host = [
             rand(&[BATCH, SEQ, heads, head_dim])?,
             rand(&[BATCH, SEQ, heads])?,
-            rand(&[heads])?.abs()?.neg()?,
+            a.abs()?.neg()?,
             rand(&[BATCH, SEQ, groups, d_state])?,
             rand(&[BATCH, SEQ, groups, d_state])?,
             rand(&[heads])?,
@@ -290,8 +302,17 @@ mod tests {
     #[test]
     fn metal_scan_matches_the_cpu_scan_at_any_state_size() -> Result<()> {
         for d_state in [1, 5, 16, 31, 32, 40, 64, 96, 128, 200, 256] {
-            check([6, 2, 8, d_state], [0.0, f32::INFINITY])?;
+            check([6, 2, 8, d_state], false, [0.0, f32::INFINITY])?;
         }
-        check([4, 1, 8, 48], [0.01, 0.8])
+        check([4, 1, 8, 48], false, [0.01, 0.8])
+    }
+
+    // Mamba 1: a channel a head, one group, A per state item
+    #[test]
+    fn metal_scan_with_a_per_state_item_matches_the_cpu_scan() -> Result<()> {
+        for d_state in [8, 16, 40, 64] {
+            check([24, 1, 1, d_state], true, [0.0, f32::INFINITY])?;
+        }
+        Ok(())
     }
 }

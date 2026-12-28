@@ -2172,14 +2172,6 @@ impl MambaLayer {
         #[cfg(not(feature = "cuda"))]
         let use_cuda = false;
 
-        // Metal's scan takes A per head, which Mamba 1's per-item A is not
-        #[cfg(feature = "metal")]
-        let use_metal = hidden_states.device().is_metal()
-            && self.selection.is_none()
-            && self.ssm_state_size <= crate::metal::ssm::SCAN_MAX_STATE;
-        #[cfg(not(feature = "metal"))]
-        let use_metal = false;
-
         if use_cuda {
             // the kernel adds dt_bias, then softplus and the clamp
             let dt_f32 = dt.to_dtype(inference_tensor::DType::F32)?;
@@ -2202,7 +2194,9 @@ impl MambaLayer {
 
             cache.ssm_state = ssm_state.to_dtype(cache.ssm_state.dtype())?;
             y.reshape((batch_size, seq_len, self.intermediate_size))
-        } else if use_metal {
+        } else if hidden_states.device().is_metal()
+            && self.ssm_state_size <= crate::metal::ssm::SCAN_MAX_STATE
+        {
             let ssm_state = cache.ssm_state.to_dtype(inference_tensor::DType::F32)?;
             let y = crate::metal::ssm::selective_scan_metal(
                 crate::ops::SelectiveScan {
@@ -2243,7 +2237,7 @@ impl MambaLayer {
             })?;
             cache.ssm_state = ssm_state.to_dtype(cache.ssm_state.dtype())?;
             y.reshape((batch_size, seq_len, self.intermediate_size))
-        } else if hidden_states.device().is_cpu() || hidden_states.device().is_vulkan() {
+        } else {
             let mut ssm_state = cache.ssm_state.to_dtype(inference_tensor::DType::F32)?;
             let y = crate::ops::selective_scan_cpu(
                 crate::ops::SelectiveScan {
@@ -2260,71 +2254,6 @@ impl MambaLayer {
                 &mut ssm_state,
             )?;
             cache.ssm_state = ssm_state.to_dtype(cache.ssm_state.dtype())?;
-            y.reshape((batch_size, seq_len, self.intermediate_size))
-        } else {
-            // a device with no scan kernel: per-timestep tensor ops
-            let dt_dtype = dt.dtype();
-            let dt_bias = self
-                .dt_bias
-                .to_dtype(dt_dtype)?
-                .unsqueeze(0)?
-                .unsqueeze(0)?
-                .expand((batch_size, seq_len, self.num_heads))?;
-            let mut ssm_state = cache.ssm_state.to_dtype(inference_tensor::DType::F32)?;
-
-            let dt = dt.broadcast_add(&dt_bias)?;
-            let dt = softplus(&dt.to_dtype(inference_tensor::DType::F32)?)?;
-            let dt = dt.clamp(self.time_step_min, self.time_step_max)?;
-
-            let d_coeff = self.d.to_dtype(inference_tensor::DType::F32)?;
-
-            let mut outputs = Vec::with_capacity(seq_len);
-
-            for t in 0..seq_len {
-                let dt_t = dt.i((.., t, ..))?.unsqueeze(2)?.expand((
-                    batch_size,
-                    self.num_heads,
-                    self.head_dim,
-                ))?;
-                let x_t = hidden_states.i((.., t, .., ..))?;
-                let b_t = b.i((.., t, .., ..))?;
-                let c_t = c.i((.., t, .., ..))?;
-
-                // dA = exp(dt * A)
-                let a_expanded = self.a_items()?.unsqueeze(0)?.expand((
-                    batch_size,
-                    self.num_heads,
-                    self.head_dim,
-                    self.ssm_state_size,
-                ))?;
-                let da = dt_t.unsqueeze(3)?.broadcast_mul(&a_expanded)?.exp()?;
-
-                // dB = dt * B
-                let db = dt_t.unsqueeze(3)?.broadcast_mul(&b_t.unsqueeze(2)?)?;
-
-                // dBx = dB * x
-                let dbx = db.broadcast_mul(&x_t.unsqueeze(3)?)?;
-
-                // Update state: state = state * dA + dBx
-                ssm_state = ssm_state.broadcast_mul(&da)?.broadcast_add(&dbx)?;
-
-                // Output: y = state @ C^T
-                let y_t = ssm_state.matmul(&c_t.unsqueeze(3)?)?.squeeze(3)?;
-
-                // D skip connection
-                let d_expanded = d_coeff.unsqueeze(0)?.unsqueeze(2)?.expand((
-                    batch_size,
-                    self.num_heads,
-                    self.head_dim,
-                ))?;
-                let y_t = y_t.broadcast_add(&x_t.broadcast_mul(&d_expanded)?)?;
-
-                outputs.push(y_t);
-            }
-
-            cache.ssm_state = ssm_state.to_dtype(cache.ssm_state.dtype())?;
-
-            let y = Tensor::stack(&outputs, 1)?;
             y.reshape((batch_size, seq_len, self.intermediate_size))
         }
     }
