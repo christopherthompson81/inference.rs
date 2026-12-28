@@ -176,9 +176,11 @@ fn qwen3_5_moe_prefill() -> Result<()> {
 
 #[test]
 fn qwen3_5_moe_prefill_bf16() -> Result<()> {
+    // every expert taken, so that no near tie in the routing decides the pinned logits
+    let text = patched(moe_text(), json!({ "num_experts_per_tok": EXPERTS }));
     let (logits, digest) = prefill(
         &Qwen3_5MoeLoader,
-        &config(moe_text()),
+        &config(text),
         expert_shapes(),
         DType::BF16,
     )?;
@@ -188,9 +190,9 @@ fn qwen3_5_moe_prefill_bf16() -> Result<()> {
         0xdcb1_500e_458e_6eb2,
         // the fused output gate rounds sigmoid(gate) * y to BF16 once
         Snapshot {
-            probes: [-1.03125, -0.6015625, 4.34375, 6.59375],
-            sum: 29.774658,
-            l2: 52.17139,
+            probes: [-1.78125, -0.8046875, 3.859375, 5.53125],
+            sum: 6.048462,
+            l2: 51.713963,
         },
     )
 }

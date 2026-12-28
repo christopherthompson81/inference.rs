@@ -40,6 +40,9 @@ const LOGPROB_TOLERANCE: f32 = 1e-3;
 // GPU and CPU BF16 runs round differently at each layer; on the tiny Qwen3.5-MoE they agree on every id within
 // 0.17, where BF16 against F32 on CPU already moves ids and logprobs by over 1.
 const BF16_LOGPROB_TOLERANCE: f32 = 0.25;
+const TOP_IDS: usize = 4;
+// a decode that parts from its pin sooner checks too little
+const PIN_MIN_AGREED: usize = 4;
 // Long enough for several draft-and-verify rounds.
 const MTP_MAX_LEN: usize = 16;
 const MTP_N_PREDICT: usize = 2;
@@ -220,6 +223,26 @@ async fn qwen3_vl_moe_images_and_video() -> anyhow::Result<()> {
     Ok(())
 }
 
+// each step's likeliest ids with their logprobs
+async fn top_steps(model: &Model, request: RequestBuilder) -> anyhow::Result<Vec<Vec<(u32, f32)>>> {
+    let request = greedy(request).set_sampler_topn_logprobs(TOP_IDS);
+    let response = model.send_chat_request(request).await?;
+    let steps = response.choices[0]
+        .logprobs
+        .as_ref()
+        .and_then(|lp| lp.content.as_ref())
+        .ok_or_else(|| anyhow::anyhow!("the model generated nothing"))?;
+    Ok(steps
+        .iter()
+        .map(|t| {
+            t.top_logprobs
+                .iter()
+                .map(|t| (t.token_id, t.logprob))
+                .collect()
+        })
+        .collect())
+}
+
 // (token, logprob) per greedy step and the prompt tokens served from the prefix cache.
 async fn trace(model: &Model, request: RequestBuilder) -> anyhow::Result<(Vec<(u32, f32)>, usize)> {
     let response = model.send_chat_request(greedy(request)).await?;
@@ -344,8 +367,31 @@ async fn qwen3_5_moe_traces(model: &Model) -> anyhow::Result<[Vec<(u32, f32)>; 2
     Ok([text, image])
 }
 
-// The F32 CPU decode is pinned; a BF16 GPU decode keeps its ids and lands within BF16 rounding of it. A BF16 CPU
-// decode is no reference: at a near-tie step its rounding picks a different id on arm64 than on x86.
+// Each step's log-probability of the pinned id, up to a step that picks another: `tolerance` there leaves only a tie.
+fn assert_follows_pin(
+    steps: &[Vec<(u32, f32)>],
+    pinned: &[(u32, f32)],
+    tolerance: f32,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(steps.len() == pinned.len(), "decode length: {steps:?}");
+    for (i, (top, (id, logprob))) in steps.iter().zip(pinned).enumerate() {
+        let close = top
+            .iter()
+            .any(|t| t.0 == *id && (t.1 - logprob).abs() < tolerance);
+        let swapped = top[0].0 != *id;
+        anyhow::ensure!(
+            close && (!swapped || i >= PIN_MIN_AGREED),
+            "decode moved at step {i}: {steps:?}, pinned {pinned:?}"
+        );
+        if swapped {
+            break;
+        }
+    }
+    Ok(())
+}
+
+// The F32 CPU decode is pinned; a BF16 GPU decode may swap its late near ties (0.3 apart). A BF16 CPU decode is no
+// reference: at a near-tie step its rounding picks a different id on arm64 than on x86.
 async fn qwen3_5_moe_text_and_image() -> anyhow::Result<()> {
     let checkpoint = tiny_qwen3_5_moe()?;
     let expected_text = [
@@ -373,16 +419,11 @@ async fn qwen3_5_moe_text_and_image() -> anyhow::Result<()> {
     } else {
         (build(checkpoint.path()).await?, LOGPROB_TOLERANCE)
     };
-    let [text, image] = qwen3_5_moe_traces(&model).await?;
-    for (decode, expected) in [(&text, &expected_text), (&image, &expected_image)] {
-        let close = decode.len() == expected.len()
-            && decode
-                .iter()
-                .zip(expected)
-                .all(|(d, e)| d.0 == e.0 && (d.1 - e.1).abs() < tolerance);
-        anyhow::ensure!(close, "decode moved: {decode:?}, pinned {expected:?}");
-    }
-    Ok(())
+    let text = RequestBuilder::new().add_message(TextMessageRole::User, PROMPT);
+    let text = top_steps(&model, text).await?;
+    let image = top_steps(&model, images(&IMAGE_SIDES[..1])).await?;
+    assert_follows_pin(&text, &expected_text, tolerance)?;
+    assert_follows_pin(&image, &expected_image, tolerance)
 }
 
 // Flash-Next reads each row's token window (PLE n-grams, QSA spans) beside the image inputs. The F32 CPU decode is
