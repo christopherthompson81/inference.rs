@@ -3841,6 +3841,9 @@ macro_rules! map_dtype {
 mod tests {
     use crate::{DType, Device, IndexOp, Result, Tensor};
 
+    // rows of a weight `half_weight_dtype` takes on AVX2
+    const HALF_WEIGHT_ROWS: usize = 320;
+
     // a product past the SMT pool's threshold, on every logical CPU where SMT has them (`smt_gemm_pool`), against
     // its f64 sums: a large product's threads and their split are the pool's
     #[test]
@@ -3898,18 +3901,17 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn exact_16_bit_ops_are_the_f32_ops_rounded_once() -> Result<()> {
-        use crate::nn::ops;
-        use crate::quantized::{CPU_EXACT_ENV, cpu_exact};
+    // a name, the dims of its two operands, and the op
+    type BinaryCase = (
+        &'static str,
+        &'static [usize],
+        &'static [usize],
+        fn(&Tensor, &Tensor) -> Result<Tensor>,
+    );
 
-        type Op = fn(&Tensor, &Tensor) -> Result<Tensor>;
-        // SAFETY: nextest gives each test its own process
-        unsafe { std::env::set_var(CPU_EXACT_ENV, "1") };
-        assert!(
-            cpu_exact(),
-            "the switch was read before this test: run it alone"
-        );
+    fn sixteen_bit_ops() -> [BinaryCase; 17] {
+        use crate::nn::ops;
+
         // repeated, so many sources add into one element
         fn ids(n: usize, below: usize) -> Result<Tensor> {
             Tensor::from_vec(
@@ -3918,7 +3920,7 @@ mod tests {
                 &Device::Cpu,
             )
         }
-        let cases: [(&str, &[usize], &[usize], Op); 16] = [
+        [
             ("matmul", &[9, 700], &[700, 40], |x, w| x.matmul(w)),
             ("cumsum", &[9, 700], &[1], |x, _| x.cumsum(1)),
             // a kernel under conv1d_direct's width, which only f32 takes
@@ -3947,8 +3949,8 @@ mod tests {
                 |x, w| x.conv_transpose2d(w, 1, 0, 2, 1),
             ),
             ("avg_pool2d", &[2, 8, 16, 18], &[1], |x, _| x.avg_pool2d(8)),
-            ("sum over the first dim", &[700, 9], &[1], |x, _| x.sum(0)),
-            ("mean", &[9, 700], &[1], |x, _| x.mean(1)),
+            ("sum over the first dim", &[700, 99], &[1], |x, _| x.sum(0)),
+            ("mean", &[99, 700], &[1], |x, _| x.mean(1)),
             ("scatter_add", &[9, 7], &[9, 700], |x, w| {
                 x.scatter_add(&ids(700, 7)?.broadcast_as((9, 700))?.contiguous()?, w, 1)
             }),
@@ -3961,29 +3963,78 @@ mod tests {
             ("softmax over the first dim", &[700, 9], &[1], |x, _| {
                 ops::softmax(x, 0)
             }),
+            ("log_softmax", &[9, 700], &[1], |x, _| {
+                ops::log_softmax(x, 1)
+            }),
             ("rms_norm", &[9, 700], &[700], |x, w| {
                 ops::rms_norm(x, w, 1e-5)
             }),
-        ];
-        for dtype in [DType::F16, DType::BF16] {
-            let mut rounded_twice = Vec::new();
-            for (name, x, w, op) in &cases {
-                let x = Tensor::randn(0f32, 1., *x, &Device::Cpu)?.to_dtype(dtype)?;
-                let w = Tensor::randn(0f32, 1., *w, &Device::Cpu)?.to_dtype(dtype)?;
-                let got = op(&x, &w)?;
-                assert_eq!(got.dtype(), dtype, "{name}");
-                let want = op(&x.to_dtype(DType::F32)?, &w.to_dtype(DType::F32)?)?;
-                let values = |t: Tensor| {
-                    t.to_dtype(dtype)?
-                        .to_dtype(DType::F32)?
-                        .flatten_all()?
-                        .to_vec1::<f32>()
-                };
-                if values(got)? != values(want)? {
-                    rounded_twice.push(*name);
-                }
+        ]
+    }
+
+    // the ops whose `dtype` result is not their f32 result rounded once
+    fn ops_rounding_more_than_once(dtype: DType) -> Result<Vec<&'static str>> {
+        let mut found = Vec::new();
+        for (name, x, w, op) in sixteen_bit_ops() {
+            let x = Tensor::randn(0f32, 1., x, &Device::Cpu)?.to_dtype(dtype)?;
+            let w = Tensor::randn(0f32, 1., w, &Device::Cpu)?.to_dtype(dtype)?;
+            let got = op(&x, &w)?;
+            assert_eq!(got.dtype(), dtype, "{name}");
+            let want = op(&x.to_dtype(DType::F32)?, &w.to_dtype(DType::F32)?)?;
+            let values = |t: Tensor| {
+                t.to_dtype(dtype)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()
+            };
+            if values(got)? != values(want)? {
+                found.push(name);
             }
-            assert!(rounded_twice.is_empty(), "{dtype:?}: {rounded_twice:?}");
+        }
+        Ok(found)
+    }
+
+    #[test]
+    fn exact_16_bit_ops_are_the_f32_ops_rounded_once() -> Result<()> {
+        use crate::quantized::{CPU_EXACT_ENV, cpu_exact};
+
+        // SAFETY: nextest gives each test its own process
+        unsafe { std::env::set_var(CPU_EXACT_ENV, "1") };
+        assert!(
+            cpu_exact(),
+            "the switch was read before this test: run it alone"
+        );
+        for dtype in [DType::F16, DType::BF16] {
+            let found = ops_rounding_more_than_once(dtype)?;
+            assert!(found.is_empty(), "{dtype:?}: {found:?}");
+        }
+        crate::cpu::with_bf16_matmuls(|| {
+            assert!(!crate::cpu::bf16_scope(), "bf16 inputs on the exact path");
+        });
+        assert_eq!(crate::cpu::half_weight_dtype(HALF_WEIGHT_ROWS), None);
+        Ok(())
+    }
+
+    // a case above that rounds once by default as well tells nothing of the switch: all but these do not
+    #[test]
+    fn default_16_bit_ops_round_more_than_once() -> Result<()> {
+        // rounds once on every path
+        const ONE_PATH: &str = "rms_norm";
+        // widened for BF16 by default, and summed in f16 for F16 only by a CPU with FP16
+        const PRODUCTS: [&str; 5] = ["matmul", "cumsum", "conv1d", "conv2d", "conv2d 1x1"];
+
+        assert!(!crate::quantized::cpu_exact(), "run without the switch");
+        crate::cpu::with_bf16_matmuls(|| assert!(crate::cpu::bf16_scope()));
+        for dtype in [DType::F16, DType::BF16] {
+            let sums_in_f16 = dtype == DType::F16 && crate::cpu::features::get().fp16;
+            let found = ops_rounding_more_than_once(dtype)?;
+            let missing = sixteen_bit_ops()
+                .into_iter()
+                .map(|(name, ..)| name)
+                .filter(|name| *name != ONE_PATH && (sums_in_f16 || !PRODUCTS.contains(name)))
+                .filter(|name| !found.contains(name))
+                .collect::<Vec<_>>();
+            assert!(missing.is_empty(), "{dtype:?}: {missing:?}");
         }
         Ok(())
     }
