@@ -41,6 +41,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `PhiMoEForCausalLM` | Phi-3.5-MoE | <details><summary><code>microsoft/Phi-3.5-MoE-instruct</code></summary><code>inference run -m microsoft/Phi-3.5-MoE-instruct</code></details> |
 | `BailingMoeV3ForCausalLM` | Ling 3.0 | <details><summary><code>inclusionAI/Ling-3.0-tiny</code></summary><code>inference run -m inclusionAI/Ling-3.0-tiny</code></details> |
 | `DeepseekV2ForCausalLM` | DeepSeek-V2 | <details><summary><code>deepseek-ai/DeepSeek-V2-Chat</code></summary><code>inference run -m deepseek-ai/DeepSeek-V2-Chat</code></details> |
+| `MistralLarge4ForConditionalGeneration` | Mistral Large 4 | <details><summary><code>mistralai/Mistral-Large-4</code></summary><code>inference run -m mistralai/Mistral-Large-4</code></details> |
 | `MistralLarge5ForCausalLM` | NemoChonk | <details><summary><code>mistralai/NemoChonk-Nano-95B-A7B-Preview</code> (Nano 95B), <code>mistralai/NemoChonk-Flash-422B-A24B-Preview</code> (Flash 422B)</summary><code>inference run -m mistralai/NemoChonk-Nano-95B-A7B-Preview</code><br><code>inference run -m mistralai/NemoChonk-Flash-422B-A24B-Preview</code></details> |
 | `DeepseekV3ForCausalLM` | DeepSeek-V3, DeepSeek-R1 | <details><summary><code>deepseek-ai/DeepSeek-V3</code> (V3), <code>deepseek-ai/DeepSeek-R1</code> (R1)</summary><code>inference run -m deepseek-ai/DeepSeek-V3</code><br><code>inference run -m deepseek-ai/DeepSeek-R1</code></details> |
 | `DeepseekV32ForCausalLM` | DeepSeek-V3.2 | <details><summary><code>deepseek-ai/DeepSeek-V3.2-Exp</code></summary><code>inference run -m deepseek-ai/DeepSeek-V3.2-Exp</code></details> |
@@ -50,6 +51,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Glm4MoeLiteForCausalLM` | GLM-4.7-Flash | <details><summary><code>zai-org/GLM-4.7-Flash</code></summary><code>inference run -m zai-org/GLM-4.7-Flash</code></details> |
 | `Glm4MoeForCausalLM` | GLM-4.7 | <details><summary><code>zai-org/GLM-4.7</code></summary><code>inference run -m zai-org/GLM-4.7</code></details> |
 | `GlmMoeDsaForCausalLM` | GLM-5 | <details><summary><code>zai-org/GLM-5</code> (GLM-5), <code>zai-org/GLM-5.3</code> (GLM-5.3)</summary><code>inference run -m zai-org/GLM-5</code><br><code>inference run -m zai-org/GLM-5.3</code></details> |
+| `GlmLoopForConditionalGeneration` | GLM-5.4 | <details><summary><code>zai-org/GLM-5.4-BF16</code></summary><code>inference run -m zai-org/GLM-5.4-BF16</code></details> |
 | `Glm5NextForConditionalGeneration` | GLM-5.3-Flash | <details><summary><code>zai-org/GLM-5.3-Flash</code></summary><code>inference run -m zai-org/GLM-5.3-Flash</code></details> |
 | `Dots1ForCausalLM` | dots.llm1 | <details><summary><code>dots-studio/dots.llm1.inst</code></summary><code>inference run -m dots-studio/dots.llm1.inst</code></details> |
 | `Qwen3MoeForCausalLM` | Qwen3 MoE | <details><summary><code>Qwen/Qwen3-30B-A3B</code></summary><code>inference run -m Qwen/Qwen3-30B-A3B</code></details> |
@@ -86,6 +88,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `OlmoForCausalLM` | OLMo 1 | <details><summary><code>allenai/OLMo-1B-0724-hf</code></summary><code>inference run -m allenai/OLMo-1B-0724-hf</code></details> |
 | `Olmo2ForCausalLM` | OLMo 2 | <details><summary><code>allenai/OLMo-2-0425-1B-Instruct</code></summary><code>inference run -m allenai/OLMo-2-0425-1B-Instruct</code></details> |
 | `Olmo3ForCausalLM` | Olmo 3 | <details><summary><code>allenai/Olmo-3-7B-Instruct</code></summary><code>inference run -m allenai/Olmo-3-7B-Instruct</code></details> |
+| `ErgoForCausalLM` | Ergo | No published example |
 | `Ernie4_5ForCausalLM` | ERNIE 4.5 | <details><summary><code>baidu/ERNIE-4.5-0.3B-PT</code></summary><code>inference run -m baidu/ERNIE-4.5-0.3B-PT</code></details> |
 | `Ernie4_5_MoeForCausalLM` | ERNIE 4.5 MoE | <details><summary><code>baidu/ERNIE-4.5-21B-A3B-PT</code></summary><code>inference run -m baidu/ERNIE-4.5-21B-A3B-PT</code></details> |
 | `OlmoeForCausalLM` | OLMoE | <details><summary><code>allenai/OLMoE-1B-7B-0125-Instruct</code></summary><code>inference run -m allenai/OLMoE-1B-7B-0125-Instruct</code></details> |

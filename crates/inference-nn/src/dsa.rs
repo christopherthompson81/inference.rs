@@ -1769,6 +1769,46 @@ pub fn loop_standard_paged_attend(
     }
 }
 
+/// Writes compressed MLA `(ckv, k_pe)` into a paged MLA cache `(key_cache, value_cache)`.
+pub fn write_mla_paged(
+    ckv: &Tensor,
+    k_pe: &Tensor,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    input_metadata: &PagedAttentionInputMetadata,
+) -> Result<()> {
+    #[cfg(all(feature = "cuda", target_family = "unix"))]
+    {
+        let (bs, seq_len, kv_lora_rank) = ckv.dims3()?;
+        let kpe_dim = k_pe.dim(3)?;
+        let device = ckv.device();
+        let slots = input_metadata
+            .slot_mappings
+            .get(&device.location())
+            .ok_or_else(|| inference_tensor::Error::msg("MLA write missing slot_mapping"))?;
+        let slots = if slots.dims().len() > 1 {
+            slots.flatten(0, slots.dims().len())?
+        } else {
+            slots.clone()
+        };
+        let ckv_flat = ckv.contiguous()?.reshape((bs * seq_len, kv_lora_rank))?;
+        let kpe_flat = k_pe
+            .squeeze(1)?
+            .contiguous()?
+            .reshape((bs * seq_len, kpe_dim))?;
+        inference_paged_attn::concat_and_cache_mla(
+            &ckv_flat,
+            &kpe_flat,
+            key_cache,
+            value_cache,
+            &slots,
+        )?;
+    }
+    #[cfg(not(all(feature = "cuda", target_family = "unix")))]
+    let _ = (ckv, k_pe, key_cache, value_cache, input_metadata);
+    Ok(())
+}
+
 fn causal_additive_mask(
     query_len: usize,
     total_len: usize,

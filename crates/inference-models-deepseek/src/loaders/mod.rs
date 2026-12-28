@@ -48,6 +48,7 @@ mod kimi_vl;
 mod minicpm3;
 mod mistral4;
 mod mistral4_vl;
+mod mistral_large4;
 mod nemochonk;
 mod plm;
 mod sarvam_mla;
@@ -80,6 +81,7 @@ pub use kimi_k3::*;
 pub use kimi_k3_vl::*;
 pub use kimi_vl::*;
 pub use minicpm3::*;
+pub use mistral_large4::*;
 pub use mistral4::*;
 pub use mistral4_vl::*;
 pub use nemochonk::*;
@@ -108,6 +110,7 @@ inference_nn::boxed_loaders!(
     KimiLinearLoader,
     MiniCpm3Loader,
     Mistral4Loader,
+    MistralLarge4Loader,
     NemoChonkLoader,
     PlmLoader,
 );

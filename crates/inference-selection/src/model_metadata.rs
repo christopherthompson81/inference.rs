@@ -163,6 +163,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("mistralai/Mistral-Small-4-119B-2603")],
             },
+            Self::MistralLarge4 => ArchMetadata {
+                families: &["Mistral Large 4"],
+                modalities: m,
+                examples: &[ex!("mistralai/Mistral-Large-4")],
+            },
             Self::NemoChonk => ArchMetadata {
                 families: &["NemoChonk"],
                 modalities: m,

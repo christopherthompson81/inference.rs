@@ -49,6 +49,7 @@ pub mod kimi_vl;
 pub mod loaders;
 pub mod minicpm3;
 pub mod mistral4;
+pub mod mistral_large4;
 mod moonvit_inputs;
 pub mod nemochonk;
 pub mod plm;

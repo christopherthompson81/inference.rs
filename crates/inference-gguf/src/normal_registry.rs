@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 137;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 138;
 
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 135;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 136;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -36,6 +36,7 @@ pub enum CanonicalGgufArchitecture {
     DeepSeek2,
     /// DeepSeek-V2's tensors and metadata under its own name.
     Mistral4,
+    MistralLarge4,
     DeepSeek32,
     DeepSeek4,
     DeepSeek41,
@@ -178,6 +179,7 @@ impl CanonicalGgufArchitecture {
             Self::Starcoder2 => "starcoder2",
             Self::DeepSeek2 => "deepseek2",
             Self::Mistral4 => "mistral4",
+            Self::MistralLarge4 => "mistral-large4",
             Self::DeepSeek32 => "deepseek32",
             Self::DeepSeek4 => "deepseek4",
             Self::DeepSeek41 => "deepseek41",
@@ -328,6 +330,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "starcoder2" => Ok(Self::Starcoder2),
             "deepseek2" => Ok(Self::DeepSeek2),
             "mistral4" => Ok(Self::Mistral4),
+            "mistral-large4" => Ok(Self::MistralLarge4),
             "deepseek32" => Ok(Self::DeepSeek32),
             "deepseek4" => Ok(Self::DeepSeek4),
             "deepseek41" => Ok(Self::DeepSeek41),
@@ -835,6 +838,7 @@ const DEEPSEEK2_LOADERS: &[NormalLoaderType] = &[
     NormalLoaderType::GLM4MoeLite,
 ];
 const MISTRAL4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Mistral4];
+const MISTRAL_LARGE4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MistralLarge4];
 const DEEPSEEK32_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::DeepSeekV32];
 const DEEPSEEK4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::DeepSeekV4];
 const GLM4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GLM4];
@@ -1116,6 +1120,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::Adjacent,
         required_metadata: MLA_METADATA,
         required_tensors: MLA_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::MistralLarge4,
+        compatible_loaders: MISTRAL_LARGE4_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: DSA_METADATA,
+        required_tensors: DSA_TENSORS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -2153,6 +2165,15 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
         layouts: &[
             GgufLayout::Direct,
             GgufLayout::FusedGateUp,
+            GgufLayout::SplitMlaKvB,
+            GgufLayout::StackedExperts,
+        ],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::MistralLarge4,
+        architectures: &[CanonicalGgufArchitecture::MistralLarge4],
+        layouts: &[
+            GgufLayout::Direct,
             GgufLayout::SplitMlaKvB,
             GgufLayout::StackedExperts,
         ],
@@ -3399,6 +3420,7 @@ mod tests {
             CanonicalGgufArchitecture::Mistral3,
             CanonicalGgufArchitecture::DeepSeek2,
             CanonicalGgufArchitecture::Mistral4,
+            CanonicalGgufArchitecture::MistralLarge4,
             CanonicalGgufArchitecture::DeepSeek32,
             CanonicalGgufArchitecture::DeepSeek4,
             CanonicalGgufArchitecture::DeepSeek41,
@@ -3455,6 +3477,7 @@ mod tests {
             (NormalLoaderType::DeepSeekV2, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::DeepSeekV3, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::Mistral4, GgufLayout::SplitMlaKvB),
+            (NormalLoaderType::MistralLarge4, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::DeepSeekV32, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::GLM4MoeLite, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::GlmMoeDsa, GgufLayout::SplitMlaKvB),

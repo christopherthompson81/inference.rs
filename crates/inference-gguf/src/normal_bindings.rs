@@ -2133,7 +2133,12 @@ fn bind_block_tensor(
         )),
         "indexer.q_proj" => Some(format!("{p}.self_attn.index_q_proj.{suffix}")),
         "indexer.k_proj" => Some(format!("{p}.self_attn.index_k_proj.{suffix}")),
-        "indexer.q_norm" => Some(format!("{p}.self_attn.index_q_norm.{suffix}")),
+        "indexer.q_norm" => Some(match loader {
+            NormalLoaderType::MistralLarge4 => format!("{p}.self_attn.indexer.q_norm.{suffix}"),
+            _ => format!("{p}.self_attn.index_q_norm.{suffix}"),
+        }),
+        "indexer.ssmax" => Some(format!("{p}.self_attn.indexer.ssmax.{suffix}")),
+        "attn_ssmax" => Some(format!("{p}.self_attn.ssmax.{suffix}")),
         "indexer.k_norm" => Some(match loader {
             NormalLoaderType::MinimaxM3 => format!("{p}.self_attn.index_k_norm.{suffix}"),
             NormalLoaderType::Hy4Flash => {
@@ -2240,6 +2245,7 @@ fn bind_composite_tensors(
             | NormalLoaderType::GlmMoeDsa
             | NormalLoaderType::GlmLoop
             | NormalLoaderType::Mistral4
+            | NormalLoaderType::MistralLarge4
             | NormalLoaderType::Hy4
             | NormalLoaderType::Hy4Flash
             | NormalLoaderType::Dots3Note => {

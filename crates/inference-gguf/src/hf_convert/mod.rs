@@ -14,6 +14,7 @@ mod gpt;
 mod granite;
 mod inkling2;
 pub(crate) mod metadata;
+mod mistral_large4;
 mod moe_decoders;
 mod nemochonk;
 mod nemotron_h;
@@ -621,6 +622,7 @@ enum Architecture {
     Inkling2 { looped: bool },
     NemoChonk,
     Ergo,
+    MistralLarge4,
 }
 
 fn match_hf_class(class: &str) -> Option<Architecture> {
@@ -825,6 +827,7 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
             Architecture::Deepseek(deepseek::DeepseekFamily::DeepSeek2Ocr),
         ),
         "Mistral4ForCausalLM" => Some(Architecture::Deepseek(deepseek::DeepseekFamily::Mistral4)),
+        "MistralLarge4ForConditionalGeneration" => Some(Architecture::MistralLarge4),
         "Bienenelfe1ForCausalLM" | "Kolibri1ForCausalLM" => {
             Some(Architecture::Gated(gated_decoders::GatedFamily::Kolibri))
         }
@@ -1082,6 +1085,7 @@ impl HfGgufSource {
             }
             Architecture::NemoChonk => nemochonk::convert(&checkpoint, outtype, options)?,
             Architecture::Ergo => ergo::convert(&checkpoint, outtype, options)?,
+            Architecture::MistralLarge4 => mistral_large4::convert(&checkpoint, outtype, options)?,
         };
         let mut plans = HashMap::new();
         let mut tensor_order = Vec::new();
