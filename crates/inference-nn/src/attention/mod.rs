@@ -362,12 +362,16 @@ fn run_flash_attn_cpu_for_dtype(
     }
 }
 
-fn packed_attention_backend_is_available(q: &Tensor, sdpa_params: &SdpaParams) -> Result<bool> {
+fn packed_attention_backend_is_available(
+    q: &Tensor,
+    v: &Tensor,
+    sdpa_params: &SdpaParams,
+) -> Result<bool> {
     let head_dim = q.dim(3)?;
     let has_softcap = sdpa_params.softcap.is_some();
     if sdpa_params.sinks.is_some() && !q.device().is_cuda() {
         // Metal's varlen sinks kernel takes the packed query padded out per sequence
-        return Ok(q.dim(0)? > 1 && sinks_backend_is_available(q, head_dim));
+        return Ok(q.dim(0)? > 1 && sinks_backend_is_available(q, head_dim, v.dim(D::Minus1)?));
     }
     Ok(q.device().is_cuda()
         && crate::utils::using_flash_attn()
@@ -418,7 +422,7 @@ impl Sdpa {
         if flash_params.is_some_and(|params| params.packed)
             && (!matches!(mask, AttentionMask::CausalFlash)
                 || !flash_params.is_some_and(|params| params.causal)
-                || !packed_attention_backend_is_available(q, sdpa_params)?)
+                || !packed_attention_backend_is_available(q, v, sdpa_params)?)
         {
             inference_tensor::bail!("packed prefill requires causal varlen attention support");
         }
@@ -471,7 +475,8 @@ impl Sdpa {
                 return Ok(out);
             }
             // the unfused path needs CausalFlash and the window as an explicit mask; Metal's kernels apply them
-            let fused = q.device().is_metal() && sinks_backend_is_available(q, q.dim(3)?);
+            let fused =
+                q.device().is_metal() && sinks_backend_is_available(q, q.dim(3)?, v.dim(3)?);
             let causal_mask = match mask {
                 AttentionMask::CausalFlash if q.dim(2)? > 1 && !fused => eager_attention_mask(
                     q.dim(2)?,

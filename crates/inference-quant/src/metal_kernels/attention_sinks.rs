@@ -113,6 +113,7 @@ pub fn call_sdpa_vector_with_sinks(
     sinks_offset: usize,
     output: &Buffer,
     head_dim: usize,
+    num_heads: usize,
     gqa_factor: i32,
     n: i32, // k_len
     k_stride: usize,
@@ -128,6 +129,7 @@ pub fn call_sdpa_vector_with_sinks(
     let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
 
+    let num_heads = num_heads as i32;
     let k_stride = k_stride as u64;
     let v_stride = v_stride as u64;
 
@@ -143,7 +145,8 @@ pub fn call_sdpa_vector_with_sinks(
             n,
             k_stride,
             v_stride,
-            scale
+            scale,
+            num_heads
         )
     );
 
@@ -181,6 +184,7 @@ pub fn call_sdpa_vector_with_sinks_2pass(
     sums: &Buffer,
     maxs: &Buffer,
     head_dim: usize,
+    num_heads: usize,
     gqa_factor: i32,
     n: i32, // k_len
     k_stride: usize,
@@ -249,7 +253,8 @@ pub fn call_sdpa_vector_with_sinks_2pass(
                 sums,
                 maxs,
                 (sinks_buffer, sinks_offset),
-                Output::new(output)
+                Output::new(output),
+                num_heads as i32
             )
         );
 

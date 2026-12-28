@@ -46,6 +46,8 @@ mod voxtral_chat;
 
 #[cfg(feature = "cuda")]
 pub(crate) const CUDA: &str = "cuda:0";
+#[cfg(feature = "metal")]
+pub(crate) const METAL: &str = "metal:0";
 #[cfg(feature = "vulkan")]
 pub(crate) const VULKAN: &str = "vulkan:0";
 #[cfg(feature = "cuda")]

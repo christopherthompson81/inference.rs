@@ -12,6 +12,8 @@ use crate::tiny_models::{
     Fault, Load, Medium, Steps, TinyModel, answer, assert_no_new_faults, differing, media_answer,
     prompt, streamed,
 };
+#[cfg(feature = "metal")]
+use crate::tiny_models::{METAL, tiny_models};
 #[cfg(feature = "vulkan")]
 use crate::tiny_models::{Tolerances, VULKAN, tolerance, vulkan_at_once};
 
@@ -77,6 +79,9 @@ const SHORT: (usize, usize, usize) = (3, 4, 4);
 const LONG: (usize, usize, usize) = (0, 41, 9);
 const LATE: (usize, usize, usize) = (5, 13, 5);
 const MEDIA_STEPS: usize = 4;
+// as many as run at once by default
+#[cfg(feature = "metal")]
+const EQUAL_LENGTH_STARTS: [usize; 4] = [0, 1, 2, 3];
 
 const GAPS: &[(&str, &str)] = &[];
 #[cfg(feature = "cuda")]
@@ -189,6 +194,35 @@ async fn a_request_is_answered_beside_others_as_alone() -> anyhow::Result<()> {
     // the default f16 cache rounds by more
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     assert_no_new_faults(AT_ONCE, GAPS, cpu_faults).await
+}
+
+// Without paged attention, Metal's default, only equal lengths share a step, which the requests above seldom reach
+#[cfg(feature = "metal")]
+#[tokio::test(flavor = "multi_thread")]
+async fn equal_length_requests_to_gpt_oss_are_answered_together_as_alone_on_metal()
+-> anyhow::Result<()> {
+    let models = tiny_models()?;
+    let model = models.iter().find(|model| model.name == "gpt_oss");
+    let model = model.expect("a tiny gpt-oss");
+    let how = Load {
+        device: Some(METAL),
+        ..Load::default()
+    };
+    let loaded = model.load(&(model.build)()?, how).await?;
+    let request = |first| {
+        let loaded = &loaded;
+        async move { answer(loaded, &prompt(first, LONG.1), LONG.2).await }
+    };
+    let mut alone = Vec::new();
+    for first in EQUAL_LENGTH_STARTS {
+        alone.push(request(first).await);
+    }
+    let together = futures::future::join_all(EQUAL_LENGTH_STARTS.map(request)).await;
+    let faults = alone.iter().zip(&together);
+    let faults = faults.filter_map(|(alone, together)| differing(alone, together, TOLERANCE));
+    let faults = faults.collect::<Vec<_>>();
+    anyhow::ensure!(faults.is_empty(), "{faults:#?}");
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]

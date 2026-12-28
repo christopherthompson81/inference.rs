@@ -59,8 +59,10 @@ pub fn sinks_attn(
     sinks_attn_regular(q, k, v, sinks, mask, sdpa_params, window_size)
 }
 
-pub fn sinks_backend_is_available(query: &Tensor, head_size: usize) -> bool {
-    sinks_backend_supports(query.dtype(), query.device().location(), head_size)
+pub fn sinks_backend_is_available(query: &Tensor, head_size: usize, value_size: usize) -> bool {
+    // Metal's kernels read values as wide as the keys
+    (value_size == head_size || !query.device().is_metal())
+        && sinks_backend_supports(query.dtype(), query.device().location(), head_size)
 }
 
 /// Whether a fused kernel takes sinks attention here: fattn on CUDA, the sinks kernels on Metal.
@@ -83,7 +85,7 @@ pub fn sinks_backend_supports(dtype: DType, location: DeviceLocation, head_size:
 #[cfg(any(feature = "metal", test))]
 fn metal_sinks_kernel_supports(dtype: DType, head_size: usize) -> bool {
     matches!(dtype, DType::F16 | DType::BF16 | DType::F32)
-        && matches!(head_size, 64 | 80 | 96 | 112 | 128 | 192 | 256)
+        && inference_quant::METAL_SINKS_HEAD_SIZES.contains(&head_size)
 }
 
 fn kv_layout_is_packed(dims: &[usize]) -> bool {
@@ -106,7 +108,7 @@ fn sinks_attn_regular(
     }
 
     #[cfg(feature = "metal")]
-    if q.device().is_metal() {
+    if q.device().is_metal() && sinks_backend_is_available(q, q.dim(3)?, v.dim(3)?) {
         return inference_quant::flash_attn_sinks_metal(
             q,
             k,
@@ -160,6 +162,12 @@ fn sinks_attn_varlen(
 
     #[cfg(feature = "metal")]
     if device.is_metal() {
+        let (head_size, value_size) = (q.dim(3)?, v_packed.dim(2)?);
+        if !sinks_backend_is_available(q, head_size, value_size) {
+            inference_tensor::bail!(
+                "no Metal kernel takes varlen sinks attention at head size {head_size} with {value_size}-wide values"
+            );
+        }
         return inference_quant::flash_attn_sinks_varlen_metal(
             q,
             &k_packed,
@@ -186,7 +194,7 @@ fn sinks_attn_varlen(
     )
 }
 
-/// Unfused matmul + softmax_with_sinks: the CPU path, and any device's path for a custom mask
+/// Unfused matmul + softmax_with_sinks: the CPU path, and any device's for a custom mask or a shape without a kernel
 fn sinks_attn_unfused(
     q: &Tensor,
     k: &Tensor,
@@ -297,5 +305,210 @@ mod tests {
             DeviceLocation::Cuda { gpu_id: 0 },
             72
         ));
+    }
+
+    #[cfg(feature = "metal")]
+    mod metal {
+        use crate::attention::flash_params::make_flash_params;
+        use crate::attention::{AttentionMask, FlashParams, Sdpa, SdpaParams};
+        use inference_tensor::{DType, Device, Result, Tensor};
+
+        const HEADS: usize = 4;
+        const KV_HEADS: usize = 2;
+        const BATCH: usize = 2;
+        const WINDOW: usize = 9;
+        // past the prompt kernels' 8-query and 64-key tiles
+        const PROMPT: usize = 70;
+        // either side of the two-pass decode's threshold
+        const CACHES: [usize; 2] = [70, 1030];
+        const PACKED_QUERIES: usize = 20;
+        const PACKED_CACHES: [usize; BATCH] = [70, 41];
+        // (key, value) head sizes: every one the kernels are built for, others, and MiMo V2's narrower values
+        const HEAD_DIMS: [(usize, usize); 14] = [
+            (16, 16),
+            (24, 24),
+            (32, 32),
+            (48, 48),
+            (64, 64),
+            (80, 80),
+            (96, 96),
+            (112, 112),
+            (128, 128),
+            (192, 192),
+            (256, 256),
+            (320, 320),
+            (24, 16),
+            (192, 128),
+        ];
+
+        fn tolerance(dtype: DType) -> f32 {
+            match dtype {
+                DType::F32 => 3e-5,
+                DType::F16 => 6e-3,
+                _ => 5e-2,
+            }
+        }
+
+        fn params(head_dim: usize, window: Option<usize>, device: &Device) -> Result<SdpaParams> {
+            Ok(SdpaParams {
+                n_kv_groups: HEADS / KV_HEADS,
+                softcap: None,
+                softmax_scale: 1. / (head_dim as f32).sqrt(),
+                sliding_window: window,
+                sinks: Some(Tensor::new(&[2f32, -1., 9., 5.], device)?),
+                chunk: None,
+            })
+        }
+
+        // scores of a few units, rounded to `dtype` so both devices read the same numbers
+        fn random(
+            batch: usize,
+            heads: usize,
+            len: usize,
+            dim: usize,
+            dtype: DType,
+        ) -> Result<Tensor> {
+            Tensor::randn(0f32, 1.5, (batch, heads, len, dim), &Device::Cpu)?
+                .to_dtype(dtype)?
+                .to_dtype(DType::F32)
+        }
+
+        fn causal(q_len: usize, k_len: usize, window: Option<usize>) -> Result<AttentionMask> {
+            let mask = crate::attention::eager_attention_mask(
+                q_len,
+                k_len,
+                true,
+                window,
+                DType::F32,
+                &Device::Cpu,
+            )?;
+            Ok(mask.map_or(AttentionMask::None, AttentionMask::Custom))
+        }
+
+        fn check(label: &str, dtype: DType, out: Result<Tensor>, want: &Tensor) -> Option<String> {
+            let worst = out.and_then(|out| {
+                if out.dims() != want.dims() {
+                    inference_tensor::bail!("shape {:?}, not {:?}", out.dims(), want.dims());
+                }
+                (out.to_dtype(DType::F32)?.to_device(&Device::Cpu)? - want)?
+                    .abs()?
+                    .flatten_all()?
+                    .max(0)?
+                    .to_scalar::<f32>()
+            });
+            eprintln!("{label}: {worst:?}");
+            match worst {
+                Ok(worst) if worst < tolerance(dtype) => None,
+                other => Some(format!("{label}: {other:?}")),
+            }
+        }
+
+        #[test]
+        fn sinks_match_the_cpu_at_every_head_size() -> Result<()> {
+            let (cpu, metal) = (Device::Cpu, Device::new_metal(0)?);
+            let mut failures = Vec::new();
+            for dtype in [DType::F32, DType::F16, DType::BF16] {
+                let on_metal = |t: &Tensor| t.to_device(&metal)?.to_dtype(dtype);
+                for (dim, v_dim) in HEAD_DIMS {
+                    for (queries, keys, window) in [
+                        (1, CACHES[0], None),
+                        (1, CACHES[1], None),
+                        (PROMPT, PROMPT, None),
+                        (PROMPT, PROMPT, Some(WINDOW)),
+                    ] {
+                        let decode = queries == 1;
+                        let q = random(BATCH, HEADS, queries, dim, dtype)?;
+                        let k = random(BATCH, KV_HEADS, keys, dim, dtype)?;
+                        let v = random(BATCH, KV_HEADS, keys, v_dim, dtype)?;
+                        let mask = causal(queries, keys, window)?;
+                        let want = Sdpa.run_attention(
+                            &q,
+                            &k,
+                            &v,
+                            &mask,
+                            None,
+                            &params(dim, window, &cpu)?,
+                        )?;
+                        let mask = match decode {
+                            true => AttentionMask::None,
+                            false => AttentionMask::CausalFlash,
+                        };
+                        let out = Sdpa.run_attention(
+                            &on_metal(&q)?,
+                            &on_metal(&k)?,
+                            &on_metal(&v)?,
+                            &mask,
+                            Some(&FlashParams::empty(true)),
+                            &params(dim, window, &metal)?,
+                        );
+                        let label =
+                            format!("{dtype:?} {dim}/{v_dim} {queries} over {keys} {window:?}");
+                        failures.extend(check(&label, dtype, out, &want));
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+            Ok(())
+        }
+
+        // two sequences' keys packed end to end, as the paged layer gathers them for a batch
+        #[test]
+        fn packed_sinks_match_the_cpu_at_every_kernel_head_size() -> Result<()> {
+            let (cpu, metal) = (Device::Cpu, Device::new_metal(0)?);
+            let mut failures = Vec::new();
+            for dtype in [DType::F32, DType::F16, DType::BF16] {
+                let on_metal = |rows: &[Tensor], dim| {
+                    Tensor::cat(rows, dim)?.to_device(&metal)?.to_dtype(dtype)
+                };
+                for dim in inference_quant::METAL_SINKS_HEAD_SIZES {
+                    for (queries, window) in [(1, None), (1, Some(WINDOW)), (PACKED_QUERIES, None)]
+                    {
+                        let (mut q, mut k, mut v, mut want) = (vec![], vec![], vec![], vec![]);
+                        for keys in PACKED_CACHES {
+                            q.push(random(1, HEADS, queries, dim, dtype)?);
+                            k.push(random(1, KV_HEADS, keys, dim, dtype)?);
+                            v.push(random(1, KV_HEADS, keys, dim, dtype)?);
+                            let row = q.len() - 1;
+                            want.push(Sdpa.run_attention(
+                                &q[row],
+                                &k[row],
+                                &v[row],
+                                &causal(queries, keys, window)?,
+                                None,
+                                &params(dim, window, &cpu)?,
+                            )?);
+                        }
+                        let lens = |of: [usize; BATCH]| [0, of[0] as u32, of[1] as u32];
+                        let flash = make_flash_params(
+                            &metal,
+                            None,
+                            &lens([queries; BATCH]),
+                            &lens(PACKED_CACHES),
+                            None,
+                            true,
+                            false,
+                        )
+                        .map_err(inference_tensor::Error::wrap)?;
+                        let mask = match queries {
+                            1 => AttentionMask::None,
+                            _ => AttentionMask::CausalFlash,
+                        };
+                        let params = params(dim, window, &metal)?;
+                        let out = Sdpa.run_attention(
+                            &on_metal(&q, 0)?,
+                            &on_metal(&k, 2)?,
+                            &on_metal(&v, 2)?,
+                            &mask,
+                            Some(&flash),
+                            &params,
+                        );
+                        let label = format!("{dtype:?} {dim} {queries} packed {window:?}");
+                        failures.extend(check(&label, dtype, out, &Tensor::cat(&want, 0)?));
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+            Ok(())
+        }
     }
 }

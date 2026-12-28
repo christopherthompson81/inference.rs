@@ -377,6 +377,7 @@ pub use nvfp4::{Nvfp4Layer, Nvfp4LayerParts};
 pub use pending_layer::{PendingIsqLayer, pending_isq_channel};
 pub use pertensor_fp8::{Fp8W8A8LinearArgs, PerTensorFP8Linear, fp8_w8a8_linear, fp8_w8a16_linear};
 pub use unquantized::UnquantLinear;
+pub use utils::METAL_SINKS_HEAD_SIZES;
 pub use utils::flash_attn_sinks_metal;
 pub use utils::flash_attn_sinks_varlen_metal;
 #[cfg(feature = "cuda")]

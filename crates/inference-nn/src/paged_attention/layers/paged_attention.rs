@@ -1010,8 +1010,8 @@ fn supports_packed_varlen_sdpa(query: &Tensor, head_size: usize, sdpa_params: &S
     )
 }
 
-fn supports_sinks_varlen_sdpa(query: &Tensor, head_size: usize) -> bool {
-    crate::attention::sinks_backend_is_available(query, head_size)
+fn supports_sinks_varlen_sdpa(query: &Tensor, head_size: usize, value_size: usize) -> bool {
+    crate::attention::sinks_backend_is_available(query, head_size, value_size)
 }
 
 fn should_use_decode_gather_varlen(
@@ -2386,7 +2386,7 @@ impl PagedAttention {
             && should_use_decode_gather_varlen(
                 supports_packed_varlen_sdpa(query, ctx.dims.head_size, ctx.sdpa_params),
                 ctx.sdpa_params.sinks.is_some(),
-                supports_sinks_varlen_sdpa(query, ctx.dims.head_size),
+                supports_sinks_varlen_sdpa(query, ctx.dims.head_size, v_gathered.dim(D::Minus1)?),
                 query_rows,
             )
         {

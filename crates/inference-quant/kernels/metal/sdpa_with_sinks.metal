@@ -28,7 +28,8 @@ template <typename T, int D>
     device T *out [[buffer(4)]], const constant int &gqa_factor,
     const constant int &N, // k_len
     const constant size_t &k_stride, const constant size_t &v_stride,
-    const constant float &scale, uint3 tid [[threadgroup_position_in_grid]],
+    const constant float &scale, const constant int &num_heads,
+    uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
 
@@ -101,7 +102,7 @@ template <typename T, int D>
   // Integrate sink into the online softmax for this simdgroup.
   // The sink contributes to the denominator but NOT to the output.
   {
-    U sink_val = sinks[head_idx];
+    U sink_val = sinks[head_idx % num_heads];
     U new_max = max(max_score, sink_val);
     U factor = fast::exp(max_score - new_max);
     U exp_sink = fast::exp(sink_val - new_max);
@@ -284,7 +285,8 @@ template <typename T, int D>
     const device float *sums [[buffer(1)]],
     const device float *maxs [[buffer(2)]],
     const device float *sinks [[buffer(3)]], // [num_heads]
-    device T *out [[buffer(4)]], uint3 tid [[threadgroup_position_in_grid]],
+    device T *out [[buffer(4)]], const constant int &num_heads,
+    uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
 
@@ -311,7 +313,7 @@ template <typename T, int D>
 
   // Integrate sink: treat it as an additional "block" with max=sink,
   // sum=exp(sink-sink)=1
-  U sink_val = sinks[head_idx];
+  U sink_val = sinks[head_idx % num_heads];
   new_max = max(new_max, sink_val);
 
   U factor = fast::exp(max_score - new_max);
@@ -751,7 +753,8 @@ template <typename T, int HEAD_DIM, int BR, int BC>
       const device float *sinks [[buffer(3)]], device type *out [[buffer(4)]], \
       const constant int &gqa_factor, const constant int &N,                   \
       const constant size_t &k_stride, const constant size_t &v_stride,        \
-      const constant float &scale, uint3 tid [[threadgroup_position_in_grid]], \
+      const constant float &scale, const constant int &num_heads,              \
+      uint3 tid [[threadgroup_position_in_grid]],                              \
       uint simd_gid [[simdgroup_index_in_threadgroup]],                        \
       uint simd_lid [[thread_index_in_simdgroup]]);                            \
   template [[host_name("sdpa_vector_with_sinks_2pass_1_" #type                 \
@@ -774,16 +777,16 @@ template <typename T, int HEAD_DIM, int BR, int BC>
       const device float *sums [[buffer(1)]],                                  \
       const device float *maxs [[buffer(2)]],                                  \
       const device float *sinks [[buffer(3)]], device type *out [[buffer(4)]], \
+      const constant int &num_heads,                                           \
       uint3 tid [[threadgroup_position_in_grid]],                              \
       uint simd_gid [[simdgroup_index_in_threadgroup]],                        \
       uint simd_lid [[thread_index_in_simdgroup]]);
 
 #define instantiate_sdpa_vector_with_sinks_heads(type)                         \
   instantiate_sdpa_vector_with_sinks(type, 64)                                 \
-      instantiate_sdpa_vector_with_sinks(type, 80)                             \
-          instantiate_sdpa_vector_with_sinks(type, 96)                         \
-              instantiate_sdpa_vector_with_sinks(type, 128)                    \
-                  instantiate_sdpa_vector_with_sinks(type, 256)
+      instantiate_sdpa_vector_with_sinks(type, 96)                             \
+          instantiate_sdpa_vector_with_sinks(type, 128)                        \
+              instantiate_sdpa_vector_with_sinks(type, 256)
 
 instantiate_sdpa_vector_with_sinks_heads(float)
     instantiate_sdpa_vector_with_sinks_heads(half)
