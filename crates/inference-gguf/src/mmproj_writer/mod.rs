@@ -997,7 +997,7 @@ pub(crate) fn push_siglip_encoder(
 
 // families by the checkpoint's `architectures[0]`
 type SpecBuilder = fn(&Checkpoint) -> Result<MmprojSpec>;
-const FAMILIES: [(&str, SpecBuilder); 65] = [
+const FAMILIES: [(&str, SpecBuilder); 66] = [
     (
         "AudioFlamingo3ForConditionalGeneration",
         whisper::audio_flamingo3_mmproj_spec,
@@ -1179,6 +1179,10 @@ const FAMILIES: [(&str, SpecBuilder); 65] = [
     ),
     (
         "Qwen3_5ForConditionalGeneration",
+        qwen::qwen3_vl_mmproj_spec,
+    ),
+    (
+        "Qwen3_5ForSequenceClassification",
         qwen::qwen3_vl_mmproj_spec,
     ),
     (

@@ -62,9 +62,20 @@ pub struct VisionConfig {
     pub num_position_embeddings: usize,
     #[serde(default = "default_deepstack_visual_indexes")]
     pub deepstack_visual_indexes: Vec<usize>,
+    // set for a model whose whole output is a score, which the tower's rounding would move
+    #[serde(default)]
+    pub full_precision: bool,
 }
 
 impl VisionConfig {
+    /// As [`compute_dtype`], or `dtype` itself where the config asks for full precision.
+    pub fn compute_dtype(&self, device: &Device, dtype: DType) -> DType {
+        match self.full_precision {
+            true => dtype,
+            false => compute_dtype(device, dtype),
+        }
+    }
+
     /// The text tokens `n_images` images of `(height, width)` take after the spatial merge, one frame each.
     pub fn merged_image_tokens(&self, (height, width): (usize, usize), n_images: usize) -> usize {
         let grid = |side: usize| side / self.patch_size / self.spatial_merge_size;
@@ -556,7 +567,7 @@ impl Qwen3VLVisionModel {
         projector: Option<ShardedVarBuilder>,
     ) -> Result<Self> {
         let output_dtype = vb.dtype();
-        let computes = compute_dtype(vb.device(), output_dtype);
+        let computes = cfg.compute_dtype(vb.device(), output_dtype);
         let vb = vb.set_dtype(computes);
         let patch_embed = PatchEmbed::new(cfg, vb.pp("patch_embed"))?;
         let quant: Option<QuantizedConfig> = None;
@@ -902,15 +913,28 @@ mod tests {
     // on Vulkan the tower computes in bf16 and hands back the f32 asked for, within bf16's rounding of the CPU's f32
     #[test]
     fn vulkan_tower_runs_bf16_and_answers_in_f32() -> Result<()> {
+        vulkan_tower_matches_the_cpu(false, DType::BF16, 2e-2)
+    }
+
+    #[test]
+    fn vulkan_tower_runs_f32_where_the_config_asks() -> Result<()> {
+        // matrix cores round an f32 product's inputs to f16
+        vulkan_tower_matches_the_cpu(true, DType::F32, 1e-3)
+    }
+
+    fn vulkan_tower_matches_the_cpu(
+        full_precision: bool,
+        on_vulkan: DType,
+        tolerance: f32,
+    ) -> Result<()> {
         const GRID: u32 = 4;
-        const TOLERANCE: f32 = 2e-2;
         let Ok(vk) = Device::new_vulkan(0) else {
             return Ok(());
         };
         let cfg: VisionConfig = serde_json::from_value(serde_json::json!({
             "depth": 2, "hidden_size": 64, "out_hidden_size": 48, "intermediate_size": 128, "num_heads": 4,
             "in_channels": 3, "patch_size": 4, "spatial_merge_size": 2, "temporal_patch_size": 2,
-            "num_position_embeddings": 16, "deepstack_visual_indexes": [0]
+            "num_position_embeddings": 16, "deepstack_visual_indexes": [0], "full_precision": full_precision
         }))
         .map_err(inference_tensor::Error::msg)?;
         let patches = (GRID * GRID) as usize;
@@ -921,7 +945,7 @@ mod tests {
             let tower =
                 Qwen3VLVisionModel::new(&cfg, crate::testing::synthesized(DType::F32, device))?;
             let computes = if device.is_vulkan() {
-                DType::BF16
+                on_vulkan
             } else {
                 DType::F32
             };
@@ -942,7 +966,7 @@ mod tests {
                 .max_all()?
                 .to_scalar::<f32>()?
                 / peak;
-            assert!(error < TOLERANCE, "{name}: {error}");
+            assert!(error < tolerance, "{name}: {error}");
         }
         Ok(())
     }

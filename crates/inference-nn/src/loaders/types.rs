@@ -927,7 +927,7 @@ macro_rules! multimodal_loader_table {
                 hf: "VibeVoiceAsrForConditionalGeneration" | "VibeVoiceForASRTraining",
                 loader: VibeVoiceAsrLoader, feature: "models-qwen",
             },
-            Qwen3_5 { cli: "qwen3_5", hf: "Qwen3_5ForConditionalGeneration", loader: Qwen3_5Loader, feature: "models-qwen" },
+            Qwen3_5 { cli: "qwen3_5", hf: "Qwen3_5ForConditionalGeneration" | "Qwen3_5ForSequenceClassification", loader: Qwen3_5Loader, feature: "models-qwen" },
             Qwen3_5Moe { cli: "qwen3_5moe", hf: "Qwen3_5MoeForConditionalGeneration", loader: Qwen3_5MoeLoader, feature: "models-qwen" },
             Qwen4Exp {
                 cli: "qwen4exp" | "qwen4moe",

@@ -337,6 +337,10 @@ impl MultimodalLoader {
             self.mtp,
             self.mtp_checkpoint.as_deref(),
         )?;
+        let config = match self.prepared_source {
+            Some(_) => config,
+            None => super::class_head::with_class_head(config, paths.get_weight_filenames())?,
+        };
         // as `tokenizer.json` text, whichever file the tokenizer was built from
         let tokenizer_json = |path: &Path| -> Result<String> {
             get_tokenizer(path, None)?
@@ -651,6 +655,7 @@ impl MultimodalLoader {
             return Ok(super::loading::LoadOutcome::Written(files));
         }
 
+        let class_decision = super::class_head::class_decision(&config, &tokenizer)?.map(Arc::new);
         let tracked_modules = tracker.get().clone();
         // rank-sliced layers re-slice at source read; inexpressible slices fall back per layer
         let source_weight_files = super::loading::source_weight_files(
@@ -703,7 +708,7 @@ impl MultimodalLoader {
             label_decision: self
                 .prepared_source
                 .as_ref()
-                .and_then(|source| source.label_decision.clone())
+                .map_or(class_decision, |source| source.label_decision.clone())
                 .map(|decision| {
                     let mut decision = (*decision).clone();
                     decision.image_placeholder = processor.image_placeholder();

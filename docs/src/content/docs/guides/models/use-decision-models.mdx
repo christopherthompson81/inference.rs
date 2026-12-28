@@ -26,7 +26,7 @@ Julia-1 is uncalibrated, and its score and noul answers move noticeably under 8-
 
 ### Chat models with a decision profile
 
-Some decision models are chat models fine-tuned to answer with the code of an option. Their GGUFs, as llama.cpp's converter writes them, carry a decision profile: `<arch>.decision.type`, a `systemone` chat template that renders a question as a prompt, and temperatures. Such a GGUF loads like any other, and `/v1/decisions` then renders each question with that template and reads the next-token logits of one label token per option (no text is generated). These types are supported: `nimble`, `openjev`, `lev`, `pplx-decider`, `vllm-d3`, `h2o-lightning`, `lfm2-d1`, `lfm3-d1`, `kev`, `clef`, `vllm-decision2`, `lfm2-d1-omni` and `granite-switch`.
+Some decision models are chat models fine-tuned to answer with the code of an option. Their GGUFs, as llama.cpp's converter writes them, carry a decision profile: `<arch>.decision.type`, a `systemone` chat template that renders a question as a prompt, and temperatures. Such a GGUF loads like any other, and `/v1/decisions` then renders each question with that template and reads the next-token logits of one label token per option (no text is generated). These types are supported: `nimble`, `openjev`, `lev`, `pplx-decider`, `vllm-d3`, `h2o-lightning`, `lfm2-d1`, `lfm3-d1`, `kev`, `clef`, `vllm-decision2`, `lfm2-d1-omni`, `granite-switch` and `openbmb-minicpm-ocr-jev`.
 
 ```bash
 inference serve --format gguf -m <repo or folder> -f <file>.gguf
@@ -52,9 +52,29 @@ inference serve --format gguf -m <repo or folder> -f <file>.gguf
 
 `granite-switch` (IBM's Granite Switch) is a Granite chat model with several LoRA adapters in its own weights, each switched on by a control token: every token after `<|decision|>` runs the decision adapter, which the `systemone` template opens the question with. The same model chats through its base weights, or through another adapter when the prompt holds that adapter's control token (`<|guardian-core|>` in the 8B), which a chat template or a raw completion prompt can write and the text of a message cannot. It takes no runtime LoRA adapters (`--lora`) and no tensor parallelism.
 
+### Checking an OCR result
+
+`openbmb-minicpm-ocr-jev` (MiniCPM-OCR-Jev, over Qwen3.5) answers one fixed question: does a recognized text, and a render of it, match a crop of the page? It loads from its safetensors, or from its GGUF with the projector and the original repository, which has the image settings:
+
+```bash
+inference serve -m openbmb/MiniCPM-OCR-Jev
+inference serve --format gguf -m openbmb/MiniCPM-OCR-Jev-gguf -f MiniCPM-OCR-Jev-Q8_0.gguf \
+  --mmproj mmproj-model-f16.gguf --tok-model-id openbmb/MiniCPM-OCR-Jev
+```
+
+A request has the text as its `state`, exactly two images (the page's crop, then the render of the text) and one `noul` question without instructions or criteria:
+
+```json
+{"state": "$$E = mc^2$$",
+ "images": ["data:image/png;base64,<crop>", "data:image/png;base64,<render>"],
+ "questions": {"match": {"type": "noul"}}}
+```
+
+`noul` is the probability that they match. The same question can be a `choice` with the criteria `{"0": null, "1": null}`, where `1` is a match. Render the text yourself, ideally with [OpenBMB's renderer](https://github.com/OpenBMB/MiniCPM-OCR), whose output the model was trained on. OpenBMB advises comparing candidates for one crop by their scores: a faithful transcription of a table can score low. The model has no vocabulary output, so it refuses chat and completion requests.
+
 ### Images and audio
 
-`openjev`, `pplx-decider`, `vllm-d3`, `lfm2-d1`, `lfm3-d1`, `lfm3-d1-omni`, `h2o-lightning`, `clef` and `lfm2-d1-omni` read images when the model loads with its projector (an `mmproj*.gguf` beside the model, or `--mmproj`). Send them as data URLs in `files` (or `images`), or as `image_url` parts of a chat-message `state`, which leave the state:
+`openjev`, `pplx-decider`, `vllm-d3`, `lfm2-d1`, `lfm3-d1`, `lfm3-d1-omni`, `h2o-lightning`, `clef` and `lfm2-d1-omni` read images when the model loads with its projector (an `mmproj*.gguf` beside the model, or `--mmproj`). Send them as data URLs in `files` (or `images`), or as `image_url` parts of a chat-message `state`, which leave the state (MiniCPM-OCR-Jev requires its two, as above):
 
 ```json
 {"state": "A photo from the street.",

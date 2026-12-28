@@ -14,8 +14,8 @@ use std::{
 
 use inference_quant::{
     ActivationQuantizationScheme, ActivationScaleLayout, ColumnParallelLayer, PackedOutputLayout,
-    QuantMethod, QuantizedActivation, QuantizedConfig, ReplicatedLayer, RowParallelLayer,
-    ShardedVarBuilder,
+    QuantMethod, QuantMethodConfig, QuantizedActivation, QuantizedConfig, ReplicatedLayer,
+    RowParallelLayer, ShardedVarBuilder, UnquantLinear,
 };
 use inference_tensor::{D, DType, Device, Module, Result, Tensor};
 
@@ -53,6 +53,7 @@ use crate::{
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
 };
 
+const CLASS_HEAD_WEIGHT: &str = "score.weight";
 const GDN_PENDING_APPLY_MAX_LAYERS: usize = 32;
 
 impl GdnConfig for TextConfig {
@@ -1519,6 +1520,8 @@ pub struct Qwen3_5TextModel {
     pub(super) layer_types: Vec<LayerType>,
     pub(super) mapper: Box<dyn DeviceMapper + Send + Sync>,
     lm_head: Arc<dyn QuantMethod>,
+    // `lm_head` is a class head, which ISQ leaves as it is
+    class_head: bool,
     pub(super) vocab_size: usize,
     pub(super) cache: EitherCache,
     pub(super) cfg: ModelConfigMetadata,
@@ -2177,17 +2180,33 @@ impl Qwen3_5TextModel {
                 mapper.set_nm_device(vb_m.pp("norm"), false),
             )?),
         };
+        // a sequence classifier (MiniCPM-OCR-Jev) keeps Transformers' name, and has no bias
+        let class_head = cfg.decision_head_size.is_some() && vb.contains_tensor(CLASS_HEAD_WEIGHT);
         let lm_head = if let Some(size) = cfg.decision_head_size {
-            ReplicatedLayer::new(
-                cfg.hidden_size,
-                size,
-                &cfg.quantization_config,
-                true,
-                mapper.set_nm_device(
-                    vb.pp(inference_nn::decision::DECISION_HEAD),
-                    normal_loading_metadata.loading_isq,
-                ),
-            )?
+            let name = match class_head {
+                true => inference_nn::decision::CLASS_HEAD,
+                false => inference_nn::decision::DECISION_HEAD,
+            };
+            let head_vb = mapper.set_nm_device(
+                vb.pp(name),
+                normal_loading_metadata.loading_isq && !class_head,
+            );
+            match class_head {
+                // a row a class: quantized checkpoints keep it as it is too
+                true => Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(
+                    inference_tensor::nn::Linear::new(
+                        head_vb.get((size, cfg.hidden_size), "weight")?,
+                        None,
+                    ),
+                ))?) as Arc<dyn QuantMethod>,
+                false => ReplicatedLayer::new(
+                    cfg.hidden_size,
+                    size,
+                    &cfg.quantization_config,
+                    head_vb.contains_tensor("bias"),
+                    head_vb,
+                )?,
+            }
         } else if !tie {
             ReplicatedLayer::new(
                 cfg.hidden_size,
@@ -2272,6 +2291,7 @@ impl Qwen3_5TextModel {
             layers,
             layer_types: layer_types.clone(),
             lm_head,
+            class_head,
             vocab_size: cfg.vocab_size,
             cache: EitherCache::Hybrid(pipeline_cache),
             max_seq_len: cfg.supported_context_len(qsa.is_some()),
@@ -4179,6 +4199,10 @@ impl IsqModel for Qwen3_5TextModel {
         }
         if let Some(mtp) = &self.mtp {
             mtp.residual_tensors(&uvb);
+        }
+        if self.class_head {
+            uvb.pp(inference_nn::decision::CLASS_HEAD)
+                .add(&self.lm_head);
         }
 
         uvb.to_safetensors()

@@ -2524,18 +2524,23 @@ class LightOnOcr3(Qwen35Vlm):
                                    vision_eos_token="<|vision_end|>")
 
     def load(self, dtype=torch.float32, device="cpu"):
-        from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration, Qwen3VLProcessor
+        from transformers import Qwen3_5ForConditionalGeneration
+
+        self.load_model(Qwen3_5ForConditionalGeneration, dtype, device)
+        self.load_processor()
+        self.image_token = self.model.config.image_token_id
+
+    def load_processor(self):
+        from transformers import AutoTokenizer, Qwen3VLProcessor
         from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil
         from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor
 
-        self.load_model(Qwen3_5ForConditionalGeneration, dtype, device)
         self.tokenizer = AutoTokenizer.from_pretrained(self.out)
         settings = {k: v for k, v in self.read("preprocessor_config.json").items()
                     if k not in ("image_processor_type", "processor_class")}
         # Transformers has no Pillow processor for videos, and asks for one
         self.processor = Qwen3VLProcessor(Qwen2VLImageProcessorPil(**settings), self.tokenizer, Qwen3VLVideoProcessor(),
                                           chat_template=(self.out / "chat_template.jinja").read_text())
-        self.image_token = self.model.config.image_token_id
 
     def images_first(self, inputs):
         ids = inputs["input_ids"][0]
@@ -2549,7 +2554,8 @@ class LightOnOcr3(Qwen35Vlm):
         from transformers.models.qwen3_5 import modeling_qwen3_5
 
         images, model = self.processor.image_processor, self.model.model
-        columns_first = lambda forward: lambda rotary, x, positions: forward(rotary, x, positions.flip(-1))
+        # older versions also give it the hidden states
+        columns_first = lambda forward: lambda rotary, *args: forward(rotary, *args[:-1], args[-1].flip(-1))
         return self.text_mistakes() | {
             "rows read as columns in the tower": lambda: patched(modeling_qwen3_5.Qwen3_5VisionRotaryEmbedding, "forward",
                                                                  columns_first),

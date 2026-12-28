@@ -257,7 +257,7 @@ pub(super) fn write_sampling_metadata(dir: &Path, w: &mut MetadataWriter) {
 
 const POOLING_MEAN: usize = 1;
 const POOLING_CLS: usize = 2;
-const POOLING_LAST: usize = 3;
+pub(super) const POOLING_LAST: usize = 3;
 
 // `TextModel._try_set_pooling_type`: reads sentence-transformers `modules.json` / `embedding_config.json`
 // plus optional `classifier_pooling` and `classifier_activation` hparams.

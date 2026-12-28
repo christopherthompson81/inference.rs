@@ -4,9 +4,10 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
+use inference_nn::decision::{MINICPM_OCR_JEV, MINICPM_OCR_JEV_CLASSES, MINICPM_OCR_JEV_TEMPLATE};
 use serde_json::Value as Json;
 
-use super::metadata::{DefaultValue, Hparams, MetadataWriter, count};
+use super::metadata::{DefaultValue, Hparams, MetadataWriter, POOLING_LAST, count};
 use super::text::{
     flatten_text_config, full_rope_params, hf_class, is_multimodal_tensor,
     normalize_rope_parameters, should_skip_tensor, write_text_metadata,
@@ -19,6 +20,9 @@ const QUANTIZATION_VERSION: usize = 2;
 const DEFAULT_FULL_ATTENTION_INTERVAL: usize = 4;
 const DEFAULT_PARTIAL_ROTARY_FACTOR: f64 = 0.25;
 const DEFAULT_QWEN35_MROPE_SECTION: [usize; 4] = [11, 11, 10, 0];
+const CLASS_HEAD_WEIGHT: &str = "score.weight";
+// as llama.cpp's converter names the classes, which the checkpoint does not
+const MINICPM_OCR_JEV_LABELS: [&str; MINICPM_OCR_JEV_CLASSES] = ["inconsistent", "consistent"];
 const F32_ROLES: [&str; 3] = ["ffn_gate_inp", "ffn_gate_inp_shexp", "ssm_conv1d"];
 
 const NO_DEFAULTS: &[(&str, DefaultValue)] = &[];
@@ -54,10 +58,11 @@ const QWEN1_BLOCK_TENSORS: [(&str, &str); 9] = [
     ("attn.rotary_emb.inv_freq", "attn_rot_embd.weight"),
 ];
 
-const HYBRID_ROOT_TENSORS: [(&str, &str); 6] = [
+const HYBRID_ROOT_TENSORS: [(&str, &str); 7] = [
     ("model.embed_tokens.weight", "token_embd.weight"),
     ("model.norm.weight", "output_norm.weight"),
     ("lm_head.weight", "output.weight"),
+    (CLASS_HEAD_WEIGHT, "cls.output.weight"),
     (
         "model.hyper_connection_mixer.hc_norm.weight",
         "output_hc_norm.weight",
@@ -378,6 +383,24 @@ pub(super) fn convert(
     }
     if n_mtp > 0 {
         w.u32(key("nextn_predict_layers"), n_mtp)?;
+    }
+    if let Ok(head) = checkpoint.shape(CLASS_HEAD_WEIGHT) {
+        anyhow::ensure!(
+            matches!(family, QwenFamily::Qwen35) && head.first() == Some(&MINICPM_OCR_JEV_CLASSES),
+            "only MiniCPM-OCR-Jev's {MINICPM_OCR_JEV_CLASSES}-class head converts, not one of shape {head:?}"
+        );
+        w.u32(key("pooling_type"), POOLING_LAST)?;
+        w.u32(key("embedding_length_out"), MINICPM_OCR_JEV_CLASSES)?;
+        w.string_array(
+            key("classifier.output_labels"),
+            &MINICPM_OCR_JEV_LABELS.map(String::from),
+        );
+        w.string(key("decision.type"), MINICPM_OCR_JEV);
+        w.string(
+            "tokenizer.chat_template.systemone",
+            MINICPM_OCR_JEV_TEMPLATE,
+        );
+        w.string_array("tokenizer.chat_templates", &["systemone".to_string()]);
     }
     if family.is_linear_hybrid() {
         let conv_kernel = hp.count("linear_conv_kernel_dim")?;
