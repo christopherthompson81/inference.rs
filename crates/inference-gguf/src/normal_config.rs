@@ -471,6 +471,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_aion,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Ergo,
+        build: build_ergo,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::K2Horizon,
         build: build_k2_horizon,
     },
@@ -5545,6 +5549,88 @@ fn build_kimi_k3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(JsonValue::Object(obj))
 }
 
+fn build_ergo(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    let num_layers = fields.num_hidden_layers;
+    let sliding_window = metadata.optional_usize("attention.sliding_window")?;
+    let layer_types: Vec<&str> =
+        match metadata.bool_array("attention.sliding_window_pattern", num_layers)? {
+            Some(pattern) => pattern
+                .into_iter()
+                .map(|is_swa| {
+                    if is_swa {
+                        "sliding_attention"
+                    } else {
+                        "full_attention"
+                    }
+                })
+                .collect(),
+            None => (0..num_layers)
+                .map(|i| {
+                    if !(i + 1usize).is_multiple_of(4) {
+                        "sliding_attention"
+                    } else {
+                        "full_attention"
+                    }
+                })
+                .collect(),
+        };
+    let dense_inter = metadata.required_uniform_usize("feed_forward_length")?;
+    let moe_inter = metadata.required_uniform_usize("expert_feed_forward_length")?;
+    let shared_inter = metadata.required_usize("expert_shared_feed_forward_length")?;
+    let num_dense = metadata
+        .optional_usize("leading_dense_block_count")?
+        .unwrap_or(0);
+    let num_experts = metadata.required_usize("expert_count")?;
+    let num_experts_per_tok = metadata.required_usize("expert_used_count")?;
+    let routed_scaling = metadata
+        .optional_f64("expert_weights_scale")?
+        .unwrap_or(1.0);
+    let norm_topk_prob = metadata
+        .optional_bool("expert_weights_norm")?
+        .unwrap_or(true);
+    let head_dim = metadata
+        .optional_usize("attention.key_length")?
+        .unwrap_or(fields.hidden_size / fields.num_attention_heads);
+
+    let mut config = serde_json::Map::new();
+    config.insert("vocab_size".into(), json!(fields.vocab_size));
+    config.insert("hidden_size".into(), json!(fields.hidden_size));
+    config.insert("num_hidden_layers".into(), json!(num_layers));
+    config.insert(
+        "num_attention_heads".into(),
+        json!(fields.num_attention_heads),
+    );
+    config.insert(
+        "num_key_value_heads".into(),
+        json!(fields.num_key_value_heads),
+    );
+    config.insert("head_dim".into(), json!(head_dim));
+    config.insert("rms_norm_eps".into(), json!(fields.norm_epsilon));
+    config.insert(
+        "max_position_embeddings".into(),
+        json!(fields.max_position_embeddings),
+    );
+    config.insert("rope_theta".into(), json!(fields.rope_theta));
+    if let Some(w) = sliding_window {
+        config.insert("sliding_window".into(), json!(w));
+    }
+    config.insert("layer_types".into(), json!(layer_types));
+    config.insert("num_dense_blocks".into(), json!(num_dense));
+    config.insert("first_dense_intermediate_size".into(), json!(dense_inter));
+    config.insert("num_local_experts".into(), json!(num_experts));
+    config.insert("num_experts_per_tok".into(), json!(num_experts_per_tok));
+    config.insert("moe_intermediate_size".into(), json!(moe_inter));
+    config.insert("shared_intermediate_size".into(), json!(shared_inter));
+    config.insert("moe_routed_scaling_factor".into(), json!(routed_scaling));
+    config.insert("norm_topk_prob".into(), json!(norm_topk_prob));
+    config.insert(
+        "tie_word_embeddings".into(),
+        json!(fields.tie_word_embeddings),
+    );
+    Ok(JsonValue::Object(config))
+}
+
 fn build_olmoe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     reject_unsupported_rope_scaling(metadata, "OLMoE")?;
     let intermediate_size = match metadata.optional_usize("expert_feed_forward_length")? {
@@ -7248,11 +7334,11 @@ mod tests {
         };
         pub use inference_models_other::{
             afmoe, aion, arctic, baichuan, bailing_moe, beam, bigcode, bitnet, bloom, chatglm,
-            cohere, dbrx, deci, ernie4_5, exaone, exaone_moe, exaone4, falcon, flint, gpt_neox,
-            gpt_oss, gpt2, grok, hrm_text, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais, jais2,
-            k2_horizon, maincoder, maple, mellum, mimo_v2, minimax_01, minimax_m2, minimax_m3, mpt,
-            nemotron, olmo, openelm, plamo, plamo3, refact, seed_oss, smallthinker, spark2_5,
-            stablelm, starcoder2, step3p5, t5, talkie, xverse,
+            cohere, dbrx, deci, ergo, ernie4_5, exaone, exaone_moe, exaone4, falcon, flint,
+            gpt_neox, gpt_oss, gpt2, grok, hrm_text, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais,
+            jais2, k2_horizon, maincoder, maple, mellum, mimo_v2, minimax_01, minimax_m2,
+            minimax_m3, mpt, nemotron, olmo, openelm, plamo, plamo3, refact, seed_oss,
+            smallthinker, spark2_5, stablelm, starcoder2, step3p5, t5, talkie, xverse,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -7386,6 +7472,7 @@ mod tests {
                 | NormalLoaderType::NemotronH
                 | NormalLoaderType::NemotronHPuzzle
                 | NormalLoaderType::Afmoe
+                | NormalLoaderType::Ergo
                 | NormalLoaderType::SmallThinker
                 | NormalLoaderType::K2Horizon
                 | NormalLoaderType::Beam
@@ -7548,6 +7635,24 @@ mod tests {
                 architecture,
                 "expert_shared_feed_forward_length",
                 128,
+            );
+        }
+        if matches!(loader, NormalLoaderType::Ergo) {
+            insert_u32(&mut metadata, architecture, "attention.sliding_window", 512);
+            metadata.insert(
+                format!("{}.attention.sliding_window_pattern", architecture.as_str()),
+                GgufValue::Array(
+                    [true, true, true, false]
+                        .into_iter()
+                        .map(GgufValue::Bool)
+                        .collect(),
+                ),
+            );
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "expert_shared_feed_forward_length",
+                512,
             );
         }
         if matches!(loader, NormalLoaderType::GroveMoe) {
@@ -8483,6 +8588,9 @@ mod tests {
             }
             NormalLoaderType::Aion => {
                 assert_deserializes(loader, config, models::aion::AionConfig::from_json)
+            }
+            NormalLoaderType::Ergo => {
+                assert_deserializes(loader, config, models::ergo::ErgoConfig::from_json)
             }
             NormalLoaderType::K2Horizon => assert_deserializes(
                 loader,

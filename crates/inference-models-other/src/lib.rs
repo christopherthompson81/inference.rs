@@ -22,6 +22,7 @@ pub mod classifier;
 pub mod cohere;
 pub mod dbrx;
 pub mod deci;
+pub mod ergo;
 pub mod ernie4_5;
 #[cfg(test)]
 mod ernie4_5_tests;
@@ -94,6 +95,7 @@ inference_nn::json_config!(
     bitnet::BitNetConfig,
     cohere::CohereConfig,
     cohere::vision::Cohere2VisionConfig,
+    ergo::ErgoConfig,
     ernie4_5::Config,
     ernie4_5::MoeConfig,
     exaone::Config,

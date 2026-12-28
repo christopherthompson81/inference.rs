@@ -35,6 +35,7 @@ mod cohere;
 mod cohere_vision;
 mod dbrx;
 mod deci;
+mod ergo;
 mod ernie4_5;
 mod exaone;
 mod exaone4;
@@ -104,6 +105,7 @@ pub use cohere::*;
 pub use cohere_vision::*;
 pub use dbrx::*;
 pub use deci::*;
+pub use ergo::*;
 pub use ernie4_5::*;
 pub use exaone::*;
 pub use exaone_moe::*;
@@ -165,6 +167,7 @@ inference_nn::boxed_loaders!(
     BitNetLoader,
     Cohere2Loader,
     CohereLoader,
+    ErgoLoader,
     Ernie4_5Loader,
     Ernie4_5MoeLoader,
     ExaoneLoader,
