@@ -641,3 +641,65 @@ async fn minimax_m3_vulkan_paged_matches_cpu() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+// MiniMax M3.1 lists which layers have an indexer via `sparse_attention_freq` / `attention.indexer.types`,
+// not every layer after the leading dense block.
+#[tokio::test]
+async fn minimax_m31_sparse_attention_freq_gguf_round_trip() -> anyhow::Result<()> {
+    let dir = build_tiny_minimax_m3(WEIGHT_SEED + 31)?;
+    let cfg_path = dir.path().join("config.json");
+    let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
+    cfg["sparse_attention_config"]["sparse_attention_freq"] = serde_json::json!([0, 1, 0, 1]);
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?)?;
+
+    // Drop layer 2's indexer weights to mirror a real M3.1 checkpoint where layer 2 is dense attention.
+    let weights_path = dir.path().join("model.safetensors");
+    let mut tensors =
+        inference_tensor::safetensors::load(&weights_path, &inference_tensor::Device::Cpu)?;
+    tensors.retain(|name, _| !name.starts_with("language_model.model.layers.2.self_attn.index_"));
+    inference_tensor::safetensors::save(&tensors, &weights_path)?;
+
+    let gguf_dir = convert_hf_to_gguf_tempdir(dir.path(), CONVERTED_GGUF, "default")?;
+    let archive = inference_quant::GgufArchive::open([gguf_dir.path().join(CONVERTED_GGUF)])?;
+    let types = archive
+        .metadata_value("minimax-m3.attention.indexer.types")
+        .ok_or_else(|| anyhow::anyhow!("missing minimax-m3.attention.indexer.types"))?
+        .to_vec()?;
+    let flags: Vec<bool> = types
+        .iter()
+        .map(|v| v.to_bool())
+        .collect::<Result<_, _>>()?;
+    assert_eq!(flags, vec![false, true, false, true]);
+
+    let hf = TextModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .build()
+        .await?;
+    let gguf = GgufModelBuilder::new(
+        gguf_dir.path().to_string_lossy(),
+        vec![CONVERTED_GGUF.to_string()],
+    )
+    .with_tok_model_id(dir.path().to_string_lossy())
+    .with_force_cpu()
+    .build()
+    .await?;
+
+    let hf_logits = last_token_logits(&hf, &PROMPT_IDS).await?;
+    let gguf_logits = last_token_logits(&gguf, &PROMPT_IDS).await?;
+    assert_max_diff(
+        "minimax_m31 gguf vs hf logits",
+        &gguf_logits,
+        &hf_logits,
+        LOGPROB_TOL,
+    )?;
+    let hf_dec = greedy_decode(&hf, &PROMPT_IDS, MAX_LEN).await?;
+    let gguf_dec = greedy_decode(&gguf, &PROMPT_IDS, MAX_LEN).await?;
+    assert_decode_close(
+        "minimax_m31 gguf vs hf decode",
+        &gguf_dec,
+        &hf_dec,
+        LOGPROB_TOL,
+    )?;
+    Ok(())
+}

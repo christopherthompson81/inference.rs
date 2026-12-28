@@ -41,8 +41,8 @@ fn spec(cfg: &Config) -> FamilyLoaderSpec {
             qk_rope_head_dim: cfg.qk_rope_head_dim,
             v_head_dim: cfg.v_head_dim,
             attention_bias: false,
-            dsa: None,
-            dsa_full_layers: Vec::new(),
+            dsa: cfg.dsa_config(),
+            dsa_full_layers: cfg.dsa_full_layers(),
         },
         windowed: None,
         layer_extras: 0,
@@ -164,10 +164,7 @@ impl DeviceMappedModelLoader for KimiK3Loader {
         let spec = spec(&cfg);
         let mla_gate =
             (cfg.hidden_size * cfg.num_attention_heads * cfg.v_head_dim) / weight_pack_factor;
-        let (mla, kda) = (
-            spec.attention_elems(0, weight_pack_factor) + mla_gate,
-            kda_elems(&cfg, weight_pack_factor),
-        );
+        let kda = kda_elems(&cfg, weight_pack_factor);
         let res_elems = if cfg.attn_res_block_size > 0 {
             2 * cfg.hidden_size
         } else {
@@ -176,7 +173,7 @@ impl DeviceMappedModelLoader for KimiK3Loader {
         Ok((0..cfg.num_hidden_layers)
             .map(|layer| {
                 let attention = if cfg.is_full_attention(layer) {
-                    mla
+                    spec.attention_elems(layer, weight_pack_factor) + mla_gate
                 } else {
                     kda
                 };
@@ -198,12 +195,21 @@ impl DeviceMappedModelLoader for KimiK3Loader {
         let paged = (0..cfg.num_hidden_layers)
             .map(|layer| cfg.is_full_attention(layer))
             .collect();
-        Ok(Box::new(
-            inference_nn::paged_attention::HybridPagedKvCacheConfig::new(
-                spec(&cfg).metadata(),
-                paged,
-            )
-            .with_recurrent_state_bytes(cfg.recurrent_state_bytes(DType::F32)),
-        ))
+        let hybrid = inference_nn::paged_attention::HybridPagedKvCacheConfig::new(
+            spec(&cfg).metadata(),
+            paged,
+        )
+        .with_recurrent_state_bytes(cfg.recurrent_state_bytes(DType::F32));
+        let full_count = cfg.dsa_full_layer_count();
+        if let Some(dsa) = cfg.dsa_config().filter(|_| full_count > 0) {
+            Ok(Box::new(
+                inference_nn::paged_attention::AuxiliaryPagedKvCacheConfig::new(
+                    Arc::new(hybrid),
+                    dsa.auxiliary_paged_layers(full_count),
+                ),
+            ))
+        } else {
+            Ok(Box::new(hybrid))
+        }
     }
 }

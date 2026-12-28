@@ -329,6 +329,9 @@ pub struct DFlashConfig {
     pub rope_style: Option<String>,
     // a sliding layer's rows all see the window before the block and the whole block
     pub window_before_block: Option<bool>,
+    // Gemma-style (1 + w) RMSNorm weights (MiniMax M3.1 DSpark safetensors; GGUF bakes the +1)
+    #[serde(default)]
+    pub rms_norm_unit_offset: bool,
     #[serde(default)]
     pub dflash_config: DFlashSpecificConfig,
     // DSpine: the serial refinement table, beside `dflash_config.selected_prefix_last_write_refine`
@@ -3346,7 +3349,28 @@ impl DFlashDraftModel {
                 gguf::var_builder(archive, cfg.num_hidden_layers, dtype, device)?,
                 gguf::var_builder(archive, cfg.num_hidden_layers, dtype, &Device::Cpu)?,
             ),
-            None => (safetensors(device)?, safetensors(&Device::Cpu)?),
+            None => {
+                let (vb, vb_host) = (safetensors(device)?, safetensors(&Device::Cpu)?);
+                let nested = vb_host.pp("language_model").pp("model").pp("dspark");
+                if nested.contains_tensor("final_norm.weight")
+                    || nested.contains_tensor("norm.weight")
+                    || nested.contains_tensor("fc.weight")
+                {
+                    (vb.pp("language_model").pp("model").pp("dspark"), nested)
+                } else {
+                    (vb, vb_host)
+                }
+            }
+        };
+        let add_one_norm = cfg.rms_norm_unit_offset && gguf.is_none();
+        let load_rms_norm = |dim: usize, norm_vb: ShardedVarBuilder| -> Result<RmsNorm> {
+            if add_one_norm {
+                let w =
+                    (norm_vb.get(dim, "weight")?.to_dtype(DType::F32)? + 1.0)?.to_dtype(dtype)?;
+                RmsNorm::from_w(w, cfg.rms_norm_eps)
+            } else {
+                RmsNorm::new(dim, cfg.rms_norm_eps, norm_vb)
+            }
         };
         // a GGUF drafter's projections keep their blocks, stacked where the drafter fuses them
         let stacked = |names: &[String]| {
@@ -3371,10 +3395,18 @@ impl DFlashDraftModel {
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         let mut context_kv_weights = Vec::with_capacity(cfg.num_hidden_layers * 2);
         for i in 0..cfg.num_hidden_layers {
-            let vb_l = vb.pp("layers").pp(i);
+            let mut vb_l = vb.pp("layers").pp(i);
+            let mut host_l = vb_host.pp("layers").pp(i);
+            if host_l
+                .pp("decoder_layer")
+                .contains_tensor("input_layernorm.weight")
+            {
+                vb_l = vb_l.pp("decoder_layer");
+                host_l = host_l.pp("decoder_layer");
+            }
             let vb_attn = vb_l.pp("self_attn");
-            let host_attn = vb_host.pp("layers").pp(i).pp("self_attn");
-            let host_mlp = vb_host.pp("layers").pp(i).pp("mlp");
+            let host_attn = host_l.pp("self_attn");
+            let host_mlp = host_l.pp("mlp");
             let (is_causal, sliding_window) = cfg.layer_attention(i);
             let q_size = cfg.num_attention_heads * head_dim;
             let kv_size = cfg.num_key_value_heads * head_dim;
@@ -3493,8 +3525,8 @@ impl DFlashDraftModel {
                         );
                     }
                     Ok((
-                        RmsNorm::new(head_dim, eps, vb_attn.pp("q_norm"))?,
-                        RmsNorm::new(head_dim, eps, vb_attn.pp("k_norm"))?,
+                        load_rms_norm(head_dim, vb_attn.pp("q_norm"))?,
+                        load_rms_norm(head_dim, vb_attn.pp("k_norm"))?,
                     ))
                 })
                 .transpose()?;
@@ -3514,10 +3546,9 @@ impl DFlashDraftModel {
                 head_gate,
                 qkv_proj,
                 o_proj,
-                input_layernorm: RmsNorm::new(hidden, eps, vb_l.pp("input_layernorm"))?,
-                post_attention_layernorm: RmsNorm::new(
+                input_layernorm: load_rms_norm(hidden, vb_l.pp("input_layernorm"))?,
+                post_attention_layernorm: load_rms_norm(
                     hidden,
-                    eps,
                     vb_l.pp("post_attention_layernorm"),
                 )?,
                 gate_up_proj,
@@ -3576,7 +3607,7 @@ impl DFlashDraftModel {
                 (0..taps)
                     .map(|i| vb.pp("fc_norm").pp(i))
                     .filter(|vb| vb.contains_tensor("weight"))
-                    .map(|vb| RmsNorm::new(hidden, eps, vb))
+                    .map(|vb| load_rms_norm(hidden, vb))
                     .collect::<Result<Vec<_>>>()?
             };
             if !tap_norms.is_empty() && tap_norms.len() != target_layer_ids.len() {
@@ -3585,7 +3616,7 @@ impl DFlashDraftModel {
             ContextProjection::Fused {
                 tap_norms,
                 fc,
-                hidden_norm: RmsNorm::new(hidden, eps, vb.pp("hidden_norm"))?,
+                hidden_norm: load_rms_norm(hidden, vb.pp("hidden_norm"))?,
                 kv_proj,
             }
         };
@@ -3831,7 +3862,16 @@ impl DFlashDraftModel {
             context,
             #[cfg(feature = "cuda")]
             context_k_norm_weights,
-            norm: RmsNorm::new(hidden, eps, vb.pp("norm"))?,
+            norm: load_rms_norm(
+                hidden,
+                if !vb_host.pp("norm").contains_tensor("weight")
+                    && vb_host.pp("final_norm").contains_tensor("weight")
+                {
+                    vb.pp("final_norm")
+                } else {
+                    vb.pp("norm")
+                },
+            )?,
             selector,
             draft_sampling_method,
             inv_freq,

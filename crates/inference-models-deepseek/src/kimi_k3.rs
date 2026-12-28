@@ -18,6 +18,7 @@ use crate::deepseek_family::{
     mla_softmax_scale,
 };
 use crate::device_map::DeviceMappedMask;
+use crate::dsa::{DsaConfig, DsaSharedState};
 use crate::gdn::{GdnLayerCache, KdaConfig};
 use crate::kda_mla_common::{
     KdaMlaMixer, build_kda_hybrid_cache, load_kda_mla_mixer, load_kda_moe_or_mlp,
@@ -33,7 +34,8 @@ use crate::model::{
 };
 use crate::moe::{GroupedRouterConfig, RouterMethod, RouterRenorm, RouterScoring};
 use crate::paged_attention::{
-    AttentionImplementation, HybridPagedKvCacheConfig, ModelConfigLike, ModelConfigMetadata,
+    AttentionImplementation, AuxiliaryPagedKvCacheConfig, AuxiliaryPagedLayers,
+    HybridPagedKvCacheConfig, ModelConfigLike, ModelConfigMetadata,
 };
 use crate::serde_default_fn;
 use crate::utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder};
@@ -62,6 +64,17 @@ pub struct LinearAttnConfig {
     pub short_conv_kernel_size: usize,
     #[serde(default)]
     pub gate_lower_bound: Option<f32>,
+}
+
+#[derive(Debug, Clone, inference_json::FromJson, Serialize)]
+pub struct DsaConfigRaw {
+    /// One-based, like `linear_attn_config.full_attn_layers`.
+    pub dsa_layers: Vec<usize>,
+    pub index_num_heads: usize,
+    pub index_head_dim: usize,
+    pub index_topk: usize,
+    #[serde(default)]
+    pub index_norm_eps: Option<f64>,
 }
 
 #[derive(Debug, Clone, inference_json::FromJson, Serialize)]
@@ -117,6 +130,8 @@ pub struct Config {
     #[serde(default = "default_max_positions", alias = "max_position_embeddings")]
     pub model_max_length: usize,
     pub linear_attn_config: LinearAttnConfig,
+    #[serde(default)]
+    pub dsa_config: Option<DsaConfigRaw>,
     pub quantization_config: Option<QuantizedConfig>,
 }
 
@@ -146,6 +161,31 @@ impl Config {
         self.linear_attn_config
             .full_attn_layers
             .contains(&(layer + 1))
+    }
+
+    pub fn dsa_config(&self) -> Option<DsaConfig> {
+        let dsa = self.dsa_config.as_ref()?;
+        (dsa.index_topk > 0).then(|| DsaConfig {
+            index_n_heads: dsa.index_num_heads,
+            index_head_dim: dsa.index_head_dim,
+            index_topk: dsa.index_topk,
+            qk_rope_head_dim: 0,
+            norm_eps: dsa.index_norm_eps.unwrap_or(self.rms_norm_eps),
+            ..DsaConfig::DEEPSEEK
+        })
+    }
+
+    pub fn dsa_full_layers(&self) -> Vec<bool> {
+        match &self.dsa_config {
+            Some(dsa) if dsa.index_topk > 0 => (0..self.num_hidden_layers)
+                .map(|layer| dsa.dsa_layers.contains(&(layer + 1)))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn dsa_full_layer_count(&self) -> usize {
+        self.dsa_full_layers().into_iter().filter(|&f| f).count()
     }
 
     pub fn latent_hidden_size(&self) -> Option<usize> {
@@ -262,8 +302,8 @@ impl Config {
                 rope_scaling: None,
                 half_split_rope: false,
                 qk_norm_eps: None,
-                dsa: None,
-                dsa_full_layers: Vec::new(),
+                dsa: self.dsa_config(),
+                dsa_full_layers: self.dsa_full_layers(),
                 output_gate: Some(VALUE_GATE),
                 sinks: None,
                 rescaled_latents: false,
@@ -368,6 +408,7 @@ pub struct Model {
     dtype: DType,
     cfg: ModelConfigMetadata,
     paged_layers: Vec<bool>,
+    aux_dsa_layers: Option<AuxiliaryPagedLayers>,
     recurrent_state_bytes: usize,
     max_seq_len: usize,
 }
@@ -431,6 +472,7 @@ impl Model {
         };
 
         let kda = cfg.kda();
+        let dsa_shared = Arc::new(DsaSharedState::default());
         let vb_l = vb_m.pp("layers");
         let layers = NiceProgressBar::<_, 'b'>(
             0..cfg.num_hidden_layers,
@@ -450,7 +492,7 @@ impl Model {
                 layer_idx,
                 loading_isq,
                 comm: &comm,
-                dsa_shared: None,
+                dsa_shared: Some(&dsa_shared),
                 dsa_aux_layer_idx: None,
             };
             let norm = |name: &str| {
@@ -520,6 +562,11 @@ impl Model {
         let world_size = mapper.get_comm_for(0)?.world_size();
         let metadata =
             MlaAttention::metadata(&family, &attention_mechanism, &real_device, world_size);
+        let dsa_full_count = cfg.dsa_full_layer_count();
+        let aux_dsa_layers = cfg
+            .dsa_config()
+            .filter(|_| dsa_full_count > 0)
+            .map(|dsa| dsa.auxiliary_paged_layers(dsa_full_count));
         Ok(Self {
             root,
             embed_tokens,
@@ -535,6 +582,7 @@ impl Model {
             dtype,
             cfg: metadata,
             paged_layers,
+            aux_dsa_layers,
             recurrent_state_bytes: cfg.recurrent_state_bytes(dtype),
             max_seq_len: cfg.model_max_length,
         })
@@ -713,10 +761,14 @@ impl NormalModel for Model {
     }
 
     fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
-        Arc::new(
+        let hybrid = Arc::new(
             HybridPagedKvCacheConfig::new(self.cfg.clone(), self.paged_layers.clone())
                 .with_recurrent_state_bytes(self.recurrent_state_bytes),
-        )
+        );
+        match self.aux_dsa_layers {
+            Some(aux) => Arc::new(AuxiliaryPagedKvCacheConfig::new(hybrid, aux)),
+            None => hybrid,
+        }
     }
 }
 

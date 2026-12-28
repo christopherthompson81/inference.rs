@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::multimodal_binding_utils::{
     TensorInventory, bind_required, bind_required_linear, bind_required_linears, map_usize,
-    validate_architecture, validate_projector,
+    metadata_string, projector_type, validate_architecture, validate_projector,
 };
 use super::normal_bindings::build_normal_bindings;
 use super::normal_config::synthesize_normal_config_value;
@@ -35,7 +35,9 @@ pub const GLM5V_TEXT_ARCHITECTURE: &str = "glm-dsa";
 pub const KIMI_VL_PROJECTOR: &str = "kimivl";
 pub const KIMI_K25_PROJECTOR: &str = "kimik25";
 pub const KIMI_K3_TEXT_ARCHITECTURE: &str = "kimi-k3";
+pub const KIMI_K31_TEXT_ARCHITECTURE: &str = "kimi-k31";
 pub const KIMI_K3_PROJECTOR: &str = "kimik3";
+pub const KIMI_K31_PROJECTOR: &str = "kimik31";
 
 pub fn build_kimi_vl_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
     validate_architecture(archive, TEXT_ARCHITECTURE)?;
@@ -64,13 +66,20 @@ pub fn build_glm5v_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
 }
 
 pub fn build_kimi_k3_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
-    validate_architecture(archive, KIMI_K3_TEXT_ARCHITECTURE)?;
-    validate_projector(archive, KIMI_K3_PROJECTOR)?;
-    let mut bindings = language_model_bindings(
-        archive,
-        &NormalLoaderType::KimiK3,
-        CanonicalGgufArchitecture::KimiK3,
-    )?;
+    let arch = match metadata_string(archive, "general.architecture")? {
+        Some(KIMI_K3_TEXT_ARCHITECTURE) => CanonicalGgufArchitecture::KimiK3,
+        Some(KIMI_K31_TEXT_ARCHITECTURE) => CanonicalGgufArchitecture::KimiK31,
+        other => bail!(
+            "Kimi-K3/K3.1 GGUF expected architecture `{KIMI_K3_TEXT_ARCHITECTURE}` or `{KIMI_K31_TEXT_ARCHITECTURE}`, got {other:?}"
+        ),
+    };
+    let proj = projector_type(archive)?;
+    if !matches!(proj, Some(KIMI_K3_PROJECTOR | KIMI_K31_PROJECTOR)) {
+        bail!(
+            "Kimi-K3/K3.1 GGUF expected projector `{KIMI_K3_PROJECTOR}` or `{KIMI_K31_PROJECTOR}`, got {proj:?}"
+        );
+    }
+    let mut bindings = language_model_bindings(archive, &NormalLoaderType::KimiK3, arch)?;
     let inventory = TensorInventory::from_archive(archive);
     bind_moonvit_vision(&inventory, &mut bindings, "vision_tower", true)?;
     bind_required_linears(
@@ -282,9 +291,15 @@ pub fn synthesize_kimi_k3_config(archive: &GgufArchive) -> Result<String> {
     let heads = map_usize(meta, "clip.vision.attention.head_count")?;
     let head_dim = map_usize(meta, "clip.vision.attention.head_dim")?;
     vision.insert("qkv_hidden_size".into(), json!(heads * head_dim));
+    let is_k31 =
+        metadata_string(archive, "general.architecture")? == Some(KIMI_K31_TEXT_ARCHITECTURE);
     let config = json!({
-        "architectures": ["KimiK3ForConditionalGeneration"],
-        "model_type": "kimi_k3",
+        "architectures": [if is_k31 {
+            "KimiK31ForConditionalGeneration"
+        } else {
+            "KimiK3ForConditionalGeneration"
+        }],
+        "model_type": if is_k31 { "kimi_k31" } else { "kimi_k3" },
         "media_placeholder_token_id": media_pad_id(meta),
         "vision_config": vision,
         "text_config": text_config,

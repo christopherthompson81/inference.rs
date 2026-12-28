@@ -709,3 +709,117 @@ async fn kimi_k3_tiny_compressed_tensors_mxfp4_vulkan_paged() -> anyhow::Result<
     assert_eq!(dec.len(), 4);
     Ok(())
 }
+
+// Kimi-K3.1: Kimi-K3 with DSA lightning indexer (no rotary) on the full-attention MLA layers.
+fn build_tiny_kimi_k31(seed: u64) -> anyhow::Result<tempfile::TempDir> {
+    const IDX_HEADS: usize = 4;
+    const IDX_DIM: usize = 32;
+    const IDX_TOPK: usize = 6;
+
+    let dir = build_tiny_kimi_k3(ATTN_RES_BLOCK_SIZE, Some(GATE_LOWER_BOUND))?;
+    let cfg_path = dir.path().join("config.json");
+    let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
+    cfg["architectures"] = serde_json::json!(["KimiK31ForConditionalGeneration"]);
+    cfg["model_type"] = serde_json::json!("kimi_k31");
+    cfg["text_config"]["dsa_config"] = serde_json::json!({
+        "dsa_layers": FULL_ATTN_LAYERS,
+        "index_num_heads": IDX_HEADS,
+        "index_head_dim": IDX_DIM,
+        "index_topk": IDX_TOPK,
+        "index_norm_eps": 1e-5,
+    });
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?)?;
+
+    let weights_path = dir.path().join("model.safetensors");
+    let mut weights = inference_tensor::safetensors::load(&weights_path, &Device::Cpu)?;
+    let rng = &mut StdRng::seed_from_u64(seed);
+    for &layer_1 in &FULL_ATTN_LAYERS {
+        let layer = layer_1 - 1;
+        let idx = format!("language_model.model.layers.{layer}.self_attn.indexer");
+        weights.insert(
+            format!("{idx}.wq_b.weight"),
+            rand_tensor(rng, &[IDX_HEADS * IDX_DIM, Q_LORA], WEIGHT_STD)?,
+        );
+        weights.insert(
+            format!("{idx}.wk.weight"),
+            rand_tensor(rng, &[IDX_DIM, HIDDEN], WEIGHT_STD)?,
+        );
+        weights.insert(format!("{idx}.k_norm.weight"), near_one(rng, &[IDX_DIM])?);
+        weights.insert(
+            format!("{idx}.k_norm.bias"),
+            rand_tensor(rng, &[IDX_DIM], 0.05)?,
+        );
+        weights.insert(
+            format!("{idx}.weights_proj.weight"),
+            rand_tensor(rng, &[IDX_HEADS, HIDDEN], WEIGHT_STD)?,
+        );
+    }
+    inference_tensor::safetensors::save(&weights, &weights_path)?;
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn kimi_k31_tiny_dsa_hf_and_gguf_match() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let dir = build_tiny_kimi_k31(WEIGHT_SEED + 31)?;
+    let gguf_dir = tempfile::tempdir()?;
+    let gguf_path = gguf_dir.path().join("kimi_k31_tiny.gguf");
+    convert_hf_to_gguf(dir.path(), &gguf_path, "kimi-k2")?;
+
+    let archive = inference_quant::GgufArchive::open([&gguf_path])?;
+    assert_eq!(
+        archive
+            .metadata_value("general.architecture")
+            .and_then(|v| v.to_string().ok())
+            .map(String::as_str),
+        Some("kimi-k31")
+    );
+
+    let hf = load_hf_cpu(dir.path(), false).await?;
+    let gguf = inference::GgufModelBuilder::new(
+        gguf_dir.path().to_string_lossy(),
+        vec!["kimi_k31_tiny.gguf".to_string()],
+    )
+    .with_tok_model_id(dir.path().to_string_lossy())
+    .with_force_cpu()
+    .build()
+    .await?;
+
+    // Prompt length 16 > index_topk (6) so sparse top-k selection fires on prefill and decode.
+    let prompt = make_prompt(16, 7, 3);
+    let hf_lp = prompt_logprobs(&hf, &prompt).await?;
+    let gguf_lp = prompt_logprobs(&gguf, &prompt).await?;
+    assert_logprobs_close("kimi_k31 gguf vs hf prompt", &hf_lp, &gguf_lp, LOGPROB_TOL)?;
+    let hf_dec = greedy_decode(&hf, &prompt, 4).await?;
+    let gguf_dec = greedy_decode(&gguf, &prompt, 4).await?;
+    assert_decode_close(
+        "kimi_k31 gguf vs hf decode",
+        &hf_dec,
+        &gguf_dec,
+        LOGPROB_TOL,
+    )?;
+
+    #[cfg(feature = "cuda")]
+    if Device::new_cuda(0).is_ok() {
+        let cuda = TextModelBuilder::new(dir.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
+            .build()
+            .await?;
+        let cuda_lp = prompt_logprobs(&cuda, &prompt).await?;
+        assert_logprobs_close(
+            "kimi_k31 cuda paged vs hf prompt",
+            &hf_lp,
+            &cuda_lp,
+            CUDA_LOGPROB_TOL,
+        )?;
+        let cuda_dec = greedy_decode(&cuda, &prompt, 4).await?;
+        assert_decode_close(
+            "kimi_k31 cuda paged vs hf decode",
+            &hf_dec,
+            &cuda_dec,
+            CUDA_LOGPROB_TOL,
+        )?;
+    }
+    Ok(())
+}
