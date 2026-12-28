@@ -1510,6 +1510,265 @@ pub fn sparse_standard_paged_attend(
     }
 }
 
+pub fn swa_causal_additive_mask(
+    query_len: usize,
+    win_len: usize,
+    offset: usize,
+    win_start: usize,
+    swa_window: usize,
+    device: &Device,
+) -> Result<Tensor> {
+    let mut data = vec![f32::NEG_INFINITY; query_len * win_len];
+    for r in 0..query_len {
+        let q_pos = offset + r;
+        let lo = (q_pos + 1).saturating_sub(swa_window);
+        for t in 0..win_len {
+            let k_pos = win_start + t;
+            if k_pos >= lo && k_pos <= q_pos {
+                data[r * win_len + t] = 0.0;
+            }
+        }
+    }
+    Tensor::from_vec(data, (query_len, win_len), &Device::Cpu)?.to_device(device)
+}
+
+/// Two-bank MLA paged attention for GLM-5.4's second loop pass: one unified softmax over
+/// Pass 1's sparse-indexed MLA cache concatenated with Pass 2's sliding-window MLA cache.
+#[allow(clippy::too_many_arguments)]
+pub fn loop_mla_paged_attend(
+    q_nope: &Tensor,
+    q_pe: &Tensor,
+    ckv: &Tensor,
+    k_pe: &Tensor,
+    topk_per_seq: Option<&[Option<Tensor>]>,
+    base_cache: (&Tensor, &Tensor),
+    swa_cache: (&Tensor, &Tensor),
+    input_metadata: &PagedAttentionInputMetadata,
+    batch: &DsaPagedBatch,
+    mla_weights: &MlaWeights,
+    kv_b_proj: &MlaKvBProjection,
+    qk_nope_head_dim: usize,
+    v_head_dim: usize,
+    softmax_scale: f32,
+    swa_window: usize,
+) -> Result<Tensor> {
+    let (bs, num_heads, seq_len, _) = q_nope.dims4()?;
+    let kv_lora_rank = ckv.dim(2)?;
+    let kpe_dim = k_pe.dim(3)?;
+    let dtype = q_nope.dtype();
+    let device = q_nope.device();
+    let (base_kc, base_vc) = base_cache;
+    let (swa_kc, swa_vc) = swa_cache;
+
+    #[cfg(all(feature = "cuda", target_family = "unix"))]
+    {
+        let slot_mapping = input_metadata
+            .slot_mappings
+            .get(&device.location())
+            .ok_or_else(|| {
+                inference_tensor::Error::msg("GLM loop MLA write missing slot_mapping")
+            })?;
+        let slot_mapping = if slot_mapping.dims().len() > 1 {
+            slot_mapping.flatten(0, slot_mapping.dims().len())?
+        } else {
+            slot_mapping.clone()
+        };
+        let ckv_flat = ckv.contiguous()?.reshape((bs * seq_len, kv_lora_rank))?;
+        let k_pe_flat = k_pe
+            .squeeze(1)?
+            .contiguous()?
+            .reshape((bs * seq_len, kpe_dim))?;
+        inference_paged_attn::concat_and_cache_mla(
+            &ckv_flat,
+            &k_pe_flat,
+            swa_kc,
+            swa_vc,
+            &slot_mapping,
+        )?;
+    }
+    #[cfg(not(all(feature = "cuda", target_family = "unix")))]
+    let _ = input_metadata;
+
+    let (q_nope_abs, w_uv_t) = if kv_b_proj.is_split() {
+        (kv_b_proj.project_query(q_nope)?, None)
+    } else {
+        let fused = kv_b_proj
+            .fused_layer()
+            .ok_or_else(|| inference_tensor::Error::msg("MLA kv_b_proj layer missing"))?;
+        let (w_uk, w_uv_t) = mla_weights.get_or_compute(
+            fused.as_ref(),
+            device,
+            num_heads,
+            kv_lora_rank,
+            qk_nope_head_dim,
+            v_head_dim,
+        )?;
+        let q_abs = q_nope
+            .contiguous()?
+            .broadcast_matmul(&w_uk.to_dtype(dtype)?.unsqueeze(0)?)?;
+        (q_abs, Some(w_uv_t.to_dtype(dtype)?.unsqueeze(0)?))
+    };
+    let q_absorbed = Tensor::cat(&[&q_nope_abs, q_pe], D::Minus1)?;
+
+    let project_v = |latent: &Tensor| -> Result<Tensor> {
+        match &w_uv_t {
+            Some(w_uv_t) => latent.contiguous()?.broadcast_matmul(w_uv_t),
+            None => kv_b_proj.project_value(latent),
+        }
+    };
+
+    let (num_blocks, block_size, _) = base_kc.dims3()?;
+    let base_kc_flat = base_kc.reshape((num_blocks * block_size, kv_lora_rank))?;
+    let base_vc_flat = base_vc.reshape((num_blocks * block_size, kpe_dim))?;
+    let swa_kc_flat = swa_kc.reshape((num_blocks * block_size, kv_lora_rank))?;
+    let swa_vc_flat = swa_vc.reshape((num_blocks * block_size, kpe_dim))?;
+
+    let mut seq_outputs = Vec::with_capacity(bs);
+    for b in 0..bs {
+        let cur_len = batch.cur_lens[b];
+        let cached_len = batch.cached_lens[b];
+        let total_len = cached_len + cur_len;
+        if cur_len == 0 {
+            let z = Tensor::zeros((1, num_heads, seq_len, kv_lora_rank), dtype, device)?;
+            seq_outputs.push(project_v(&z)?);
+            continue;
+        }
+
+        let cells = batch.seq_cells(b, total_len)?;
+        let cells_t = Tensor::from_vec(cells, (total_len,), &Device::Cpu)?.to_device(device)?;
+        let base_ckv = base_kc_flat.index_select(&cells_t, 0)?;
+        let base_kpe = base_vc_flat.index_select(&cells_t, 0)?;
+        let base_k = Tensor::cat(&[&base_ckv, &base_kpe], D::Minus1)?;
+
+        let win_start = cached_len.saturating_sub(swa_window.saturating_sub(1));
+        let win_len = total_len - win_start;
+        let swa_cells_t = cells_t.narrow(0, win_start, win_len)?;
+        let swa_ckv = swa_kc_flat.index_select(&swa_cells_t, 0)?;
+        let swa_kpe = swa_vc_flat.index_select(&swa_cells_t, 0)?;
+        let swa_k = Tensor::cat(&[&swa_ckv, &swa_kpe], D::Minus1)?;
+
+        let mask_base = match topk_per_seq.and_then(|s| s.get(b)).and_then(Option::as_ref) {
+            Some(topk_b) => {
+                let topk_b = if topk_b.device().same_device(device) {
+                    topk_b.clone()
+                } else {
+                    topk_b.to_device(device)?
+                };
+                build_sparse_causal_mask(&topk_b, cur_len, total_len, cached_len, DType::F32)?
+            }
+            None => causal_additive_mask(cur_len, total_len, cached_len, device)?,
+        };
+        let mask_swa =
+            swa_causal_additive_mask(cur_len, win_len, cached_len, win_start, swa_window, device)?;
+
+        let k_all = Tensor::cat(&[&base_k, &swa_k], 0)?.to_dtype(DType::F32)?;
+        let v_all = Tensor::cat(&[&base_ckv, &swa_ckv], 0)?.to_dtype(DType::F32)?;
+        let mask_all = Tensor::cat(&[&mask_base, &mask_swa], 1)?.unsqueeze(0)?;
+
+        let q_b = q_absorbed
+            .i((b, .., 0..cur_len, ..))?
+            .to_dtype(DType::F32)?
+            .contiguous()?;
+        let scores = (q_b.broadcast_matmul(&k_all.t()?.contiguous()?)? * f64::from(softmax_scale))?
+            .broadcast_add(&mask_all)?;
+        let probs = inference_tensor::nn::ops::softmax_last_dim(&scores)?;
+        let out_latent = probs.broadcast_matmul(&v_all)?.to_dtype(dtype)?;
+        let out_b = project_v(&out_latent.unsqueeze(0)?)?.squeeze(0)?;
+        let out_b = pad_seq_output(out_b, seq_len)?;
+        seq_outputs.push(out_b.unsqueeze(0)?);
+    }
+
+    if seq_outputs.len() == 1 {
+        Ok(seq_outputs.pop().unwrap())
+    } else {
+        Tensor::cat(&seq_outputs, 0)
+    }
+}
+
+/// Two-bank standard paged attention for GLM-5.4's second loop pass (CPU / non-MLA paged cache).
+#[allow(clippy::too_many_arguments)]
+pub fn loop_standard_paged_attend(
+    q: &Tensor,
+    topk_per_seq: Option<&[Option<Tensor>]>,
+    base_cache: (&Tensor, &Tensor),
+    swa_cache: (&Tensor, &Tensor),
+    batch: &DsaPagedBatch,
+    v_head_dim: usize,
+    softmax_scale: f32,
+    swa_window: usize,
+) -> Result<Tensor> {
+    let (bs, num_heads, seq_len, q_dim) = q.dims4()?;
+    let dtype = q.dtype();
+    let device = q.device();
+
+    let mut seq_outputs = Vec::with_capacity(bs);
+    for b in 0..bs {
+        let cur_len = batch.cur_lens[b];
+        let cached_len = batch.cached_lens[b];
+        let total_len = cached_len + cur_len;
+        if cur_len == 0 {
+            seq_outputs.push(Tensor::zeros(
+                (1, num_heads, seq_len, v_head_dim),
+                dtype,
+                device,
+            )?);
+            continue;
+        }
+
+        let (base_k_thd, base_v_thd) =
+            gather_standard_paged_kv(base_cache, batch, b, total_len, [q_dim, v_head_dim])?;
+        let (swa_k_full, swa_v_full) =
+            gather_standard_paged_kv(swa_cache, batch, b, total_len, [q_dim, v_head_dim])?;
+        let win_start = cached_len.saturating_sub(swa_window.saturating_sub(1));
+        let win_len = total_len - win_start;
+        let swa_k_thd = swa_k_full.narrow(0, win_start, win_len)?;
+        let swa_v_thd = swa_v_full.narrow(0, win_start, win_len)?;
+
+        let mask_base = match topk_per_seq.and_then(|s| s.get(b)).and_then(Option::as_ref) {
+            Some(topk_b) => {
+                let topk_b = if topk_b.device().same_device(device) {
+                    topk_b.clone()
+                } else {
+                    topk_b.to_device(device)?
+                };
+                build_sparse_causal_mask(&topk_b, cur_len, total_len, cached_len, DType::F32)?
+            }
+            None => causal_additive_mask(cur_len, total_len, cached_len, device)?,
+        };
+        let mask_swa =
+            swa_causal_additive_mask(cur_len, win_len, cached_len, win_start, swa_window, device)?;
+
+        // [total_len + win_len, H, dim] -> [H, total_len + win_len, dim]
+        let k_all = Tensor::cat(&[&base_k_thd, &swa_k_thd], 0)?
+            .transpose(0, 1)?
+            .to_dtype(DType::F32)?
+            .contiguous()?;
+        let v_all = Tensor::cat(&[&base_v_thd, &swa_v_thd], 0)?
+            .transpose(0, 1)?
+            .to_dtype(DType::F32)?
+            .contiguous()?;
+        let mask_all = Tensor::cat(&[&mask_base, &mask_swa], 1)?.unsqueeze(0)?;
+
+        let q_b = q
+            .i((b, .., 0..cur_len, ..))?
+            .to_dtype(DType::F32)?
+            .contiguous()?;
+        let scores = (q_b.matmul(&k_all.transpose(1, 2)?.contiguous()?)?
+            * f64::from(softmax_scale))?
+        .broadcast_add(&mask_all)?;
+        let probs = inference_tensor::nn::ops::softmax_last_dim(&scores)?;
+        let out_b = probs.matmul(&v_all)?.to_dtype(dtype)?;
+        let out_b = pad_seq_output(out_b, seq_len)?;
+        seq_outputs.push(out_b.unsqueeze(0)?);
+    }
+
+    if seq_outputs.len() == 1 {
+        Ok(seq_outputs.pop().unwrap())
+    } else {
+        Tensor::cat(&seq_outputs, 0)
+    }
+}
+
 fn causal_additive_mask(
     query_len: usize,
     total_len: usize,

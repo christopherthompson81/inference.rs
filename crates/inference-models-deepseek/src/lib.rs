@@ -31,6 +31,7 @@ pub mod glm4v;
 pub mod glm5_next;
 pub mod glm5_next_vl;
 pub mod glm5v;
+pub mod glm_loop;
 pub mod glm_moe_dsa;
 #[cfg(test)]
 mod glm_video_tests;

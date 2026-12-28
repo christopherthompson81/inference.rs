@@ -106,10 +106,18 @@ const KIMI_LINEAR_DEFAULTS: &[(&str, DefaultValue)] = &[("topk_group", DefaultVa
 const HUNYUAN_MOE_DEFAULTS: &[(&str, DefaultValue)] =
     &[("num_experts_per_tok", DefaultValue::Count(1))];
 
-const ROOT_TENSORS: [(&str, &str); 3] = [
+const ROOT_TENSORS: [(&str, &str); 11] = [
     ("model.embed_tokens.weight", "token_embd.weight"),
     ("model.norm.weight", "output_norm.weight"),
     ("lm_head.weight", "output.weight"),
+    ("model.loop_region_gate_1_0.weight", "loop_gate_0.weight"),
+    ("model.loop_region_gate_1_0.bias", "loop_gate_0.bias"),
+    ("model.loop_region_gate_1_1.weight", "loop_gate_1.weight"),
+    ("model.loop_region_gate_1_1.bias", "loop_gate_1.bias"),
+    ("loop_region_gate_1_0.weight", "loop_gate_0.weight"),
+    ("loop_region_gate_1_0.bias", "loop_gate_0.bias"),
+    ("loop_region_gate_1_1.weight", "loop_gate_1.weight"),
+    ("loop_region_gate_1_1.bias", "loop_gate_1.bias"),
 ];
 
 const BLOCK_TENSORS: &[(&str, &str)] = &[
@@ -250,6 +258,7 @@ pub(super) enum DeepseekFamily {
     DeepSeek2Ocr,
     Glm4MoeLite,
     GlmDsa,
+    GlmLoop,
     Glm5Next,
     Mistral4,
     KimiLinear,
@@ -266,6 +275,7 @@ impl DeepseekFamily {
             Self::DeepSeek32 => "deepseek32",
             Self::DeepSeek2Ocr => "deepseek2-ocr",
             Self::GlmDsa => "glm-dsa",
+            Self::GlmLoop => "glm-loop",
             Self::Glm5Next => "glm5-next",
             Self::Mistral4 => "mistral4",
             Self::KimiLinear => "kimi-linear",
@@ -312,11 +322,15 @@ pub(super) fn convert(
             | DeepseekFamily::Mistral4
             | DeepseekFamily::Glm4MoeLite
             | DeepseekFamily::GlmDsa
+            | DeepseekFamily::GlmLoop
             | DeepseekFamily::Glm5Next
     ) && let Json::Object(map) = &mut config
     {
         map.insert("num_key_value_heads".to_string(), Json::from(1));
-        let default_eps = if matches!(family, DeepseekFamily::GlmDsa | DeepseekFamily::Glm5Next) {
+        let default_eps = if matches!(
+            family,
+            DeepseekFamily::GlmDsa | DeepseekFamily::GlmLoop | DeepseekFamily::Glm5Next
+        ) {
             1e-5
         } else {
             1e-6
@@ -328,6 +342,7 @@ pub(super) fn convert(
             DeepseekFamily::DeepSeek32
                 | DeepseekFamily::Glm4MoeLite
                 | DeepseekFamily::GlmDsa
+                | DeepseekFamily::GlmLoop
                 | DeepseekFamily::Glm5Next
         ) || model_type == "deepseek_v3"
         {
@@ -336,7 +351,10 @@ pub(super) fn convert(
         }
         if matches!(
             family,
-            DeepseekFamily::DeepSeek32 | DeepseekFamily::GlmDsa | DeepseekFamily::Glm5Next
+            DeepseekFamily::DeepSeek32
+                | DeepseekFamily::GlmDsa
+                | DeepseekFamily::GlmLoop
+                | DeepseekFamily::Glm5Next
         ) {
             map.entry("scoring_func".to_string())
                 .or_insert_with(|| Json::from("sigmoid"));
@@ -373,7 +391,7 @@ pub(super) fn convert(
 
     let defaults = match family {
         DeepseekFamily::Glm4MoeLite => GLM4_MOE_LITE_DEFAULTS,
-        DeepseekFamily::GlmDsa => GLM_DSA_DEFAULTS,
+        DeepseekFamily::GlmDsa | DeepseekFamily::GlmLoop => GLM_DSA_DEFAULTS,
         DeepseekFamily::Glm5Next => NO_DEFAULTS,
         DeepseekFamily::DeepSeek32 => DEEPSEEK_V32_DEFAULTS,
         DeepseekFamily::DeepSeek2 => match model_type.as_str() {
@@ -397,6 +415,7 @@ pub(super) fn convert(
             | DeepseekFamily::Mistral4
             | DeepseekFamily::Glm4MoeLite
             | DeepseekFamily::GlmDsa
+            | DeepseekFamily::GlmLoop
             | DeepseekFamily::Glm5Next
             | DeepseekFamily::KimiLinear
     ) && hp
@@ -411,9 +430,10 @@ pub(super) fn convert(
         .find_count(&["n_layers", "num_hidden_layers", "n_layer", "num_layers"])?
         .context("config has no layer count")?;
     let n_nextn = match family {
-        DeepseekFamily::Glm4MoeLite | DeepseekFamily::GlmDsa | DeepseekFamily::Glm5Next => {
-            hp.find_count(&["num_nextn_predict_layers"])?.unwrap_or(0)
-        }
+        DeepseekFamily::Glm4MoeLite
+        | DeepseekFamily::GlmDsa
+        | DeepseekFamily::GlmLoop
+        | DeepseekFamily::Glm5Next => hp.find_count(&["num_nextn_predict_layers"])?.unwrap_or(0),
         _ => 0,
     };
     let block_count = orig_blocks + n_nextn;
@@ -436,7 +456,8 @@ pub(super) fn convert(
         | DeepseekFamily::DeepSeek2Ocr
         | DeepseekFamily::Mistral4
         | DeepseekFamily::Glm4MoeLite
-        | DeepseekFamily::GlmDsa => {
+        | DeepseekFamily::GlmDsa
+        | DeepseekFamily::GlmLoop => {
             let has_moe = hp.get("n_routed_experts").is_some_and(|v| !v.is_null());
             let first_k = match hp.find_count(&["first_k_dense_replace"])? {
                 Some(n) => n,
@@ -495,7 +516,10 @@ pub(super) fn convert(
             {
                 w.f32(key("rope.scaling.yarn_log_multiplier"), 0.1 * mscale);
             }
-            if matches!(family, DeepseekFamily::DeepSeek32 | DeepseekFamily::GlmDsa) {
+            if matches!(
+                family,
+                DeepseekFamily::DeepSeek32 | DeepseekFamily::GlmDsa | DeepseekFamily::GlmLoop
+            ) {
                 w.u32(
                     key("attention.indexer.head_count"),
                     hp.count("index_n_heads")?,
@@ -506,12 +530,28 @@ pub(super) fn convert(
                 )?;
                 w.u32(key("attention.indexer.top_k"), hp.count("index_topk")?)?;
             }
-            if matches!(family, DeepseekFamily::GlmDsa)
+            if matches!(family, DeepseekFamily::GlmDsa | DeepseekFamily::GlmLoop)
                 && let Some(types) = hp.get("indexer_types").and_then(|v| v.as_array().cloned())
             {
                 let full_flags: Vec<bool> =
                     types.iter().map(|t| t.as_str() == Some("full")).collect();
                 w.bool_array(key("attention.indexer.types"), &full_flags);
+            }
+            if matches!(family, DeepseekFamily::GlmLoop) {
+                let start = hp.count("loop_prelude_layers")?;
+                let width = hp.count("loop_layers")?;
+                let coda = hp.count("loop_coda_layers")?;
+                anyhow::ensure!(
+                    start + width + coda == orig_blocks,
+                    "Inconsistent GLM loop layer counts"
+                );
+                w.u32(key("loop.start"), start)?;
+                w.u32(key("loop.end"), start + width)?;
+                w.u32(key("loop.count"), hp.count("loop_cycles")?)?;
+                w.u32(
+                    key("attention.sliding_window"),
+                    hp.count("loop_swa_window")?,
+                )?;
             }
             if matches!(family, DeepseekFamily::Glm4MoeLite | DeepseekFamily::GlmDsa) && n_nextn > 0
             {
@@ -859,7 +899,10 @@ pub(super) fn convert(
 
     let vocab_size = hp.find_count(&["vocab_size"])?;
     match family {
-        DeepseekFamily::Glm4MoeLite | DeepseekFamily::GlmDsa | DeepseekFamily::Glm5Next => {
+        DeepseekFamily::Glm4MoeLite
+        | DeepseekFamily::GlmDsa
+        | DeepseekFamily::GlmLoop
+        | DeepseekFamily::Glm5Next => {
             vocab::write_glm_vocab(
                 &checkpoint.dir,
                 vocab_size,
@@ -941,6 +984,7 @@ fn tensors(
         | DeepseekFamily::Mistral4
         | DeepseekFamily::Glm4MoeLite
         | DeepseekFamily::GlmDsa
+        | DeepseekFamily::GlmLoop
         | DeepseekFamily::Glm5Next => hp.find_count(&["n_routed_experts"])?,
         DeepseekFamily::KimiLinear
         | DeepseekFamily::KimiK3
@@ -1074,6 +1118,7 @@ fn tensors(
                     | DeepseekFamily::Mistral4
                     | DeepseekFamily::Glm4MoeLite
                     | DeepseekFamily::GlmDsa
+                    | DeepseekFamily::GlmLoop
                     | DeepseekFamily::Glm5Next
                     | DeepseekFamily::KimiLinear
                     | DeepseekFamily::KimiK3
@@ -1144,6 +1189,7 @@ fn tensors(
                     | DeepseekFamily::DeepSeek2Ocr
                     | DeepseekFamily::Glm4MoeLite
                     | DeepseekFamily::GlmDsa
+                    | DeepseekFamily::GlmLoop
                     | DeepseekFamily::Glm5Next
             ) && matches!(
                 suffix,
@@ -1181,6 +1227,7 @@ fn tensors(
                     | DeepseekFamily::Mistral4
                     | DeepseekFamily::Glm4MoeLite
                     | DeepseekFamily::GlmDsa
+                    | DeepseekFamily::GlmLoop
                     | DeepseekFamily::Glm5Next
             ) && matches!(
                 suffix,
@@ -1204,6 +1251,7 @@ fn tensors(
                 | DeepseekFamily::DeepSeek2Ocr
                 | DeepseekFamily::Glm4MoeLite
                 | DeepseekFamily::GlmDsa
+                | DeepseekFamily::GlmLoop
                 | DeepseekFamily::Glm5Next
                 | DeepseekFamily::HunYuanMoe
                     if suffix.starts_with("mlp.experts.") =>
@@ -1374,13 +1422,14 @@ fn tensors(
             .find(|(from, _)| *from == name)
             .map(|(_, to)| *to)
             .with_context(|| format!("can not map tensor `{source}` (normalized `{name}`)"))?;
+        let role_f32 = gguf.starts_with("loop_gate_");
         out.push(Emitted {
             name: gguf.to_string(),
             parts: vec![Part::plain(source)],
             concat_axis1: false,
             op: ValueOp::None,
             shape: checkpoint.shape(source)?.to_vec(),
-            role_f32: false,
+            role_f32,
         });
     }
 

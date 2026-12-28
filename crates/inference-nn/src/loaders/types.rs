@@ -218,6 +218,12 @@ macro_rules! normal_loader_table {
                 model_type: "glm_moe_dsa",
                 loader: GlmMoeDsaLoader, feature: "models-deepseek",
             },
+            GlmLoop {
+                cli: "glm_loop",
+                hf: "GlmLoopForConditionalGeneration",
+                model_type: "glm_loop",
+                loader: GlmLoopLoader, feature: "models-deepseek",
+            },
             Glm5Next {
                 cli: "glm5_next",
                 hf: "Glm5NextForConditionalGeneration",
@@ -1048,6 +1054,7 @@ impl NormalLoaderType {
             Self::DeepSeekV32
                 | Self::DeepSeekV4
                 | Self::GlmMoeDsa
+                | Self::GlmLoop
                 | Self::Glm5Next
                 | Self::KimiK3
                 | Self::Minimax01

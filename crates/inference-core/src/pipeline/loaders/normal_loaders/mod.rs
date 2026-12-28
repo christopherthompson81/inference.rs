@@ -65,9 +65,9 @@ pub use auto::*;
 #[cfg(feature = "models-deepseek")]
 pub use inference_models_deepseek::loaders::{
     BailingMoeV3Loader, DeepSeekV2Loader, DeepSeekV3Loader, DeepSeekV4Loader, DeepSeekV32Loader,
-    Dots3NoteLoader, GLM4Loader, GLM4MoeLiteLoader, GLM4MoeLoader, Glm5NextLoader, GlmMoeDsaLoader,
-    Hy4FlashLoader, Hy4Loader, KimiK3Loader, KimiLinearLoader, MiniCpm3Loader, Mistral4Loader,
-    NemoChonkLoader, PlmLoader, SarvamMlaLoader,
+    Dots3NoteLoader, GLM4Loader, GLM4MoeLiteLoader, GLM4MoeLoader, Glm5NextLoader, GlmLoopLoader,
+    GlmMoeDsaLoader, Hy4FlashLoader, Hy4Loader, KimiK3Loader, KimiLinearLoader, MiniCpm3Loader,
+    Mistral4Loader, NemoChonkLoader, PlmLoader, SarvamMlaLoader,
 };
 #[cfg(feature = "models-gemma")]
 pub use inference_models_gemma::loaders::{Gemma2Loader, GemmaLoader};

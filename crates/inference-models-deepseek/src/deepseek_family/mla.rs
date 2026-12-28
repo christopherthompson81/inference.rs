@@ -10,8 +10,9 @@ use super::{FamilyAttention, FamilyConfig, LayerCtx};
 use crate::attention::{AttentionMask, SdpaParams};
 use crate::decoder::{GateAct, GateShape, LayerAttention, LoadedGate, OutputGate};
 use crate::dsa::{
-    DsaConfig, DsaIndexer, DsaSharedSelection, DsaSharedState, sparse_mla_paged_attend,
-    sparse_standard_paged_attend,
+    DsaConfig, DsaIndexer, DsaSharedSelection, DsaSharedState, loop_mla_paged_attend,
+    loop_standard_paged_attend, sparse_mla_paged_attend, sparse_standard_paged_attend,
+    swa_causal_additive_mask,
 };
 use crate::kv_cache::KvCache;
 use crate::layers::{
@@ -962,6 +963,279 @@ impl MlaAttention {
             attn_out = gate.forward(xs, &attn_out)?;
         }
         self.o_proj.forward(&attn_out)
+    }
+
+    /// Second pass of a GLM-5.4 looped layer: reuses Pass 1's sparse selection and attends in
+    /// one unified softmax over Pass 1's MLA bank concatenated with Pass 2's SWA bank.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_loop_second_pass(
+        &self,
+        xs: &Tensor,
+        full_mask: &AttentionMask,
+        base_kv_cache: &KvCache,
+        swa_kv_cache: &mut KvCache,
+        ctx: &mut ModelForwardContext<'_>,
+        base_layer_idx: usize,
+        swa_layer_idx: usize,
+        saved_selection: &DsaSharedSelection,
+        swa_window: usize,
+    ) -> Result<Tensor> {
+        let (bs, seq_len, _) = xs.dims3()?;
+        let (mut q, _) = self.q.forward_with_latent(xs)?;
+        q = q
+            .reshape((bs, seq_len, self.num_attention_heads, self.q_head_dim))?
+            .transpose(1, 2)?;
+        let (q_nope, mut q_pe) = if self.dims.qk_rope_head_dim > 0 {
+            let q_split = q.split(
+                &[self.dims.qk_nope_head_dim, self.dims.qk_rope_head_dim],
+                D::Minus1,
+            )?;
+            (q_split[0].clone(), Some(q_split[1].clone()))
+        } else {
+            (q, None)
+        };
+
+        let mut compressed_kv = self.kv_a_proj_with_mqa.forward(xs)?;
+        let mut k_pe = if self.dims.qk_rope_head_dim > 0 {
+            let ckv_split = compressed_kv.split(
+                &[self.dims.kv_lora_rank, self.dims.qk_rope_head_dim],
+                D::Minus1,
+            )?;
+            compressed_kv = ckv_split[0].clone();
+            let rope_key = match &self.k_rope_only_layernorm {
+                Some(norm) => norm.forward(&ckv_split[1])?,
+                None => ckv_split[1].clone(),
+            };
+            Some(
+                rope_key
+                    .reshape((bs, seq_len, 1, self.dims.qk_rope_head_dim))?
+                    .transpose(1, 2)?,
+            )
+        } else {
+            None
+        };
+        let ckv = self.kv_a_layernorm.forward(&compressed_kv)?;
+
+        let rope_positions = if self.rotary_emb.is_some()
+            && self.dims.qk_rope_head_dim > 0
+            && let Some(qp) = &q_pe
+        {
+            Some(
+                ctx.text_positions(qp.device(), qp.dim(2)?)?
+                    .ok_or_else(|| inference_tensor::Error::msg("missing RoPE positions"))?
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        if let (Some(rotary_emb), Some(positions), Some(qp), Some(kp)) =
+            (&self.rotary_emb, &rope_positions, &q_pe, &k_pe)
+        {
+            let (qp, kp) = if ctx.has_rope_tables() {
+                let rows = ctx.rope_table_rows(qp.device(), bs * seq_len)?;
+                rotary_emb.forward_tables(qp, kp, ctx.rope_tables(qp.device())?, &rows)?
+            } else {
+                rotary_emb.forward(qp, kp, positions)?
+            };
+            q_pe = Some(qp);
+            k_pe = Some(kp);
+        }
+
+        let base_meta = ctx.paged_layer(base_layer_idx);
+        let swa_meta = ctx.paged_layer(swa_layer_idx);
+        if let (
+            Some(paged_attn),
+            Some(((base_kc, base_vc), input_metadata)),
+            Some(((swa_kc, swa_vc), _)),
+        ) = (&self.paged_attn, &base_meta, &swa_meta)
+        {
+            let batch = DsaIndexer::paged_batch_layout(
+                bs,
+                seq_len,
+                ctx.seqlen_offsets(),
+                xs.device(),
+                input_metadata,
+            )?;
+            let topk_opt = match saved_selection {
+                DsaSharedSelection::PagedTopk(topk) => Some(topk.as_slice()),
+                DsaSharedSelection::Dense => None,
+                DsaSharedSelection::AdditiveMask(_) => {
+                    inference_tensor::bail!(
+                        "GLM loop paged second pass expected paged top-k or dense selection"
+                    )
+                }
+            };
+            let use_mla_cache = self.dims.qk_rope_head_dim > 0
+                && should_use_mla_cache(true, q_nope.device(), &self.kv_b_proj);
+            let attn_out = if use_mla_cache {
+                let (qp, kp) = (
+                    q_pe.as_ref().expect("MLA cache needs q_pe"),
+                    k_pe.as_ref().expect("MLA cache needs k_pe"),
+                );
+                loop_mla_paged_attend(
+                    &q_nope,
+                    qp,
+                    &ckv,
+                    kp,
+                    topk_opt,
+                    (base_kc, base_vc),
+                    (swa_kc, swa_vc),
+                    input_metadata,
+                    &batch,
+                    &self.mla_weights,
+                    &self.kv_b_proj,
+                    self.dims.qk_nope_head_dim,
+                    self.dims.v_head_dim,
+                    self.sdpa_params.softmax_scale,
+                    swa_window,
+                )?
+            } else {
+                let (k_nope, v) = self.kv_b_proj.expanded_kv(
+                    &ckv,
+                    self.num_attention_heads,
+                    self.dims.qk_nope_head_dim,
+                    self.dims.v_head_dim,
+                )?;
+                let (q, k) = if let (Some(qp), Some(kp)) = (&q_pe, &k_pe) {
+                    (
+                        Tensor::cat(&[&q_nope, qp], D::Minus1)?.contiguous()?,
+                        Tensor::cat(
+                            &[&k_nope, &kp.repeat((1, self.num_attention_heads, 1, 1))?],
+                            D::Minus1,
+                        )?
+                        .contiguous()?,
+                    )
+                } else {
+                    (q_nope.contiguous()?, k_nope.contiguous()?)
+                };
+                let v_padded = if self.q_head_dim > self.dims.v_head_dim {
+                    v.pad_with_zeros(D::Minus1, 0, self.q_head_dim - self.dims.v_head_dim)?
+                        .contiguous()?
+                } else {
+                    v.contiguous()?
+                };
+                let slots = input_metadata
+                    .slot_mappings
+                    .get(&q.device().location())
+                    .ok_or_else(|| {
+                        inference_tensor::Error::msg("GLM loop KV write missing slot_mapping")
+                    })?;
+                paged_attn.write_rows(&k, &v_padded, swa_kc, swa_vc, slots)?;
+                loop_standard_paged_attend(
+                    &q,
+                    topk_opt,
+                    (base_kc, base_vc),
+                    (swa_kc, swa_vc),
+                    &batch,
+                    self.dims.v_head_dim,
+                    self.sdpa_params.softmax_scale,
+                    swa_window,
+                )?
+            };
+            let attn_out = attn_out.transpose(1, 2)?.reshape((bs, seq_len, ()))?;
+            return self.apply_output_gate_and_proj(xs, attn_out);
+        }
+
+        // Eager path: match Pass 1's absorbed vs expanded cache layout.
+        let absorbed_k_dim = self.dims.kv_lora_rank + self.dims.qk_rope_head_dim;
+        let base_k_raw = base_kv_cache
+            .k()?
+            .ok_or_else(|| inference_tensor::Error::msg("GLM loop missing Pass 1 K cache"))?;
+        let base_v = base_kv_cache
+            .v()?
+            .ok_or_else(|| inference_tensor::Error::msg("GLM loop missing Pass 1 V cache"))?;
+        let base_k = if base_k_raw.dim(1)? > self.num_attention_heads {
+            base_k_raw.narrow(1, 0, self.num_attention_heads)?
+        } else {
+            base_k_raw
+        };
+        let use_absorbed = self.kv_b_proj.is_split() && base_k.dim(D::Minus1)? == absorbed_k_dim;
+        let (k_nope, v2, q_nope) = if use_absorbed {
+            let q_nope = self.kv_b_proj.project_query(&q_nope)?;
+            let latent = ckv
+                .unsqueeze(1)?
+                .repeat((1, self.num_attention_heads, 1, 1))?;
+            (latent.clone(), latent, q_nope)
+        } else {
+            let (k_nope, v) = self.kv_b_proj.expanded_kv(
+                &ckv,
+                self.num_attention_heads,
+                self.dims.qk_nope_head_dim,
+                self.dims.v_head_dim,
+            )?;
+            (k_nope, v, q_nope)
+        };
+        let (q, k2) = if let (Some(qp), Some(kp)) = (&q_pe, &k_pe) {
+            (
+                Tensor::cat(&[&q_nope, qp], D::Minus1)?.contiguous()?,
+                Tensor::cat(
+                    &[&k_nope, &kp.repeat((1, self.num_attention_heads, 1, 1))?],
+                    D::Minus1,
+                )?
+                .contiguous()?,
+            )
+        } else {
+            (q_nope.contiguous()?, k_nope.contiguous()?)
+        };
+        let (win_k, win_v) = swa_kv_cache.append(&k2, &v2.contiguous()?)?;
+        let base_len = base_k.dim(2)?;
+        let win_len = win_k.dim(2)?;
+        let offset = win_len.saturating_sub(seq_len);
+
+        let mask_base = match saved_selection {
+            DsaSharedSelection::AdditiveMask(m) => {
+                let m = if m.device().same_device(q.device()) {
+                    m.clone()
+                } else {
+                    m.to_device(q.device())?
+                };
+                m.to_dtype(q.dtype())?
+            }
+            DsaSharedSelection::Dense => match full_mask {
+                AttentionMask::Custom(t) => {
+                    let t = if t.dims().len() == 2 {
+                        t.unsqueeze(0)?.unsqueeze(0)?
+                    } else if t.dims().len() == 3 {
+                        t.unsqueeze(1)?
+                    } else {
+                        t.clone()
+                    };
+                    t.broadcast_as((bs, 1, seq_len, base_len))?
+                        .to_dtype(q.dtype())?
+                        .contiguous()?
+                }
+                _ => Tensor::zeros((bs, 1, seq_len, base_len), q.dtype(), q.device())?,
+            },
+            DsaSharedSelection::PagedTopk(_) => {
+                inference_tensor::bail!("GLM loop eager second pass expected additive mask")
+            }
+        };
+        let mask_swa =
+            swa_causal_additive_mask(seq_len, win_len, offset, 0, swa_window, q.device())?
+                .unsqueeze(0)?
+                .unsqueeze(0)?
+                .broadcast_as((bs, 1, seq_len, win_len))?
+                .to_dtype(q.dtype())?
+                .contiguous()?;
+
+        let k_all = Tensor::cat(&[&base_k, &win_k], 2)?;
+        let v_all = Tensor::cat(&[&base_v, &win_v], 2)?;
+        let mask_all = Tensor::cat(&[&mask_base, &mask_swa], 3)?;
+        let output = Sdpa.run_attention(
+            &q,
+            &k_all,
+            &v_all,
+            &AttentionMask::Custom(mask_all),
+            Some(ctx.flash_params()),
+            &self.sdpa_params,
+        )?;
+        let output = if use_absorbed {
+            self.kv_b_proj.project_value(&output)?
+        } else {
+            output
+        };
+        let attn_out = output.transpose(1, 2)?.reshape((bs, seq_len, ()))?;
+        self.apply_output_gate_and_proj(xs, attn_out)
     }
 
     /// The layer under `vb`; `rotary_emb` none for an MLA without positions (Kimi's).
