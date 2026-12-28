@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 132;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 133;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -91,6 +91,7 @@ pub enum CanonicalGgufArchitecture {
     Rwkv6Qwen2,
     KimiLinear,
     KimiK3,
+    KimiK31,
     Llada,
     LladaMoe,
     Dream,
@@ -230,6 +231,7 @@ impl CanonicalGgufArchitecture {
             Self::Rwkv6Qwen2 => "rwkv6qwen2",
             Self::KimiLinear => "kimi-linear",
             Self::KimiK3 => "kimi-k3",
+            Self::KimiK31 => "kimi-k31",
             Self::Llada => "llada",
             Self::LladaMoe => "llada-moe",
             Self::Dream => "dream",
@@ -377,6 +379,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "rwkv6qwen2" => Ok(Self::Rwkv6Qwen2),
             "kimi-linear" => Ok(Self::KimiLinear),
             "kimi-k3" => Ok(Self::KimiK3),
+            "kimi-k31" => Ok(Self::KimiK31),
             "llada" => Ok(Self::Llada),
             "llada-moe" => Ok(Self::LladaMoe),
             "dream" => Ok(Self::Dream),
@@ -1391,6 +1394,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
     // its MLA layers carry no positions: the pairing is never used
     GgufSchema {
         architecture: CanonicalGgufArchitecture::KimiK3,
+        compatible_loaders: KIMI_K3_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: KIMI_LINEAR_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::KimiK31,
         compatible_loaders: KIMI_K3_LOADERS,
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: NO_REQUIREMENTS,
@@ -2470,7 +2481,10 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
     },
     NativeModelAdapter {
         loader: NormalLoaderType::KimiK3,
-        architectures: &[CanonicalGgufArchitecture::KimiK3],
+        architectures: &[
+            CanonicalGgufArchitecture::KimiK3,
+            CanonicalGgufArchitecture::KimiK31,
+        ],
         layouts: &[
             GgufLayout::Direct,
             GgufLayout::StackedExperts,

@@ -582,3 +582,90 @@ async fn kimi_k3_vl_tiny_vulkan_paged_matches_cpu() -> anyhow::Result<()> {
     assert_trace_matches("kimi_k3_vl vulkan paged vs cpu", &c, &v, VULKAN_LOGPROB_TOL);
     Ok(())
 }
+
+// Kimi-K3.1 multimodal: `KimiK31ForConditionalGeneration` with `kimik31` mmproj and `kimi-k31` GGUF text.
+#[tokio::test]
+async fn kimi_k31_vl_tiny_mmproj_round_trip_matches_hf() -> anyhow::Result<()> {
+    const IDX_HEADS: usize = 4;
+    const IDX_DIM: usize = 32;
+    const IDX_TOPK: usize = 6;
+
+    unsafe { std::env::set_var(inference_nn::kv_cache::CPU_KV_F32_ENV, "1") };
+    let dir = build_tiny_kimi_k3_vl(0x4B31_8104)?;
+    let cfg_path = dir.path().join("config.json");
+    let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
+    cfg["architectures"] = serde_json::json!(["KimiK31ForConditionalGeneration"]);
+    cfg["model_type"] = serde_json::json!("kimi_k31");
+    cfg["text_config"]["dsa_config"] = serde_json::json!({
+        "dsa_layers": FULL_ATTN_LAYERS,
+        "index_num_heads": IDX_HEADS,
+        "index_head_dim": IDX_DIM,
+        "index_topk": IDX_TOPK,
+        "index_norm_eps": 1e-5,
+    });
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?)?;
+
+    let weights_path = dir.path().join("model.safetensors");
+    let mut weights =
+        inference_tensor::safetensors::load(&weights_path, &inference_tensor::Device::Cpu)?;
+    let rng = &mut StdRng::seed_from_u64(0x4B31_9901);
+    for &layer_1 in &FULL_ATTN_LAYERS {
+        let layer = layer_1 - 1;
+        let idx = format!("language_model.model.layers.{layer}.self_attn.indexer");
+        weights.insert(
+            format!("{idx}.wq_b.weight"),
+            rand_tensor(rng, &[IDX_HEADS * IDX_DIM, Q_LORA], WEIGHT_STD)?,
+        );
+        weights.insert(
+            format!("{idx}.wk.weight"),
+            rand_tensor(rng, &[IDX_DIM, T_HIDDEN], WEIGHT_STD)?,
+        );
+        weights.insert(format!("{idx}.k_norm.weight"), near_one(rng, &[IDX_DIM])?);
+        weights.insert(
+            format!("{idx}.k_norm.bias"),
+            rand_tensor(rng, &[IDX_DIM], 0.05)?,
+        );
+        weights.insert(
+            format!("{idx}.weights_proj.weight"),
+            rand_tensor(rng, &[IDX_HEADS, T_HIDDEN], WEIGHT_STD)?,
+        );
+    }
+    inference_tensor::safetensors::save(&weights, &weights_path)?;
+
+    let gguf_dir = tempfile::tempdir()?;
+    let text_gguf = gguf_dir.path().join("kimi_k31.gguf");
+    let mmproj_gguf = gguf_dir.path().join("mmproj-kimik31.gguf");
+    crate::tiny_harness::convert_hf_to_gguf(dir.path(), &text_gguf, "kimi-k2")?;
+    inference_gguf::mmproj_writer::write_mmproj(dir.path(), &mmproj_gguf, Default::default())?;
+
+    let mmproj_archive = inference_quant::GgufArchive::open([&mmproj_gguf])?;
+    assert_eq!(
+        mmproj_archive
+            .metadata_value("clip.projector_type")
+            .and_then(|v| v.to_string().ok())
+            .map(String::as_str),
+        Some("kimik31")
+    );
+
+    let hf = MultimodalModelBuilder::new(dir.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_force_cpu()
+        .build()
+        .await?;
+    let gguf = inference::GgufModelBuilder::new(
+        gguf_dir.path().to_string_lossy(),
+        vec!["kimi_k31.gguf".to_string()],
+    )
+    .with_mmproj_files(vec!["mmproj-kimik31.gguf".to_string()])
+    .with_tok_model_id(dir.path().to_string_lossy())
+    .with_dtype(ModelDType::F32)
+    .with_force_cpu()
+    .build()
+    .await?;
+
+    let img = synthetic_image(24, 16, 7);
+    let hf_trace = trace(&hf.send_chat_request(image_request(img.clone())).await?);
+    let gguf_trace = trace(&gguf.send_chat_request(image_request(img)).await?);
+    assert_trace_matches("kimi_k31_vl gguf vs hf", &gguf_trace, &hf_trace, 1e-2);
+    Ok(())
+}

@@ -752,6 +752,14 @@ pub(super) fn convert(
             w.u32(key("attention.indexer.top_k"), idx_topk)?;
             w.u32(key("attention.indexer.block_size"), idx_blk)?;
             w.u32(key("attention.indexer.local_blocks"), idx_local)?;
+            if let Some(freq) = hp
+                .get("sparse_attention_config")
+                .and_then(|sac| sac.get("sparse_attention_freq").cloned())
+                .and_then(|v| v.as_array().cloned())
+            {
+                let types: Vec<bool> = freq.iter().map(|v| v.as_u64().unwrap_or(0) != 0).collect();
+                w.bool_array(key("attention.indexer.types"), &types);
+            }
         }
         DecoderFamily::Glm4 => {
             let rope = normalize_rope_parameters(&hp);

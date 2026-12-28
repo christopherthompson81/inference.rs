@@ -254,6 +254,7 @@ pub(super) enum DeepseekFamily {
     Mistral4,
     KimiLinear,
     KimiK3,
+    KimiK31,
     HunYuanDense,
     HunYuanMoe,
 }
@@ -269,6 +270,7 @@ impl DeepseekFamily {
             Self::Mistral4 => "mistral4",
             Self::KimiLinear => "kimi-linear",
             Self::KimiK3 => "kimi-k3",
+            Self::KimiK31 => "kimi-k31",
             Self::HunYuanDense => "hunyuan-dense",
             Self::HunYuanMoe => "hunyuan-moe",
         }
@@ -381,7 +383,9 @@ pub(super) fn convert(
         },
         DeepseekFamily::DeepSeek2Ocr | DeepseekFamily::Mistral4 => NO_DEFAULTS,
         DeepseekFamily::HunYuanMoe => HUNYUAN_MOE_DEFAULTS,
-        DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3 => KIMI_LINEAR_DEFAULTS,
+        DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3 | DeepseekFamily::KimiK31 => {
+            KIMI_LINEAR_DEFAULTS
+        }
         DeepseekFamily::HunYuanDense => NO_DEFAULTS,
     };
     let mut hp = Hparams::new(config, defaults);
@@ -650,7 +654,7 @@ pub(super) fn convert(
                 w.f32_array(key("swiglu_clamp_shexp"), &limits);
             }
         }
-        DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3 => {
+        DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3 | DeepseekFamily::KimiK31 => {
             w.u32(key("vocab_size"), hp.count("vocab_size")?)?;
             let lac = hp
                 .get("linear_attn_config")
@@ -672,7 +676,7 @@ pub(super) fn convert(
             if let Some(kda_hd) = lac.get("head_dim").and_then(count) {
                 w.u32(key("kda.head_dim"), kda_hd)?;
             }
-            if matches!(family, DeepseekFamily::KimiK3)
+            if matches!(family, DeepseekFamily::KimiK3 | DeepseekFamily::KimiK31)
                 && let Some(lb) = lac.get("gate_lower_bound").and_then(Json::as_f64)
             {
                 w.f32(key("kda.gate_lower_bound"), lb);
@@ -689,7 +693,7 @@ pub(super) fn convert(
                 .context("Kimi config has no qk_rope_head_dim")?;
             w.u32(key("rope.dimension_count"), qk_rope)?;
             w.u32(key("attention.key_length"), kv_lora + qk_rope)?;
-            if matches!(family, DeepseekFamily::KimiK3) {
+            if matches!(family, DeepseekFamily::KimiK3 | DeepseekFamily::KimiK31) {
                 w.u32(key("attention.value_length"), kv_lora)?;
             }
             if let Some(k_mla) = hp.find_count(&["n_embd_head_k_mla"])? {
@@ -712,7 +716,7 @@ pub(super) fn convert(
             if let Some(scale) = hp.float(&["routed_scaling_factor"]) {
                 w.f32(key("expert_weights_scale"), scale);
             }
-            if matches!(family, DeepseekFamily::KimiK3) {
+            if matches!(family, DeepseekFamily::KimiK3 | DeepseekFamily::KimiK31) {
                 if let Some(norm) = hp.get("moe_renormalize").and_then(|v| v.as_bool()) {
                     w.bool(key("expert_weights_norm"), norm);
                 }
@@ -738,6 +742,44 @@ pub(super) fn convert(
                 }
                 if let Some(bs) = hp.find_count(&["attn_res_block_size"])? {
                     w.u32(key("attn_res.block_size"), bs)?;
+                }
+                if matches!(family, DeepseekFamily::KimiK31)
+                    && let Some(dsa) = hp.get("dsa_config")
+                {
+                    let dsa_layers: Vec<usize> = dsa
+                        .get("dsa_layers")
+                        .and_then(Json::as_array)
+                        .context("Kimi-K3.1 dsa_config has no dsa_layers")?
+                        .iter()
+                        .filter_map(count)
+                        .collect();
+                    w.u32(
+                        key("attention.indexer.head_count"),
+                        dsa.get("index_num_heads")
+                            .and_then(count)
+                            .context("Kimi-K3.1 dsa_config has no index_num_heads")?,
+                    )?;
+                    w.u32(
+                        key("attention.indexer.key_length"),
+                        dsa.get("index_head_dim")
+                            .and_then(count)
+                            .context("Kimi-K3.1 dsa_config has no index_head_dim")?,
+                    )?;
+                    w.u32(
+                        key("attention.indexer.top_k"),
+                        dsa.get("index_topk")
+                            .and_then(count)
+                            .context("Kimi-K3.1 dsa_config has no index_topk")?,
+                    )?;
+                    let flags: Vec<bool> = (0..orig_blocks)
+                        .map(|il| dsa_layers.contains(&(il + 1)))
+                        .collect();
+                    w.bool_array(key("attention.indexer.types"), &flags);
+                    let eps = dsa
+                        .get("index_norm_eps")
+                        .and_then(Json::as_f64)
+                        .unwrap_or_else(|| hp.float(&["rms_norm_eps"]).unwrap_or(1e-5));
+                    w.f32(key("attention.layer_norm_epsilon"), eps);
                 }
             }
         }
@@ -831,7 +873,8 @@ pub(super) fn convert(
         | DeepseekFamily::DeepSeek2Ocr
         | DeepseekFamily::Mistral4
         | DeepseekFamily::KimiLinear
-        | DeepseekFamily::KimiK3 => {
+        | DeepseekFamily::KimiK3
+        | DeepseekFamily::KimiK31 => {
             vocab::write_tiktoken_or_bpe_vocab(
                 &checkpoint.dir,
                 vocab_size,
@@ -899,21 +942,23 @@ fn tensors(
         | DeepseekFamily::Glm4MoeLite
         | DeepseekFamily::GlmDsa
         | DeepseekFamily::Glm5Next => hp.find_count(&["n_routed_experts"])?,
-        DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3 | DeepseekFamily::HunYuanMoe => {
-            hp.find_count(&["num_local_experts", "num_experts"])?
-        }
+        DeepseekFamily::KimiLinear
+        | DeepseekFamily::KimiK3
+        | DeepseekFamily::KimiK31
+        | DeepseekFamily::HunYuanMoe => hp.find_count(&["num_local_experts", "num_experts"])?,
         DeepseekFamily::HunYuanDense => None,
     };
 
-    let full_attn_layers: Vec<usize> = if matches!(family, DeepseekFamily::KimiK3) {
-        hp.get("linear_attn_config")
-            .and_then(|v| v.get("full_attn_layers").cloned())
-            .and_then(|v| v.as_array().cloned())
-            .map(|arr| arr.iter().filter_map(count).collect())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let full_attn_layers: Vec<usize> =
+        if matches!(family, DeepseekFamily::KimiK3 | DeepseekFamily::KimiK31) {
+            hp.get("linear_attn_config")
+                .and_then(|v| v.get("full_attn_layers").cloned())
+                .and_then(|v| v.as_array().cloned())
+                .map(|arr| arr.iter().filter_map(count).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
     let mut out = Vec::new();
     let mut pending: HashMap<usize, Vec<String>> = HashMap::new();
@@ -947,7 +992,7 @@ fn tensors(
         }
 
         // Kimi-K3 cross-layer residual attention: fuse `<x>_res_norm.weight * <x>_res_proj.weight`.
-        if matches!(family, DeepseekFamily::KimiK3) {
+        if matches!(family, DeepseekFamily::KimiK3 | DeepseekFamily::KimiK31) {
             let res_match = [
                 ("self_attention_res", "attn_res_score.weight"),
                 ("mlp_res", "ffn_res_score.weight"),
@@ -1032,6 +1077,7 @@ fn tensors(
                     | DeepseekFamily::Glm5Next
                     | DeepseekFamily::KimiLinear
                     | DeepseekFamily::KimiK3
+                    | DeepseekFamily::KimiK31
             ) && suffix.ends_with("kv_b_proj.weight")
             {
                 let n_head_kv =
@@ -1164,7 +1210,7 @@ fn tensors(
                 {
                     Some(("mlp.experts", &DEEPSEEK_EXPERTS))
                 }
-                DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3
+                DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3 | DeepseekFamily::KimiK31
                     if suffix.starts_with("block_sparse_moe.experts.") =>
                 {
                     Some(("block_sparse_moe.experts", &KIMI_EXPERTS))
@@ -1204,7 +1250,9 @@ fn tensors(
             }
 
             // Kimi-K3 shares `self_attn.g_proj.weight` between KDA (`ssm_g`) and MLA (`attn_gate`).
-            if matches!(family, DeepseekFamily::KimiK3) && suffix == "self_attn.g_proj.weight" {
+            if matches!(family, DeepseekFamily::KimiK3 | DeepseekFamily::KimiK31)
+                && suffix == "self_attn.g_proj.weight"
+            {
                 let gguf_role = if full_attn_layers.contains(&(bid + 1)) {
                     "attn_gate.weight"
                 } else {
@@ -1262,7 +1310,10 @@ fn tensors(
             let mut eff_suffix = suffix.to_string();
             if matches!(
                 family,
-                DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3 | DeepseekFamily::Glm5Next
+                DeepseekFamily::KimiLinear
+                    | DeepseekFamily::KimiK3
+                    | DeepseekFamily::KimiK31
+                    | DeepseekFamily::Glm5Next
             ) && eff_suffix.ends_with(".dt_bias")
             {
                 eff_suffix = eff_suffix.replace(".dt_bias", ".dt_proj.bias");
@@ -1279,7 +1330,10 @@ fn tensors(
             let mut shape = checkpoint.shape(source)?.to_vec();
             if matches!(
                 family,
-                DeepseekFamily::KimiLinear | DeepseekFamily::KimiK3 | DeepseekFamily::Glm5Next
+                DeepseekFamily::KimiLinear
+                    | DeepseekFamily::KimiK3
+                    | DeepseekFamily::KimiK31
+                    | DeepseekFamily::Glm5Next
             ) && matches!(
                 suffix,
                 "self_attn.q_conv1d.weight"

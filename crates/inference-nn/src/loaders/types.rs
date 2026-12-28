@@ -261,7 +261,7 @@ macro_rules! normal_loader_table {
             Rwkv7 { cli: "rwkv7", hf: "RWKV7ForCausalLM" | "Rwkv7ForCausalLM", model_type: "rwkv7", loader: Rwkv7Loader, feature: "models-ssm" },
             Arwkv { cli: "arwkv", hf: "RwkvHybridForCausalLM", model_type: "rwkv_hybrid", loader: ArwkvLoader, feature: "models-ssm" },
             KimiLinear { cli: "kimi_linear", hf: "KimiLinearForCausalLM", model_type: "kimi_linear", loader: KimiLinearLoader, feature: "models-deepseek" },
-            KimiK3 { cli: "kimi_k3", hf: "KimiK3ForConditionalGeneration", model_type: "kimi_k3", loader: KimiK3Loader, feature: "models-deepseek" },
+            KimiK3 { cli: "kimi_k3", hf: "KimiK3ForConditionalGeneration" | "KimiK31ForConditionalGeneration", model_type: "kimi_k3" | "kimi_k31", loader: KimiK3Loader, feature: "models-deepseek" },
             Qrwkv6 { cli: "qrwkv6", hf: "RWKV6Qwen2ForCausalLM", model_type: "rwkv6qwen2", loader: Qrwkv6Loader, feature: "models-ssm" },
             Mamba { cli: "mamba", hf: "MambaForCausalLM", model_type: "mamba", loader: MambaLoader, feature: "models-ssm" },
             FalconMamba { cli: "falcon_mamba", hf: "FalconMambaForCausalLM", model_type: "falcon_mamba", loader: MambaLoader, feature: "models-ssm" },
@@ -802,7 +802,7 @@ macro_rules! multimodal_loader_table {
             Lfm3Omni { cli: "lfm3_omni", hf: "Lfm3OmniForConditionalGeneration", loader: Lfm3VlLoader, feature: "models-ssm" },
             Lfm2Audio { cli: "lfm2_audio", hf: "Lfm2AudioForConditionalGeneration", loader: Lfm2AudioLoader, feature: "models-ssm" },
             DeepSeekV4Vl { cli: "deepseek_v4_vl", hf: "DeepseekV4ForCausalLM" | "DeepseekV41ForCausalLM", loader: DeepSeekV4VlLoader, feature: "models-deepseek" },
-            KimiK3Vl { cli: "kimi_k3_vl", hf: "KimiK3ForConditionalGeneration", loader: KimiK3VlLoader, feature: "models-deepseek" },
+            KimiK3Vl { cli: "kimi_k3_vl", hf: "KimiK3ForConditionalGeneration" | "KimiK31ForConditionalGeneration", loader: KimiK3VlLoader, feature: "models-deepseek" },
             Inkling2Vl { cli: "inkling2_vl", hf: "Inkling2LoopForConditionalGeneration", loader: Inkling2VlLoader, feature: "models-ssm" },
             VLlama { cli: "vllama", hf: "MllamaForConditionalGeneration", loader: VLlamaLoader, feature: "models-llama" },
             DotsOcr {

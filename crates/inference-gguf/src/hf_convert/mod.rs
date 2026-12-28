@@ -882,6 +882,9 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "KimiK3ForConditionalGeneration" => {
             Some(Architecture::Deepseek(deepseek::DeepseekFamily::KimiK3))
         }
+        "KimiK31ForConditionalGeneration" => {
+            Some(Architecture::Deepseek(deepseek::DeepseekFamily::KimiK31))
+        }
         "HunYuanDenseV1ForCausalLM" => Some(Architecture::Deepseek(
             deepseek::DeepseekFamily::HunYuanDense,
         )),
@@ -1014,6 +1017,7 @@ fn architecture(dir: &Path) -> Result<Option<Architecture>> {
         Some("inkling2" | "inkling2_text") => Some(Architecture::Inkling2 { looped: false }),
         Some("deepseek_v4") => Some(Architecture::DeepseekV4),
         Some("kimi_k3") => Some(Architecture::Deepseek(deepseek::DeepseekFamily::KimiK3)),
+        Some("kimi_k31") => Some(Architecture::Deepseek(deepseek::DeepseekFamily::KimiK31)),
         Some("glm5_next" | "glm5_next_text") => {
             Some(Architecture::Deepseek(deepseek::DeepseekFamily::Glm5Next))
         }

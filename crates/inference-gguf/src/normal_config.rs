@@ -3367,16 +3367,23 @@ fn build_minimax_m3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         let local_blocks = metadata
             .optional_usize("attention.indexer.local_blocks")?
             .unwrap_or(1);
-        let has_indexer_tensors = metadata.has_tensor_marker(".indexer.q_proj.");
-        let sparse_attention_freq: Vec<u8> = (0..fields.num_hidden_layers)
-            .map(|i| {
-                if has_indexer_tensors {
-                    u8::from(metadata.has_tensor(&format!("blk.{i}.indexer.q_proj.weight")))
-                } else {
-                    u8::from(i >= leading_dense_block_count)
-                }
-            })
-            .collect();
+        let sparse_attention_freq: Vec<u8> = match metadata
+            .bool_array("attention.indexer.types", fields.num_hidden_layers)?
+        {
+            Some(types) => types.into_iter().map(u8::from).collect(),
+            None => {
+                let has_indexer_tensors = metadata.has_tensor_marker(".indexer.q_proj.");
+                (0..fields.num_hidden_layers)
+                    .map(|i| {
+                        if has_indexer_tensors {
+                            u8::from(metadata.has_tensor(&format!("blk.{i}.indexer.q_proj.weight")))
+                        } else {
+                            u8::from(i >= leading_dense_block_count)
+                        }
+                    })
+                    .collect()
+            }
+        };
         config.insert(
             "sparse_attention_config".into(),
             json!({
@@ -5500,6 +5507,40 @@ fn build_kimi_k3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         && let Some(JsonValue::Object(lac)) = obj.get_mut("linear_attn_config")
     {
         lac.insert("gate_lower_bound".into(), json!(lb));
+    }
+    if let Some(index_topk) = metadata.optional_usize("attention.indexer.top_k")?
+        && index_topk > 0
+    {
+        let num_hidden_layers = metadata.required_usize("block_count")?;
+        let index_num_heads = metadata.required_usize("attention.indexer.head_count")?;
+        let index_head_dim = metadata.required_usize("attention.indexer.key_length")?;
+        let dsa_layers: Vec<usize> =
+            match metadata.bool_array("attention.indexer.types", num_hidden_layers)? {
+                Some(types) => types
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(il, is_dsa)| is_dsa.then_some(il + 1))
+                    .collect(),
+                None => obj
+                    .get("linear_attn_config")
+                    .and_then(|v| v.get("full_attn_layers"))
+                    .and_then(JsonValue::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+        let mut dsa = serde_json::Map::new();
+        dsa.insert("dsa_layers".into(), json!(dsa_layers));
+        dsa.insert("index_num_heads".into(), json!(index_num_heads));
+        dsa.insert("index_head_dim".into(), json!(index_head_dim));
+        dsa.insert("index_topk".into(), json!(index_topk));
+        if let Some(eps) = metadata.optional_f64("attention.layer_norm_epsilon")? {
+            dsa.insert("index_norm_eps".into(), json!(eps));
+        }
+        obj.insert("dsa_config".into(), JsonValue::Object(dsa));
     }
     Ok(JsonValue::Object(obj))
 }

@@ -3,6 +3,7 @@
 use serde_json::Value;
 
 const SPARK_ARCHITECTURE: &str = "SparkX25DSparkDraftModel";
+const MINIMAX_DSPARK_ARCHITECTURE: &str = "DSparkMiniMaxDraftModel";
 // Spark's keys, and the common ones they stand for
 const SPARK_KEYS: [(&str, &str); 3] = [
     ("dspark_block_size", "block_size"),
@@ -20,7 +21,11 @@ pub(super) fn drafter_config(config: &Value) -> Option<Value> {
         return speculators(config, layers);
     }
     let architecture = config["architectures"][0].as_str()?;
-    (architecture == SPARK_ARCHITECTURE).then(|| spark(config))
+    match architecture {
+        SPARK_ARCHITECTURE => Some(spark(config)),
+        MINIMAX_DSPARK_ARCHITECTURE => Some(minimax_dspark(config)),
+        _ => None,
+    }
 }
 
 /// A speculators-format DFlash or DSpark config: the backbone's keys nested, the taps counted from 1, and drafting
@@ -69,6 +74,16 @@ fn spark(config: &Value) -> Value {
     }
     common["is_causal"] = false.into();
     common["window_before_block"] = true.into();
+    common
+}
+
+/// MiniMax M3.1's DSpark drafter: dense FFN width in `dspark_ffn_hidden_size`, Gemma-style (1 + w) RMSNorm.
+fn minimax_dspark(config: &Value) -> Value {
+    let mut common = config.clone();
+    if let Some(ffn) = config.get("dspark_ffn_hidden_size") {
+        common["intermediate_size"] = ffn.clone();
+    }
+    common["rms_norm_unit_offset"] = true.into();
     common
 }
 
@@ -140,5 +155,30 @@ mod tests {
         assert_eq!(cfg.layer_attention(0), (false, Some(512)));
         assert_eq!(cfg.window_before_block, Some(true));
         assert_eq!(cfg.max_drafts(), 7);
+    }
+
+    #[test]
+    fn minimax_m31_dspark_config_reads_ffn_and_unit_norm_offset() {
+        let cfg = read(&json!({
+            "architectures": ["DSparkMiniMaxDraftModel"],
+            "block_size": 8,
+            "dspark_ffn_hidden_size": 4096,
+            "hidden_act": "silu",
+            "hidden_size": 2048,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "markov_rank": 256,
+            "mask_token_id": 2,
+            "num_attention_heads": 16,
+            "num_hidden_layers": 2,
+            "num_key_value_heads": 4,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 5000000.0,
+            "sliding_window": 1024,
+            "target_layer_ids": [1, 10, 20],
+            "vocab_size": 131072
+        }));
+        assert_eq!(cfg.intermediate_size, 4096);
+        assert!(cfg.rms_norm_unit_offset);
+        assert!(cfg.is_dflash());
     }
 }

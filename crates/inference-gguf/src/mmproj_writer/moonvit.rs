@@ -182,7 +182,16 @@ pub fn kimi_k25_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
 
 /// Kimi K3's, whose heads are wider than the tower and whose norm follows the projection.
 pub fn kimi_k3_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
-    let mut spec = moonvit3d_spec(checkpoint, "kimik3")?;
+    kimi_k3_family_mmproj_spec(checkpoint, "kimik3")
+}
+
+/// Kimi K3.1's: same RMSNorm MoonViT3d + patchmergerv2 tower under the `kimik31` projector tag.
+pub fn kimi_k31_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
+    kimi_k3_family_mmproj_spec(checkpoint, "kimik31")
+}
+
+fn kimi_k3_family_mmproj_spec(checkpoint: &Checkpoint, projector: &str) -> Result<MmprojSpec> {
+    let mut spec = moonvit3d_spec(checkpoint, projector)?;
     let vision = vision_config(checkpoint)?;
     let head_dim = req_usize(vision, &["qkv_hidden_size"], FAMILY)? / heads(vision)?;
     spec.metadata.push((
