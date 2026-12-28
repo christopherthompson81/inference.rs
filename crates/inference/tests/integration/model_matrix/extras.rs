@@ -4,6 +4,8 @@
 //! Nemotron Omni, Voxtral Realtime) on CPU, CUDA, and Vulkan in F32, BF16, and F16.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -13,10 +15,12 @@ use inference::{
     RequestBuilder, TextMessageRole, TextMessages, TextModelBuilder,
 };
 use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
+use inference_quant::dequantize_rows;
 use inference_quant::requantize::{
     DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source, writable_type,
 };
 use inference_tensor::op_matrix::{Case, Entry, Inputs, check_gaps, sweep};
+use inference_tensor::quantized::gguf_file::Header;
 use inference_tensor::{DType, Device, Tensor};
 
 #[path = "../../support/llama_tiny_gguf.rs"]
@@ -84,6 +88,43 @@ fn convert_quant_gguf(checkpoint: &Path, quant_name: &str) -> anyhow::Result<tem
         checkpoint: None,
     };
     requantize_source(&source, &dir.path().join(GGUF_FILE), &plan, |_, _, _| {})?;
+    Ok(dir)
+}
+
+// `checkpoint` as a GGUF of f32 tensors with the values the GGUF in `quantized` decodes to
+fn decoded_gguf(
+    checkpoint: &Path,
+    quantized: &Path,
+    quant_name: &str,
+) -> anyhow::Result<tempfile::TempDir> {
+    let ty = writable_type(quant_name)?;
+    let dir = convert_quant_gguf(checkpoint, "f32")?;
+    let mut from = File::open(quantized.join(GGUF_FILE))?;
+    let mut to = File::options()
+        .read(true)
+        .write(true)
+        .open(dir.path().join(GGUF_FILE))?;
+    let (from_header, to_header) = (Header::read(&mut from)?, Header::read(&mut to)?);
+    for (name, info) in &from_header.tensor_infos {
+        if info.ggml_dtype != ty.id() {
+            continue;
+        }
+        let (rows, cols) = info.shape.dims2()?;
+        let row_bytes = ty
+            .row_bytes(cols)
+            .ok_or_else(|| anyhow::anyhow!("{name}: {cols} columns"))?;
+        let mut blocks = vec![0u8; rows * row_bytes];
+        from.seek(SeekFrom::Start(
+            from_header.tensor_data_offset + info.offset,
+        ))?;
+        from.read_exact(&mut blocks)?;
+        let values = dequantize_rows(ty, cols, &blocks)?;
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        to.seek(SeekFrom::Start(
+            to_header.tensor_data_offset + to_header.tensor_infos[name].offset,
+        ))?;
+        to.write_all(&bytes)?;
+    }
     Ok(dir)
 }
 
@@ -473,7 +514,7 @@ fn run_voxtral_realtime(
     .map_err(|e| inference_tensor::Error::msg(format!("{e:#}")))
 }
 
-fn cases(rt: &Arc<tokio::runtime::Runtime>) -> Vec<Case> {
+fn cases(rt: &Arc<tokio::runtime::Runtime>, device: &Device) -> Vec<Case> {
     let mut out = Vec::new();
 
     // 1. Quantized GGUF & ISQ whole models (256-wide Llama so 256-element quant blocks work)
@@ -491,10 +532,22 @@ fn cases(rt: &Arc<tokio::runtime::Runtime>) -> Vec<Case> {
             convert_quant_gguf(quant_ckpt.path(), quant)
                 .unwrap_or_else(|e| panic!("converting {name}: {e:#}")),
         );
+        // the CPU rounds activations to int8 for these types and Metal does not: decode them for its reference
+        let cpu_dir = if device.is_metal() {
+            let decoded = decoded_gguf(quant_ckpt.path(), gdir.path(), quant);
+            Arc::new(decoded.unwrap_or_else(|e| panic!("decoding {name}: {e:#}")))
+        } else {
+            Arc::clone(&gdir)
+        };
         let tdir = Arc::clone(&quant_ckpt);
         let rt = Arc::clone(rt);
         out.push(
-            Case::new(name, move |i| run_gguf(&rt, gdir.path(), tdir.path(), i)).fixed_reference(),
+            Case::new(name, move |i| {
+                let on_cpu = i.is_reference() || i.device().is_cpu();
+                let gguf = if on_cpu { &cpu_dir } else { &gdir };
+                run_gguf(&rt, gguf.path(), tdir.path(), i)
+            })
+            .fixed_reference(),
         );
     }
     for (name, isq) in [
@@ -781,7 +834,7 @@ fn check(device: &Device, backend: &str) {
     let rt = runtime();
     check_matrix(
         device,
-        cases(&rt),
+        cases(&rt, device),
         with_baseline,
         &format!("{backend}-extras"),
     );
