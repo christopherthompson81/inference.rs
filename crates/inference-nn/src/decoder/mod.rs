@@ -582,6 +582,8 @@ pub struct DecoderSpec {
     /// The windows spare each sequence's prompt: decode sees the whole prompt and the window's newest keys
     /// (Unlimited-OCR). Needs PagedAttention, whose decode rows carry the prompt lengths.
     pub window_keeps_prompt: bool,
+    /// Every token of a prompt reads the whole prompt, which runs in one pass, keeps no K/V rows and is not decoded from.
+    pub bidirectional_prompt: bool,
     pub tie_word_embeddings: bool,
     pub quantization_config: Option<QuantizedConfig>,
     /// An `auto` dtype is f32 on CUDA: the model loses accuracy in bf16.
@@ -3530,6 +3532,8 @@ pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     windowed_cfg: Option<ModelConfigMetadata>,
     // the MTP heads attend as the windowed layers do
     windowed_heads: bool,
+    // every token of a prompt reads the whole prompt (see `DecoderSpec::bidirectional_prompt`)
+    bidirectional_prompt: bool,
     mtp: Option<Box<dyn mtp::BuiltinMtpHead>>,
     eagle3: Option<Box<eagle3::Eagle3Drafter>>,
     external: Option<external::DrafterSlot>,
@@ -3670,6 +3674,10 @@ impl CausalLm {
             .collect();
         model.windowed_cfg = spec.windowed_metadata(&model.cfg, world_size);
         model.windowed_heads = spec.mtp.is_some_and(|mtp| mtp.sliding);
+        if spec.bidirectional_prompt {
+            model.bidirectional_prompt = true;
+            model.cache = EitherCache::Normal(NormalCache::from_types(Vec::new()));
+        }
         model.muted = MutedTokens::new(&spec.muted_tokens, spec.vocab_size, &model.stack.device)?;
         model.mtp = mtp.map(|head| Box::new(head) as Box<dyn mtp::BuiltinMtpHead>);
         Ok(model)
@@ -3852,6 +3860,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             layer_kv_heads: Vec::new(),
             windowed_cfg: None,
             windowed_heads: false,
+            bidirectional_prompt: false,
             mtp: None,
             eagle3: None,
             external: None,
@@ -4086,6 +4095,9 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         xs: Tensor,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
+        if self.bidirectional_prompt {
+            return self.whole_prompt_logits(xs, ctx);
+        }
         let masks = {
             let cache = &self.cache.normal().0;
             self.stack.masks(
@@ -4096,6 +4108,16 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             )?
         };
         self.forward_with_masks(xs, &masks, ctx)
+    }
+
+    fn whole_prompt_logits(&self, xs: Tensor, ctx: &ModelForwardContext<'_>) -> Result<Tensor> {
+        if !ctx.starts_sequences() {
+            inference_tensor::bail!(
+                "a bidirectional prompt runs in one pass, without a cached prefix or chunks"
+            );
+        }
+        let xs = ctx.logits(&self.stack.forward_bidirectional(xs)?)?;
+        self.finish_logits(ctx.lm_head(&*self.lm_head, &xs)?)
     }
 
     /// Runs the stack over `xs` with masks the model built itself.
@@ -4587,10 +4609,15 @@ impl<A: LayerAttention, F: LayerFfn> NormalModel for CausalLm<A, F> {
         }
     }
     fn supports_packed_prefill(&self) -> bool {
-        self.stack
-            .layers
-            .iter()
-            .all(|layer| layer.self_attn.supports_packed_prefill())
+        !self.bidirectional_prompt
+            && self
+                .stack
+                .layers
+                .iter()
+                .all(|layer| layer.self_attn.supports_packed_prefill())
+    }
+    fn bidirectional_prompt(&self) -> bool {
+        self.bidirectional_prompt
     }
     fn supports_decode_graphs(&self) -> bool {
         self.stack

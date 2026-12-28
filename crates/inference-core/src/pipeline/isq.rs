@@ -43,6 +43,8 @@ const UQFF_MANAGED_METADATA_FILES: &[&str] = &[
     inference_nn::loaders::AUDIO_DETOKENIZER_KEY,
     inference_nn::loaders::AUDIO_CODEC_KEY,
     inference_nn::loaders::MIMI_FILE,
+    super::nemotron_decision::SIDECARS[0],
+    super::nemotron_decision::SIDECARS[1],
     inference_quant::UQFF_REPORT_JSON,
 ];
 

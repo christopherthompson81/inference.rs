@@ -930,16 +930,22 @@ impl Engine {
 
         let pipeline = get_mut_arcmutex!(self.pipeline);
         let category = pipeline.category();
-        if !request.return_raw_logits
-            && pipeline
-                .get_metadata()
-                .label_decision
-                .as_ref()
-                .is_some_and(|decision| decision.family.decision_only())
-        {
-            return Err(Box::new(Response::ValidationError(
-                "this model's output is a decision head: it answers decisions, not generation requests".into(),
-            )));
+        let refused = match &pipeline.get_metadata().label_decision {
+            Some(decision) if decision.family.decision_only() => Some(
+                "this model's output is a decision head: it answers decisions, not generation requests",
+            ),
+            // a decision reads the logits of its one token with a processor
+            Some(decision)
+                if decision.family.fills_mask() && request.logits_processors.is_none() =>
+            {
+                Some(
+                    "this model fills in the end of a decision's prompt: it answers decisions, not generation requests",
+                )
+            }
+            _ => None,
+        };
+        if let Some(refused) = refused.filter(|_| !request.return_raw_logits) {
+            return Err(Box::new(Response::ValidationError(refused.into())));
         }
         let options_check = match &request.messages {
             RequestMessage::SpeechGeneration { options, .. } => {

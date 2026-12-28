@@ -255,6 +255,38 @@ pub fn guard_spellings(text: &str, spellings: &[String]) -> String {
     text
 }
 
+/// As [`guard_spellings`], with each spelling also tokenized apart from the text around it, as Transformers encodes a
+/// chat with `sanitize_control_tokens`. `spellings` are longest first.
+pub fn isolate_spellings(text: &str, spellings: &[String]) -> String {
+    let text = without_marks(text, '\u{fffd}');
+    let opens = spellings
+        .iter()
+        .filter_map(|spelling| spelling.chars().next())
+        .collect::<ahash::AHashSet<_>>();
+    let mut isolated = String::with_capacity(text.len());
+    let mut rest = &*text;
+    while let Some(c) = rest.chars().next() {
+        let (body, after) = rest.split_at(c.len_utf8());
+        let spelling = opens
+            .contains(&c)
+            .then(|| spellings.iter().find(|s| rest.starts_with(s.as_str())))
+            .flatten();
+        let Some(spelling) = spelling else {
+            isolated.push(c);
+            rest = after;
+            continue;
+        };
+        let (tail, after) = rest[body.len()..].split_at(spelling.len() - body.len());
+        isolated.push(TOKEN_BREAK);
+        isolated.push_str(body);
+        isolated.push(TEXT_GUARD);
+        isolated.push_str(tail);
+        isolated.push(TOKEN_BREAK);
+        rest = after;
+    }
+    isolated
+}
+
 /// `text` with a guard wherever a control token's spelling could open, for a prompt laid out with no tokenizer at hand.
 pub fn guard_openings(text: &str) -> String {
     let text = without_marks(text, '\u{fffd}');

@@ -762,6 +762,9 @@ pub(crate) fn get_paths(
     }
     // found beside config.json by the loader
     repo.fetch_audio_detokenizer()?;
+    for name in super::nemotron_decision::SIDECARS {
+        repo.get_listed(name)?;
+    }
     let adapter_paths = get_adapter_paths(lora_adapters, request.token_source)?;
     let processor_configs = ProcessorConfigs::fetch(&repo)?;
     let template_filename = match request.chat_template {

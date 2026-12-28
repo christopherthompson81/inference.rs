@@ -63,6 +63,9 @@ pub struct Config {
     pub quantization_config: Option<QuantizedConfig>,
     #[serde(default = "tie_word_embeddings")]
     pub tie_word_embeddings: bool,
+    /// False where every token of a prompt reads the whole prompt (Nemotron 3.5 Decision).
+    #[serde(default)]
+    pub is_causal: Option<bool>,
 }
 
 impl Config {

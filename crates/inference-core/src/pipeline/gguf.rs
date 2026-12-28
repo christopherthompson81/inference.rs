@@ -77,7 +77,7 @@ const GGUF_LAYER_PREFIX: &str = "blk.";
 const GGUF_EMBEDDING: &str = "token_embd.weight";
 const GGUF_HEAD: &str = "output.weight";
 // the architectures whose full-attention layers can read a prompt bidirectionally
-const BIDIRECTIONAL_ARCHITECTURES: [&str; 2] = ["qwen35", "lfm3"];
+const BIDIRECTIONAL_ARCHITECTURES: [&str; 3] = ["qwen35", "lfm3", "mistral3"];
 // clef's GGUF is Qwen3.5 under its own name, with a joint decision head after the trunk
 const CLEF_ARCHITECTURE: &str = "clef";
 const CLEF_TRUNK: &str = "qwen35";
@@ -984,7 +984,11 @@ fn label_decision(
     if !family.escapes_texts() {
         decision.control_spellings = inference_nn::prompt_text::control_spellings(tokenizer);
     }
-    if family.scores_markers() {
+    if family.fills_mask() {
+        let state_end = metadata.get(&format!("{prefix}state_end_token_id"));
+        decision.state_end = state_end.map(|token| token.to_u32()).transpose()?;
+    }
+    if family.scores_markers() || family.fills_mask() {
         decision.marker = Some(
             metadata
                 .get(MASK_TOKEN_KEY)

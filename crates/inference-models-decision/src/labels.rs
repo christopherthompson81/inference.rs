@@ -2,9 +2,11 @@
 //! next-token logits of one label token per option score it, as llama.cpp's label-coded decision types do; kev's
 //! pointer head scores it from the hidden states of the option end tokens and the last token instead.
 
-use inference_nn::decision::{JointLayout, LabelDecision, QuestionKind};
-use inference_nn::prompt_text::guard_spellings;
-use inference_protocol::openai::{DecisionAnswer, DecisionQuestionType, DecisionRequestQuestion};
+use inference_nn::decision::{JointLayout, LabelDecision, NEMOTRON_MAX_QUESTIONS, QuestionKind};
+use inference_nn::prompt_text::{guard_spellings, isolate_spellings};
+use inference_protocol::openai::{
+    DecisionAnswer, DecisionQuestionType, DecisionRequest, DecisionRequestQuestion,
+};
 use serde_json::{Map, Value, json};
 
 use crate::{FormatError, PythonJson, first_max, kind_of, required_instructions, required_kind};
@@ -72,6 +74,17 @@ const D1OMNI_OPTION_BASE: usize = 32;
 const D1OMNI_OPTION_OVERHEAD: usize = 3;
 const D1OMNI_MIN_OPTION_TOKENS: usize = 2;
 const D1OMNI_MIN_QUESTION_TOKENS: usize = 16;
+const NEMOTRON_FEWEST_OPTIONS: usize = 2;
+// what Transformers marks control tokens with, and drops from a request's own text
+const TRANSFORMERS_MARKS: [char; 2] = ['\u{f0000}', '\u{f0001}'];
+// Python's `json.dumps(value, ensure_ascii=False)`
+const PYTHON_DUMPS: PythonJson = PythonJson {
+    indent: None,
+    item_sep: ", ",
+    key_sep: ": ",
+    ensure_ascii: false,
+    python_floats: true,
+};
 
 /// A question as the template reads it: its id, type and instructions, and each option's key and description.
 pub struct LabelQuestion {
@@ -118,7 +131,9 @@ pub fn parse(
     });
     let instructions = match &question.instructions {
         Value::Null if relaxed => json!(""),
-        instructions if profile.family.default_question() => instructions.clone(),
+        instructions if profile.family.default_question() || profile.family.closed_requests() => {
+            instructions.clone()
+        }
         instructions => {
             required_instructions(id, instructions)?;
             instructions.clone()
@@ -126,8 +141,14 @@ pub fn parse(
     };
     let levels = match relaxed {
         true => 1..=profile.max_options(),
+        false if profile.family.closed_requests() => {
+            NEMOTRON_FEWEST_OPTIONS..=profile.max_options()
+        }
         false => SCORE_LEVELS,
     };
+    if profile.family.closed_requests() {
+        closed_question(id, kind, question)?;
+    }
     let mut options = match (kind, question.criteria.as_ref()) {
         (QuestionKind::Choice, Some(Value::Object(criteria))) if !criteria.is_empty() => criteria
             .iter()
@@ -156,7 +177,7 @@ pub fn parse(
         }
         (QuestionKind::Noul, None | Some(Value::Null)) => NOUL_KEYS
             .iter()
-            .map(|key| (key.to_string(), Value::Null))
+            .map(|key| (key.to_string(), noul_meaning(profile, key)))
             .collect::<Vec<_>>(),
         (QuestionKind::Noul, Some(Value::Object(criteria))) => NOUL_KEYS
             .iter()
@@ -170,7 +191,11 @@ pub fn parse(
                         .then(|| criteria.get(alias))
                         .flatten()
                 });
-                (key.to_string(), description.cloned().unwrap_or(Value::Null))
+                let description = description.cloned();
+                (
+                    key.to_string(),
+                    description.unwrap_or_else(|| noul_meaning(profile, key)),
+                )
             })
             .collect(),
         (QuestionKind::Noul, Some(_)) => {
@@ -285,6 +310,43 @@ fn fixed_question(id: &str, question: &DecisionRequestQuestion) -> Result<(), Fo
     }
 }
 
+fn noul_meaning(profile: &LabelDecision, key: &str) -> Value {
+    profile
+        .family
+        .noul_meaning(key)
+        .map_or(Value::Null, Value::from)
+}
+
+/// The checks `_questions` in NVIDIA's `decision_utils.py` makes on a question, beside the ones on every model's.
+fn closed_question(
+    id: &str,
+    kind: QuestionKind,
+    question: &DecisionRequestQuestion,
+) -> Result<(), FormatError> {
+    let fail = |message: String| Err(FormatError::invalid(message, format!("questions.{id}")));
+    if id.is_empty() {
+        return fail("a question needs a name".to_string());
+    }
+    if question.instructions_absent.0 {
+        return fail("`instructions` must be given, if only as null".to_string());
+    }
+    match (kind, question.criteria.as_ref()) {
+        (QuestionKind::Choice, Some(Value::Object(criteria)))
+            if criteria.len() < NEMOTRON_FEWEST_OPTIONS || criteria.contains_key("") =>
+        {
+            fail("`criteria` must have at least 2 options, each with a name".to_string())
+        }
+        (QuestionKind::Noul, Some(Value::Object(criteria)))
+            if criteria
+                .keys()
+                .any(|key| !NOUL_KEYS.contains(&key.as_str())) =>
+        {
+            fail("`criteria` may only describe `false` and `true`".to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// What a model with one fixed task takes beside its question: a text state, and no second question.
 pub fn check_request(
     profile: &LabelDecision,
@@ -304,6 +366,33 @@ pub fn check_request(
         return Err(FormatError::invalid(
             "`state` must be the OCR text",
             "state",
+        ));
+    }
+    Ok(())
+}
+
+/// The checks `_questions` in NVIDIA's `decision_utils.py` makes on the request around its questions.
+pub fn check_closed_request(
+    profile: &LabelDecision,
+    request: &DecisionRequest,
+) -> Result<(), FormatError> {
+    if !profile.family.closed_requests() {
+        return Ok(());
+    }
+    if request.questions.len() > NEMOTRON_MAX_QUESTIONS {
+        return Err(FormatError::invalid(
+            format!("this model answers at most {NEMOTRON_MAX_QUESTIONS} questions a request"),
+            "questions",
+        ));
+    }
+    let no_assets = match &request.assets {
+        None => true,
+        Some(assets) => assets.as_object().is_some_and(Map::is_empty),
+    };
+    if !no_assets {
+        return Err(FormatError::invalid(
+            "`assets` must be an empty object: this model reads text",
+            "assets",
         ));
     }
     Ok(())
@@ -734,6 +823,58 @@ pub fn joint_pieces(
         pieces.push((text.to_string(), role));
     }
     Ok(pieces)
+}
+
+/// Nemotron 3.5 Decision's prompt as the texts tokenized one by one: the state in an object left open, then, past the
+/// separator, the question that closes it (`prepare_decisions` in NVIDIA's code); one text without a separator.
+pub fn nemotron_pieces(
+    profile: &LabelDecision,
+    state: &Value,
+    question: &LabelQuestion,
+) -> Result<Vec<String>, FormatError> {
+    let options = question
+        .options
+        .iter()
+        .zip(&question.label_texts)
+        .map(|((key, meaning), code)| json!({"code": code, "label": key, "meaning": meaning}))
+        .collect::<Vec<_>>();
+    let opened = PYTHON_DUMPS.dumps(&json!({ "state": state }));
+    let asked = PYTHON_DUMPS.dumps(&json!({
+        "question": question.instructions,
+        "options": options,
+    }));
+    let opened = &opened[..opened.len() - 1];
+    let asked = format!(", {}", &asked[1..]);
+    let part = |name: &str, content: &str| {
+        let content = isolate_spellings(
+            &content.replace(TRANSFORMERS_MARKS, ""),
+            &profile.control_spellings,
+        );
+        let input = json!({"decision_part": name, "decision_content": content});
+        render_template(profile, &input).map_err(render_failed)
+    };
+    match profile.state_end {
+        Some(_) => Ok(vec![part("state", opened)?, part("question", &asked)?]),
+        None => Ok(vec![part("full", &format!("{opened}{asked}"))?]),
+    }
+}
+
+/// The prompt's tokens from its tokenized pieces: one separator between them, and one mask token, at the end.
+pub fn nemotron_ids(
+    profile: &LabelDecision,
+    pieces: Vec<Vec<u32>>,
+) -> Result<Vec<u32>, FormatError> {
+    let mut ids = Vec::new();
+    for (i, piece) in pieces.into_iter().enumerate() {
+        ids.extend((i > 0).then_some(profile.state_end).flatten());
+        ids.extend(piece);
+    }
+    let count = |token: Option<u32>| ids.iter().filter(|&&id| Some(id) == token).count();
+    let separated = profile.state_end.is_none() || count(profile.state_end) == 1;
+    match separated && count(profile.marker) == 1 && ids.last().copied() == profile.marker {
+        true => Ok(ids),
+        false => Err(FormatError::Layout),
+    }
 }
 
 /// `value` with special token spellings broken in every string and object key (d1-omni's `prompt.py` `escape`).
@@ -1221,6 +1362,7 @@ mod tests {
         let question = DecisionRequestQuestion {
             kind: Some(kind),
             instructions: json!("Which?"),
+            instructions_absent: Default::default(),
             criteria: Some(criteria),
         };
         parse(profile, "q", &question).unwrap_or_else(|_| panic!("the question parses"))
@@ -1242,6 +1384,7 @@ mod tests {
         let bare = DecisionRequestQuestion {
             kind: None,
             instructions: Value::Null,
+            instructions_absent: Default::default(),
             criteria: Some(json!({"x": null, "y": null})),
         };
         let q = parse(&h2o, "q", &bare).unwrap_or_else(|_| panic!("a bare h2o question parses"));
@@ -1451,6 +1594,7 @@ mod tests {
         let d2 = profile(LabelFamily::VllmDecision2, "");
         let parse_with = |kind, instructions: Value, criteria: Value| {
             let question = DecisionRequestQuestion {
+                instructions_absent: Default::default(),
                 kind: Some(kind),
                 instructions,
                 criteria: Some(criteria),
@@ -1613,6 +1757,7 @@ mod tests {
         DecisionRequestQuestion {
             kind,
             instructions: Value::Null,
+            instructions_absent: Default::default(),
             criteria: Some(criteria),
         }
     }

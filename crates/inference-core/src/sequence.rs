@@ -568,7 +568,7 @@ impl Sequence {
         if let Some(prefill) = &self.prefill_prompt_toks {
             return prefill.tokens.len();
         }
-        if let Some((_, x)) = &self.cache[0] {
+        if let Some(Some((_, x))) = self.cache.first() {
             x.dims()[2] + 1
         } else {
             self.tokens.len()

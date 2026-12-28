@@ -2116,6 +2116,20 @@ pub enum DecisionQuestionType {
     Noul,
 }
 
+/// Whether a JSON object lacks the field's key, for a model that reads a null there and refuses an absent one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyAbsent(pub bool);
+
+impl inference_json::FromJson for KeyAbsent {
+    fn from_json(_: &Value) -> Result<Self, inference_json::JsonError> {
+        Ok(Self(false))
+    }
+
+    fn absent() -> Option<Self> {
+        Some(Self(true))
+    }
+}
+
 /// One typed question about the request's state.
 #[derive(Debug, Clone, inference_json::FromJson, Serialize, ToSchema)]
 pub struct DecisionRequestQuestion {
@@ -2123,12 +2137,15 @@ pub struct DecisionRequestQuestion {
     #[serde(rename = "type", default)]
     pub kind: Option<DecisionQuestionType>,
     /// The question: text, or any JSON value, which the model reads as JSON text. Required, except by vllm-d3 and
-    /// h2o-lightning, whose prompts have a default question.
+    /// h2o-lightning, whose prompts have a default question, and Nemotron 3.5 Decision, which reads null.
     #[serde(default)]
     #[schema(value_type = Object, example = "Which team should handle this?")]
     pub instructions: Value,
-    /// `choice`: option to its description (or null); `score`: 2 to 10 level descriptions, lowest first; `noul`:
-    /// optional descriptions of `true` and `false`.
+    #[serde(rename = "instructions", skip_serializing)]
+    #[schema(ignore)]
+    pub instructions_absent: KeyAbsent,
+    /// `choice`: option to its description (or null); `score`: 2 to 10 level descriptions (Nemotron 3.5 Decision: 256),
+    /// lowest first; `noul`: optional descriptions of `true` and `false`.
     #[serde(default)]
     #[schema(value_type = Option<Object>, example = json!({"billing": null, "shipping": null}))]
     pub criteria: Option<Value>,
@@ -2154,6 +2171,10 @@ pub struct DecisionRequest {
     /// As `files`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
+    /// System One requests may carry an empty object here; Nemotron 3.5 Decision refuses anything in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub assets: Option<Value>,
 }
 
 /// A question's answer, shaped by its type.
