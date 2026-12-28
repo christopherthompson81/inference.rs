@@ -1,8 +1,46 @@
 use super::{GgmlDType, QStorage};
+use crate::MetalError;
 use crate::backend::BackendStorage;
 use crate::{D, DType, Layout, MetalDevice, MetalStorage, Result, Shape};
-use candle_metal_kernels::metal::Buffer;
+use candle_metal_kernels::metal::{Buffer, ComputeCommandEncoder};
+use candle_metal_kernels::source::Source;
+use candle_metal_kernels::{Output, set_params};
+use objc2_metal::MTLSize;
 use std::sync::Arc;
+
+// candle's matvec kernel for a type, and the rows and threads of its threadgroup
+struct MatVecKernel {
+    name: &'static str,
+    rows: usize,
+    threads: usize,
+}
+
+impl MatVecKernel {
+    fn new(ty: GgmlDType) -> Option<Self> {
+        let (name, rows, threads) = match ty {
+            GgmlDType::Q4_0 => ("kernel_mul_mv_q4_0_f32", 8, 64),
+            GgmlDType::Q4_1 => ("kernel_mul_mv_q4_1_f32", 8, 64),
+            GgmlDType::Q5_0 => ("kernel_mul_mv_q5_0_f32", 8, 64),
+            GgmlDType::Q5_1 => ("kernel_mul_mv_q5_1_f32", 8, 64),
+            GgmlDType::Q8_0 => ("kernel_mul_mv_q8_0_f32", 8, 64),
+            GgmlDType::Q2K => ("kernel_mul_mv_q2_K_f32", 8, 64),
+            GgmlDType::Q3K => ("kernel_mul_mv_q3_K_f32", 4, 64),
+            GgmlDType::Q4K => ("kernel_mul_mv_q4_K_f32", 4, 32),
+            GgmlDType::Q5K => ("kernel_mul_mv_q5_K_f32", 4, 64),
+            GgmlDType::Q6K => ("kernel_mul_mv_q6_K_f32", 2, 64),
+            GgmlDType::F32
+            | GgmlDType::F16
+            | GgmlDType::BF16
+            | GgmlDType::Q8_1
+            | GgmlDType::Q8K => return None,
+        };
+        Some(Self {
+            name,
+            rows,
+            threads,
+        })
+    }
+}
 
 pub struct QMetalStorage {
     dtype: GgmlDType,
@@ -202,8 +240,6 @@ impl QMetalStorage {
         ids: &MetalStorage,
         ids_l: &Layout,
     ) -> Result<MetalStorage> {
-        use crate::MetalError;
-
         if ids.dtype() != DType::U32 {
             crate::bail!("quantized embedding expects u32 ids, got {:?}", ids.dtype())
         }
@@ -253,76 +289,12 @@ impl QMetalStorage {
         ))
     }
 
-    fn fwd_mv(
-        &self,
-        self_shape: &Shape,
-        storage: &MetalStorage,
-        layout: &crate::Layout,
-    ) -> Result<(MetalStorage, Shape)> {
-        use crate::MetalError;
-
-        if !layout.is_contiguous() {
-            crate::bail!("input tensor is not contiguous {layout:?}")
-        }
-        let src_shape = layout.shape();
-        // self is transposed so n is first then k.
-        if src_shape.rank() < 2 {
-            crate::bail!("input tensor has only one dimension {layout:?}")
-        }
-        let (n, k) = self_shape.dims2()?;
-        let mut dst_shape = src_shape.dims().to_vec();
-
-        // We always use a single batch dimension and stack all the tensors in the batch on the
-        // second dimension as the implementation in candle-metal-kernels doesn't handle batch
-        // properly.
-        let m = match dst_shape.len() {
-            3 => dst_shape[0] * dst_shape[1],
-            2 => dst_shape[0],
-            n => crate::bail!("Invalid rank {n} for quantized matmul metal"),
-        };
-        let last_k = dst_shape.pop().unwrap();
-        if last_k != k {
-            crate::bail!("input tensor {layout:?} incompatible with {:?}", self_shape)
-        }
-        dst_shape.push(n);
-        let dst_shape = Shape::from(dst_shape);
-        let device = storage.device().clone();
-        let dst = device
-            .new_buffer_builder()
-            .with_size_for(dst_shape.elem_count(), DType::F32)
-            .with_label("qmatmul")
-            .build()?;
-        let encoder = device.command_encoder()?;
-        // In some cases it would be better to use the mm variant, though it has its drawbacks
-        // around memory alignment.
-        for batch_id in 0..m {
-            candle_metal_kernels::call_quantized_matmul_mv_t(
-                device.device(),
-                &encoder,
-                device.kernels(),
-                self.dtype.into(),
-                (1, 1, n, k),
-                storage.buffer(),
-                (layout.start_offset() + batch_id * k) * storage.dtype().size_in_bytes(),
-                &self.buffer,
-                batch_id * n * DType::F32.size_in_bytes(),
-                &dst,
-            )
-            .map_err(MetalError::from)?;
-        }
-        let dst_storage =
-            crate::MetalStorage::new(dst, device.clone(), dst_shape.elem_count(), DType::F32);
-        Ok((dst_storage, dst_shape))
-    }
-
     pub fn fwd(
         &self,
         self_shape: &Shape,
         storage: &MetalStorage,
         layout: &crate::Layout,
     ) -> Result<(MetalStorage, Shape)> {
-        use crate::MetalError;
-
         if !layout.is_contiguous() {
             crate::bail!("input tensor is not contiguous {layout:?}")
         }
@@ -342,14 +314,12 @@ impl QMetalStorage {
                 self_shape.rank()
             )
         }
-
-        if src_shape.dim(D::Minus2)? == 1 {
-            return self.fwd_mv(self_shape, storage, layout);
-        }
-
         let last_k = dst_shape.pop().unwrap();
         if last_k != k {
             crate::bail!("input tensor {layout:?} incompatible with {:?}", self_shape)
+        }
+        if storage.dtype() != DType::F32 {
+            crate::bail!("quantized matmul expects f32, got {:?}", storage.dtype())
         }
         dst_shape.push(n);
         let dst_shape = Shape::from(dst_shape);
@@ -359,10 +329,110 @@ impl QMetalStorage {
             .with_size_for(dst_shape.elem_count(), DType::F32)
             .with_label("qmatmul")
             .build()?;
-        let encoder = device.command_encoder()?;
+        self.encode_matmul(self_shape, storage, layout, &dst_shape, &dst)?;
+        let dst_storage = MetalStorage::new(dst, device, dst_shape.elem_count(), DType::F32);
+        Ok((dst_storage, dst_shape))
+    }
 
-        assert_eq!(storage.dtype(), DType::F32);
+    fn encode_matmul(
+        &self,
+        self_shape: &Shape,
+        storage: &MetalStorage,
+        layout: &Layout,
+        dst_shape: &Shape,
+        dst: &Buffer,
+    ) -> Result<()> {
+        let src = (
+            storage.buffer(),
+            layout.start_offset() * DType::F32.size_in_bytes(),
+        );
+        if let (Some(kernel), Ok((n, k)), 1) = (
+            MatVecKernel::new(self.dtype),
+            self_shape.dims2(),
+            layout.shape().dim(D::Minus2)?,
+        ) && n >= kernel.rows
+        {
+            let vectors = dst_shape.elem_count() / n;
+            return self.encode_mat_vec(&kernel, (vectors, n, k), src, dst);
+        }
+        self.encode_mat_mat(self_shape, layout.shape(), src, dst_shape, dst)
+    }
 
+    // The kernel computes whole groups of rows, so rows left over run as the weight's last full group.
+    fn encode_mat_vec(
+        &self,
+        kernel: &MatVecKernel,
+        (vectors, n, k): (usize, usize, usize),
+        src: (&Buffer, usize),
+        dst: &Buffer,
+    ) -> Result<()> {
+        let device = &self.device;
+        let pipeline = device
+            .kernels()
+            .load_pipeline(device.device(), Source::Quantized, kernel.name)
+            .map_err(MetalError::from)?;
+        let row_bytes = k / self.dtype.block_size() * self.dtype.type_size();
+        let guard = device.command_encoder()?;
+        let encoder: &ComputeCommandEncoder = guard.as_ref();
+        let dispatch = |first_row: usize, groups: usize| {
+            encoder.set_compute_pipeline_state(&pipeline);
+            // ggml's names: ne sizes, nb byte strides (unread here), 0 the weight, 1 the vectors
+            let (ne0, ne1) = (n as i64, vectors as i64);
+            let (ne00, ne01, ne02) = (k as i64, n as i64, 1i64);
+            let (ne10, ne11, ne12) = (k as i64, vectors as i64, 1i64);
+            let (nb, r2, r3) = (0u64, 1u32, 1u32);
+            set_params!(
+                encoder,
+                (
+                    (&*self.buffer, first_row * row_bytes),
+                    src,
+                    Output::with_offset(dst, first_row * DType::F32.size_in_bytes()),
+                    ne00,
+                    ne01,
+                    ne02,
+                    nb,
+                    nb,
+                    nb,
+                    ne10,
+                    ne11,
+                    ne12,
+                    nb,
+                    nb,
+                    nb,
+                    ne0,
+                    ne1,
+                    r2,
+                    r3
+                )
+            );
+            encoder.dispatch_thread_groups(
+                MTLSize {
+                    width: groups,
+                    height: vectors,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: kernel.threads,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        };
+        dispatch(0, n / kernel.rows);
+        if !n.is_multiple_of(kernel.rows) {
+            dispatch(n - kernel.rows, 1);
+        }
+        Ok(())
+    }
+
+    fn encode_mat_mat(
+        &self,
+        self_shape: &Shape,
+        src_shape: &Shape,
+        (src, src_offset): (&Buffer, usize),
+        dst_shape: &Shape,
+        dst: &Buffer,
+    ) -> Result<()> {
         if self_shape.rank() > 4 {
             crate::bail!("weight rank ({}) must be <= 4", self_shape.rank())
         }
@@ -385,6 +455,8 @@ impl QMetalStorage {
             [vec![1; 4 - src_shape.rank()], src_shape.dims().to_vec()].concat(),
         );
 
+        let device = &self.device;
+        let encoder = device.command_encoder()?;
         candle_metal_kernels::call_quantized_matmul_mm_t(
             device.device(),
             &encoder,
@@ -399,17 +471,14 @@ impl QMetalStorage {
                 .iter()
                 .map(|x| x * DType::F32.size_in_bytes())
                 .collect::<Vec<_>>(),
-            storage.buffer(),
-            src1_l.start_offset() * storage.dtype().size_in_bytes(),
+            src,
+            src_offset,
             dst_shape.dims(),
             0,
-            &dst,
+            dst,
         )
         .map_err(MetalError::from)?;
-
-        let dst_storage =
-            crate::MetalStorage::new(dst, device.clone(), dst_shape.elem_count(), DType::F32);
-        Ok((dst_storage, dst_shape))
+        Ok(())
     }
 
     pub fn data(&self) -> Result<Vec<u8>> {
@@ -472,5 +541,136 @@ impl From<GgmlDType> for candle_metal_kernels::GgmlDType {
             GgmlDType::F32 => candle_metal_kernels::GgmlDType::F32,
             GgmlDType::BF16 => candle_metal_kernels::GgmlDType::BF16,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quantized::{QMatMul, QTensor};
+    use crate::{Device, IndexOp, Module, Storage, Tensor};
+
+    // columns that put a leftover group's offset off a 4-byte boundary where the block allows it
+    fn cols(dtype: GgmlDType) -> usize {
+        if dtype.block_size() == 32 { 96 } else { 512 }
+    }
+
+    const TYPES: [GgmlDType; 10] = [
+        GgmlDType::Q2K,
+        GgmlDType::Q3K,
+        GgmlDType::Q4K,
+        GgmlDType::Q5K,
+        GgmlDType::Q6K,
+        GgmlDType::Q8_0,
+        GgmlDType::Q4_0,
+        GgmlDType::Q4_1,
+        GgmlDType::Q5_0,
+        GgmlDType::Q5_1,
+    ];
+
+    #[test]
+    fn products_write_only_their_rows() -> Result<()> {
+        const MARK: f32 = -12345.0;
+        const TOLERANCE: f32 = 1e-5;
+        // the matrix kernel, which also takes a weight of less than a group, has f16 weights
+        const F16_TOLERANCE: f32 = 5e-4;
+        const MOST_GROUP_ROWS: usize = 8;
+        let metal = Device::new_metal(0)?;
+        let device = metal.as_metal_device()?.clone();
+        for dtype in TYPES {
+            let cols = cols(dtype);
+            for rows in [64, 70, 9, 8, 7, 3, 1] {
+                let w = Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?;
+                let q = QTensor::quantize_onto(&w, dtype, &metal)?;
+                let dense = q.dequantize(&metal)?.to_device(&Device::Cpu)?;
+                for x_dims in [vec![1, cols], vec![5, 1, cols], vec![2, 3, cols]] {
+                    let one_row = x_dims[x_dims.len() - 2] == 1;
+                    let tolerance = if one_row && rows >= MOST_GROUP_ROWS {
+                        TOLERANCE
+                    } else {
+                        F16_TOLERANCE
+                    };
+                    // the vectors start off their buffer's start
+                    let mut wide = x_dims.clone();
+                    wide[0] += 1;
+                    let wide = Tensor::randn(0f32, 1., wide, &Device::Cpu)?;
+                    let x = wide.i(1..)?;
+                    let flat = x.reshape(((), cols))?;
+                    let want = flat.matmul(&dense.t()?)?.flatten_all()?;
+                    let scale = flat.abs()?.matmul(&dense.abs()?.t()?)?.flatten_all()?;
+                    let x = wide.to_device(&metal)?.i(1..)?;
+
+                    let count = want.elem_count();
+                    let total = 2 * count + 64;
+                    let dst = device.new_buffer_with_data(&vec![MARK; total])?;
+                    let mut dst_dims = x_dims.clone();
+                    *dst_dims.last_mut().unwrap() = rows;
+                    {
+                        let (storage, layout) = x.storage_and_layout();
+                        let Storage::Metal(storage) = &*storage else {
+                            unreachable!()
+                        };
+                        q.metal_storage().unwrap().encode_matmul(
+                            q.shape(),
+                            storage,
+                            layout,
+                            &dst_dims.into(),
+                            &dst,
+                        )?;
+                    }
+                    let out = MetalStorage::new(dst, device.clone(), total, DType::F32);
+                    let out = Tensor::from((Storage::Metal(out), total)).to_vec1::<f32>()?;
+                    let label = format!("{dtype:?}, {rows} rows, x {x_dims:?}");
+                    let past = out[count..].iter().filter(|&&v| v != MARK).count();
+                    assert_eq!(past, 0, "{label}: values written past the output");
+
+                    let (want, scale) = (want.to_vec1::<f32>()?, scale.to_vec1::<f32>()?);
+                    for (i, (want, scale)) in want.iter().zip(&scale).enumerate() {
+                        let off = (out[i] - want).abs();
+                        assert!(
+                            off <= tolerance * scale,
+                            "{label}: {i} off by {off} of {scale}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // microseconds a product
+    #[test]
+    #[ignore = "a benchmark"]
+    fn mat_vec_times() -> Result<()> {
+        const PRODUCTS: usize = 4000;
+        const ROUNDS: usize = 5;
+        let metal = Device::new_metal(0)?;
+        for (rows, cols) in [(1024, 1024), (1022, 1024), (4096, 1024)] {
+            let w = Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?;
+            for dtype in TYPES {
+                let q = QMatMul::from_qtensor(QTensor::quantize_onto(&w, dtype, &metal)?)?;
+                let mut line = format!("{rows}x{cols} {dtype:?}:");
+                for batch in [1, 8] {
+                    let x = Tensor::randn(0f32, 1., (batch, 1, cols), &metal)?;
+                    let calls = PRODUCTS / batch;
+                    let mut best = f64::INFINITY;
+                    // the first round only brings the GPU's clock up
+                    for round in 0..=ROUNDS {
+                        metal.synchronize()?;
+                        let start = std::time::Instant::now();
+                        for _ in 0..calls {
+                            q.forward(&x)?;
+                        }
+                        metal.synchronize()?;
+                        if round > 0 {
+                            best = best.min(start.elapsed().as_secs_f64() * 1e6 / calls as f64);
+                        }
+                    }
+                    line += &format!("  batch {batch} {best:.1}");
+                }
+                println!("{line}");
+            }
+        }
+        Ok(())
     }
 }
