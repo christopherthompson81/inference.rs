@@ -6,8 +6,9 @@ use safetensors::tensor::Dtype;
 use crate::gguf::iq_quantize::quantize_rows;
 use crate::uqff::{UqffHeaderMatch, UqffLayerHeaderView};
 use crate::{
-    IsqType, Mxfp4TensorNames, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedConfig,
-    QuantizedSerde, QuantizedSerdeType, Shard, ShardedVarBuilder, UqffReader, UqffTensor,
+    ImatrixLayerStats, IsqType, Mxfp4TensorNames, QuantMethod, QuantMethodConfig,
+    QuantizeOntoGuard, QuantizedConfig, QuantizedSerde, QuantizedSerdeType, Shard,
+    ShardedVarBuilder, UqffReader, UqffTensor,
 };
 
 #[cfg(feature = "cuda")]
@@ -32,6 +33,7 @@ pub struct MXFP4Layer {
     scales: Tensor,
     /// Optional bias: [N] or [num_experts, N]
     bias: Option<Tensor>,
+    stats: ImatrixLayerStats,
 }
 
 impl MXFP4Layer {
@@ -79,6 +81,7 @@ impl QuantMethod for MXFP4Layer {
                 blocks,
                 scales,
                 bias,
+                stats: ImatrixLayerStats::empty(),
             }),
         }
     }
@@ -108,6 +111,7 @@ impl QuantMethod for MXFP4Layer {
     }
 
     fn forward_raw(&self, x: &Tensor) -> Result<Tensor> {
+        self.stats.process(x)?;
         #[cfg(feature = "cuda")]
         if matches!(x.device(), Device::Cuda(_)) && ffi::HAVE_MXFP4_GEMM_KERNELS {
             let orig_dims = x.dims().to_vec();
@@ -185,6 +189,54 @@ impl QuantMethod for MXFP4Layer {
 
     fn has_bias(&self) -> bool {
         self.bias.is_some()
+    }
+
+    fn begin_track_stats(&self) -> Result<()> {
+        let dims = self.blocks.dims();
+        let in_dim = dims[dims.len() - 1] * 2;
+        if dims.len() == 3 {
+            self.stats
+                .enable_routed(dims[0], in_dim, self.blocks.device())
+        } else {
+            self.stats.enable(in_dim, self.blocks.device())
+        }
+    }
+
+    fn begin_capture_inputs(&self) -> Result<()> {
+        self.stats.enable_capture();
+        Ok(())
+    }
+
+    fn take_captured_inputs(&self) -> Result<Vec<Tensor>> {
+        self.stats.take_captured()
+    }
+
+    fn begin_track_hessian(&self) -> Result<()> {
+        let dims = self.blocks.dims();
+        let in_dim = dims[dims.len() - 1] * 2;
+        if dims.len() == 3 {
+            self.stats.enable_routed_hessian(dims[0], in_dim)
+        } else {
+            self.stats.enable_hessian(in_dim, self.blocks.device())
+        }
+    }
+
+    fn process_routed_stats(&self, x: &Tensor, ids: &Tensor) -> Result<()> {
+        self.stats.process_routed(x, ids)
+    }
+
+    fn stats_snapshot(&self) -> Option<(usize, usize)> {
+        self.stats.snapshot()
+    }
+
+    fn end_track_stats(&self) -> Result<Tensor> {
+        if self.stats.is_enabled() {
+            let stats = self.stats.compute_imatrix();
+            self.stats.clear()?;
+            stats
+        } else {
+            inference_tensor::bail!("`{}` is not tracking stats.", self.name())
+        }
     }
 
     fn plan_isq(&self, request: &crate::IsqRequest) -> Result<crate::IsqPlanParams> {
@@ -280,6 +332,7 @@ impl MXFP4Layer {
             blocks,
             scales,
             bias,
+            stats: ImatrixLayerStats::empty(),
         }
     }
 
@@ -671,11 +724,7 @@ impl MXFP4Layer {
         device: &Device,
     ) -> Result<Arc<dyn QuantMethod>> {
         if Self::device_supported(device) {
-            return Ok(Arc::new(Self {
-                blocks,
-                scales,
-                bias,
-            }));
+            return Ok(Arc::new(Self::from_parts(blocks, scales, bias)));
         }
         let bytes = Self::gguf_blocks(&blocks, &scales)?;
         crate::gguf_linear_b(crate::GgufType::Mxfp4, dims, bytes, bias, device)
@@ -1883,6 +1932,56 @@ mod tests {
             &layer.dequantize_w()?.to_dtype(DType::F32)?,
             &expected,
             1e-6,
+        )?;
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_mxfp4_layer_collects_stats_hessian_and_inputs() -> Result<()> {
+        let Ok(gpu) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        const OUT: usize = 32;
+        const IN: usize = 64;
+        let packed_data: Vec<u8> = (0..OUT * (IN / 2)).map(|i| ((i * 7) % 256) as u8).collect();
+        let scale_data: Vec<u8> = (0..OUT * (IN / MXFP4_BLOCK_SIZE))
+            .map(|i| 125 + (i % 4) as u8)
+            .collect();
+        let packed = Tensor::from_vec(packed_data, (OUT, IN / 2), &cpu)?;
+        let scales = Tensor::from_vec(scale_data, (OUT, IN / MXFP4_BLOCK_SIZE), &cpu)?;
+        let x_cpu = Tensor::randn(0f32, 1.0, (4, IN), &cpu)?.to_dtype(DType::BF16)?;
+        let x_gpu = x_cpu.to_device(&gpu)?;
+
+        let layer_cpu = MXFP4Layer::from_parts(packed.clone(), scales.clone(), None);
+        let layer_gpu =
+            MXFP4Layer::from_parts(packed.to_device(&gpu)?, scales.to_device(&gpu)?, None);
+
+        layer_cpu.begin_track_stats()?;
+        layer_gpu.begin_track_stats()?;
+        layer_cpu.forward(&x_cpu)?;
+        layer_gpu.forward(&x_gpu)?;
+        let im_cpu = layer_cpu.end_track_stats()?;
+        let im_gpu = layer_gpu.end_track_stats()?.to_device(&cpu)?;
+        assert_close(&im_gpu, &im_cpu, 1e-3)?;
+
+        layer_cpu.begin_track_hessian()?;
+        layer_gpu.begin_track_hessian()?;
+        layer_cpu.forward(&x_cpu)?;
+        layer_gpu.forward(&x_gpu)?;
+        let h_cpu = layer_cpu.end_track_stats()?;
+        let h_gpu = layer_gpu.end_track_stats()?.to_device(&cpu)?;
+        assert_close(&h_gpu, &h_cpu, 1e-2)?;
+
+        layer_gpu.begin_capture_inputs()?;
+        layer_gpu.forward(&x_gpu)?;
+        let captured = layer_gpu.take_captured_inputs()?;
+        assert_eq!(captured.len(), 1);
+        assert_close(
+            &captured[0].to_dtype(DType::F32)?.to_device(&cpu)?,
+            &x_cpu.to_dtype(DType::F32)?,
+            1e-5,
         )?;
         Ok(())
     }

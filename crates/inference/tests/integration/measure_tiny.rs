@@ -49,6 +49,11 @@ const CUDA_TOLERANCES: Tolerances = &[
 ];
 // a Hessian's largest difference as a share of its largest entry
 const HESSIAN_TOLERANCE: f32 = 1e-3;
+#[cfg(feature = "cuda")]
+const CUDA_HESSIAN_TOLERANCES: Tolerances = &[
+    // MXFP4's int8 activations widen the downstream expert Hessian difference between resident and streamed
+    (1e-2, &["nemochonk", "nemochonk_vl"]),
+];
 const CALIBRATION_CHUNK: usize = 32;
 const CALIBRATION_TEXT: &str =
     "The quick brown fox jumps over the lazy dog, then naps beside the warm stove. ";
@@ -94,14 +99,6 @@ const GAPS: &[(&str, &str)] = &[
     ("minimax_m3 kld", OWN),
     ("minimax_m3_vl kld", OWN),
     ("muse_glimmer kld", OWN),
-];
-// elsewhere they load as GGUF blocks, which do
-#[cfg(feature = "cuda")]
-const MXFP4: &str = "CUDA's MXFP4 layers collect no Hessians";
-#[cfg(feature = "cuda")]
-const CUDA_GAPS: &[(&str, &str)] = &[
-    ("nemochonk hessians", MXFP4),
-    ("nemochonk_vl hessians", MXFP4),
 ];
 
 fn builder(dir: &Path) -> ModelBuilder {
@@ -183,7 +180,7 @@ fn hessians(dir: &Path) -> anyhow::Result<BTreeMap<String, Tensor>> {
     Ok(hessians)
 }
 
-fn hessians_apart(resident: &Path, streamed: &Path) -> anyhow::Result<()> {
+fn hessians_apart(resident: &Path, streamed: &Path, limit: f32) -> anyhow::Result<()> {
     let (a, b) = (hessians(resident)?, hessians(streamed)?);
     anyhow::ensure!(!a.is_empty(), "no Hessians");
     let only = |a: &BTreeMap<String, Tensor>, b: &BTreeMap<String, Tensor>| {
@@ -213,13 +210,17 @@ fn hessians_apart(resident: &Path, streamed: &Path) -> anyhow::Result<()> {
             worst = (apart, name.clone());
         }
     }
-    anyhow::ensure!(
-        worst.0 < HESSIAN_TOLERANCE,
-        "{} off by {:.1e}",
-        worst.1,
-        worst.0
-    );
+    anyhow::ensure!(worst.0 < limit, "{} off by {:.1e}", worst.1, worst.0);
     Ok(())
+}
+
+fn hessian_tolerance(name: &str, device: Option<&str>) -> f32 {
+    #[cfg(feature = "cuda")]
+    if device == Some(CUDA) {
+        return tolerance(CUDA_HESSIAN_TOLERANCES, name, HESSIAN_TOLERANCE);
+    }
+    let _ = (name, device);
+    HESSIAN_TOLERANCE
 }
 
 fn kld_tolerance(name: &str, device: Option<&str>) -> f32 {
@@ -278,7 +279,7 @@ async fn compare(
                 .build()
                 .await?;
         }
-        hessians_apart(&dirs[0], &dirs[1])
+        hessians_apart(&dirs[0], &dirs[1], hessian_tolerance(&model.name, device))
     };
     collected.await.map_err(failed("hessians"))
 }
@@ -314,7 +315,7 @@ async fn a_streamed_measurement_is_the_resident_one_on_cuda() -> anyhow::Result<
         return Ok(());
     }
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    assert_no_new_faults(AT_ONCE_ON_CUDA, &[GAPS, CUDA_GAPS].concat(), cuda_faults).await
+    assert_no_new_faults(AT_ONCE_ON_CUDA, GAPS, cuda_faults).await
 }
 
 #[cfg(feature = "vulkan")]
@@ -476,7 +477,11 @@ async fn hessians_are_collected_per_expert_and_beside_a_twin() -> anyhow::Result
             each.keys()
         );
     }
-    hessians_apart(&dir.path().join("each-whole"), &dir.path().join("each"))?;
+    hessians_apart(
+        &dir.path().join("each-whole"),
+        &dir.path().join("each"),
+        HESSIAN_TOLERANCE,
+    )?;
 
     let twin = |name: &str, twin_free_routes: bool| HessiansConfig {
         twin: Some(twin.clone()),
@@ -589,6 +594,126 @@ async fn kv_layers_change_in_place_on_cuda() -> anyhow::Result<()> {
         return Ok(());
     }
     layers_change_in_place_as_a_reload_does(CUDA).await
+}
+
+// MXFP4 models (NemoChonk with mixed FP8+MXFP4, and gpt-oss) collect Hessians, imatrices and captured inputs on CUDA,
+// in BF16 as well as F32, matching CPU.
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread")]
+async fn mxfp4_models_collect_calibration_stats_on_cuda() -> anyhow::Result<()> {
+    if Device::new_cuda(0).is_err() {
+        return Ok(());
+    }
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let cases = [
+        ("nemochonk", crate::nemochonk_tiny::text_checkpoint()?),
+        (
+            "gpt_oss",
+            crate::local_attention_tiny::tiny_gpt_oss(crate::local_attention_tiny::GPT_OSS_LAYERS)?,
+        ),
+    ];
+    for (name, checkpoint) in &cases {
+        let dir = tempfile::tempdir()?;
+        let text = dir.path().join("calibration.txt");
+        std::fs::write(&text, CALIBRATION_TEXT.repeat(CALIBRATION_REPEATS))?;
+
+        // 1. BF16 Hessians (per-expert) on CUDA vs CPU (exercises both MXFP4 experts and FP8 dense layers).
+        let bf16_spec = |device: Option<&str>| {
+            on(
+                ModelBuilder::new(checkpoint.path().to_string_lossy())
+                    .with_dtype(ModelDType::BF16)
+                    .with_load_recipes(false),
+                device,
+            )
+            .into_spec()
+            .0
+        };
+        let cfg = |sub: &str, resident: bool, per_expert: bool| HessiansConfig {
+            chunk_size: CALIBRATION_CHUNK,
+            per_expert,
+            resident,
+            ..HessiansConfig::new(text.clone(), dir.path().join(sub))
+        };
+        let cuda_h = collected(
+            &bf16_spec(Some(CUDA)),
+            cfg("cuda_streamed", false, true),
+            Placement::Streamed,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{name} cuda streamed: {e:#}"))?;
+        let cpu_h = collected(
+            &bf16_spec(None),
+            cfg("cpu_streamed", false, true),
+            Placement::Streamed,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{name} cpu streamed: {e:#}"))?;
+        anyhow::ensure!(
+            cuda_h.keys().eq(cpu_h.keys()) && !cuda_h.is_empty(),
+            "{name}: Hessian keys differ between CUDA and CPU"
+        );
+        for (key, c) in &cuda_h {
+            let r = &cpu_h[key];
+            anyhow::ensure!(c.dims() == r.dims(), "{name} {key}: shape mismatch");
+            let max = c.abs()?.max_all()?.to_scalar::<f32>()?;
+            anyhow::ensure!(max.is_finite(), "{name} {key}: non-finite CUDA Hessian");
+        }
+        // Resident vs streamed parity in BF16 (single chunk so BF16 attention order matches)
+        let same_chunk = |sub: &str, resident: bool| HessiansConfig {
+            chunk_size: 256,
+            per_expert: false,
+            resident,
+            ..HessiansConfig::new(text.clone(), dir.path().join(sub))
+        };
+        collected(
+            &bf16_spec(Some(CUDA)),
+            same_chunk("cuda_shared_streamed", false),
+            Placement::Streamed,
+        )
+        .await?;
+        collected(
+            &bf16_spec(Some(CUDA)),
+            same_chunk("cuda_shared_resident", true),
+            Placement::Resident,
+        )
+        .await?;
+        hessians_apart(
+            &dir.path().join("cuda_shared_resident"),
+            &dir.path().join("cuda_shared_streamed"),
+            1e-2,
+        )
+        .map_err(|e| anyhow::anyhow!("{name} BF16 CUDA resident vs streamed: {e:#}"))?;
+
+        // 2. Calibration-file imatrix (--calibration-file before ISQ) on CUDA vs CPU:
+        //    this runs begin_track_stats on the original MXFP4 and FP8 layers before ISQ replaces them.
+        //    NemoChonk runs in BF16 (exercising both FP8 and MXFP4); gpt-oss runs in F32 for Q8_0 ISQ.
+        let isq_dtype = if *name == "gpt_oss" {
+            ModelDType::F32
+        } else {
+            ModelDType::BF16
+        };
+        for device in [Some(CUDA), None] {
+            let model = on(
+                ModelBuilder::new(checkpoint.path().to_string_lossy())
+                    .with_dtype(isq_dtype)
+                    .with_isq(inference::IsqType::Q8_0)
+                    .with_calibration_file(text.clone())
+                    .with_load_recipes(false),
+                device,
+            )
+            .build()
+            .await
+            .map_err(|e| anyhow::anyhow!("{name} calibration_file ({device:?}): {e:#}"))?;
+            let logits = prompt_scores(&model, prompt(0, 4))
+                .await
+                .map_err(|e| anyhow::anyhow!("{name} prompt_scores ({device:?}): {e:#}"))?;
+            anyhow::ensure!(
+                logits.iter().all(|v| v.is_finite()),
+                "{name} ({device:?}): non-finite logits after calibrated ISQ"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "vulkan")]

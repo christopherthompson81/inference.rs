@@ -24,9 +24,9 @@ mod ffi;
 #[cfg(feature = "cuda")]
 use crate::GluActivationType;
 use crate::{
-    ActivationQuantizationScheme, ActivationScaleLayout, Fp8ActivationScheme, IsqType, QuantMethod,
-    QuantMethodConfig, QuantizeOntoGuard, QuantizedActivation, QuantizedConfig, QuantizedSerde,
-    Shard, ShardedVarBuilder, UnquantLinear,
+    ActivationQuantizationScheme, ActivationScaleLayout, Fp8ActivationScheme, ImatrixLayerStats,
+    IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedActivation,
+    QuantizedConfig, QuantizedSerde, Shard, ShardedVarBuilder, UnquantLinear,
 };
 
 #[derive(Debug)]
@@ -38,6 +38,7 @@ pub struct BlockwiseFP8Linear {
     weight_block_size: Vec<usize>,
     activation_scheme: Option<Fp8ActivationScheme>,
     provider: BlockwiseFp8Provider,
+    stats: ImatrixLayerStats,
 }
 
 #[derive(Clone, Debug)]
@@ -272,6 +273,7 @@ impl QuantMethod for BlockwiseFP8Linear {
                     weight_block_size,
                     activation_scheme,
                     provider: BlockwiseFp8Provider::Legacy,
+                    stats: ImatrixLayerStats::empty(),
                 };
                 layer.prepare_provider()?;
                 Ok(layer)
@@ -302,6 +304,7 @@ impl QuantMethod for BlockwiseFP8Linear {
     }
 
     fn forward_raw(&self, x: &Tensor) -> Result<Tensor> {
+        self.stats.process(x)?;
         #[cfg(all(feature = "cuda", feature = "cutile"))]
         if matches!(self.provider, BlockwiseFp8Provider::CutileW8A16)
             && matches!(x.dtype(), DType::BF16 | DType::F16)
@@ -520,7 +523,8 @@ impl QuantMethod for BlockwiseFP8Linear {
     }
 
     fn activation_quantization_scheme(&self) -> Option<ActivationQuantizationScheme> {
-        if self.activation_scheme != Some(Fp8ActivationScheme::Dynamic)
+        if self.stats.is_enabled()
+            || self.activation_scheme != Some(Fp8ActivationScheme::Dynamic)
             || !self.provider.supports_shared_activation()
         {
             return None;
@@ -886,6 +890,54 @@ impl QuantMethod for BlockwiseFP8Linear {
         self.bias.is_some()
     }
 
+    fn begin_track_stats(&self) -> Result<()> {
+        let dims = self.weight.dims();
+        if dims.len() == 3 {
+            self.stats
+                .enable_routed(dims[0], dims[2], self.weight.device())
+        } else {
+            self.stats
+                .enable(dims[dims.len() - 1], self.weight.device())
+        }
+    }
+
+    fn begin_capture_inputs(&self) -> Result<()> {
+        self.stats.enable_capture();
+        Ok(())
+    }
+
+    fn take_captured_inputs(&self) -> Result<Vec<Tensor>> {
+        self.stats.take_captured()
+    }
+
+    fn begin_track_hessian(&self) -> Result<()> {
+        let dims = self.weight.dims();
+        if dims.len() == 3 {
+            self.stats.enable_routed_hessian(dims[0], dims[2])
+        } else {
+            self.stats
+                .enable_hessian(dims[dims.len() - 1], self.weight.device())
+        }
+    }
+
+    fn process_routed_stats(&self, x: &Tensor, ids: &Tensor) -> Result<()> {
+        self.stats.process_routed(x, ids)
+    }
+
+    fn stats_snapshot(&self) -> Option<(usize, usize)> {
+        self.stats.snapshot()
+    }
+
+    fn end_track_stats(&self) -> Result<Tensor> {
+        if self.stats.is_enabled() {
+            let stats = self.stats.compute_imatrix();
+            self.stats.clear()?;
+            stats
+        } else {
+            inference_tensor::bail!("`{}` is not tracking stats.", self.name())
+        }
+    }
+
     fn plan_isq(&self, request: &crate::IsqRequest) -> Result<crate::IsqPlanParams> {
         Ok(crate::plan_weight_isq(
             self.dequant_dtype,
@@ -937,6 +989,7 @@ pub fn blockwise_fp8_moe(
         weight_block_size,
         activation_scheme,
         provider: BlockwiseFp8Provider::Legacy,
+        stats: ImatrixLayerStats::empty(),
     };
     layer.prepare_provider()?;
     Ok(Arc::new(layer))

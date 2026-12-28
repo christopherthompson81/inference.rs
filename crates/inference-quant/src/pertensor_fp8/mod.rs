@@ -5,8 +5,8 @@ use inference_tensor::{DType, Device, Result, Tensor};
 
 use crate::Fp8WeightScaleLayout;
 use crate::{
-    Fp8ActivationMode, IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedSerde,
-    UnquantLinear,
+    Fp8ActivationMode, ImatrixLayerStats, IsqType, QuantMethod, QuantMethodConfig,
+    QuantizeOntoGuard, QuantizedSerde, UnquantLinear,
 };
 
 /// E4M3 linear layer with checkpoint-provided scales.
@@ -24,6 +24,7 @@ pub struct PerTensorFP8Linear {
     bias: Option<Tensor>,
     dequant_dtype: DType,
     dequantized_weight: Mutex<Option<Tensor>>,
+    stats: ImatrixLayerStats,
 }
 
 struct PerTensorFp8Parts {
@@ -60,6 +61,7 @@ impl PerTensorFP8Linear {
             bias,
             dequant_dtype,
             dequantized_weight: Mutex::new(None),
+            stats: ImatrixLayerStats::empty(),
         };
         layer.validate()?;
         if !layer.register_cutile() && !layer.reads_native() {
@@ -512,6 +514,7 @@ impl QuantMethod for PerTensorFP8Linear {
     }
 
     fn forward_raw(&self, x: &Tensor) -> Result<Tensor> {
+        self.stats.process(x)?;
         if let Some(result) = self.empty_output(x)? {
             return Ok(result);
         }
@@ -551,6 +554,42 @@ impl QuantMethod for PerTensorFP8Linear {
 
     fn has_bias(&self) -> bool {
         self.bias.is_some()
+    }
+
+    fn begin_track_stats(&self) -> Result<()> {
+        self.stats.enable(self.weight_shape[1], &self.device)
+    }
+
+    fn begin_capture_inputs(&self) -> Result<()> {
+        self.stats.enable_capture();
+        Ok(())
+    }
+
+    fn take_captured_inputs(&self) -> Result<Vec<Tensor>> {
+        self.stats.take_captured()
+    }
+
+    fn begin_track_hessian(&self) -> Result<()> {
+        self.stats
+            .enable_hessian(self.weight_shape[1], &self.device)
+    }
+
+    fn process_routed_stats(&self, x: &Tensor, ids: &Tensor) -> Result<()> {
+        self.stats.process_routed(x, ids)
+    }
+
+    fn stats_snapshot(&self) -> Option<(usize, usize)> {
+        self.stats.snapshot()
+    }
+
+    fn end_track_stats(&self) -> Result<Tensor> {
+        if self.stats.is_enabled() {
+            let stats = self.stats.compute_imatrix();
+            self.stats.clear()?;
+            stats
+        } else {
+            inference_tensor::bail!("`{}` is not tracking stats.", self.name())
+        }
     }
 
     fn plan_isq(&self, request: &crate::IsqRequest) -> Result<crate::IsqPlanParams> {
