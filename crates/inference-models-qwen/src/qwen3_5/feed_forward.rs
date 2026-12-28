@@ -103,9 +103,11 @@ impl FeedForward {
             uvb_mlp
                 .pp("gate")
                 .add_tensor("weight", moe.gate.weight().clone());
-            uvb_mlp
-                .pp("shared_expert_gate")
-                .add_tensor("weight", moe.shared_expert_gate.weight().clone());
+            if let Some(shared_expert_gate) = &moe.shared_expert_gate {
+                uvb_mlp
+                    .pp("shared_expert_gate")
+                    .add_tensor("weight", shared_expert_gate.weight().clone());
+            }
         }
     }
 }
@@ -114,8 +116,8 @@ pub(super) struct SparseMoeBlock {
     gate: Linear,
     gate_lora: Option<Arc<inference_quant::LoraSiteHandle>>,
     experts: MoEExperts,
-    shared_expert: Mlp,
-    shared_expert_gate: Linear,
+    shared_expert: Option<Mlp>,
+    shared_expert_gate: Option<Linear>,
     shared_expert_gate_lora: Option<Arc<inference_quant::LoraSiteHandle>>,
     // on Vulkan, the router's rows and the shared-expert gate's as one weight (`gate` and `shared_expert_gate` are
     // views of it): a decode step takes both from one product, a dispatch and a barrier fewer a layer
@@ -157,41 +159,53 @@ impl SparseMoeBlock {
             cfg.hidden_act,
         )?;
 
-        let shared_expert = Mlp::new(
-            vb.pp("shared_expert"),
-            cfg.hidden_size,
-            cfg.shared_expert_intermediate_size,
-            &cfg.quantization_config,
-            cfg.hidden_act,
-            comm,
-        )?;
+        let (gate, shared_expert, shared_expert_gate, shared_expert_gate_lora, router_and_gate) =
+            if cfg.has_shared_expert() {
+                let shared_expert = Mlp::new(
+                    vb.pp("shared_expert"),
+                    cfg.hidden_size,
+                    cfg.shared_expert_intermediate_size,
+                    &cfg.quantization_config,
+                    cfg.hidden_act,
+                    comm,
+                )?;
 
-        let shared_expert_gate_vb = vb.pp("shared_expert_gate");
-        let mut seg_w = shared_expert_gate_vb.get((1, cfg.hidden_size), "weight")?;
-        if loading_isq {
-            seg_w = seg_w.to_device(&layer_device)?;
-        }
-        let shared_expert_gate_lora = inference_quant::register_dynamic_lora_site(
-            &shared_expert_gate_vb.set_device(layer_device.clone()),
-            inference_quant::LoraLinearSpec::replicated(cfg.hidden_size, 1),
-        )?;
-        let router_weight = gate.weight();
-        let joinable = layer_device.is_vulkan()
-            && router_weight.device().same_device(seg_w.device())
-            && router_weight.dtype() == seg_w.dtype()
-            && gate.bias().is_none()
-            && gate_lora.is_none()
-            && shared_expert_gate_lora.is_none();
-        let (gate, shared_expert_gate, router_and_gate) = if joinable {
-            let joined = Tensor::cat(&[router_weight, &seg_w], 0)?;
-            (
-                Linear::new(joined.narrow(0, 0, cfg.num_experts)?, None),
-                Linear::new(joined.narrow(0, cfg.num_experts, 1)?, None),
-                Some(Box::new(Linear::new(joined, None))),
-            )
-        } else {
-            (gate, Linear::new(seg_w, None), None)
-        };
+                let shared_expert_gate_vb = vb.pp("shared_expert_gate");
+                let mut seg_w = shared_expert_gate_vb.get((1, cfg.hidden_size), "weight")?;
+                if loading_isq {
+                    seg_w = seg_w.to_device(&layer_device)?;
+                }
+                let shared_expert_gate_lora = inference_quant::register_dynamic_lora_site(
+                    &shared_expert_gate_vb.set_device(layer_device.clone()),
+                    inference_quant::LoraLinearSpec::replicated(cfg.hidden_size, 1),
+                )?;
+                let router_weight = gate.weight();
+                let joinable = layer_device.is_vulkan()
+                    && router_weight.device().same_device(seg_w.device())
+                    && router_weight.dtype() == seg_w.dtype()
+                    && gate.bias().is_none()
+                    && gate_lora.is_none()
+                    && shared_expert_gate_lora.is_none();
+                let (gate, shared_expert_gate, router_and_gate) = if joinable {
+                    let joined = Tensor::cat(&[router_weight, &seg_w], 0)?;
+                    (
+                        Linear::new(joined.narrow(0, 0, cfg.num_experts)?, None),
+                        Linear::new(joined.narrow(0, cfg.num_experts, 1)?, None),
+                        Some(Box::new(Linear::new(joined, None))),
+                    )
+                } else {
+                    (gate, Linear::new(seg_w, None), None)
+                };
+                (
+                    gate,
+                    Some(shared_expert),
+                    Some(shared_expert_gate),
+                    shared_expert_gate_lora,
+                    router_and_gate,
+                )
+            } else {
+                (gate, None, None, None, None)
+            };
 
         Ok(Self {
             gate,
@@ -251,13 +265,20 @@ impl SparseMoeBlock {
             None,
         )?;
 
+        let (Some(shared_expert), Some(shared_expert_gate)) =
+            (&self.shared_expert, &self.shared_expert_gate)
+        else {
+            let y = self.experts.forward(xs, topk.values, &topk.indices)?;
+            return y.reshape((b_size, seq_len, hidden_dim));
+        };
+
         let mut gate_logits = None;
         // the shared expert runs while offloaded experts' misses are on the CPU
         let mut shared = || -> Result<Tensor> {
-            let shared_out = self.shared_expert.forward(xs)?;
+            let shared_out = shared_expert.forward(xs)?;
             let shared_gate = match &joined {
                 Some(joined) => joined.narrow(1, experts, 1)?,
-                None => small_rows(&self.shared_expert_gate, &xs_flat)?,
+                None => small_rows(shared_expert_gate, &xs_flat)?,
             };
             let shared_gate = match &self.shared_expert_gate_lora {
                 Some(site) => {

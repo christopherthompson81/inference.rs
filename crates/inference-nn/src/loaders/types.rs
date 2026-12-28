@@ -336,6 +336,13 @@ macro_rules! normal_loader_table {
                 model_type: "qwen4_exp_text" | "qwen4_moe_text",
                 loader: Qwen3_5MoeTextLoader, feature: "models-qwen",
             },
+            CloverMoe {
+                cli: "clover_moe",
+                hf: "CloverMoeModelLM",
+                model_type: "clover_moe",
+                loader: Qwen3_5MoeTextLoader,
+                feature: "models-qwen",
+            },
             Olmo { cli: "olmo", hf: "OlmoForCausalLM", model_type: "olmo", loader: OlmoLoader, feature: "models-other" },
             Olmo2 { cli: "olmo2", hf: "Olmo2ForCausalLM", model_type: "olmo2", loader: Olmo2Loader, feature: "models-other" },
             Olmo3 { cli: "olmo3", hf: "Olmo3ForCausalLM", model_type: "olmo3", loader: Olmo2Loader, feature: "models-other" },

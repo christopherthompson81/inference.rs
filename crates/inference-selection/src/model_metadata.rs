@@ -455,6 +455,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[],
             },
+            Self::CloverMoe => ArchMetadata {
+                families: &["Clover"],
+                modalities: m,
+                examples: &[ex!("Diffuspace/Clover-35B-A3B-Preview")],
+            },
             Self::Lfm2 => ArchMetadata {
                 families: &["LFM2", "LFM2.5"],
                 modalities: m,

@@ -255,7 +255,7 @@ pub fn build_qwen35_text_bindings(archive: &GgufArchive) -> Result<GgufBindingMa
         .context("GGUF metadata is missing `general.architecture`")?;
     let family = match architecture {
         "qwen35" => QwenMultimodalFamily::Qwen35,
-        "qwen35moe" => QwenMultimodalFamily::Qwen35Moe,
+        "qwen35moe" | "clover_moe" => QwenMultimodalFamily::Qwen35Moe,
         "qwen4exp" => QwenMultimodalFamily::Qwen4Exp,
         _ => bail!("Qwen3.5 text binding does not support `{architecture}`"),
     };

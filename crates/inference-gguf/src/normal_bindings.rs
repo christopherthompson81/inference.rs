@@ -57,7 +57,10 @@ fn named_bindings(
 ) -> Result<GgufBindingMap> {
     if matches!(
         loader,
-        NormalLoaderType::Qwen3_5 | NormalLoaderType::Qwen3_5Moe | NormalLoaderType::Qwen4Exp
+        NormalLoaderType::Qwen3_5
+            | NormalLoaderType::Qwen3_5Moe
+            | NormalLoaderType::Qwen4Exp
+            | NormalLoaderType::CloverMoe
     ) {
         return super::qwen_multimodal_bindings::build_qwen35_text_bindings(archive);
     }
