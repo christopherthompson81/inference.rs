@@ -525,18 +525,17 @@ async fn glm5v_tiny_cpu_image_video_sensitivity_and_cache() -> anyhow::Result<()
 
 // CUDA builds have no PagedAttention on the CPU, which MTP requires.
 #[cfg(not(all(feature = "cuda", target_family = "unix")))]
-#[tokio::test]
-async fn glm5v_tiny_mtp_cpu_matches_target() -> anyhow::Result<()> {
+async fn mtp_matches_target_on(device: &str) -> anyhow::Result<()> {
     let (hf_dir, _, _) = build_tiny_glm5v(true)?;
     let plain = MultimodalModelBuilder::new(hf_dir.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
-        .with_force_cpu()
+        .with_device(device)
         .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
         .build()
         .await?;
     let mtp = MultimodalModelBuilder::new(hf_dir.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
-        .with_force_cpu()
+        .with_device(device)
         .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
         .with_builtin_mtp(Some(MTP_N_PREDICT))
         .build()
@@ -548,6 +547,18 @@ async fn glm5v_tiny_mtp_cpu_matches_target() -> anyhow::Result<()> {
     anyhow::ensure!(drafts > 0, "GLM-5V MTP head never drafted");
     assert_trace_matches("glm5v mtp vs target", &plain_trace, &mtp_trace, LOGPROB_TOL);
     Ok(())
+}
+
+#[cfg(not(all(feature = "cuda", target_family = "unix")))]
+#[tokio::test]
+async fn glm5v_tiny_mtp_cpu_matches_target() -> anyhow::Result<()> {
+    mtp_matches_target_on("cpu").await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test]
+async fn glm5v_tiny_mtp_metal_matches_target() -> anyhow::Result<()> {
+    mtp_matches_target_on("metal:0").await
 }
 
 #[cfg(feature = "cuda")]

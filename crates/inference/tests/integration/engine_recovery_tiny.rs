@@ -169,13 +169,13 @@ fn tolerance() -> f32 {
     if cfg!(feature = "cuda") { 1e-2 } else { 1e-5 }
 }
 
-fn text(dir: &Path) -> TextModelBuilder {
+fn text(dir: &Path, device: &str) -> TextModelBuilder {
     let builder = TextModelBuilder::new(dir.to_string_lossy());
     if cfg!(feature = "cuda") {
         // decodes through captured graphs, which F32 does not
         builder.with_dtype(ModelDType::BF16)
     } else {
-        builder.with_dtype(ModelDType::F32).with_force_cpu()
+        builder.with_dtype(ModelDType::F32).with_device(device)
     }
 }
 
@@ -183,33 +183,64 @@ fn paged() -> anyhow::Result<inference::PagedCacheSpec> {
     Ok(PagedAttentionMetaBuilder::default().build()?)
 }
 
+async fn plain_paged_model_on(device: &str) -> anyhow::Result<()> {
+    let dir = llama::tiny_llama_checkpoint()?;
+    assert_recovers(async || {
+        Ok(text(dir.path(), device)
+            .with_paged_attn(paged()?)
+            .build()
+            .await?)
+    })
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_paged_model_recovers() -> anyhow::Result<()> {
-    let dir = llama::tiny_llama_checkpoint()?;
-    assert_recovers(async || Ok(text(dir.path()).with_paged_attn(paged()?).build().await?)).await
+    plain_paged_model_on("cpu").await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_paged_model_recovers_on_metal() -> anyhow::Result<()> {
+    plain_paged_model_on("metal:0").await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_model_without_paged_attention_recovers() -> anyhow::Result<()> {
     let dir = llama::tiny_llama_checkpoint()?;
-    assert_recovers(async || Ok(text(dir.path()).build().await?)).await
+    assert_recovers(async || Ok(text(dir.path(), "cpu").build().await?)).await
+}
+
+async fn hybrid_paged_model_on(device: &str) -> anyhow::Result<()> {
+    let dir = tiny_qwen3_5_text(GRAPH_HEAD_DIM, false)?;
+    assert_recovers(async || {
+        Ok(text(dir.path(), device)
+            .with_paged_attn(paged()?)
+            .build()
+            .await?)
+    })
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hybrid_paged_model_recovers() -> anyhow::Result<()> {
-    let dir = tiny_qwen3_5_text(GRAPH_HEAD_DIM, false)?;
-    assert_recovers(async || Ok(text(dir.path()).with_paged_attn(paged()?).build().await?)).await
+    hybrid_paged_model_on("cpu").await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hybrid_paged_model_recovers_on_metal() -> anyhow::Result<()> {
+    hybrid_paged_model_on("metal:0").await
 }
 
 // on one thread a load does no trial run, whose snapshot a restarted engine would not hold
 #[tokio::test]
 async fn a_hybrid_model_without_paged_attention_recovers() -> anyhow::Result<()> {
     let dir = tiny_qwen3_5_text(GRAPH_HEAD_DIM, false)?;
-    assert_recovers(async || Ok(text(dir.path()).build().await?)).await
+    assert_recovers(async || Ok(text(dir.path(), "cpu").build().await?)).await
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_model_with_a_compressor_pool_recovers() -> anyhow::Result<()> {
+async fn compressor_pool_on(device: &str) -> anyhow::Result<()> {
     let (dir, ..) = crate::deepseek_v4_vl_tiny::build_tiny_dsv4_vl(1, 0.0)?;
     assert_recovers(async || {
         let builder = MultimodalModelBuilder::new(dir.path().to_string_lossy())
@@ -218,7 +249,7 @@ async fn a_model_with_a_compressor_pool_recovers() -> anyhow::Result<()> {
         let builder = if cfg!(feature = "cuda") {
             builder
         } else {
-            builder.with_force_cpu()
+            builder.with_device(device)
         };
         Ok(builder.build().await?)
     })
@@ -226,7 +257,17 @@ async fn a_model_with_a_compressor_pool_recovers() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_model_with_a_sliding_pool_recovers() -> anyhow::Result<()> {
+async fn a_model_with_a_compressor_pool_recovers() -> anyhow::Result<()> {
+    compressor_pool_on("cpu").await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_with_a_compressor_pool_recovers_on_metal() -> anyhow::Result<()> {
+    compressor_pool_on("metal:0").await
+}
+
+async fn sliding_pool_on(device: &str) -> anyhow::Result<()> {
     let dir = crate::local_attention_tiny::tiny_gemma4()?;
     assert_recovers(async || {
         let builder = MultimodalModelBuilder::new(dir.path().to_string_lossy())
@@ -235,11 +276,22 @@ async fn a_model_with_a_sliding_pool_recovers() -> anyhow::Result<()> {
         let builder = if cfg!(feature = "cuda") {
             builder
         } else {
-            builder.with_force_cpu()
+            builder.with_device(device)
         };
         Ok(builder.build().await?)
     })
     .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_with_a_sliding_pool_recovers() -> anyhow::Result<()> {
+    sliding_pool_on("cpu").await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_with_a_sliding_pool_recovers_on_metal() -> anyhow::Result<()> {
+    sliding_pool_on("metal:0").await
 }
 
 fn drafted(model: &Model) -> anyhow::Result<usize> {
@@ -247,13 +299,12 @@ fn drafted(model: &Model) -> anyhow::Result<usize> {
     Ok(stats.data.iter().map(|model| model.drafts).sum())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_model_with_an_external_drafter_recovers() -> anyhow::Result<()> {
+async fn external_drafter_on(device: &str) -> anyhow::Result<()> {
     let drafter = tiny_dflash(DFLASH_WINDOW)?;
     let dir = tiny_qwen3_5_text(GRAPH_HEAD_DIM, false)?;
     assert_recovers_drafting(
         async || {
-            Ok(text(dir.path())
+            Ok(text(dir.path(), device)
                 .with_paged_attn(paged()?)
                 .with_mtp_model(drafter.path().to_string_lossy(), Some(DRAFTS))
                 .build()
@@ -265,11 +316,21 @@ async fn a_model_with_an_external_drafter_recovers() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_model_with_a_builtin_drafter_recovers() -> anyhow::Result<()> {
+async fn a_model_with_an_external_drafter_recovers() -> anyhow::Result<()> {
+    external_drafter_on("cpu").await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_with_an_external_drafter_recovers_on_metal() -> anyhow::Result<()> {
+    external_drafter_on("metal:0").await
+}
+
+async fn builtin_drafter_on(device: &str) -> anyhow::Result<()> {
     let dir = tiny_qwen3_5_text(GRAPH_HEAD_DIM, true)?;
     assert_recovers_drafting(
         async || {
-            Ok(text(dir.path())
+            Ok(text(dir.path(), device)
                 .with_paged_attn(paged()?)
                 .with_builtin_mtp(Some(DRAFTS))
                 .build()
@@ -280,11 +341,22 @@ async fn a_model_with_a_builtin_drafter_recovers() -> anyhow::Result<()> {
     .await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_with_a_builtin_drafter_recovers() -> anyhow::Result<()> {
+    builtin_drafter_on("cpu").await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_with_a_builtin_drafter_recovers_on_metal() -> anyhow::Result<()> {
+    builtin_drafter_on("metal:0").await
+}
+
 // An operation that is no generation finds the ended engine as well.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operation_restarts_an_ended_engine() -> anyhow::Result<()> {
     let dir = llama::tiny_llama_checkpoint()?;
-    let model = text(dir.path()).build().await?;
+    let model = text(dir.path(), "cpu").build().await?;
     let body = serde_json::json!({ "text": PROMPTS[0] }).to_string();
     let expected = model.tokenize_json(body.as_bytes()).await?;
     crash(&model).await?;
