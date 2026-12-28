@@ -53,6 +53,8 @@ const PATIENCE: Duration = Duration::from_secs(120);
 // what the thin pictures' tokens fit in
 const CONTEXT: usize = 4096;
 const AT_ONCE: usize = 4;
+// past any tiny model's, so placement plans no memory for full-size pictures, gigabytes a busy machine may lack
+const ALL_LAYERS: usize = 64;
 const KEPT_PREFIXES: usize = 16;
 // the others' windows or recurrent state keep these short prompts out of the cache in one of the two modes
 const KEEPING: [&str; 8] = [
@@ -200,6 +202,7 @@ async fn load_reading(dir: &Path, context: usize, reading: Reading) -> anyhow::R
     std::fs::write(path, config.to_string())?;
     let builder = MultimodalModelBuilder::new(dir.to_string_lossy())
         .with_dtype(ModelDType::F32)
+        .with_device_layers(vec![format!("0:{ALL_LAYERS}")])
         .with_prefix_cache_n(reading.kept_prefixes);
     let builder = if reading.gpu {
         builder

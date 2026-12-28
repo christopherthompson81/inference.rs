@@ -97,11 +97,14 @@ async fn admins_start_jobs_and_owners_follow_and_fetch_them() -> anyhow::Result<
             report: Value::Null,
         })
     })?;
-    let (_, mut changes) = jobs.events(&engine, &queued.id)?;
-    tokio::time::timeout(JOB_WAIT, async {
-        while !matches!(changes.recv().await, Ok(JobEvent::Finished { .. }) | Err(_)) {}
-    })
-    .await?;
+    let (record, mut changes) = jobs.events(&engine, &queued.id)?;
+    // it may have finished before the subscription, which hears only what follows
+    if !record.status.is_finished() {
+        tokio::time::timeout(JOB_WAIT, async {
+            while !matches!(changes.recv().await, Ok(JobEvent::Finished { .. }) | Err(_)) {}
+        })
+        .await?;
+    }
 
     let (status, listed) = json(&local, get("/v1/jobs")).await?;
     assert_eq!(status, StatusCode::OK);
