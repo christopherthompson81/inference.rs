@@ -1353,8 +1353,12 @@ async fn an_official_checkpoint_scores_as_its_decoded_weights() -> anyhow::Resul
         .map(|(name, tensor)| Ok((name, tensor.to_dtype(DType::F32)?)))
         .collect::<anyhow::Result<HashMap<_, _>>>()?;
     let expected = chat_logprobs(&write_checkpoint(config(&OFFICIAL), &decoded)?, None).await?;
-    let scored = chat_logprobs(&official_checkpoint(&official)?, None).await?;
-    ensure_close(&scored, &expected, LOGPROB_TOLERANCE)
+    let metal = cfg!(feature = "metal").then_some(Some("metal:0"));
+    for device in std::iter::once(None).chain(metal) {
+        let scored = chat_logprobs(&official_checkpoint(&official)?, device).await?;
+        ensure_close(&scored, &expected, LOGPROB_TOLERANCE)?;
+    }
+    Ok(())
 }
 
 // CUDA's NVFP4 kernels quantize their inputs, so they score against the same weights with each expert's scale folded

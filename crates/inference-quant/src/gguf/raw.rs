@@ -739,7 +739,7 @@ pub(super) fn metal_tag(ty: GgufType) -> Result<&'static str> {
         GgufType::Tq2_0 => "tq2_0",
         GgufType::Ptq1_0 => "ptq1_0",
         GgufType::Mxfp4 => "mxfp4_block",
-        GgufType::Nvfp4 => inference_tensor::bail!("NVFP4 GGUF tensors have no Metal kernel"),
+        GgufType::Nvfp4 => "nvfp4",
         ty if ty.is_agention() => {
             inference_tensor::bail!("{ty:?} GGUF tensors have no Metal kernel")
         }
@@ -1137,6 +1137,33 @@ impl GgufRawMatMul {
 
 #[cfg(feature = "metal")]
 impl GgufRawMatMul {
+    // NVFP4's kernels take the scales and bias too, so that their output rounds once
+    fn metal_nvfp4(&self, a: &Tensor) -> Option<crate::nvfp4::metal_ops::Weight<'_>> {
+        let RawStorage::Metal(blocks) = &self.w.storage else {
+            return None;
+        };
+        if self.w.ty != GgufType::Nvfp4
+            || !a.device().is_metal()
+            || !matches!(a.dtype(), DType::BF16 | DType::F16 | DType::F32)
+            || a.elem_count() == 0
+        {
+            return None;
+        }
+        let dims = match *self.w.shape.dims() {
+            [experts, rows, cols] => (experts, rows, cols),
+            [rows, cols] => (1, rows, cols),
+            _ => return None,
+        };
+        Some(crate::nvfp4::metal_ops::Weight {
+            codes: crate::nvfp4::metal_ops::Codes::Gguf(blocks),
+            dims,
+            scale: self.scale.unwrap_or(1.0),
+            scales: self.expert_scales.as_ref().or(self.row_scales.as_ref()),
+            bias: self.b.as_ref(),
+            input_scales: None,
+        })
+    }
+
     // Decode batches read the blocks in place; larger ones dequantize on the GPU for a dense matmul, as ggml does
     fn metal_forward(&self, a: &Tensor) -> Result<Option<Tensor>> {
         if !matches!(self.w.storage, RawStorage::Metal(_))
@@ -1298,6 +1325,16 @@ impl QuantMethod for GgufRawMatMul {
 
     // One expert dequantized at a time, then its matmul over the inputs routed to it; `a` is per token or per slot
     fn gather_forward_raw(&self, a: &Tensor, indices: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "metal")]
+        if let Some(w) = self.metal_nvfp4(a) {
+            let k = indices.dim(inference_tensor::D::Minus1)?;
+            let tokens = indices.elem_count() / k;
+            let mut out_dims = indices.dims().to_vec();
+            out_dims.push(w.dims.1);
+            let x = a.reshape((tokens, (), w.dims.2))?;
+            return crate::nvfp4::metal_ops::gather(&w, &x, &indices.reshape((tokens, k))?)?
+                .reshape(out_dims);
+        }
         // F16 sums overflow as in `forward_raw`
         if a.dtype() != DType::F32
             && (self.expert_scales.as_ref().is_some_and(|s| s.rank() == 2) || exact_on(a))
@@ -1381,6 +1418,11 @@ impl QuantMethod for GgufRawMatMul {
     }
 
     fn forward_raw(&self, a: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "metal")]
+        if let Some(w) = self.metal_nvfp4(a) {
+            self.stats.process(a)?;
+            return crate::nvfp4::metal_ops::matmul(&w, a);
+        }
         // the blocks' values run to 2688 before their row's scale, past what F16 sums hold
         if a.dtype() != DType::F32 && (self.row_scales.is_some() || exact_on(a)) {
             return self
@@ -1595,9 +1637,9 @@ mod tests {
     }
 
     // The CPU and whichever GPUs this build and machine have
-    // Metal has no NVFP4 or Agention kernel
+    // Metal has no Agention kernel
     fn has_gpu_kernels(ty: GgufType) -> bool {
-        !(ty == GgufType::Nvfp4 || ty.is_agention()) || !cfg!(feature = "metal")
+        !ty.is_agention() || !cfg!(feature = "metal")
     }
 
     fn devices() -> Vec<Device> {

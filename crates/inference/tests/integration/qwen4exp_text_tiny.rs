@@ -1290,24 +1290,30 @@ fn modelopt_checkpoints() -> anyhow::Result<(tempfile::TempDir, tempfile::TempDi
 // NVIDIA's ModelOpt Qwen4 layout loads and scores as the values it decodes to.
 async fn qwen4_modelopt_checkpoint_scores_as_its_values() -> anyhow::Result<()> {
     let (modelopt, twin) = modelopt_checkpoints()?;
-    let load = |dir: &std::path::Path| {
-        TextModelBuilder::new(dir.to_string_lossy())
-            .with_dtype(ModelDType::F32)
-            .with_force_cpu()
-            .build()
+    let load = |dir: &std::path::Path, device: Option<&str>| {
+        let builder = TextModelBuilder::new(dir.to_string_lossy()).with_dtype(ModelDType::F32);
+        match device {
+            Some(device) => builder.with_device(device),
+            None => builder.with_force_cpu(),
+        }
+        .build()
     };
     let tokens = long_prompt();
-    let values = score(&load(twin.path()).await?, &tokens).await?;
-    let stored = score(&load(modelopt.path()).await?, &tokens).await?;
-    let worst = values
-        .iter()
-        .zip(&stored)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0f32, f32::max);
-    anyhow::ensure!(
-        worst <= MODELOPT_LOGPROB_TOLERANCE,
-        "the ModelOpt checkpoint scores {worst} off its values: {stored:?} vs {values:?}"
-    );
+    let metal = cfg!(feature = "metal").then_some(Some("metal:0"));
+    // each on its own device: the CPU's F16 K/V alone moves the scores by more than the tolerance
+    for device in std::iter::once(None).chain(metal) {
+        let values = score(&load(twin.path(), device).await?, &tokens).await?;
+        let stored = score(&load(modelopt.path(), device).await?, &tokens).await?;
+        let worst = values
+            .iter()
+            .zip(&stored)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        anyhow::ensure!(
+            worst <= MODELOPT_LOGPROB_TOLERANCE,
+            "the ModelOpt checkpoint on {device:?} scores {worst} off its values: {stored:?} vs {values:?}"
+        );
+    }
     Ok(())
 }
 

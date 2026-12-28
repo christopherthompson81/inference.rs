@@ -156,8 +156,16 @@ pub fn gguf_expert_tile_sizes(experts: usize, routes: usize) -> (usize, usize) {
     (routes, 1 + TILE_WORDS * max_tiles(experts, routes))
 }
 
+fn one(width: usize) -> MTLSize {
+    MTLSize {
+        width,
+        height: 1,
+        depth: 1,
+    }
+}
+
 // every expert's last tile can be a partial one
-fn max_tiles(experts: usize, routes: usize) -> usize {
+pub(super) fn max_tiles(experts: usize, routes: usize) -> usize {
     (routes / TILE_ROUTES + experts).min(routes)
 }
 
@@ -169,6 +177,36 @@ pub fn supports_gguf_experts_mm(
 ) -> Result<bool, MetalKernelError> {
     let pipeline = kernels.load_pipeline(device, "gguf_experts_tiles")?;
     Ok(experts <= pipeline.max_total_threads_per_threadgroup())
+}
+
+/// Writes `ids`' routes into `sorted` by expert, and their tiles into `tiles`, as [`call_gguf_experts_mm`] reads them.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_expert_tiles(
+    device: &Device,
+    encoder: &ComputeCommandEncoderRef,
+    kernels: &Kernels,
+    ids: (&Buffer, usize),
+    routes: usize,
+    experts: usize,
+    sorted: &Buffer,
+    tiles: &Buffer,
+) -> Result<(), MetalKernelError> {
+    let pipeline = kernels.load_pipeline(device, "gguf_experts_tiles")?;
+    encoder.set_compute_pipeline_state(&pipeline);
+    set_params!(
+        encoder,
+        (
+            ids,
+            Output::new(sorted),
+            Output::new(tiles),
+            routes as u32,
+            experts as u32
+        )
+    );
+    let counters = experts * DType::U32.size_in_bytes();
+    encoder.set_threadgroup_memory_length(0, counters.next_multiple_of(THREADGROUP_MEMORY_ALIGN));
+    encoder.dispatch_thread_groups(one(1), one(experts));
+    Ok(())
 }
 
 /// As [`call_gguf_experts_mv`], the routes grouped by expert so that up to [`TILE_ROUTES`] share a decoded weight.
@@ -187,27 +225,16 @@ pub fn call_gguf_experts_mm(
     let name = mm_kernel(w.ty).ok_or_else(|| unsupported(w.ty))?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
-    let one = |width| MTLSize {
-        width,
-        height: 1,
-        depth: 1,
-    };
-
-    let pipeline = kernels.load_pipeline(device, "gguf_experts_tiles")?;
-    encoder.set_compute_pipeline_state(&pipeline);
-    set_params!(
+    encode_expert_tiles(
+        device,
         encoder,
-        (
-            routes.ids,
-            Output::new(sorted),
-            Output::new(tiles),
-            routes.count() as u32,
-            w.experts as u32
-        )
-    );
-    let counters = w.experts * DType::U32.size_in_bytes();
-    encoder.set_threadgroup_memory_length(0, counters.next_multiple_of(THREADGROUP_MEMORY_ALIGN));
-    encoder.dispatch_thread_groups(one(1), one(w.experts));
+        kernels,
+        routes.ids,
+        routes.count(),
+        w.experts,
+        sorted,
+        tiles,
+    )?;
 
     let pipeline = kernels.load_pipeline(device, name)?;
     encoder.set_compute_pipeline_state(&pipeline);
