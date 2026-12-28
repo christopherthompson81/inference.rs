@@ -1,0 +1,19 @@
+# Fixed per-case/dtype RMS error limits; regenerate on CPU with INFERENCE_MATRIX_LIMITS_UPDATE=1.
+flux_autoencoder bf16 9.1546e-2
+flux_autoencoder f16 8.4450e-3
+flux_autoencoder f32 8.4450e-3
+hidream_o1_edit bf16 4.7917e-2
+hidream_o1_edit f16 1.5000e-2
+hidream_o1_edit f32 8.0972e-3
+hidream_o1_gen bf16 5.8607e-2
+hidream_o1_gen f16 1.5000e-2
+hidream_o1_gen f32 9.3302e-3
+hidream_o1_gguf bf16 5.8607e-2
+hidream_o1_gguf f16 1.5000e-2
+hidream_o1_gguf f32 9.3302e-3
+wan_image_encoder bf16 2.0000e-2
+wan_image_encoder f16 5.0000e-3
+wan_image_encoder f32 2.5338e-3
+wan_transformer bf16 2.0000e-2
+wan_transformer f16 5.0000e-3
+wan_transformer f32 2.0000e-3

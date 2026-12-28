@@ -344,7 +344,13 @@ fn with_baseline(cases: Vec<Case>, baseline: &[Entry]) -> Vec<Case> {
 }
 
 fn check(device: &Device, backend: &str) {
-    check_matrix(device, cases(), with_baseline, &format!("{backend}-recon"));
+    check_matrix(
+        device,
+        cases(),
+        with_baseline,
+        "recon",
+        &format!("{backend}-recon"),
+    );
 }
 
 #[test]

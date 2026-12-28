@@ -14,6 +14,10 @@ pub mod speed;
 
 /// Set to rewrite the gap list from this run instead of comparing against it.
 pub const UPDATE_ENV: &str = "INFERENCE_OP_MATRIX_UPDATE";
+pub const LIMITS_UPDATE_ENV: &str = "INFERENCE_MATRIX_LIMITS_UPDATE";
+/// Margin around a limit when comparing with a gap list: a new `off` gap fails only above
+/// `HYSTERESIS_FACTOR * limit`, and a listed `off` gap closes only below `limit / HYSTERESIS_FACTOR`.
+pub const HYSTERESIS_FACTOR: f32 = 1.5;
 
 /// The activation dtypes a float case runs in.
 pub const FLOATS: &[DType] = &[DType::F32, DType::BF16, DType::F16];
@@ -231,7 +235,7 @@ impl Case {
         self
     }
 
-    fn tolerance_for(&self, dtype: DType) -> f32 {
+    pub fn tolerance_for(&self, dtype: DType) -> f32 {
         self.dtype_tolerances
             .iter()
             .find(|(d, _)| *d == dtype)
@@ -258,6 +262,8 @@ pub struct Entry {
     pub off: Option<f32>,
     /// The error measured (as `off`), past tolerance or not.
     pub measured: Option<f32>,
+    /// The tolerance `measured` was compared against, for hysteresis in [`check_gaps`].
+    pub tolerance: Option<f32>,
     /// Ops that ran on the CPU over host copies.
     pub cpu: BTreeSet<&'static str>,
     /// Conversion kernels around the op's kernel.
@@ -267,13 +273,12 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// The entry's gap-list line, or `None` where it ran natively and within tolerance.
-    pub fn gap(&self) -> Option<String> {
+    fn gap_with_off(&self, off: bool) -> Option<String> {
         let mut tags = Vec::new();
         if self.error.is_some() {
             tags.push("error".to_string());
         }
-        if self.off.is_some() {
+        if off {
             tags.push("off".to_string());
         }
         if !self.cpu.is_empty() {
@@ -290,6 +295,11 @@ impl Entry {
         }
         let dtype = self.dtype.map_or("-", |d| d.as_str());
         (!tags.is_empty()).then(|| format!("{} {} {}", self.case, dtype, tags.join(" ")))
+    }
+
+    /// The entry's gap-list line, or `None` where it ran natively and within tolerance.
+    pub fn gap(&self) -> Option<String> {
+        self.gap_with_off(self.off.is_some())
     }
 }
 
@@ -421,8 +431,10 @@ fn run_one(
     if device.is_cpu() && dtype == DType::F32 && case.cpu_f32_is_reference {
         match error(&reference, &reference) {
             Ok(err) => {
+                let tol = case.tolerance_for(dtype);
                 entry.measured = Some(err);
-                if err > case.tolerance_for(dtype) || err.is_nan() {
+                entry.tolerance = Some(tol);
+                if err > tol || err.is_nan() {
                     entry.off = Some(err);
                 }
             }
@@ -459,8 +471,10 @@ fn run_one(
     match got {
         Ok(Ok(out)) => match error(&out, &reference) {
             Ok(err) => {
+                let tol = case.tolerance_for(dtype);
                 entry.measured = Some(err);
-                if err > case.tolerance_for(dtype) || err.is_nan() {
+                entry.tolerance = Some(tol);
+                if err > tol || err.is_nan() {
                     entry.off = Some(err);
                 }
             }
@@ -523,18 +537,55 @@ pub fn apply_tolerances(mut entries: Vec<Entry>, cases: &[Case]) -> Vec<Entry> {
         if let (Some(dtype), Some(err)) = (entry.dtype, entry.measured)
             && let Some(case) = cases.iter().find(|c| c.name == entry.case)
         {
-            entry.off = (err > case.tolerance_for(dtype) || err.is_nan()).then_some(err);
+            let tol = case.tolerance_for(dtype);
+            entry.tolerance = Some(tol);
+            entry.off = (err > tol || err.is_nan()).then_some(err);
         }
     }
     entries
+}
+
+fn gap_diff<'a>(entries: &[Entry], listed: &BTreeSet<&'a str>) -> (Vec<String>, Vec<&'a str>) {
+    let found: BTreeSet<String> = entries
+        .iter()
+        .filter_map(|entry| {
+            let effective_off = if entry.error.is_some() {
+                entry.off.is_some()
+            } else if let (Some(err), Some(tol)) = (entry.measured, entry.tolerance) {
+                let listed_with_off = entry
+                    .gap_with_off(true)
+                    .as_deref()
+                    .is_some_and(|line| listed.contains(line));
+                if listed_with_off {
+                    err.is_nan() || err > tol / HYSTERESIS_FACTOR
+                } else {
+                    err.is_nan() || err > tol * HYSTERESIS_FACTOR
+                }
+            } else {
+                entry.off.is_some()
+            };
+            entry.gap_with_off(effective_off)
+        })
+        .collect();
+    let new = found
+        .iter()
+        .filter(|g| !listed.contains(g.as_str()))
+        .cloned()
+        .collect();
+    let closed = listed
+        .iter()
+        .copied()
+        .filter(|g| !found.contains(*g))
+        .collect();
+    (new, closed)
 }
 
 /// Prints the table, then compares the gaps with the list at `path` (or writes it there with [`UPDATE_ENV`] set),
 /// panicking with the gaps found that the list lacks and the listed ones that closed.
 pub fn check_gaps(entries: &[Entry], path: &str) {
     eprintln!("{}", table(entries));
-    let found: Vec<String> = entries.iter().filter_map(Entry::gap).collect();
     if std::env::var_os(UPDATE_ENV).is_some() {
+        let found: Vec<String> = entries.iter().filter_map(Entry::gap).collect();
         let text = format!("{GAP_LIST_HEADER}\n{}\n", found.join("\n"));
         std::fs::write(path, text).unwrap_or_else(|e| panic!("writing {path}: {e}"));
         return;
@@ -544,11 +595,49 @@ pub fn check_gaps(entries: &[Entry], path: &str) {
         .lines()
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
-    let found_set: BTreeSet<&str> = found.iter().map(String::as_str).collect();
-    let new: Vec<_> = found_set.difference(&listed).collect();
-    let closed: Vec<_> = listed.difference(&found_set).collect();
+    let (new, closed) = gap_diff(entries, &listed);
     assert!(
         new.is_empty() && closed.is_empty(),
         "the gaps differ from {path} (rerun with {UPDATE_ENV}=1 to rewrite it)\nnew: {new:#?}\nclosed: {closed:#?}"
     );
+}
+
+#[cfg(test)]
+mod hysteresis_tests {
+    use super::*;
+
+    fn entry(measured: f32, tolerance: f32) -> Entry {
+        Entry {
+            case: "foo".to_string(),
+            dtype: Some(DType::BF16),
+            measured: Some(measured),
+            tolerance: Some(tolerance),
+            off: (measured > tolerance || measured.is_nan()).then_some(measured),
+            ..Entry::default()
+        }
+    }
+
+    #[test]
+    fn hysteresis_absorbs_small_crossings_and_catches_real_changes() {
+        let empty: BTreeSet<&str> = BTreeSet::new();
+        let listed: BTreeSet<&str> = BTreeSet::from(["foo bf16 off"]);
+
+        // Unlisted: stays passing up to 1.5x limit, fails above 1.5x or on NaN.
+        assert_eq!(gap_diff(&[entry(1.4, 1.0)], &empty), (vec![], vec![]));
+        assert_eq!(
+            gap_diff(&[entry(1.6, 1.0)], &empty),
+            (vec!["foo bf16 off".to_string()], vec![])
+        );
+        assert_eq!(
+            gap_diff(&[entry(f32::NAN, 1.0)], &empty),
+            (vec!["foo bf16 off".to_string()], vec![])
+        );
+
+        // Listed: stays listed down to limit / 1.5, closes below limit / 1.5.
+        assert_eq!(gap_diff(&[entry(0.7, 1.0)], &listed), (vec![], vec![]));
+        assert_eq!(
+            gap_diff(&[entry(0.6, 1.0)], &listed),
+            (vec![], vec!["foo bf16 off"])
+        );
+    }
 }

@@ -317,6 +317,7 @@ fn check(device: &Device, backend: &str) {
         device,
         cases(&rt),
         with_baseline,
+        "embeddings",
         &format!("{backend}-embeddings"),
     );
 }
