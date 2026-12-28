@@ -172,6 +172,10 @@ fn hessians(dir: &Path) -> anyhow::Result<BTreeMap<String, Tensor>> {
     let mut hessians = BTreeMap::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
+        // the column order's metadata.json lies beside them
+        if path.extension().is_none_or(|e| e != "safetensors") {
+            continue;
+        }
         for (name, tensor) in inference_tensor::safetensors::load(&path, &Device::Cpu)? {
             let file = path.file_name().unwrap_or_default().to_string_lossy();
             hessians.insert(format!("{file} {name}"), tensor);
