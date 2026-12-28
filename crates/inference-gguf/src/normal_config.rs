@@ -596,6 +596,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_hy4_flash,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::Xing4_0,
+        build: build_xing4_0,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Hy3,
         build: build_hy3,
     },
@@ -4097,6 +4101,21 @@ fn indexer_types(
         .map(Some)
 }
 
+fn build_xing4_0(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let mut config = build_deepseek(metadata, true)?;
+    config["hc_mult"] = json!(metadata.required_usize("hyper_connection.count")?);
+    if let Some(iters) = metadata.optional_usize("hyper_connection.sinkhorn_iterations")? {
+        config["hc_sinkhorn_iters"] = json!(iters);
+    }
+    if let Some(eps) = metadata.optional_f64("hyper_connection.epsilon")? {
+        config["hc_eps"] = json!(eps);
+    }
+    if let Some(nextn) = metadata.optional_usize("nextn_predict_layers")? {
+        config["num_nextn_predict_layers"] = json!(nextn);
+    }
+    Ok(config)
+}
+
 fn build_hy4(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let mut config = build_deepseek_v32(metadata)?;
     let layers = transformer_block_count(metadata)?;
@@ -7495,7 +7514,7 @@ mod tests {
         pub use inference_models_deepseek::{
             bailing_moe_v3, deepseek, deepseek_v4, dots3_note, glm_loop, glm_moe_dsa, glm4,
             glm4_moe, glm4_moe_lite, hy4, hy4_flash, kimi_k3, kimi_linear, minicpm3,
-            mistral_large4, mistral4, plm, sarvam_mla,
+            mistral_large4, mistral4, plm, sarvam_mla, xing4_0,
         };
         pub use inference_models_gemma::{gemma, gemma2};
         pub use inference_models_llama::{
@@ -7597,6 +7616,7 @@ mod tests {
                 | NormalLoaderType::MistralLarge4
                 | NormalLoaderType::Zaya1
                 | NormalLoaderType::Hy4
+                | NormalLoaderType::Xing4_0
                 | NormalLoaderType::BailingMoe
                 | NormalLoaderType::BailingMoeV2
                 | NormalLoaderType::BailingMoeV3
@@ -7984,6 +8004,7 @@ mod tests {
                 | NormalLoaderType::Zaya1
                 | NormalLoaderType::Hy4
                 | NormalLoaderType::Hy4Flash
+                | NormalLoaderType::Xing4_0
                 | NormalLoaderType::BailingMoeV3
                 | NormalLoaderType::Dots3Note
                 | NormalLoaderType::DeepSeekV3
@@ -8047,7 +8068,10 @@ mod tests {
                     .map(str::to_string),
                 );
             }
-            if matches!(loader, NormalLoaderType::Hy4 | NormalLoaderType::Hy4Flash) {
+            if matches!(
+                loader,
+                NormalLoaderType::Hy4 | NormalLoaderType::Hy4Flash | NormalLoaderType::Xing4_0
+            ) {
                 insert_u32(&mut metadata, architecture, "hyper_connection.count", 4);
             }
             if matches!(loader, NormalLoaderType::Hy4Flash) {
@@ -8532,6 +8556,9 @@ mod tests {
             }
             NormalLoaderType::Hy4Flash => {
                 assert_deserializes(loader, config, models::hy4_flash::Config::from_json)
+            }
+            NormalLoaderType::Xing4_0 => {
+                assert_deserializes(loader, config, models::xing4_0::Xing4_0Config::from_json)
             }
             NormalLoaderType::BailingMoeV3 => assert_deserializes(
                 loader,

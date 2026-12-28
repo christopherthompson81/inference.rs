@@ -104,27 +104,46 @@ pub struct HyperConnectionMix {
     pub comb: Option<Tensor>,
 }
 
-// how a connection returns a block's output to the streams
-enum StreamMixing {
-    Manifold { sinkhorn_iters: usize },
-    Independent { magnitude: f64 },
+/// How a hyper-connection returns a block's output to its residual streams.
+#[derive(Clone, Copy, Debug)]
+pub enum StreamMixing {
+    Manifold {
+        sinkhorn_iters: usize,
+        /// Add `hc_eps` to `sigmoid(pre)` and `softmax(comb)` (DeepSeek-V4 / GLM-5.3-Flash).
+        pre_eps: bool,
+        /// Clamp raw `comb` logits to `[-limit, limit]` before softmax (Xing 4.0: `Some(30.0)`).
+        comb_clamp: Option<f64>,
+        /// Transpose `comb` before `comb @ residual` (DeepSeek-V4: `true`; Xing 4.0: `false`).
+        comb_transposed: bool,
+    },
+    Independent {
+        magnitude: f64,
+    },
+}
+
+/// How a multi-stream stack collapses its streams before the final norm.
+#[derive(Clone, Copy, Debug)]
+pub enum StreamHead {
+    Learned {
+        module: &'static str,
+        param: &'static str,
+    },
+    Mean,
 }
 
 const MANIFOLD_MAGNITUDE: f64 = 2.0;
 
-/// The names and numbers of a decoder's independent hyper-connections, under each layer and under the stack.
+/// The names and numbers of a decoder's hyper-connections, under each layer and under the stack.
 #[derive(Clone, Copy, Debug)]
 pub struct StreamSpec {
     pub count: usize,
-    /// What the output gates are multiplied with.
-    pub magnitude: f64,
+    pub mixing: StreamMixing,
     pub eps: f64,
     pub attn: [&'static str; 2],
     pub ffn: [&'static str; 2],
     /// `{param}_fn`, `{param}_base` and `{param}_scale` under each of a layer's two connections.
     pub param: &'static str,
-    pub head: &'static str,
-    pub head_param: &'static str,
+    pub head: StreamHead,
 }
 
 /// Hyper-connection over `hc_mult` parallel residual streams.
@@ -161,7 +180,12 @@ impl HyperConnection {
         let scale = load_f32_param(vb, 3, &scale_name)?;
         Ok(Self {
             hc_mult,
-            mixing: StreamMixing::Manifold { sinkhorn_iters },
+            mixing: StreamMixing::Manifold {
+                sinkhorn_iters,
+                pre_eps: true,
+                comb_clamp: None,
+                comb_transposed: true,
+            },
             hc_eps,
             rms_norm_eps,
             fn_proj,
@@ -170,8 +194,8 @@ impl HyperConnection {
         })
     }
 
-    /// An independent connection, `{param}_fn` with a gate a stream before the block and one after it.
-    pub fn load_independent(
+    /// Loads a connection described by [`StreamSpec`], under `{param}_fn`, `{param}_base` and `{param}_scale`.
+    pub fn load_from_spec(
         hidden_size: usize,
         spec: &StreamSpec,
         rms_norm_eps: f64,
@@ -179,20 +203,24 @@ impl HyperConnection {
     ) -> Result<Self> {
         let StreamSpec {
             count,
-            magnitude,
+            mixing,
             eps,
             param,
             ..
         } = *spec;
+        let (mix_dim, scale_len) = match mixing {
+            StreamMixing::Independent { .. } => (2 * count, 2),
+            StreamMixing::Manifold { .. } => ((2 + count) * count, 3),
+        };
         let fn_name = format!("{param}_fn");
         Ok(Self {
             hc_mult: count,
-            mixing: StreamMixing::Independent { magnitude },
+            mixing,
             hc_eps: eps,
             rms_norm_eps,
-            fn_proj: HcLinear::load(count * hidden_size, 2 * count, vb, &fn_name)?,
-            base: load_f32_param(vb, 2 * count, &format!("{param}_base"))?,
-            scale: load_f32_param(vb, 2, &format!("{param}_scale"))?,
+            fn_proj: HcLinear::load(count * hidden_size, mix_dim, vb, &fn_name)?,
+            base: load_f32_param(vb, mix_dim, &format!("{param}_base"))?,
+            scale: load_f32_param(vb, scale_len, &format!("{param}_scale"))?,
         })
     }
 
@@ -221,30 +249,44 @@ impl HyperConnection {
         let pre_b = self.base.narrow(0, 0, hc)?;
         let post_b = self.base.narrow(0, hc, hc)?;
 
-        let magnitude = match self.mixing {
-            StreamMixing::Independent { magnitude } => magnitude,
-            StreamMixing::Manifold { .. } => MANIFOLD_MAGNITUDE,
+        let (magnitude, pre_eps) = match self.mixing {
+            StreamMixing::Independent { magnitude } => (magnitude, true),
+            StreamMixing::Manifold { pre_eps, .. } => (MANIFOLD_MAGNITUDE, pre_eps),
         };
 
         let pre_s = self.scale.narrow(0, 0, 1)?;
         let post_s = self.scale.narrow(0, 1, 1)?;
 
-        let pre = (inference_tensor::nn::ops::sigmoid(
+        let mut pre = inference_tensor::nn::ops::sigmoid(
             &pre_w.broadcast_mul(&pre_s)?.broadcast_add(&pre_b)?,
-        )? + self.hc_eps)?;
+        )?;
+        if pre_eps {
+            pre = (pre + self.hc_eps)?;
+        }
         let post = (inference_tensor::nn::ops::sigmoid(
             &post_w.broadcast_mul(&post_s)?.broadcast_add(&post_b)?,
         )? * magnitude)?;
         let (post, comb) = match self.mixing {
             StreamMixing::Independent { .. } => ((post + self.hc_eps)?, None),
-            StreamMixing::Manifold { sinkhorn_iters } => {
+            StreamMixing::Manifold {
+                sinkhorn_iters,
+                pre_eps,
+                comb_clamp,
+                ..
+            } => {
                 let comb_w = mixes
                     .narrow(D::Minus1, 2 * hc, hc * hc)?
                     .reshape((b, s, hc, hc))?;
                 let comb_b = self.base.narrow(0, 2 * hc, hc * hc)?.reshape((hc, hc))?;
                 let comb_s = self.scale.narrow(0, 2, 1)?;
-                let logits = comb_w.broadcast_mul(&comb_s)?.broadcast_add(&comb_b)?;
-                let comb = (inference_tensor::nn::ops::softmax_last_dim(&logits)? + self.hc_eps)?;
+                let mut logits = comb_w.broadcast_mul(&comb_s)?.broadcast_add(&comb_b)?;
+                if let Some(limit) = comb_clamp {
+                    logits = logits.clamp(-limit, limit)?;
+                }
+                let mut comb = inference_tensor::nn::ops::softmax_last_dim(&logits)?;
+                if pre_eps {
+                    comb = (comb + self.hc_eps)?;
+                }
                 (
                     post,
                     Some(sinkhorn_knopp(comb, sinkhorn_iters, self.hc_eps)?),
@@ -269,13 +311,21 @@ impl HyperConnection {
         let Some(comb) = &mix.comb else {
             return expanded + residual;
         };
-        let comb_t = comb
-            .to_dtype(dtype)?
-            .transpose(2, 3)?
-            .contiguous()?
-            .reshape((b * s, hc, hc))?;
+        let comb_mat = if matches!(
+            self.mixing,
+            StreamMixing::Manifold {
+                comb_transposed: true,
+                ..
+            }
+        ) {
+            comb.to_dtype(dtype)?.transpose(2, 3)?
+        } else {
+            comb.to_dtype(dtype)?
+        }
+        .contiguous()?
+        .reshape((b * s, hc, hc))?;
         let res_flat = residual.contiguous()?.reshape((b * s, hc, d))?;
-        let mixed = comb_t.matmul(&res_flat)?.reshape((b, s, hc, d))?;
+        let mixed = comb_mat.matmul(&res_flat)?.reshape((b, s, hc, d))?;
         expanded + mixed
     }
 
@@ -515,6 +565,65 @@ mod tests {
         assert_eq!(out.dims(), &[1, 2, d]);
         let o0 = out.flatten_all()?.to_vec1::<f32>()?[0];
         assert!((o0 - 2.0).abs() < 1e-4, "expected ~2.0, got {o0}");
+        Ok(())
+    }
+
+    #[test]
+    fn xing4_0_manifold_mhc_clamps_comb_and_does_not_transpose() -> Result<()> {
+        let dev = Device::Cpu;
+        let hc = 4usize;
+        let d = 2usize;
+        let mix_dim = (2 + hc) * hc;
+        // Build an asymmetric base for `comb` so `comb @ residual` != `comb.T @ residual`,
+        // with one extreme logit (> 30) to exercise the [-30, 30] clamp.
+        let mut base = vec![0.0f32; mix_dim];
+        // comb[dst=0, src=1] = 100.0 (clamped to 30.0); comb[dst=1, src=0] = -100.0 (clamped to -30.0)
+        base[2 * hc + 1] = 100.0;
+        base[2 * hc + hc] = -100.0;
+        let tensors = HashMap::from([
+            (
+                "hc_fn".to_string(),
+                Tensor::zeros((mix_dim, hc * d), DType::F32, &dev)?,
+            ),
+            (
+                "hc_base".to_string(),
+                Tensor::from_vec(base, mix_dim, &dev)?,
+            ),
+            ("hc_scale".to_string(), Tensor::ones(3, DType::F32, &dev)?),
+        ]);
+        let vb = ShardedSafeTensors::wrap(tensors, DType::F32, dev.clone());
+        let spec = StreamSpec {
+            count: hc,
+            mixing: StreamMixing::Manifold {
+                sinkhorn_iters: 20,
+                pre_eps: false,
+                comb_clamp: Some(30.0),
+                comb_transposed: false,
+            },
+            eps: 1e-6,
+            attn: ["attn_hc", ""],
+            ffn: ["ffn_hc", ""],
+            param: "hc",
+            head: StreamHead::Mean,
+        };
+        let conn = HyperConnection::load_from_spec(d, &spec, 1e-6, &vb)?;
+        // Distinct stream values: stream s has value [s + 1, s + 1].
+        let stream_vals = vec![1.0f32, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0];
+        let streams = Tensor::from_vec(stream_vals, (1, 1, hc, d), &dev)?;
+        let (collapsed, mix) = conn.pre_collapse(&streams)?;
+        // With pre_eps=false and zero logits, pre = sigmoid(0) = 0.5 -> sum = 0.5*(1+2+3+4) = 5.0
+        let c0 = collapsed.flatten_all()?.to_vec1::<f32>()?[0];
+        assert!((c0 - 5.0).abs() < 1e-5, "expected 5.0, got {c0}");
+
+        let merged =
+            conn.post_merge(&Tensor::zeros((1, 1, d), DType::F32, &dev)?, &streams, &mix)?;
+        let comb = mix.comb.as_ref().unwrap().reshape((hc, hc))?;
+        let expected = comb.matmul(&streams.reshape((hc, d))?)?;
+        let diff = (merged.reshape((hc, d))? - expected)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(diff < 1e-5, "comb @ residual mismatch: {diff}");
         Ok(())
     }
 }

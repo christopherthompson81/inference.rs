@@ -430,6 +430,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("tencent/Hy4-flash"), ex!("tencent/Hy4.1-flash")],
             },
+            Self::Xing4_0 => ArchMetadata {
+                families: &["Xing 4.0"],
+                modalities: m,
+                examples: &[ex!("XingChen-AGI/Xing4.0-29B-A4B")],
+            },
             Self::Qwen3Next => ArchMetadata {
                 families: &["Qwen3-Next", "Qwen3-Coder-Next"],
                 modalities: m,

@@ -52,6 +52,7 @@ mod mistral_large4;
 mod nemochonk;
 mod plm;
 mod sarvam_mla;
+mod xing4_0;
 mod youtu_vl;
 
 #[cfg(test)]
@@ -87,6 +88,7 @@ pub use mistral4_vl::*;
 pub use nemochonk::*;
 pub use plm::*;
 pub use sarvam_mla::*;
+pub use xing4_0::*;
 pub use youtu_vl::*;
 
 inference_nn::boxed_loaders!(
@@ -113,6 +115,7 @@ inference_nn::boxed_loaders!(
     MistralLarge4Loader,
     NemoChonkLoader,
     PlmLoader,
+    Xing4_0Loader,
 );
 inference_nn::boxed_loaders!(
     MultimodalModelLoader:

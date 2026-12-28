@@ -168,7 +168,9 @@ fn named_bindings(
         bind_root_mtp(archive, loader, architecture, block_count, &mut bindings)?;
     }
     let nextn_tensors = match loader {
-        NormalLoaderType::GlmMoeDsa | NormalLoaderType::Dots3Note => GLM_DSA_NEXTN_TENSORS,
+        NormalLoaderType::GlmMoeDsa | NormalLoaderType::Dots3Note | NormalLoaderType::Xing4_0 => {
+            GLM_DSA_NEXTN_TENSORS
+        }
         NormalLoaderType::Hy3 => HY3_NEXTN_TENSORS,
         NormalLoaderType::Step3p5 => STEP35_NEXTN_TENSORS,
         NormalLoaderType::MimoV2 => MIMO2_NEXTN_TENSORS,
@@ -1455,7 +1457,7 @@ fn bind_mtp_layers(
     }
     if matches!(
         loader,
-        NormalLoaderType::GlmMoeDsa | NormalLoaderType::Dots3Note
+        NormalLoaderType::GlmMoeDsa | NormalLoaderType::Dots3Note | NormalLoaderType::Xing4_0
     ) {
         for block in found {
             bind_deepseek_kv_b(archive, block, bindings)?;
@@ -2104,6 +2106,16 @@ fn bind_block_tensor(
                 role.replace("ffn_", "")
             ))
         }
+        "hc_attn_fn" | "hc_attn_base" | "hc_attn_scale"
+            if matches!(loader, NormalLoaderType::Xing4_0) =>
+        {
+            Some(format!("{p}.attn_hc.{}", role.replace("attn_", "")))
+        }
+        "hc_ffn_fn" | "hc_ffn_base" | "hc_ffn_scale"
+            if matches!(loader, NormalLoaderType::Xing4_0) =>
+        {
+            Some(format!("{p}.ffn_hc.{}", role.replace("ffn_", "")))
+        }
         "ffn_routed_down" if matches!(loader, NormalLoaderType::Hy4Flash) => {
             Some(format!("{p}.mlp.routed_expert_down_proj.{suffix}"))
         }
@@ -2318,6 +2330,7 @@ fn bind_composite_tensors(
             | NormalLoaderType::MistralLarge4
             | NormalLoaderType::Hy4
             | NormalLoaderType::Hy4Flash
+            | NormalLoaderType::Xing4_0
             | NormalLoaderType::Dots3Note => {
                 bind_deepseek_kv_b(archive, layer, bindings)?;
             }
@@ -3252,6 +3265,83 @@ mod tests {
             "model.layers.1.self_attn.indexer.index_kpool_compress_gate.weight",
             "model.layers.1.self_attn.indexer.index_kpool_compress_ape.weight",
             "model.layers.2.eh_proj.weight",
+            "model.layers.2.self_attn.k_b_proj.weight",
+            "model.layers.2.self_attn.v_b_proj.weight",
+        ] {
+            assert!(bindings.get(expected).is_some(), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn xing4_0_bindings_cover_mhc_mla_and_nextn() {
+        use inference_tensor::quantized::{GgmlDType, QTensor, gguf_file};
+        use std::io::Write;
+
+        let make_tensor = |shape: Vec<usize>| -> QTensor {
+            let t =
+                inference_tensor::Tensor::zeros(shape, DType::F32, &inference_tensor::Device::Cpu)
+                    .unwrap();
+            QTensor::quantize(&t, GgmlDType::F32).unwrap()
+        };
+        let specs: Vec<(&str, Vec<usize>)> = vec![
+            ("token_embd.weight", vec![16, 8]),
+            ("output_norm.weight", vec![8]),
+            ("output.weight", vec![16, 8]),
+            ("blk.0.attn_norm.weight", vec![8]),
+            ("blk.0.hc_attn_fn.weight", vec![32, 24]),
+            ("blk.0.hc_attn_base.weight", vec![24]),
+            ("blk.0.hc_attn_scale.weight", vec![3]),
+            ("blk.0.hc_ffn_fn.weight", vec![32, 24]),
+            ("blk.0.hc_ffn_base.weight", vec![24]),
+            ("blk.0.hc_ffn_scale.weight", vec![3]),
+            ("blk.0.attn_k_b.weight", vec![2, 4, 4]),
+            ("blk.0.attn_v_b.weight", vec![2, 4, 4]),
+            ("blk.2.nextn.eh_proj.weight", vec![8, 16]),
+            ("blk.2.nextn.enorm.weight", vec![8]),
+            ("blk.2.nextn.hnorm.weight", vec![8]),
+            ("blk.2.attn_k_b.weight", vec![2, 4, 4]),
+            ("blk.2.attn_v_b.weight", vec![2, 4, 4]),
+        ];
+        let tensors: Vec<(&str, QTensor)> = specs
+            .into_iter()
+            .map(|(name, shape)| (name, make_tensor(shape)))
+            .collect();
+        let tensor_refs: Vec<(&str, &QTensor)> = tensors.iter().map(|(n, t)| (*n, t)).collect();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let arch = gguf_file::Value::String("xing4_0".into());
+        let block_count = gguf_file::Value::U32(2);
+        let nextn = gguf_file::Value::U32(1);
+        gguf_file::write(
+            file.as_file_mut(),
+            &[
+                ("general.architecture", &arch),
+                ("xing4_0.block_count", &block_count),
+                ("xing4_0.nextn_predict_layers", &nextn),
+            ],
+            &tensor_refs,
+        )
+        .unwrap();
+        file.as_file_mut().flush().unwrap();
+        let archive = GgufArchive::open_file(file.path()).unwrap();
+        let bindings = build_normal_bindings(
+            &archive,
+            &NormalLoaderType::Xing4_0,
+            CanonicalGgufArchitecture::Xing4_0,
+        )
+        .unwrap();
+        for expected in [
+            "model.embed_tokens.weight",
+            "model.layers.0.attn_hc.hc_fn",
+            "model.layers.0.attn_hc.hc_base",
+            "model.layers.0.attn_hc.hc_scale",
+            "model.layers.0.ffn_hc.hc_fn",
+            "model.layers.0.ffn_hc.hc_base",
+            "model.layers.0.ffn_hc.hc_scale",
+            "model.layers.0.self_attn.k_b_proj.weight",
+            "model.layers.0.self_attn.v_b_proj.weight",
+            "model.layers.2.eh_proj.weight",
+            "model.layers.2.enorm.weight",
+            "model.layers.2.hnorm.weight",
             "model.layers.2.self_attn.k_b_proj.weight",
             "model.layers.2.self_attn.v_b_proj.weight",
         ] {

@@ -68,6 +68,7 @@ pub use inference_models_deepseek::loaders::{
     Dots3NoteLoader, GLM4Loader, GLM4MoeLiteLoader, GLM4MoeLoader, Glm5NextLoader, GlmLoopLoader,
     GlmMoeDsaLoader, Hy4FlashLoader, Hy4Loader, KimiK3Loader, KimiLinearLoader, MiniCpm3Loader,
     Mistral4Loader, MistralLarge4Loader, NemoChonkLoader, PlmLoader, SarvamMlaLoader,
+    Xing4_0Loader,
 };
 #[cfg(feature = "models-gemma")]
 pub use inference_models_gemma::loaders::{Gemma2Loader, GemmaLoader};

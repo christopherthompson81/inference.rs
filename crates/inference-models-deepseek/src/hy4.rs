@@ -1,7 +1,10 @@
 //! Tencent Hy4 (`HYV4ForCausalLM`): DeepSeek's MLA with an output gate, attention sinks and a DSA indexer some layers share,
 //! over residual streams with independent hyper-connections, and one MTP layer.
 
-use inference_nn::{dsa::DsaConfig, mhc::StreamSpec};
+use inference_nn::{
+    dsa::DsaConfig,
+    mhc::{StreamHead, StreamMixing, StreamSpec},
+};
 use inference_quant::QuantizedConfig;
 use inference_tensor::Result;
 use serde::Serialize;
@@ -201,13 +204,17 @@ impl Config {
             logit_scale: None,
             streams: Some(StreamSpec {
                 count: self.hc_mult,
-                magnitude: self.hc_magnitude,
+                mixing: StreamMixing::Independent {
+                    magnitude: self.hc_magnitude,
+                },
                 eps: self.hc_eps,
                 attn: ["hc_attn_layer", "hc_pre"],
                 ffn: ["hc_mlp_layer", "hc_pre"],
                 param: "hc",
-                head: "hc_head",
-                head_param: "hc_head",
+                head: StreamHead::Learned {
+                    module: "hc_head",
+                    param: "hc_head",
+                },
             }),
             mtp_names: Some(MTP),
             hidden_act: self.hidden_act,
