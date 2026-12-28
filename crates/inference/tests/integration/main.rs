@@ -50,6 +50,7 @@ mod glm5_next_tiny;
 mod glm5_next_vl_tiny;
 mod glm5v_tiny;
 mod glm_asr_tiny;
+mod glm_loop_tiny;
 mod glm_moe_dsa_tiny;
 mod granite4_vision_tiny;
 mod granite_speech_tiny;

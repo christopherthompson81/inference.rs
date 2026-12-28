@@ -1750,6 +1750,16 @@ fn bind_root_tensors(
     {
         bind(archive, bindings, embedding, "output.weight");
     }
+    if matches!(loader, NormalLoaderType::GlmLoop) {
+        for (idx, suffix) in [(0, "weight"), (0, "bias"), (1, "weight"), (1, "bias")] {
+            bind(
+                archive,
+                bindings,
+                &format!("model.loop_region_gate_1_{idx}.{suffix}"),
+                &format!("loop_gate_{idx}.{suffix}"),
+            );
+        }
+    }
     bind(archive, bindings, "lm_head.weight", "output.weight");
     bind(archive, bindings, "lm_head.bias", "output.bias");
     if matches!(loader, NormalLoaderType::Hy4 | NormalLoaderType::Hy4Flash) {
@@ -2228,6 +2238,7 @@ fn bind_composite_tensors(
             | NormalLoaderType::DeepSeekV32
             | NormalLoaderType::GLM4MoeLite
             | NormalLoaderType::GlmMoeDsa
+            | NormalLoaderType::GlmLoop
             | NormalLoaderType::Mistral4
             | NormalLoaderType::Hy4
             | NormalLoaderType::Hy4Flash

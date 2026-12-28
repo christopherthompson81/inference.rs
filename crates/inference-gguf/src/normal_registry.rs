@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 136;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 137;
 
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 134;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 135;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -42,6 +42,7 @@ pub enum CanonicalGgufArchitecture {
     Glm4,
     Glm4Moe,
     GlmDsa,
+    GlmLoop,
     Glm5Next,
     NemoChonk,
     SmolLm3,
@@ -183,6 +184,7 @@ impl CanonicalGgufArchitecture {
             Self::Glm4 => "glm4",
             Self::Glm4Moe => "glm4moe",
             Self::GlmDsa => "glm-dsa",
+            Self::GlmLoop => "glm-loop",
             Self::Glm5Next => "glm5-next",
             Self::NemoChonk => super::nemochonk_bindings::TEXT_ARCHITECTURE,
             Self::SmolLm3 => "smollm3",
@@ -332,6 +334,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "glm4" => Ok(Self::Glm4),
             "glm4moe" => Ok(Self::Glm4Moe),
             "glm-dsa" => Ok(Self::GlmDsa),
+            "glm-loop" => Ok(Self::GlmLoop),
             "glm5-next" => Ok(Self::Glm5Next),
             super::nemochonk_bindings::TEXT_ARCHITECTURE => Ok(Self::NemoChonk),
             "smollm3" => Ok(Self::SmolLm3),
@@ -837,6 +840,7 @@ const DEEPSEEK4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::DeepSeekV4];
 const GLM4_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GLM4];
 const GLM4_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GLM4Moe];
 const GLM_DSA_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GlmMoeDsa];
+const GLM_LOOP_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::GlmLoop];
 const GLM5_NEXT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Glm5Next];
 const NEMOCHONK_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::NemoChonk];
 const NEMOCHONK_TENSORS: &[&str] = &[".ssm_beta.", ".hc_attn_read."];
@@ -1157,6 +1161,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
     GgufSchema {
         architecture: CanonicalGgufArchitecture::GlmDsa,
         compatible_loaders: GLM_DSA_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: DSA_METADATA,
+        required_tensors: DSA_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::GlmLoop,
+        compatible_loaders: GLM_LOOP_LOADERS,
         rope_pairing: RopePairing::Adjacent,
         required_metadata: DSA_METADATA,
         required_tensors: DSA_TENSORS,
@@ -2202,6 +2214,15 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
     NativeModelAdapter {
         loader: NormalLoaderType::GlmMoeDsa,
         architectures: &[CanonicalGgufArchitecture::GlmDsa],
+        layouts: &[
+            GgufLayout::Direct,
+            GgufLayout::SplitMlaKvB,
+            GgufLayout::StackedExperts,
+        ],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::GlmLoop,
+        architectures: &[CanonicalGgufArchitecture::GlmLoop],
         layouts: &[
             GgufLayout::Direct,
             GgufLayout::SplitMlaKvB,
@@ -3383,6 +3404,7 @@ mod tests {
             CanonicalGgufArchitecture::DeepSeek41,
             CanonicalGgufArchitecture::Glm4,
             CanonicalGgufArchitecture::GlmDsa,
+            CanonicalGgufArchitecture::GlmLoop,
             CanonicalGgufArchitecture::Glm5Next,
             CanonicalGgufArchitecture::NemoChonk,
             CanonicalGgufArchitecture::HyV4,
@@ -3436,6 +3458,7 @@ mod tests {
             (NormalLoaderType::DeepSeekV32, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::GLM4MoeLite, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::GlmMoeDsa, GgufLayout::SplitMlaKvB),
+            (NormalLoaderType::GlmLoop, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::Glm5Next, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::Dots3Note, GgufLayout::SplitMlaKvB),
             (NormalLoaderType::Hy4, GgufLayout::SplitMlaKvB),

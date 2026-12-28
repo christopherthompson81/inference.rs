@@ -221,6 +221,11 @@ impl SupportedArch for NormalLoaderType {
                     ex!("zai-org/GLM-5.3", "GLM-5.3"),
                 ],
             },
+            Self::GlmLoop => ArchMetadata {
+                families: &["GLM-5.4"],
+                modalities: m,
+                examples: &[ex!("zai-org/GLM-5.4-BF16")],
+            },
             Self::Glm5Next => ArchMetadata {
                 families: &["GLM-5.3-Flash"],
                 modalities: m,

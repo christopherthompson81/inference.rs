@@ -353,7 +353,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for NormalCa
                 let device = device_mapper
                     .device_for(layer, false)
                     .cloned()
-                    .expect("Internal bug, layer out of range!");
+                    .unwrap_or_else(|| pipeline.device());
                 layer_devices.push(device);
             }
             layer_devices

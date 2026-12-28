@@ -875,6 +875,9 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "GlmMoeDsaForCausalLM" | "Glm5vForConditionalGeneration" => {
             Some(Architecture::Deepseek(deepseek::DeepseekFamily::GlmDsa))
         }
+        "GlmLoopForConditionalGeneration" => {
+            Some(Architecture::Deepseek(deepseek::DeepseekFamily::GlmLoop))
+        }
         "Glm5NextForCausalLM" | "Glm5NextForConditionalGeneration" => {
             Some(Architecture::Deepseek(deepseek::DeepseekFamily::Glm5Next))
         }

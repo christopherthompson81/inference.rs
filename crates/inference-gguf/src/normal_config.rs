@@ -159,6 +159,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_glm_moe_dsa,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::GlmLoop,
+        build: build_glm_loop,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Qwen,
         build: build_qwen1,
     },
@@ -4284,6 +4288,29 @@ fn build_glm_moe_dsa(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> 
     Ok(JsonValue::Object(config))
 }
 
+fn build_glm_loop(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let mut obj = match build_glm_moe_dsa(metadata)? {
+        JsonValue::Object(map) => map,
+        _ => unreachable!(),
+    };
+    let num_layers = transformer_block_count(metadata)?;
+    let loop_start = metadata.required_usize("loop.start")?;
+    let loop_end = metadata.required_usize("loop.end")?;
+    let loop_count = metadata.required_usize("loop.count")?;
+    let swa_window = metadata.required_usize("attention.sliding_window")?;
+    if loop_count != 2 || loop_start >= loop_end || loop_end > num_layers || swa_window == 0 {
+        return Err(NormalConfigSynthesisError::new(format!(
+            "invalid glm-loop metadata: start={loop_start}, end={loop_end}, count={loop_count}, swa={swa_window}, layers={num_layers}"
+        )));
+    }
+    obj.insert("loop_prelude_layers".into(), json!(loop_start));
+    obj.insert("loop_layers".into(), json!(loop_end - loop_start));
+    obj.insert("loop_coda_layers".into(), json!(num_layers - loop_end));
+    obj.insert("loop_cycles".into(), json!(loop_count));
+    obj.insert("loop_swa_window".into(), json!(swa_window));
+    Ok(JsonValue::Object(obj))
+}
+
 // Mistral's `params.json`; what llama.cpp leaves out of the file it hardcodes
 fn build_nemochonk(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     const HOUSEHOLDER_UPDATES: usize = 3;
@@ -7324,8 +7351,8 @@ mod tests {
     use inference_nn::decoder::RopeKind;
     mod models {
         pub use inference_models_deepseek::{
-            bailing_moe_v3, deepseek, deepseek_v4, dots3_note, glm_moe_dsa, glm4, glm4_moe,
-            glm4_moe_lite, hy4, hy4_flash, kimi_k3, kimi_linear, minicpm3, mistral4, plm,
+            bailing_moe_v3, deepseek, deepseek_v4, dots3_note, glm_loop, glm_moe_dsa, glm4,
+            glm4_moe, glm4_moe_lite, hy4, hy4_flash, kimi_k3, kimi_linear, minicpm3, mistral4, plm,
             sarvam_mla,
         };
         pub use inference_models_gemma::{gemma, gemma2};
@@ -7440,6 +7467,7 @@ mod tests {
                 | NormalLoaderType::GLM4MoeLite
                 | NormalLoaderType::GLM4Moe
                 | NormalLoaderType::GlmMoeDsa
+                | NormalLoaderType::GlmLoop
                 | NormalLoaderType::Glm5Next
                 | NormalLoaderType::NemoChonk
                 | NormalLoaderType::Qwen2Moe
@@ -7801,6 +7829,7 @@ mod tests {
                 | NormalLoaderType::DeepSeekV4
                 | NormalLoaderType::GLM4MoeLite
                 | NormalLoaderType::GlmMoeDsa
+                | NormalLoaderType::GlmLoop
                 | NormalLoaderType::Glm5Next
                 | NormalLoaderType::KimiLinear
                 | NormalLoaderType::KimiK3
@@ -7824,6 +7853,7 @@ mod tests {
                 loader,
                 NormalLoaderType::DeepSeekV32
                     | NormalLoaderType::GlmMoeDsa
+                    | NormalLoaderType::GlmLoop
                     | NormalLoaderType::Glm5Next
                     | NormalLoaderType::Dots3Note
                     | NormalLoaderType::Hy4
@@ -7907,6 +7937,13 @@ mod tests {
             }
         }
 
+        if matches!(loader, NormalLoaderType::GlmLoop) {
+            insert_u32(&mut metadata, architecture, "loop.start", 1);
+            insert_u32(&mut metadata, architecture, "loop.end", 3);
+            insert_u32(&mut metadata, architecture, "loop.count", 2);
+            insert_u32(&mut metadata, architecture, "attention.sliding_window", 64);
+        }
+
         if matches!(
             loader,
             NormalLoaderType::Qwen3Next
@@ -7967,6 +8004,13 @@ mod tests {
             }
             tensors.push("blk.0.time_mix_lerp_fused.weight".to_string());
         }
+        if matches!(loader, NormalLoaderType::GlmLoop) {
+            insert_u32(&mut metadata, architecture, "loop.start", 1);
+            insert_u32(&mut metadata, architecture, "loop.end", 3);
+            insert_u32(&mut metadata, architecture, "loop.count", 2);
+            insert_u32(&mut metadata, architecture, "attention.sliding_window", 64);
+        }
+
         if matches!(
             loader,
             NormalLoaderType::Qwen3Next
@@ -8358,6 +8402,9 @@ mod tests {
                 config,
                 models::glm_moe_dsa::GlmMoeDsaConfig::from_json,
             ),
+            NormalLoaderType::GlmLoop => {
+                assert_deserializes(loader, config, models::glm_loop::GlmLoopConfig::from_json)
+            }
             NormalLoaderType::Qwen => {
                 assert_deserializes(loader, config, models::qwen1::Config::from_json)
             }

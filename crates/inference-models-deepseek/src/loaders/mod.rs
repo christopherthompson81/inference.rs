@@ -36,6 +36,7 @@ mod glm4v;
 mod glm5_next;
 mod glm5_next_vl;
 mod glm5v;
+mod glm_loop;
 mod glm_moe_dsa;
 mod hy4;
 mod hy4_flash;
@@ -62,6 +63,7 @@ pub use deepseek_v4::*;
 pub use deepseek_v4_vl::*;
 pub use dots3_note::*;
 pub use dots3_note_mm::*;
+pub use glm_loop::*;
 pub use glm_moe_dsa::*;
 pub use glm4::*;
 pub use glm4_moe::*;
@@ -98,6 +100,7 @@ inference_nn::boxed_loaders!(
     SarvamMlaLoader,
     GLM4MoeLoader,
     Glm5NextLoader,
+    GlmLoopLoader,
     GlmMoeDsaLoader,
     Hy4Loader,
     Hy4FlashLoader,
