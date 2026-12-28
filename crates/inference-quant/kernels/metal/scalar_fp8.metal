@@ -20,7 +20,7 @@ kernel void fp8_to_dtype_kernel(device const uchar *input [[buffer(0)]],
 }
 
 // ============================================================================
-// Other dtypes to FP8 E4M3 (per-element conversion with clamping)
+// Other dtypes to FP8 E4M3 (per-element conversion, saturating)
 // ============================================================================
 
 template <typename InT>
@@ -30,10 +30,7 @@ kernel void dtype_to_fp8_kernel(device const InT *input [[buffer(0)]],
                                 uint idx [[thread_position_in_grid]]) {
   if (idx >= num_elements)
     return;
-  float val = float(input[idx]);
-  // Clamp to FP8 E4M3 range: [-448, 448]
-  val = clamp(val, -448.0f, 448.0f);
-  output[idx] = float_to_fp8_e4m3(val);
+  output[idx] = float_to_fp8_e4m3(float(input[idx]));
 }
 
 // ============================================================================
