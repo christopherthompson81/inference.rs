@@ -18,9 +18,9 @@ deepseek_ocr f16 widened:convert_f16,widen_f16
 granite4_vision f16 widened:convert_f16,convert_half_f16,widen_f16
 llava15 f16 widened:convert_f16,convert_half_f16,widen_f16
 llava_next f16 widened:convert_f16,convert_half_f16,widen_f16
-muse_glimmer bf16 off widened:convert_bf16
+muse_glimmer bf16 widened:convert_bf16
 muse_glimmer f16 widened:convert_f16,widen_f16
-voxtral bf16 widened:convert_bf16
+voxtral bf16 off widened:convert_bf16
 voxtral f16 widened:convert_f16,widen_f16
 qwen2_audio bf16 widened:convert_bf16
 qwen2_audio f16 widened:convert_f16,widen_f16
