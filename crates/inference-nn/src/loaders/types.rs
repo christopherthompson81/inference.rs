@@ -683,6 +683,13 @@ macro_rules! normal_loader_table {
                 loader: RicursiveLoader,
                 feature: "models-other",
             },
+            Zaya1 {
+                cli: "zaya1",
+                hf: "ZayaForCausalLM",
+                model_type: "zaya1",
+                loader: Zaya1Loader,
+                feature: "models-ssm",
+            },
             K2Horizon {
                 cli: "k2_horizon",
                 hf: "K2HorizonForCausalLM",
@@ -1083,6 +1090,7 @@ impl NormalLoaderType {
                 | Self::Beam
                 | Self::Mistral4
                 | Self::MistralLarge4
+                | Self::Zaya1
                 | Self::Dots1
                 | Self::Dots3Note
                 | Self::Rnd1

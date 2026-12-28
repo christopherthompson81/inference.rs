@@ -36,6 +36,7 @@ pub mod rwkv;
 pub mod rwkv6;
 pub mod rwkv7;
 pub mod rwkv_hybrid;
+pub mod zaya1;
 
 inference_nn::json_config!(
     falcon_h1::Config,
@@ -58,4 +59,5 @@ inference_nn::json_config!(
     rwkv7::Config,
     rwkv_hybrid::ArwkvConfig,
     rwkv_hybrid::Qrwkv6Config,
+    zaya1::Zaya1Config,
 );

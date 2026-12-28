@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 139;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 140;
 
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 137;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 138;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -133,6 +133,7 @@ pub enum CanonicalGgufArchitecture {
     Mellum,
     Aion,
     Ricursive,
+    Zaya1,
     Ergo,
     K2Horizon,
     BailingMoe,
@@ -277,6 +278,7 @@ impl CanonicalGgufArchitecture {
             Self::Mellum => "mellum",
             Self::Aion => "aion",
             Self::Ricursive => "ricursive",
+            Self::Zaya1 => "zaya1",
             Self::Ergo => "ergo",
             Self::K2Horizon => "k2-horizon",
             Self::BailingMoe => "bailingmoe",
@@ -429,6 +431,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "mellum" => Ok(Self::Mellum),
             "aion" => Ok(Self::Aion),
             "ricursive" => Ok(Self::Ricursive),
+            "zaya1" => Ok(Self::Zaya1),
             "ergo" => Ok(Self::Ergo),
             "k2-horizon" => Ok(Self::K2Horizon),
             "bailingmoe" => Ok(Self::BailingMoe),
@@ -936,6 +939,7 @@ const FLINT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Flint];
 const MELLUM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Mellum];
 const AION_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Aion];
 const RICURSIVE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Ricursive];
+const ZAYA1_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Zaya1];
 const ERGO_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Ergo];
 const K2_HORIZON_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::K2Horizon];
 const BAILING_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::BailingMoe];
@@ -1780,6 +1784,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
     GgufSchema {
         architecture: CanonicalGgufArchitecture::Ricursive,
         compatible_loaders: RICURSIVE_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Zaya1,
+        compatible_loaders: ZAYA1_LOADERS,
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: NO_REQUIREMENTS,
         required_tensors: NO_REQUIREMENTS,
@@ -2798,6 +2810,11 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
     NativeModelAdapter {
         loader: NormalLoaderType::Ricursive,
         architectures: &[CanonicalGgufArchitecture::Ricursive],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Zaya1,
+        architectures: &[CanonicalGgufArchitecture::Zaya1],
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {

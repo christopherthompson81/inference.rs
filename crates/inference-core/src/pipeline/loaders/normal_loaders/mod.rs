@@ -102,7 +102,7 @@ pub use inference_models_qwen::loaders::{
 pub use inference_models_ssm::loaders::{
     ArwkvLoader, FalconH1Loader, GraniteMoeHybridLoader, Inkling2Loader, JambaLoader, Lfm2Loader,
     Mamba2Loader, MambaLoader, NemotronHLoader, Plamo2Loader, Qrwkv6Loader, Rwkv6Loader,
-    Rwkv7Loader,
+    Rwkv7Loader, Zaya1Loader,
 };
 
 #[cfg(all(

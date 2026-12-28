@@ -79,6 +79,9 @@ fn named_bindings(
     if matches!(loader, NormalLoaderType::Plamo2) {
         return plamo2_bindings(archive);
     }
+    if matches!(loader, NormalLoaderType::Zaya1) {
+        return zaya1_bindings(archive);
+    }
     if matches!(loader, NormalLoaderType::Rwkv7) {
         return rwkv7_bindings(archive);
     }
@@ -335,6 +338,68 @@ fn mamba1_bindings(archive: &GgufArchive, names: &Mamba1Names) -> Result<GgufBin
             _ => binding,
         };
         bindings.insert(target, binding);
+    }
+    Ok(bindings)
+}
+
+const ZAYA1_ROOT: [(&str, &str); 5] = [
+    ("token_embd.weight", "model.embed_tokens.weight"),
+    ("res_scale_in.weight", "model.input_hidden_states.weight"),
+    ("res_scale_in.bias", "model.input_hidden_states.bias"),
+    ("output_norm.weight", "model.norm.weight"),
+    ("output.weight", "lm_head.weight"),
+];
+
+fn zaya1_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
+    let mut bindings = GgufBindingMap::new();
+    for (source, native) in ZAYA1_ROOT {
+        bind(archive, &mut bindings, native, source);
+    }
+    for name in archive.tensors().keys() {
+        let Some((layer, role, suffix)) = parse_block_tensor(name) else {
+            continue;
+        };
+        let p = format!("model.layers.{layer}");
+        if role == "ffn_gate_up_exps" {
+            bind_fused_expert_gate_up(
+                archive,
+                &NormalLoaderType::Zaya1,
+                &p,
+                suffix,
+                name,
+                &mut bindings,
+            )?;
+            continue;
+        }
+        let target = match role {
+            "attn_norm" => format!("{p}.input_layernorm.{suffix}"),
+            "attn_q" => format!("{p}.self_attn.qkv_proj.q_proj.{suffix}"),
+            "attn_k" => format!("{p}.self_attn.qkv_proj.k_proj.{suffix}"),
+            "attn_v" => format!("{p}.self_attn.qkv_proj.v_proj.{suffix}"),
+            "ssm_conv1d" => format!("{p}.self_attn.qkv_proj.conv_qk_depthwise.{suffix}"),
+            "cca_conv_grp" => format!("{p}.self_attn.qkv_proj.conv_qk_grouped.{suffix}"),
+            "cca_temp" => format!("{p}.self_attn.qk_norm.temp.{suffix}"),
+            "attn_output" => format!("{p}.self_attn.o_proj.{suffix}"),
+            "attn_res_scale_hs" => {
+                format!("{p}.post_attention_residual_scale.hs_scale.{suffix}")
+            }
+            "attn_resid_scale" => {
+                format!("{p}.post_attention_residual_scale.res_scale.{suffix}")
+            }
+            "ffn_norm" => format!("{p}.post_attention_layernorm.{suffix}"),
+            "ffn_gate_inp" => format!("{p}.mlp.gate.down_proj.{suffix}"),
+            "ffn_router_eda" => format!("{p}.mlp.gate.router_states_scale.{suffix}"),
+            "ffn_router_norm" => format!("{p}.mlp.gate.router_mlp.norm.{suffix}"),
+            "ffn_router_fc1" => format!("{p}.mlp.gate.router_mlp.fc1.{suffix}"),
+            "ffn_router_fc2" => format!("{p}.mlp.gate.router_mlp.fc2.{suffix}"),
+            "ffn_router_out" => format!("{p}.mlp.gate.router_mlp.out_proj.{suffix}"),
+            "ffn_exp_probs_b" => format!("{p}.mlp.gate.balancing_biases.{suffix}"),
+            "ffn_down_exps" => format!("{p}.mlp.experts.down_proj.{suffix}"),
+            "ffn_res_scale_hs" => format!("{p}.post_mlp_residual_scale.hs_scale.{suffix}"),
+            "ffn_resid_scale" => format!("{p}.post_mlp_residual_scale.res_scale.{suffix}"),
+            _ => continue,
+        };
+        bindings.insert(target, GgufTensorBinding::tensor(name));
     }
     Ok(bindings)
 }
