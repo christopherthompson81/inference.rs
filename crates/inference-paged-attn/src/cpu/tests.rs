@@ -27,6 +27,10 @@ const WINDOW_REFERENCE_TOLERANCE: f32 = 1e-3;
 const QUANT_DECODE_TOLERANCE: f32 = 1e-3;
 const QUANT_PREFILL_TOLERANCE: f32 = 3e-3;
 
+// the vector kernels over a cache of rows against the portable ones over an f32 cache: rounding, then the half types'
+const ROWS_TOLERANCES: [(DType, f32); 3] =
+    [(DType::F32, 2e-6), (DType::F16, 1e-3), (DType::BF16, 1e-2)];
+
 // softcap, ALiBi slopes, sinks
 type DecodeCase<'a> = (f32, &'a [f32], Option<&'a [f32]>);
 
@@ -247,6 +251,81 @@ fn paged_decode_matches_softmax_attention() -> Result<()> {
                 "{dtype:?} softcap {softcap} sinks {}: {diff}",
                 case_sinks.is_some()
             );
+        }
+    }
+    Ok(())
+}
+
+// contexts of one position, a partial block and several kv chunks, over blocks in reverse order
+#[test]
+fn rows_attend_and_gather_as_the_portable_kernels() -> Result<()> {
+    const BLOCK: usize = 32;
+    const LENS: [usize; 3] = [700, 45, 1];
+    let cpu = &Device::Cpu;
+    let tokens = LENS.iter().sum::<usize>();
+    let blocks = LENS.iter().map(|len| len.div_ceil(BLOCK)).sum::<usize>();
+    let mut free = (0..blocks as u32).rev();
+    let tables: Vec<Vec<u32>> = (LENS.iter())
+        .map(|len| free.by_ref().take(len.div_ceil(BLOCK)).collect())
+        .collect();
+    let slots = (tables.iter().zip(LENS))
+        .flat_map(|(table, len)| {
+            (0..len).map(|t| i64::from(table[t / BLOCK]) * BLOCK as i64 + (t % BLOCK) as i64)
+        })
+        .collect::<Vec<_>>();
+    let slots = Tensor::new(slots.as_slice(), cpu)?;
+    let ends = LENS.iter().scan(0, |end, &len| {
+        *end += len as u32;
+        Some(*end)
+    });
+    let ends = Tensor::new([0].into_iter().chain(ends).collect::<Vec<_>>(), cpu)?;
+    let table = table_tensor(&tables)?;
+    let lens = Tensor::new(&LENS.map(|len| len as u32), cpu)?;
+    let slopes = Tensor::new(&[0.5f32, 0.25, 0.125, 0.0625, 0.03, 0.015, 0.01, 0.0], cpu)?;
+    let sinks = Tensor::new(&[0.3f32, -0.2, 1.0, 0.0, 5.0, -3.0, 0.5, 2.0], cpu)?;
+    let heads = slopes.dim(0)?;
+
+    for head_size in [64, 136] {
+        let key = (rand(&[tokens, KV_HEADS, head_size], 11)? * 2.0)?;
+        let value = rand(&[tokens, KV_HEADS, head_size], 12)?;
+        let q = (rand(&[LENS.len(), heads, head_size], 13)? * 2.0)?;
+        let write =
+            |k: &Tensor, v: &Tensor| reshape_and_cache(&key, &value, None, None, k, v, &slots);
+        let gather = |k: &Tensor, v: &Tensor| {
+            gather_kv_cache(k, v, None, None, &table, &ends, tokens, DType::F32)
+        };
+        let chunks = Tensor::zeros((blocks, KV_HEADS, head_size / 4, BLOCK, 4), DType::F32, cpu)?;
+        let columns = Tensor::zeros((blocks, KV_HEADS, head_size, BLOCK), DType::F32, cpu)?;
+        write(&chunks, &columns)?;
+        for (dtype, tolerance) in ROWS_TOLERANCES {
+            let k_rows = Tensor::zeros((blocks, KV_HEADS, BLOCK, head_size), dtype, cpu)?;
+            let v_rows = k_rows.copy()?;
+            write(&k_rows, &v_rows)?;
+            let (k, v) = gather(&k_rows, &v_rows)?;
+            for (got, wrote) in [(k, &key), (v, &value)] {
+                assert_eq!(max_diff(&got, &wrote.to_dtype(dtype)?)?, 0.0, "{dtype:?}");
+            }
+            for (softcap, slopes, sinks) in [
+                (NO_SOFTCAP, None, None),
+                (5.0, None, None),
+                (NO_SOFTCAP, Some(&slopes), None),
+                (NO_SOFTCAP, None, Some(&sinks)),
+            ] {
+                let scale = 1.0 / (head_size as f32).sqrt();
+                let attend = |k: &Tensor, v: &Tensor| {
+                    paged_attention(
+                        &q, None, None, k, v, &table, &lens, slopes, LENS[0], scale, softcap,
+                        sinks, None,
+                    )
+                };
+                let diff = max_diff(&attend(&k_rows, &v_rows)?, &attend(&chunks, &columns)?)?;
+                assert!(
+                    diff < tolerance,
+                    "{dtype:?} head size {head_size} softcap {softcap} slopes {} sinks {}: {diff}",
+                    slopes.is_some(),
+                    sinks.is_some()
+                );
+            }
         }
     }
     Ok(())

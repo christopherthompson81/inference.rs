@@ -1,26 +1,63 @@
+//! CPU attention kernels over rows of F32, F16 or BF16 keys and values, accumulating in f32: the plain cache's and the
+//! paged one's.
+
 use half::{bf16, f16};
 
+use crate::DType;
+
 #[cfg(target_arch = "x86_64")]
-use super::avx::{dot_f32, mad_f32, scale_f32};
+mod avx;
+mod decode;
 #[cfg(target_arch = "aarch64")]
-use super::neon::{dot_f32, mad_f32, scale_f32};
+mod neon;
+mod prefetch;
+
+pub use super::erf::fast_exp;
+pub use decode::{DecodeAttention, Operands, RowRun, ScoreTerms};
+pub use prefetch::prefetch;
+
+/// Positions scored per tile; keeps the score tile and softmax pass in L1.
+pub const KV_BLOCK: usize = 128;
+
+/// Whether this CPU has vector kernels for rows of `dtype`; the others are scalar loops.
+pub fn has_row_kernels(dtype: DType) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return match dtype {
+        DType::F32 => true,
+        DType::F16 => neon::fp16_fast(),
+        DType::BF16 => neon::bf16_fast(),
+        _ => false,
+    };
+    #[cfg(target_arch = "x86_64")]
+    return matches!(dtype, DType::F32 | DType::F16) && (avx::avx512() || avx::avx2_f16c());
+    #[allow(unreachable_code)]
+    {
+        let _ = dtype;
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+use avx::{dot_f32, mad_f32, scale_f32};
+#[cfg(target_arch = "aarch64")]
+use neon::{dot_f32, mad_f32, scale_f32};
 
 #[inline(always)]
-pub(super) fn simd_max_f32(xs: &[f32]) -> f32 {
+pub fn simd_max_f32(xs: &[f32]) -> f32 {
     #[cfg(target_arch = "aarch64")]
-    return super::neon::max_f32(xs);
+    return neon::max_f32(xs);
     #[cfg(target_arch = "x86_64")]
-    return super::avx::max_f32(xs);
+    return avx::max_f32(xs);
     #[allow(unreachable_code)]
     xs.iter().copied().fold(f32::NEG_INFINITY, f32::max)
 }
 
 #[inline(always)]
-pub(super) fn simd_softmax_row_f32(row: &mut [f32], m: f32) -> f32 {
+pub fn simd_softmax_row_f32(row: &mut [f32], m: f32) -> f32 {
     #[cfg(target_arch = "aarch64")]
-    return super::neon::softmax_row_f32(row, m);
+    return neon::softmax_row_f32(row, m);
     #[cfg(target_arch = "x86_64")]
-    return super::avx::softmax_row_f32(row, m);
+    return avx::softmax_row_f32(row, m);
     #[allow(unreachable_code)]
     {
         let mut sum = 0f32;
@@ -34,7 +71,7 @@ pub(super) fn simd_softmax_row_f32(row: &mut [f32], m: f32) -> f32 {
 
 const DOT_CHUNK: usize = 4;
 
-pub(in crate::attention) trait DowncastF32 {
+pub trait DowncastF32 {
     fn cast(x: f32) -> Self;
 }
 
@@ -59,12 +96,13 @@ impl DowncastF32 for bf16 {
     }
 }
 
-pub(in crate::attention) trait ElemOps: Copy + DowncastF32 {
+pub trait ElemOps: Copy + DowncastF32 {
     const USE_BARRIER_POOL: bool = false;
     // score via a once-expanded f32 K tile instead of converting per q-row dot
     const EXPAND_SCORE: bool = false;
 
     fn to_f32(self) -> f32;
+    fn operands(rows: [&[Self]; 3]) -> Operands<'_>;
     fn dot(a: &[Self], b: &[Self]) -> f32;
 
     fn dot4(q: &[Self], k0: &[Self], k1: &[Self], k2: &[Self], k3: &[Self]) -> [f32; 4] {
@@ -144,6 +182,10 @@ impl ElemOps for f32 {
         self
     }
 
+    fn operands(rows: [&[Self]; 3]) -> Operands<'_> {
+        Operands::F32(rows)
+    }
+
     #[inline(always)]
     fn dot(a: &[Self], b: &[Self]) -> f32 {
         dot_f32(a, b)
@@ -152,13 +194,13 @@ impl ElemOps for f32 {
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn dot4(q: &[Self], k0: &[Self], k1: &[Self], k2: &[Self], k3: &[Self]) -> [f32; 4] {
-        super::neon::dot4_f32(q, k0, k1, k2, k3)
+        neon::dot4_f32(q, k0, k1, k2, k3)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     fn dot4(q: &[Self], k0: &[Self], k1: &[Self], k2: &[Self], k3: &[Self]) -> [f32; 4] {
-        super::avx::dot4_f32(q, k0, k1, k2, k3)
+        avx::dot4_f32(q, k0, k1, k2, k3)
     }
 
     #[inline(always)]
@@ -186,7 +228,7 @@ impl ElemOps for f32 {
         s_tile: &mut [f32],
         tile_stride: usize,
     ) -> bool {
-        super::avx::score_block_256(
+        avx::score_block_256(
             q_rows,
             nq,
             d,
@@ -215,7 +257,7 @@ impl ElemOps for f32 {
         p_tile: &[f32],
         tile_stride: usize,
     ) -> bool {
-        super::avx::pv_tile_256(
+        avx::pv_tile_256(
             rows.as_mut_ptr(),
             vkq_stride,
             group,
@@ -240,14 +282,18 @@ impl ElemOps for f16 {
         self.to_f32()
     }
 
+    fn operands(rows: [&[Self]; 3]) -> Operands<'_> {
+        Operands::F16(rows)
+    }
+
     #[inline(always)]
     fn dot(a: &[Self], b: &[Self]) -> f32 {
         #[cfg(target_arch = "aarch64")]
-        if super::neon::fp16_fast() {
-            return super::neon::dot_f16(a, b);
+        if neon::fp16_fast() {
+            return neon::dot_f16(a, b);
         }
         #[cfg(target_arch = "x86_64")]
-        if let Some(v) = super::avx::dot_f16(a, b) {
+        if let Some(v) = avx::dot_f16(a, b) {
             return v;
         }
         dot_cast(a, b)
@@ -257,11 +303,11 @@ impl ElemOps for f16 {
     #[inline(always)]
     fn dot4(q: &[Self], k0: &[Self], k1: &[Self], k2: &[Self], k3: &[Self]) -> [f32; 4] {
         #[cfg(target_arch = "aarch64")]
-        if super::neon::fp16_fast() {
-            return super::neon::dot4_f16(q, k0, k1, k2, k3);
+        if neon::fp16_fast() {
+            return neon::dot4_f16(q, k0, k1, k2, k3);
         }
         #[cfg(target_arch = "x86_64")]
-        if let Some(v) = super::avx::dot4_f16(q, k0, k1, k2, k3) {
+        if let Some(v) = avx::dot4_f16(q, k0, k1, k2, k3) {
             return v;
         }
         [
@@ -280,11 +326,11 @@ impl ElemOps for f16 {
     #[inline(always)]
     fn mad(acc: &mut [f32], values: &[Self], scale: f32) {
         #[cfg(target_arch = "aarch64")]
-        if super::neon::fp16_fast() {
-            return super::neon::mad_f16(acc, values, scale);
+        if neon::fp16_fast() {
+            return neon::mad_f16(acc, values, scale);
         }
         #[cfg(target_arch = "x86_64")]
-        if super::avx::mad_f16(acc, values, scale) {
+        if avx::mad_f16(acc, values, scale) {
             return;
         }
         for (acc, value) in acc.iter_mut().zip(values.iter()) {
@@ -295,7 +341,7 @@ impl ElemOps for f16 {
     #[inline(always)]
     fn expand_row(dst: &mut [f32], src: &[Self]) {
         #[cfg(target_arch = "x86_64")]
-        if super::avx::expand_f16(dst, src) {
+        if avx::expand_f16(dst, src) {
             return;
         }
         for (d, s) in dst.iter_mut().zip(src.iter()) {
@@ -318,7 +364,7 @@ impl ElemOps for f16 {
         s_tile: &mut [f32],
         tile_stride: usize,
     ) -> bool {
-        super::avx::score_block_f16(
+        avx::score_block_f16(
             q_rows,
             nq,
             d,
@@ -348,7 +394,7 @@ impl ElemOps for f16 {
         tile_stride: usize,
     ) -> bool {
         #[cfg(target_arch = "aarch64")]
-        return super::neon::pv_tile_f16(
+        return neon::pv_tile_f16(
             rows.as_mut_ptr(),
             vkq_stride,
             group,
@@ -361,7 +407,7 @@ impl ElemOps for f16 {
             tile_stride,
         );
         #[cfg(target_arch = "x86_64")]
-        super::avx::pv_tile_f16(
+        avx::pv_tile_f16(
             rows.as_mut_ptr(),
             vkq_stride,
             group,
@@ -384,11 +430,15 @@ impl ElemOps for bf16 {
         self.to_f32()
     }
 
+    fn operands(rows: [&[Self]; 3]) -> Operands<'_> {
+        Operands::BF16(rows)
+    }
+
     #[inline(always)]
     fn dot(a: &[Self], b: &[Self]) -> f32 {
         #[cfg(target_arch = "aarch64")]
-        if super::neon::bf16_fast() {
-            return super::neon::dot_bf16(a, b);
+        if neon::bf16_fast() {
+            return neon::dot_bf16(a, b);
         }
         dot_cast(a, b)
     }
@@ -396,8 +446,8 @@ impl ElemOps for bf16 {
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn dot4(q: &[Self], k0: &[Self], k1: &[Self], k2: &[Self], k3: &[Self]) -> [f32; 4] {
-        if super::neon::bf16_fast() {
-            return super::neon::dot4_bf16(q, k0, k1, k2, k3);
+        if neon::bf16_fast() {
+            return neon::dot4_bf16(q, k0, k1, k2, k3);
         }
         [
             dot_cast(q, k0),
@@ -416,8 +466,8 @@ impl ElemOps for bf16 {
     #[inline(always)]
     fn mad(acc: &mut [f32], values: &[Self], scale: f32) {
         #[cfg(target_arch = "aarch64")]
-        if super::neon::bf16_fast() {
-            return super::neon::mad_bf16(acc, values, scale);
+        if neon::bf16_fast() {
+            return neon::mad_bf16(acc, values, scale);
         }
         for (acc, value) in acc.iter_mut().zip(values.iter()) {
             *acc += value.to_f32() * scale;
@@ -472,5 +522,3 @@ fn dot_cast<T: ElemOps>(a: &[T], b: &[T]) -> f32 {
     }
     sum
 }
-
-pub use inference_tensor::cpu::erf::fast_exp;

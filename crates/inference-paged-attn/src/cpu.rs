@@ -1,5 +1,6 @@
-//! CPU paged attention over the vLLM cache layout the cache engine allocates: keys
-//! `[blocks, kv_heads, head_size / x, block_size, x]`, values `[blocks, kv_heads, head_size, block_size]`.
+//! CPU paged attention. The kernels here read the vLLM cache layout: keys
+//! `[blocks, kv_heads, head_size / x, block_size, x]`, values `[blocks, kv_heads, head_size, block_size]`. They are the
+//! exact path, and serve the types `rows` has no vector kernels for.
 
 use std::collections::HashMap;
 
@@ -7,6 +8,8 @@ use half::slice::HalfFloatSliceExt;
 use half::{bf16, f16};
 use inference_tensor::{CpuStorage, DType, Device, InplaceOp1, Layout, Result, Storage, Tensor};
 use rayon::prelude::*;
+
+use rows::RowGeom;
 
 // matches the Metal and CUDA kernels' softmax denominator guard
 const SOFTMAX_EPS: f32 = 1e-6;
@@ -308,9 +311,18 @@ pub fn reshape_and_cache(
         return quant::write(key, value, key_cache, value_cache, slot_mapping);
     }
     check_cpu_cache("reshape_and_cache", key_cache, k_scale, v_scale)?;
-    let geom = CacheGeom::of(key_cache, value_cache)?;
+    let in_rows = rows::holds_rows(key_cache)
+        .then(|| RowGeom::of(key_cache, value_cache))
+        .transpose()?;
+    let geom = match &in_rows {
+        Some(rows) => (rows.kv_heads, rows.head_size),
+        None => {
+            let geom = CacheGeom::of(key_cache, value_cache)?;
+            (geom.kv_heads, geom.head_size)
+        }
+    };
     let (tokens, kv_heads, head_size) = key.dims3()?;
-    if (kv_heads, head_size) != (geom.kv_heads, geom.head_size) || value.dims3()? != key.dims3()? {
+    if (kv_heads, head_size) != geom || value.dims3()? != key.dims3()? {
         inference_tensor::bail!(
             "reshape_and_cache: rows {:?} / {:?} do not fit the cache {:?}",
             key.shape(),
@@ -323,6 +335,10 @@ pub fn reshape_and_cache(
         inference_tensor::bail!("reshape_and_cache: {} slots for {tokens} rows", slots.len());
     }
     let slots = &slots[..tokens];
+    if let Some(geom) = in_rows {
+        return rows::write(&geom, key, value, key_cache, value_cache, slots);
+    }
+    let geom = CacheGeom::of(key_cache, value_cache)?;
     let (keys, values) = (f32_rows(key)?, f32_rows(value)?);
     key_cache.inplace_op1(&WriteRows {
         side: CacheSide::Key,
@@ -526,6 +542,26 @@ pub fn paged_attention(
             scoring,
         }
         .dispatch(key_cache, value_cache)?
+    } else if rows::holds_rows(key_cache) {
+        check_cpu_cache("paged_attention", key_cache, k_scale, v_scale)?;
+        let geom = RowGeom::of(key_cache, value_cache)?;
+        if head_size != geom.head_size || !num_heads.is_multiple_of(geom.kv_heads) {
+            inference_tensor::bail!(
+                "paged_attention: query {:?} does not fit the cache {:?}",
+                q.shape(),
+                key_cache.shape()
+            );
+        }
+        rows::RowDecode {
+            geom,
+            q,
+            num_heads,
+            block_tables,
+            max_blocks,
+            context_lens,
+            scoring,
+        }
+        .run(key_cache, value_cache)?
     } else {
         check_cpu_cache("paged_attention", key_cache, k_scale, v_scale)?;
         let geom = CacheGeom::of(key_cache, value_cache)?;
@@ -585,10 +621,17 @@ pub fn gather_kv_cache(
         ));
     }
     check_cpu_cache("gather_kv_cache", key_cache, k_scale, v_scale)?;
-    let geom = CacheGeom::of(key_cache, value_cache)?;
     let (_, stride) = block_table.dims2()?;
     let table = host_vec::<u32>(block_table, DType::U32)?;
     let cu = host_vec::<u32>(cu_seq_lens, DType::U32)?;
+    if rows::holds_rows(key_cache) {
+        let geom = RowGeom::of(key_cache, value_cache)?;
+        let gather = |cache| {
+            rows::gather(&geom, cache, &table, stride, &cu, num_tokens)?.to_dtype(out_dtype)
+        };
+        return Ok((gather(key_cache)?, gather(value_cache)?));
+    }
+    let geom = CacheGeom::of(key_cache, value_cache)?;
     let row = geom.kv_heads * geom.head_size;
     let (kc, kc_l) = key_cache.storage_and_layout();
     let (vc, vc_l) = value_cache.storage_and_layout();
@@ -760,5 +803,6 @@ pub fn kv_scale_update(
 }
 
 mod quant;
+mod rows;
 #[cfg(test)]
 mod tests;

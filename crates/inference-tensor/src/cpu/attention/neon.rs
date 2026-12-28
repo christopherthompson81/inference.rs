@@ -211,7 +211,7 @@ pub(super) fn softmax_row_f32(row: &mut [f32], m: f32) -> f32 {
         }
         let mut sum = vaddvq_f32(sum_v);
         while i < row.len() {
-            let v = super::elem::fast_exp(*row.get_unchecked(i) - m);
+            let v = super::fast_exp(*row.get_unchecked(i) - m);
             *row.get_unchecked_mut(i) = v;
             sum += v;
             i += 1;

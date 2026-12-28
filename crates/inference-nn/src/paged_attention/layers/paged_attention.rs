@@ -187,8 +187,13 @@ fn is_hnd_quant_cache(key_cache: &Tensor) -> bool {
         && inference_paged_attn::kv_quant::is_quant_cache(key_cache.dtype())
 }
 
+// The CPU's float cache of whole rows, `[blocks, kv heads, block size, head size]`.
+fn is_cpu_row_cache(key_cache: &Tensor) -> bool {
+    key_cache.device().is_cpu() && key_cache.rank() == 4 && !is_hnd_quant_cache(key_cache)
+}
+
 fn cache_block_size(key_cache: &Tensor, value_cache: &Tensor) -> Result<usize> {
-    if is_hnd_quant_cache(key_cache) {
+    if is_hnd_quant_cache(key_cache) || is_cpu_row_cache(key_cache) {
         return Ok(key_cache.dims4()?.2);
     }
     match AttentionBackendKind::from_cache(key_cache, value_cache) {
@@ -205,6 +210,10 @@ fn cache_kv_shape(
 ) -> Result<(usize, usize)> {
     if is_hnd_quant_cache(key_cache) {
         return Ok((key_cache.dims4()?.1, query_head_size));
+    }
+    if is_cpu_row_cache(key_cache) {
+        let (_, num_kv_heads, _, head_size) = key_cache.dims4()?;
+        return Ok((num_kv_heads, head_size));
     }
     match AttentionBackendKind::from_cache(key_cache, value_cache) {
         AttentionBackendKind::FlashInfer => {

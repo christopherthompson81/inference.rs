@@ -1163,9 +1163,10 @@ mod tests {
             kv_bytes_per_token(&plan, DType::F32, &vk, &model, false),
             kv_bytes_per_token(&plan, DType::F16, &Device::Cpu, &model, false)
         );
-        assert_ne!(
-            kv_bytes_per_token(&plan, DType::F32, &Device::Cpu, &model, false),
-            kv_bytes_per_token(&plan, DType::F16, &Device::Cpu, &model, false)
+        let (bytes, denominator) = kv_bytes_per_token(&plan, DType::F32, &vk, &model, false);
+        assert_eq!(
+            bytes,
+            2 * 2 * (64 + 64) * DType::F16.size_in_bytes() * denominator
         );
     }
 
