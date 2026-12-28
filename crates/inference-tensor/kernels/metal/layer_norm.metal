@@ -10,12 +10,12 @@ struct LayerNormParams {
 constant constexpr uint READS = 8;
 
 // A threadgroup per row, each thread on runs of READS values: f32 until the one rounding of the store
-template <typename T>
+template <typename T, bool BIASED>
 [[kernel]] void layer_norm(const device T *src [[buffer(0)]],
                            const device T *weight [[buffer(1)]],
-                           const device T *bias [[buffer(2)]],
-                           device T *dst [[buffer(3)]],
-                           constant LayerNormParams &p [[buffer(4)]],
+                           device T *dst [[buffer(2)]],
+                           constant LayerNormParams &p [[buffer(3)]],
+                           const device T *bias [[buffer(4)]],
                            threadgroup float2 *sums [[threadgroup(0)]],
                            uint row [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]],
@@ -56,18 +56,22 @@ template <typename T>
     const uint end = min(run + READS, p.dim);
     for (uint i = run; i < end; i++) {
       const float x = float(src[i]) - near - mean;
-      dst[i] = T(x * inv_std * float(weight[i]) + float(bias[i]));
+      const float scaled = x * inv_std * float(weight[i]);
+      dst[i] = T(BIASED ? scaled + float(bias[i]) : scaled);
     }
   }
 }
 
-#define instantiate_layer_norm(name, type)                                     \
+#define instantiate_layer_norm(name, type, biased)                             \
   template [[host_name("layer_norm_" #name)]] [[kernel]] void                  \
-  layer_norm<type>(const device type *, const device type *,                   \
-                   const device type *, device type *,                         \
-                   constant LayerNormParams &, threadgroup float2 *, uint,     \
-                   uint, uint, uint, uint, uint, uint);
+  layer_norm<type, biased>(const device type *, const device type *,           \
+                           device type *, constant LayerNormParams &,          \
+                           const device type *, threadgroup float2 *, uint,    \
+                           uint, uint, uint, uint, uint, uint);
 
-instantiate_layer_norm(f32, float);
-instantiate_layer_norm(f16, half);
-instantiate_layer_norm(bf16, bfloat);
+instantiate_layer_norm(f32, float, true);
+instantiate_layer_norm(f16, half, true);
+instantiate_layer_norm(bf16, bfloat, true);
+instantiate_layer_norm(no_bias_f32, float, false);
+instantiate_layer_norm(no_bias_f16, half, false);
+instantiate_layer_norm(no_bias_bf16, bfloat, false);

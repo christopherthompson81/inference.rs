@@ -879,7 +879,7 @@ impl crate::CustomOp2 for RmsNorm {
             crate::bail!("Non contiguous rmsnorm is not implemented");
         }
         const NAMES: [&str; 3] = ["rms_norm_f32", "rms_norm_f16", "rms_norm_bf16"];
-        let out = s1.row_norm(NAMES, l1, &[(s2, l2)], self.eps)?;
+        let out = s1.row_norm(NAMES, l1, (s2, l2), None, self.eps)?;
         Ok((out, l1.shape().clone()))
     }
 }
@@ -943,6 +943,149 @@ struct LayerNorm {
     eps: f32,
 }
 
+impl LayerNorm {
+    fn on_cpu(
+        &self,
+        src: &CpuStorage,
+        layout: &Layout,
+        weight: (&CpuStorage, &Layout),
+        bias: Option<(&CpuStorage, &Layout)>,
+    ) -> Result<(CpuStorage, Shape)> {
+        match src {
+            CpuStorage::BF16(src) => self.cpu_rows(src, layout, weight, bias),
+            CpuStorage::F16(src) => self.cpu_rows(src, layout, weight, bias),
+            CpuStorage::F32(src) => self.cpu_rows(src, layout, weight, bias),
+            _ => {
+                use crate::backend::BackendStorage;
+                crate::bail!("unsupported dtype for layer norm {:?}", src.dtype())
+            }
+        }
+    }
+
+    fn cpu_rows<
+        T: crate::WithDType
+            + num_traits::Float
+            + num_traits::AsPrimitive<f32>
+            + num_traits::FromPrimitive,
+    >(
+        &self,
+        src: &[T],
+        layout: &Layout,
+        (alpha, alpha_layout): (&CpuStorage, &Layout),
+        beta: Option<(&CpuStorage, &Layout)>,
+    ) -> Result<(CpuStorage, Shape)> {
+        let src = match layout.contiguous_offsets() {
+            None => crate::bail!("input has to be contiguous"),
+            Some((o1, o2)) => &src[o1..o2],
+        };
+        let alpha = match alpha_layout.contiguous_offsets() {
+            None => crate::bail!("alpha has to be contiguous"),
+            Some((o1, o2)) => &alpha.as_slice::<T>()?[o1..o2],
+        };
+        let beta = match beta {
+            None => None,
+            Some((beta, layout)) => match layout.contiguous_offsets() {
+                None => crate::bail!("beta has to be contiguous"),
+                Some((o1, o2)) => Some(&beta.as_slice::<T>()?[o1..o2]),
+            },
+        };
+        let el_count = layout.shape().elem_count();
+        let dims = layout.shape().dims();
+        let dim_m1 = dims[dims.len() - 1];
+        // each row is written whole before a read, so not zeroed first (one thread zeroing it held the rest)
+        let mut dst = Vec::with_capacity(el_count);
+        // SAFETY: T is plain old data, as alloc_uninit takes it
+        #[allow(clippy::uninit_vec)]
+        unsafe {
+            dst.set_len(el_count)
+        };
+        src.par_chunks(dim_m1)
+            .zip(dst.par_chunks_mut(dim_m1))
+            .for_each(|(src, dst)| {
+                // f64, or a mean far from zero cancels the variance's digits
+                let mut sum = 0f64;
+                let mut sum2 = 0f64;
+                for v in src {
+                    let v = f64::from(v.as_());
+                    sum += v;
+                    sum2 += v * v;
+                }
+                let mean = sum / dim_m1 as f64;
+                let var = (sum2 / dim_m1 as f64 - mean * mean).max(0.);
+                let inv_std = (var + f64::from(self.eps)).sqrt().recip() as f32;
+                let mean = mean as f32;
+                let scaled = |s: &T, alpha: &T| (s.as_() - mean) * inv_std * alpha.as_();
+                let round = |d: f32| T::from_f32(d).unwrap_or_else(T::nan);
+                let rows = dst.iter_mut().zip(src).zip(alpha);
+                match beta {
+                    Some(beta) => {
+                        for (((d, s), alpha), beta) in rows.zip(beta) {
+                            *d = round(scaled(s, alpha) + beta.as_());
+                        }
+                    }
+                    None => {
+                        for ((d, s), alpha) in rows {
+                            *d = round(scaled(s, alpha));
+                        }
+                    }
+                }
+            });
+        let storage = crate::WithDType::to_cpu_storage_owned(dst);
+        Ok((storage, Shape::from_dims(dims)))
+    }
+
+    #[cfg(feature = "metal")]
+    fn on_metal(
+        &self,
+        src: &crate::MetalStorage,
+        layout: &Layout,
+        weight: (&crate::MetalStorage, &Layout),
+        bias: Option<(&crate::MetalStorage, &Layout)>,
+    ) -> Result<(crate::MetalStorage, Shape)> {
+        let contiguous = |(_, l): (_, &Layout)| l.is_contiguous();
+        if !(layout.is_contiguous() && contiguous(weight) && bias.is_none_or(contiguous)) {
+            crate::bail!("Non contiguous layernorm is not implemented");
+        }
+        const NAMES: [&str; 3] = ["layer_norm_f32", "layer_norm_f16", "layer_norm_bf16"];
+        const NO_BIAS_NAMES: [&str; 3] = [
+            "layer_norm_no_bias_f32",
+            "layer_norm_no_bias_f16",
+            "layer_norm_no_bias_bf16",
+        ];
+        let names = if bias.is_some() { NAMES } else { NO_BIAS_NAMES };
+        let out = src.row_norm(names, layout, weight, bias, self.eps)?;
+        Ok((out, layout.shape().clone()))
+    }
+}
+
+// with no bias, on the CPU and Metal only
+impl crate::CustomOp2 for LayerNorm {
+    fn name(&self) -> &'static str {
+        "layer-norm-no-bias"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        self.on_cpu(s1, l1, (s2, l2), None)
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &crate::MetalStorage,
+        l1: &Layout,
+        s2: &crate::MetalStorage,
+        l2: &Layout,
+    ) -> Result<(crate::MetalStorage, Shape)> {
+        self.on_metal(s1, l1, (s2, l2), None)
+    }
+}
+
 impl crate::CustomOp3 for LayerNorm {
     fn name(&self) -> &'static str {
         "layer-norm"
@@ -982,82 +1125,7 @@ impl crate::CustomOp3 for LayerNorm {
         s3: &CpuStorage,
         l3: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
-        use crate::backend::BackendStorage;
-
-        let eps = self.eps;
-        fn inner<
-            T: crate::WithDType
-                + num_traits::Float
-                + num_traits::AsPrimitive<f32>
-                + num_traits::FromPrimitive,
-        >(
-            src: &[T],
-            layout: &Layout,
-            alpha: &[T],
-            alpha_layout: &Layout,
-            beta: &[T],
-            beta_layout: &Layout,
-            eps: f32,
-        ) -> Result<(CpuStorage, Shape)> {
-            let src = match layout.contiguous_offsets() {
-                None => crate::bail!("input has to be contiguous"),
-                Some((o1, o2)) => &src[o1..o2],
-            };
-            let alpha = match alpha_layout.contiguous_offsets() {
-                None => crate::bail!("alpha has to be contiguous"),
-                Some((o1, o2)) => &alpha[o1..o2],
-            };
-            let beta = match beta_layout.contiguous_offsets() {
-                None => crate::bail!("beta has to be contiguous"),
-                Some((o1, o2)) => &beta[o1..o2],
-            };
-            let el_count = layout.shape().elem_count();
-            let dims = layout.shape().dims();
-            let dim_m1 = dims[dims.len() - 1];
-            // each row is written whole before a read, so not zeroed first (one thread zeroing it held the rest)
-            let mut dst = Vec::with_capacity(el_count);
-            // SAFETY: T is plain old data, as alloc_uninit takes it
-            #[allow(clippy::uninit_vec)]
-            unsafe {
-                dst.set_len(el_count)
-            };
-            src.par_chunks(dim_m1)
-                .zip(dst.par_chunks_mut(dim_m1))
-                .for_each(|(src, dst)| {
-                    // f64, or a mean far from zero cancels the variance's digits
-                    let mut sum = 0f64;
-                    let mut sum2 = 0f64;
-                    for v in src {
-                        let v = f64::from(v.as_());
-                        sum += v;
-                        sum2 += v * v;
-                    }
-                    let mean = sum / dim_m1 as f64;
-                    let var = (sum2 / dim_m1 as f64 - mean * mean).max(0.);
-                    let inv_std = (var + f64::from(eps)).sqrt().recip() as f32;
-                    let mean = mean as f32;
-                    for ((d, s), (alpha, beta)) in
-                        dst.iter_mut().zip(src.iter()).zip(alpha.iter().zip(beta))
-                    {
-                        let alpha = alpha.as_();
-                        let beta = beta.as_();
-                        let d_ = (s.as_() - mean) * inv_std * alpha + beta;
-                        *d = T::from_f32(d_).unwrap_or_else(T::nan);
-                    }
-                });
-            let storage = crate::WithDType::to_cpu_storage_owned(dst);
-            Ok((storage, Shape::from_dims(dims)))
-        }
-
-        use CpuStorage as C;
-        match (s1, s2, s3) {
-            (C::BF16(s1), C::BF16(s2), C::BF16(s3)) => {
-                inner::<half::bf16>(s1, l1, s2, l2, s3, l3, eps)
-            }
-            (C::F16(s1), C::F16(s2), C::F16(s3)) => inner::<half::f16>(s1, l1, s2, l2, s3, l3, eps),
-            (C::F32(s1), C::F32(s2), C::F32(s3)) => inner::<f32>(s1, l1, s2, l2, s3, l3, eps),
-            _ => crate::bail!("unsupported dtype for rmsnorm {:?}", s1.dtype()),
-        }
+        self.on_cpu(s1, l1, (s2, l2), Some((s3, l3)))
     }
 
     #[cfg(feature = "cuda")]
@@ -1149,12 +1217,7 @@ impl crate::CustomOp3 for LayerNorm {
         s3: &crate::MetalStorage,
         l3: &Layout,
     ) -> Result<(crate::MetalStorage, Shape)> {
-        if !(l1.is_contiguous() && l2.is_contiguous() && l3.is_contiguous()) {
-            crate::bail!("Non contiguous layernorm is not implemented");
-        }
-        const NAMES: [&str; 3] = ["layer_norm_f32", "layer_norm_f16", "layer_norm_bf16"];
-        let out = s1.row_norm(NAMES, l1, &[(s2, l2), (s3, l3)], self.eps)?;
-        Ok((out, l1.shape().clone()))
+        self.on_metal(s1, l1, (s2, l2), Some((s3, l3)))
     }
 }
 
@@ -1171,6 +1234,18 @@ pub fn layer_norm(xs: &Tensor, alpha: &Tensor, beta: &Tensor, eps: f32) -> Resul
         )
     }
     xs.apply_op3_no_bwd(alpha, beta, &LayerNorm { eps })
+}
+
+/// [`layer_norm`] with no bias, on the CPU and Metal; [`crate::nn::LayerNorm`] composes it elsewhere.
+pub(crate) fn layer_norm_no_bias(xs: &Tensor, alpha: &Tensor, eps: f32) -> Result<Tensor> {
+    if xs.dim(D::Minus1)? != alpha.dims1()? {
+        crate::bail!(
+            "shape mismatch in layer-norm src: {:?} alpha: {:?}",
+            xs.shape(),
+            alpha.shape()
+        )
+    }
+    xs.apply_op2_no_bwd(alpha, &LayerNorm { eps })
 }
 
 // https://pytorch.org/docs/stable/generated/torch.nn.PixelShuffle.html
@@ -1704,6 +1779,72 @@ mod tests {
         Ok(())
     }
 
+    fn check_layer_norm_of_any_layout(device: &Device) -> Result<()> {
+        const EPS: f64 = 1e-6;
+        const SLACK: f64 = 1.05;
+        // a few of f32's roundings of a row's largest value, which dividing by the deviation scales
+        const ROW_ERROR: f64 = 1e-6;
+        const PLANE: usize = 6;
+        for dim in [1, 5, 33, 257] {
+            let base = Tensor::randn(0.5f32, 2., (3, 4, PLANE, dim), &Device::Cpu)?;
+            let alpha = Tensor::rand(0.5f32, 2., dim + 2 * PLANE, &Device::Cpu)?;
+            let beta = Tensor::randn(0f32, 0.1, dim + 2 * PLANE, &Device::Cpu)?;
+            for (dtype, half_ulp) in [
+                (DType::F32, 1e-5),
+                (DType::F16, f64::powi(2., -11)),
+                (DType::BF16, f64::powi(2., -8)),
+            ] {
+                let on = |t: &Tensor| t.to_dtype(dtype)?.to_device(device);
+                let base = on(&base)?;
+                let (alpha, beta) = (on(&alpha)?, on(&beta)?);
+                let layouts = [
+                    ("rank 1", base.get(1)?.get(2)?.get(3)?),
+                    ("rank 2", base.get(2)?.get(1)?),
+                    ("rank 3", base.get(1)?),
+                    ("rank 4", base.clone()),
+                    ("narrowed rows", base.narrow(2, 1, 4)?),
+                    ("narrowed columns", base.narrow(3, dim / 2, dim - dim / 2)?),
+                    ("swapped rows", base.transpose(1, 2)?),
+                    ("channels first", base.permute((0, 3, 1, 2))?),
+                    (
+                        "broadcast",
+                        base.narrow(1, 1, 1)?.broadcast_as(base.shape())?,
+                    ),
+                ];
+                for (layout, xs) in layouts {
+                    let width = xs.dim(D::Minus1)?;
+                    let (alpha, beta) = (alpha.narrow(0, 2, width)?, beta.narrow(0, 1, width)?);
+                    // the CPU has no f64 kernel, so f64 composes the reference
+                    let wide = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F64);
+                    let x = wide(&xs)?;
+                    let centered = x.broadcast_sub(&x.mean_keepdim(D::Minus1)?)?;
+                    let std = (centered.sqr()?.mean_keepdim(D::Minus1)? + EPS)?.sqrt()?;
+                    let largest = x.abs()?.max_keepdim(D::Minus1)?;
+                    let floor = ((largest / std)? * ROW_ERROR)?;
+                    for bias in [None, Some(beta)] {
+                        let norm = |weight: Tensor, bias: Option<Tensor>| match bias {
+                            Some(bias) => LayerNorm::new(weight, bias, EPS),
+                            None => LayerNorm::new_no_bias(weight, EPS),
+                        };
+                        let reference = norm(wide(&alpha)?, bias.as_ref().map(wide).transpose()?);
+                        let want = reference.forward(&x)?;
+                        let biased = bias.is_some();
+                        let got = norm(alpha.clone(), bias).forward(&xs)?;
+                        assert_eq!((got.dtype(), got.dims()), (dtype, xs.dims()));
+                        let allowed = (want.abs()? * (half_ulp * SLACK))?.broadcast_add(&floor)?;
+                        let worst = (wide(&got)? - &want)?.abs()?.div(&allowed)?.max_all()?;
+                        let worst = worst.to_scalar::<f64>()?;
+                        assert!(
+                            worst <= 1.,
+                            "{layout} {dtype:?} dim {dim} bias {biased}: {worst} of one rounding"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     // their variance is 0, and a rounding below it had no square root
     fn check_layer_norm_of_equal_values(device: &Device) -> Result<()> {
         for dim in [768, 4096] {
@@ -1721,6 +1862,7 @@ mod tests {
     #[test]
     fn layer_norm_rounds_once() -> Result<()> {
         check_layer_norm_rounds_once(&Device::Cpu)?;
+        check_layer_norm_of_any_layout(&Device::Cpu)?;
         check_layer_norm_of_equal_values(&Device::Cpu)
     }
 
@@ -1731,11 +1873,16 @@ mod tests {
             return Ok(());
         };
         check_layer_norm_rounds_once(&metal)?;
+        check_layer_norm_of_any_layout(&metal)?;
         check_layer_norm_of_equal_values(&metal)?;
         let empty = Tensor::zeros((0, 8), DType::BF16, &metal)?;
         let ones = Tensor::ones(8, DType::BF16, &metal)?;
         assert_eq!(
             super::layer_norm(&empty, &ones, &ones, 1e-5)?.dims(),
+            [0, 8]
+        );
+        assert_eq!(
+            super::layer_norm_no_bias(&empty, &ones, 1e-5)?.dims(),
             [0, 8]
         );
         Ok(())
