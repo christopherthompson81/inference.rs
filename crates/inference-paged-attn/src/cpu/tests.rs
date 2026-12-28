@@ -331,6 +331,50 @@ fn rows_attend_and_gather_as_the_portable_kernels() -> Result<()> {
     Ok(())
 }
 
+// A decode step's attention over blocks of rows against the same rows in one run, as the plain cache keeps them.
+#[test]
+#[ignore = "benchmark"]
+fn row_decode_throughput() -> Result<()> {
+    const LAYERS: usize = 28;
+    const BLOCK: usize = 32;
+    const STEPS: usize = 40;
+    let (heads, kv_heads, head_size) = (16, 8, 128);
+    let cpu = &Device::Cpu;
+    let q = rand(&[1, heads, head_size], 1)?;
+    for len in [128usize, 1024, 3072, 8192] {
+        let layouts = [len, BLOCK].map(|block| {
+            let blocks = len / block;
+            let row = rand(&[blocks, kv_heads, block, head_size], 2)?.to_dtype(DType::F16)?;
+            let caches = (0..LAYERS)
+                .map(|_| Ok((row.copy()?, row.copy()?)))
+                .collect::<Result<Vec<_>>>()?;
+            Ok::<_, inference_tensor::Error>((
+                caches,
+                table_tensor(&[(0..blocks as u32).collect()])?,
+            ))
+        });
+        let lens = Tensor::new(&[len as u32], cpu)?;
+        let mut best = [f64::INFINITY; 2];
+        for _ in 0..STEPS {
+            for (layout, best) in layouts.iter().zip(&mut best) {
+                let (caches, table) = layout.as_ref().unwrap();
+                let start = std::time::Instant::now();
+                for (k, v) in caches {
+                    paged_attention(
+                        &q, None, None, k, v, table, &lens, None, len, 0.09, NO_SOFTCAP, None, None,
+                    )?;
+                }
+                *best = best.min(start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        println!(
+            "{len} positions: one run {:.2} ms, blocks {:.2} ms",
+            best[0], best[1]
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn copy_blocks_duplicates_the_source_block() -> Result<()> {
     let f = fixture(DType::F32)?;
