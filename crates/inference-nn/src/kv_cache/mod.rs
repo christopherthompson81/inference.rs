@@ -128,7 +128,9 @@ pub fn cpu_kv_f16() -> bool {
             && std::arch::is_aarch64_feature_detected!("fhm");
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let fast = false;
-        let on = fast && std::env::var(CPU_KV_F32_ENV).map_or(true, |v| v == "0");
+        let on = fast
+            && !inference_tensor::quantized::cpu_exact()
+            && std::env::var(CPU_KV_F32_ENV).map_or(true, |v| v == "0");
         if on {
             tracing::info!("Using f16 KV cache on CPU (set INFERENCE_RS_CPU_KV_F32=1 for f32).");
         }
