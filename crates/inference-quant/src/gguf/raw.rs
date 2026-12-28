@@ -1137,13 +1137,17 @@ impl GgufRawMatMul {
 
 #[cfg(feature = "metal")]
 impl GgufRawMatMul {
-    // NVFP4's kernels take the scales and bias too, so that their output rounds once
-    fn metal_nvfp4(&self, a: &Tensor) -> Option<crate::nvfp4::metal_ops::Weight<'_>> {
+    // the FP4 kernels take the scales and bias too, so that their output rounds once
+    fn metal_fp4(&self, a: &Tensor) -> Option<crate::fp4_metal::Weight<'_>> {
         let RawStorage::Metal(blocks) = &self.w.storage else {
             return None;
         };
-        if self.w.ty != GgufType::Nvfp4
-            || !a.device().is_metal()
+        let format = match self.w.ty {
+            GgufType::Nvfp4 => crate::metal_kernels::Fp4Format::Nvfp4,
+            GgufType::Mxfp4 => crate::metal_kernels::Fp4Format::Mxfp4,
+            _ => return None,
+        };
+        if !a.device().is_metal()
             || !matches!(a.dtype(), DType::BF16 | DType::F16 | DType::F32)
             || a.elem_count() == 0
         {
@@ -1154,8 +1158,9 @@ impl GgufRawMatMul {
             [rows, cols] => (1, rows, cols),
             _ => return None,
         };
-        Some(crate::nvfp4::metal_ops::Weight {
-            codes: crate::nvfp4::metal_ops::Codes::Gguf(blocks),
+        Some(crate::fp4_metal::Weight {
+            format,
+            codes: crate::fp4_metal::Codes::Gguf(blocks),
             dims,
             scale: self.scale.unwrap_or(1.0),
             scales: self.expert_scales.as_ref().or(self.row_scales.as_ref()),
@@ -1326,13 +1331,13 @@ impl QuantMethod for GgufRawMatMul {
     // One expert dequantized at a time, then its matmul over the inputs routed to it; `a` is per token or per slot
     fn gather_forward_raw(&self, a: &Tensor, indices: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "metal")]
-        if let Some(w) = self.metal_nvfp4(a) {
+        if let Some(w) = self.metal_fp4(a) {
             let k = indices.dim(inference_tensor::D::Minus1)?;
             let tokens = indices.elem_count() / k;
             let mut out_dims = indices.dims().to_vec();
             out_dims.push(w.dims.1);
             let x = a.reshape((tokens, (), w.dims.2))?;
-            return crate::nvfp4::metal_ops::gather(&w, &x, &indices.reshape((tokens, k))?)?
+            return crate::fp4_metal::gather(&w, &x, &indices.reshape((tokens, k))?)?
                 .reshape(out_dims);
         }
         // F16 sums overflow as in `forward_raw`
@@ -1419,9 +1424,9 @@ impl QuantMethod for GgufRawMatMul {
 
     fn forward_raw(&self, a: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "metal")]
-        if let Some(w) = self.metal_nvfp4(a) {
+        if let Some(w) = self.metal_fp4(a) {
             self.stats.process(a)?;
-            return crate::nvfp4::metal_ops::matmul(&w, a);
+            return crate::fp4_metal::matmul(&w, a);
         }
         // the blocks' values run to 2688 before their row's scale, past what F16 sums hold
         if a.dtype() != DType::F32 && (self.row_scales.is_some() || exact_on(a)) {
