@@ -43,7 +43,6 @@ const F32_LOGPROB_TOLERANCE: f32 = 1e-2;
 // A CPU run repeats exactly.
 const CPU_PIN_TOLERANCE: f32 = 1e-5;
 // The paged kernel sums a row in another order than the plain cache's attention.
-#[cfg(not(all(feature = "cuda", target_family = "unix")))]
 const CPU_PAGED_TOLERANCE: f32 = 1e-4;
 // Cached KV comes from a different prefill than a recompute, so logprobs match only to rounding.
 const CACHED_LOGPROB_TOLERANCE: f32 = 1e-3;
@@ -232,8 +231,7 @@ async fn a_repeated_prompt_hits_the_prefix_cache() -> anyhow::Result<()> {
     Ok(())
 }
 
-// Every build but CUDA's; alone in its process, for the environment it sets.
-#[cfg(not(all(feature = "cuda", target_family = "unix")))]
+// Alone in its process, for the environment it sets.
 #[tokio::test]
 async fn paged_attention_on_the_cpu_answers_as_the_plain_cache() -> anyhow::Result<()> {
     unsafe {

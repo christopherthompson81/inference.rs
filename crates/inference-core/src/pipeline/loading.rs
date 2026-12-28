@@ -80,7 +80,7 @@ pub(crate) fn materialize_device_mapper(
         && !devices.iter().all(|device| serves(config, device))
     {
         inference_nn::utils::drop_paged_attn(
-            "Device mapping places layers where this build has no PagedAttention backend (a CUDA build on the CPU, or the CPU beside a GPU), disabling PagedAttention.",
+            "Device mapping places layers where this build has no PagedAttention backend, disabling PagedAttention.",
         )?;
         *paged_attn_config = None;
     }
@@ -90,6 +90,41 @@ pub(crate) fn materialize_device_mapper(
         layer_devices,
         dtype,
     })
+}
+
+/// Turns PagedAttention off when a CPU layer would run a layout that only GPU paged kernels serve (MLA latents or
+/// unattended sparse-attention indexer caches).
+fn drop_paged_attention_cpu_lacks(
+    layer_devices: &[Option<Device>],
+    model: &dyn ModelConfigLike,
+    paged_attn_config: &mut Option<PagedAttentionConfig>,
+) -> Result<()> {
+    let any_cpu = layer_devices
+        .iter()
+        .any(|d| d.as_ref().is_some_and(Device::is_cpu));
+    if !any_cpu {
+        return Ok(());
+    }
+    let unsupported = (0..model.num_layers()).any(|layer| {
+        let on_cpu = layer_devices
+            .get(layer)
+            .and_then(Option::as_ref)
+            .is_some_and(Device::is_cpu);
+        let mla = matches!(
+            model.kv_cache_layout_for_layer(layer),
+            crate::paged_attention::KvCacheLayout::Mla { .. }
+        );
+        let unattended_indexer =
+            model.layer_has_paged_kv_cache(layer) && !model.layer_is_attended(layer);
+        (on_cpu && mla) || unattended_indexer
+    });
+    if unsupported {
+        inference_nn::utils::drop_paged_attn(
+            "CPU PagedAttention does not support MLA latent or sparse-attention indexer caches, disabling PagedAttention.",
+        )?;
+        *paged_attn_config = None;
+    }
+    Ok(())
 }
 
 /// Turns PagedAttention off for a model whose heads Vulkan's paged kernels do not take, which its plain cache serves.
@@ -1791,6 +1826,11 @@ pub(crate) fn open_load_session(
         },
         paged_attn_config,
     )?;
+
+    if paged_attn_config.is_some() {
+        let model_cfg = mapped.model_config(config)?;
+        drop_paged_attention_cpu_lacks(&layer_devices, model_cfg.as_ref(), paged_attn_config)?;
+    }
 
     if crate::using_flash_attn() {
         inference_quant::log::once_log_info("FlashAttention is enabled.");
