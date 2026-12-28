@@ -290,6 +290,9 @@ fn infer_kind(config: &str, sentence_transformers: bool) -> Result<TuneKind> {
     struct AutoConfig {
         architectures: Vec<String>,
     }
+    if inference_nn::loaders::loader_named_by_text_config(config).is_some() {
+        return Ok(TuneKind::Multimodal);
+    }
     let cfg: AutoConfig = serde_json::from_str(config)?;
     if cfg.architectures.len() != 1 {
         anyhow::bail!("Expected exactly one architecture in config");

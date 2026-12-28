@@ -55,6 +55,32 @@ impl VitShape {
     }
 }
 
+/// The cosines and sines each token's queries and keys turn by.
+pub enum VitRope {
+    /// `(tokens, head_dim / 2)`: an angle for each neighbouring pair.
+    Pairs(Tensor, Tensor),
+    /// `(tokens, head_dim)`: an angle for each value, so that the two of a pair may differ.
+    Values(Tensor, Tensor),
+}
+
+impl VitRope {
+    fn turn(&self, q: &Tensor, k: &Tensor) -> Result<(Tensor, Tensor)> {
+        match self {
+            Self::Pairs(cos, sin) => apply_rotary_preselected_qk(q, k, cos, sin, false),
+            Self::Values(cos, sin) => Ok((turn_values(q, cos, sin)?, turn_values(k, cos, sin)?)),
+        }
+    }
+}
+
+fn turn_values(xs: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+    let (batch, heads, tokens, head_dim) = xs.dims4()?;
+    let single = xs.to_dtype(DType::F32)?;
+    let pairs = single.reshape((batch, heads, tokens, head_dim / 2, 2))?;
+    let (first, second) = (pairs.narrow(4, 0, 1)?, pairs.narrow(4, 1, 1)?);
+    let crossed = Tensor::cat(&[&second.neg()?, &first], 4)?.reshape(xs.shape())?;
+    (single.broadcast_mul(cos)? + crossed.broadcast_mul(sin)?)?.to_dtype(xs.dtype())
+}
+
 enum Qkv {
     Split([Linear; QKV]),
     Fused(Linear),
@@ -112,7 +138,7 @@ impl VitLayer {
         })
     }
 
-    fn attention(&self, xs: &Tensor, rope: Option<&(Tensor, Tensor)>) -> Result<Tensor> {
+    fn attention(&self, xs: &Tensor, rope: Option<&VitRope>) -> Result<Tensor> {
         let (batch, tokens, hidden) = xs.dims3()?;
         let heads = |xs: Tensor| {
             xs.reshape((batch, tokens, self.shape.num_heads, ()))?
@@ -128,8 +154,8 @@ impl VitLayer {
             }
         };
         let (mut q, mut k, v) = (heads(q)?, heads(k)?, heads(v)?);
-        if let Some((cos, sin)) = rope {
-            (q, k) = apply_rotary_preselected_qk(&q, &k, cos, sin, false)?;
+        if let Some(rope) = rope {
+            (q, k) = rope.turn(&q, &k)?;
         }
         #[allow(clippy::cast_precision_loss)]
         let params = SdpaParams {
@@ -146,8 +172,8 @@ impl VitLayer {
             .forward(&out.transpose(1, 2)?.reshape((batch, tokens, hidden))?)
     }
 
-    /// `xs` is `(batch, tokens, hidden)`; `rope` the cosines and sines of each token's neighbouring pairs.
-    pub fn forward(&self, xs: &Tensor, rope: Option<&(Tensor, Tensor)>) -> Result<Tensor> {
+    /// `xs` is `(batch, tokens, hidden)`.
+    pub fn forward(&self, xs: &Tensor, rope: Option<&VitRope>) -> Result<Tensor> {
         let scaled = |xs: Tensor, sublayer: usize| match &self.layer_scales {
             Some(scales) => xs.broadcast_mul(&scales[sublayer]),
             None => Ok(xs),
@@ -201,9 +227,16 @@ pub fn column_row_rope(
     head_dim: usize,
     theta: f64,
     vb: &ShardedVarBuilder,
-) -> Result<(Tensor, Tensor)> {
-    let dtype = vb.dtype();
-    grid_rope(grid, FirstAxis::Column, head_dim, theta, dtype, vb.device())
+) -> Result<VitRope> {
+    let (cos, sin) = grid_rope(
+        grid,
+        FirstAxis::Column,
+        head_dim,
+        theta,
+        vb.dtype(),
+        vb.device(),
+    )?;
+    Ok(VitRope::Pairs(cos, sin))
 }
 
 /// The cosines and sines of a `(rows, columns)` grid's tokens, half of each head's pairs turned by either axis.

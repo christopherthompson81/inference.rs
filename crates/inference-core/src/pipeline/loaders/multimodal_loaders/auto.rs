@@ -20,6 +20,11 @@ impl AutoMultimodalLoader {
             return Ok(MultimodalLoaderType::Voxtral);
         }
 
+        if let Some(tp) = inference_nn::loaders::loader_named_by_text_config(config) {
+            once_log_debug(format!("Automatic loader type determined to be `{tp}`"));
+            return Ok(tp);
+        }
+
         if auto_cfg.architectures.len() != 1 {
             anyhow::bail!("Expected exactly one architecture in config");
         }

@@ -848,6 +848,12 @@ macro_rules! multimodal_loader_table {
                 loader: LightOnOcrLoader,
                 feature: "models-qwen",
             },
+            MageVl {
+                cli: "mage_vl",
+                hf: "MageVLForConditionalGeneration" | "LlavaOnevision2ForConditionalGeneration",
+                loader: MageVlLoader,
+                feature: "models-qwen",
+            },
             JanusPro {
                 cli: "janus_pro",
                 hf: "JanusForConditionalGeneration",
@@ -1106,4 +1112,17 @@ impl MultimodalLoaderType {
                 | Self::MuseSpark
         )
     }
+}
+
+/// The multimodal loader of a config that names its class in `text_config` alone, as Mage-VL-Cowork's does.
+pub fn loader_named_by_text_config(config: &str) -> Option<MultimodalLoaderType> {
+    let config: serde_json::Value = serde_json::from_str(config).ok()?;
+    if config
+        .get("architectures")
+        .is_some_and(|named| !named.is_null())
+    {
+        return None;
+    }
+    let class = config["text_config"]["architectures"][0].as_str()?;
+    MultimodalLoaderType::from_causal_lm_name(class).ok()
 }

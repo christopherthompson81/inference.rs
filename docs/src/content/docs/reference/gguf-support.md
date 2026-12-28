@@ -116,6 +116,7 @@ files when the repository and GGUF metadata identify them unambiguously. The dir
 | HunyuanVL and HunyuanOCR | `hunyuan_vl` (projector `hunyuanvl`) |
 | Idefics3 and SmolVLM | `llama` |
 | InternVL 2.5, 3 and 3.5 | `internlm2`, `llama`, `qwen2`, `qwen3`, `qwen3moe` (projector `internvl`) |
+| Mage-VL and Mage-VL-Cowork | `qwen3` (projector `magevl`) |
 | MiniCPM-V 4.6 and 4.7, MiniCPM-OCR 1.0 | `qwen35`, `qwen35moe` (projectors `minicpmv4_6`, `minicpmv4_7`, `minicpm_ocr_1_0`) |
 | Mistral 3 and Pixtral | `mistral3` |
 | Llama 4 | `llama4` |

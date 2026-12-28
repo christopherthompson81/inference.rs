@@ -47,6 +47,7 @@ mod higgs_audio;
 mod internvl;
 mod lighton_ocr;
 mod llada_moe;
+mod mage_vl;
 mod minicpm_o;
 mod minicpm_v;
 mod muse_glimmer;
@@ -82,6 +83,7 @@ pub use higgs_audio::*;
 pub use internvl::*;
 pub use lighton_ocr::*;
 pub use llada_moe::*;
+pub use mage_vl::*;
 pub use minicpm_o::*;
 pub use minicpm_v::*;
 pub use muse_glimmer::*;
@@ -128,6 +130,7 @@ inference_nn::boxed_loaders!(
     Exaone4_5Loader,
     InternVlLoader,
     LightOnOcrLoader,
+    MageVlLoader,
     MiniCpmOLoader,
     MiniCpmVLoader,
     MuseGlimmerLoader,

@@ -77,7 +77,7 @@ const KEPT_TOLERANCE: f32 = if cfg!(feature = "cuda") { 5e-2 } else { 1e-3 };
 // shorter than the prompts, whose pictures it splits or not
 const CHUNK: usize = 32;
 
-const VIDEO_MODELS: [&str; 22] = [
+const VIDEO_MODELS: [&str; 24] = [
     "qwen2_vl",
     "qwen2_5_vl",
     "qwen3_vl",
@@ -100,6 +100,8 @@ const VIDEO_MODELS: [&str; 22] = [
     "ling3_vl",
     "lfm3_vl",
     "lfm3_omni",
+    "mage_vl",
+    "mage_vl_cowork",
 ];
 
 // the model reads video, but this checkpoint's chat template gives it no place
@@ -112,7 +114,7 @@ fn refused(name: &str, video: bool) -> Vec<Size> {
         | "paddleocr_vl" | "glm4v" | "glm_ocr" | "minimax_m3_vl" | "sensenova_u1"
         | "qwen3_omni" | "qwen2_5_omni" | "mimo_v2_mm" | "ling3_vl" | "lfm3_vl" | "lfm3_omni"
         | "hunyuan_vl" | "hy4_flash_vl" | "lighton_ocr3" | "dots_ocr" | "dots3_note"
-        | "sarashina2_vision" => THIN.to_vec(),
+        | "sarashina2_vision" | "mage_vl" | "mage_vl_cowork" => THIN.to_vec(),
         "nemotron_omni" if !video => THIN.to_vec(),
         "deepseek_ocr" | "deepseek_v4_vl" => TALL.to_vec(),
         "lighton_ocr" => [&THIN[..], &SMALL[..]].concat(),

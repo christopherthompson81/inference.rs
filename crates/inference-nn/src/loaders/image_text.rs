@@ -19,7 +19,7 @@ use crate::utils::varbuilder_utils::DeviceForLoadTensor;
 use super::{
     AutoDeviceMapQuantization, DecoderLayerShape, DeviceMappedModelLoader, IsqModelLoader,
     Modalities, MultimodalModelLoader, MultimodalPromptPrefixer, NonMappedSubModel,
-    SupportedModality, isq_regexes, language_model_pack_factors, layer_indexed_device,
+    SupportedModality, isq_regexes, language_model_pack_factors_with_aliases, layer_indexed_device,
 };
 
 /// What sizing and quantizing need to know of a decoder's layers.
@@ -109,12 +109,8 @@ pub struct ImageTextLayout {
 }
 
 impl ImageTextLayout {
-    fn embeddings(&self) -> String {
-        format!(
-            "{}.{}.weight",
-            self.text,
-            self.layer.module_names().embed_tokens
-        )
+    fn embeddings(&self, text: &str) -> String {
+        format!("{text}.{}.weight", self.layer.module_names().embed_tokens)
     }
 
     fn head(&self) -> String {
@@ -125,6 +121,10 @@ impl ImageTextLayout {
 /// A model of an image tower and a text decoder; every loader trait follows from this one.
 pub trait ImageTextLoader: Send + Sync {
     fn layout(&self, config: &str) -> Result<ImageTextLayout>;
+    /// Another prefix that some of its checkpoints have in place of the layout's `text`.
+    fn other_text(&self) -> Option<&'static str> {
+        None
+    }
     /// What stands for each image, on a line of its own, where the chat template takes plain text.
     fn image_text(&self) -> Option<&'static str> {
         None
@@ -167,6 +167,12 @@ pub trait ImageTextLoader: Send + Sync {
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn MultimodalModel + Send + Sync>>;
+}
+
+fn text_prefixes<T: ImageTextLoader>(loader: &T, layout: &ImageTextLayout) -> Vec<&'static str> {
+    std::iter::once(layout.text)
+        .chain(loader.other_text())
+        .collect()
 }
 
 struct ImageTextPrefixer {
@@ -271,8 +277,10 @@ impl<T: ImageTextLoader> MultimodalModelLoader for T {
         loading_isq: bool,
     ) -> Result<Arc<dyn Fn(String) -> DeviceForLoadTensor + Send + Sync + 'static>> {
         let layout = self.layout(config)?;
+        let texts = text_prefixes(self, &layout);
+        let texts = texts.into_iter().map(regex::escape).collect::<Vec<_>>();
         layer_indexed_device(
-            &format!(r"^{}\.layers\.(\d+)\.", regex::escape(layout.text)),
+            &format!(r"^(?:{})\.layers\.(\d+)\.", texts.join("|")),
             layout.num_layers,
             loading_isq,
         )
@@ -283,19 +291,28 @@ impl<T: ImageTextLoader> IsqModelLoader for T {
     fn promoted_isq_predicates(&self, config: &str) -> Result<Vec<Regex>> {
         let layout = self.layout(config)?;
         let exact = |name: String| format!("^{}$", regex::escape(&name));
-        isq_regexes(&[exact(layout.embeddings()), exact(layout.head())])
+        let texts = text_prefixes(self, &layout);
+        let mut names = texts
+            .iter()
+            .map(|text| exact(layout.embeddings(text)))
+            .collect::<Vec<_>>();
+        names.push(exact(layout.head()));
+        isq_regexes(&names)
     }
 
     fn isq_layer_regexes(&self, config: &str) -> Result<Vec<Regex>> {
         let layout = self.layout(config)?;
-        let text = regex::escape(layout.text);
         let mut weights = vec![format!("^{}$", regex::escape(&layout.head()))];
         let modules = layout.layer.projections();
-        for layers in layout.layer.layer_paths() {
-            let layers = regex::escape(layers);
-            weights.extend(
-                (modules.iter()).map(|name| format!(r"^{text}\.{layers}\.(\d+)\.{name}\.weight$")),
-            );
+        for text in text_prefixes(self, &layout) {
+            let text = regex::escape(text);
+            for layers in layout.layer.layer_paths() {
+                let layers = regex::escape(layers);
+                weights.extend(
+                    (modules.iter())
+                        .map(|name| format!(r"^{text}\.{layers}\.(\d+)\.{name}\.weight$")),
+                );
+            }
         }
         isq_regexes(&weights)
     }
@@ -333,10 +350,14 @@ impl<T: ImageTextLoader> DeviceMappedModelLoader for T {
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
         let layout = self.layout(config)?;
-        let (embed_pack, head_pack) = language_model_pack_factors(
+        let embeddings = text_prefixes(self, &layout)
+            .into_iter()
+            .map(|text| layout.embeddings(text))
+            .collect::<Vec<_>>();
+        let (embed_pack, head_pack) = language_model_pack_factors_with_aliases(
             quantization,
-            &layout.embeddings(),
-            &layout.head(),
+            &embeddings.iter().map(String::as_str).collect::<Vec<_>>(),
+            &[&layout.head()],
             layout.tie_word_embeddings,
             dtype,
             weight_pack_factor,

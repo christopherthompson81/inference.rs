@@ -41,6 +41,7 @@ use super::{
     lighton_ocr_bindings::{self, build_lighton_ocr_bindings, synthesize_lighton_ocr_config},
     ling3_vl_bindings::{self, build_ling3_vl_bindings, synthesize_ling3_vl_config},
     llama4_bindings::build_llama4_bindings,
+    mage_vl_bindings::{self, build_mage_vl_bindings, synthesize_mage_vl_config},
     mimo_v2_mm_bindings::{self, build_mimo_v2_mm_bindings, synthesize_mimo_v2_mm_config},
     minicpm_v_bindings::{self, build_minicpm_v_bindings, synthesize_minicpm_v_config},
     minimax_m3_vision_bindings::{
@@ -110,6 +111,7 @@ pub enum NativeMultimodalGgufFamily {
     KimiK3,
     KimiVl,
     LightOnOcr,
+    MageVl,
     Cohere2Vision,
     Mistral3,
     MistralSmall4,
@@ -216,6 +218,7 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
                 | NativeMultimodalGgufFamily::Step3p7
                 | NativeMultimodalGgufFamily::CogVlm
                 | NativeMultimodalGgufFamily::LightOnOcr
+                | NativeMultimodalGgufFamily::MageVl
                 | NativeMultimodalGgufFamily::MistralSmall4
                 | NativeMultimodalGgufFamily::NemoChonkVl
                 | NativeMultimodalGgufFamily::Cohere2Vision
@@ -262,6 +265,7 @@ impl NativeMultimodalGgufFamily {
             Self::KimiK3 => MultimodalLoaderType::KimiK3Vl,
             Self::KimiVl => MultimodalLoaderType::KimiVl,
             Self::LightOnOcr => MultimodalLoaderType::LightOnOcr,
+            Self::MageVl => MultimodalLoaderType::MageVl,
             Self::Mistral3 => MultimodalLoaderType::Mistral3,
             Self::MistralSmall4 => MultimodalLoaderType::MistralSmall4,
             Self::NemoChonkVl => MultimodalLoaderType::NemoChonkVl,
@@ -332,6 +336,7 @@ impl NativeMultimodalGgufFamily {
             Self::JanusPro => synthesize_janus_pro_config(archive).map(Some),
             Self::Sarashina2Vision => synthesize_sarashina2_vision_config(archive).map(Some),
             Self::LightOnOcr => synthesize_lighton_ocr_config(archive).map(Some),
+            Self::MageVl => synthesize_mage_vl_config(archive).map(Some),
             Self::MistralSmall4 => synthesize_mistral_small4_config(archive).map(Some),
             Self::NemoChonkVl => synthesize_nemochonk_vl_config(archive).map(Some),
             Self::Cohere2Vision => synthesize_cohere2_vision_config(archive).map(Some),
@@ -379,6 +384,7 @@ impl NativeMultimodalGgufFamily {
             | Self::DotsOcr
             | Self::InternVl
             | Self::LightOnOcr
+            | Self::MageVl
             | Self::SenseNovaU1
             | Self::HunyuanVl
             | Self::Step3Vl
@@ -465,6 +471,7 @@ impl NativeMultimodalGgufFamily {
             Self::JanusPro => build_janus_pro_bindings(archive),
             Self::Sarashina2Vision => build_sarashina2_vision_bindings(archive),
             Self::LightOnOcr => build_lighton_ocr_bindings(archive),
+            Self::MageVl => build_mage_vl_bindings(archive),
             Self::MiniCpmV => build_minicpm_v_bindings(archive),
             Self::MinimaxM3Vl => build_minimax_m3_vl_bindings(archive),
             Self::MuseGlimmer => build_muse_glimmer_bindings(archive),
@@ -492,7 +499,7 @@ impl NativeMultimodalGgufFamily {
 }
 
 // (vision projector type, the text architecture it pairs with, family)
-const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 70] = [
+const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 71] = [
     (
         cohere2_vision_bindings::PROJECTOR,
         cohere2_vision_bindings::TEXT_ARCHITECTURE,
@@ -693,6 +700,11 @@ const FAMILY_NAMES: [(&str, &str, NativeMultimodalGgufFamily); 70] = [
         lighton_ocr_bindings::PROJECTOR,
         lighton_ocr_bindings::TEXT_ARCHITECTURE,
         NativeMultimodalGgufFamily::LightOnOcr,
+    ),
+    (
+        mage_vl_bindings::PROJECTOR,
+        mage_vl_bindings::TEXT_ARCHITECTURE,
+        NativeMultimodalGgufFamily::MageVl,
     ),
     (
         youtu_vl_bindings::PROJECTOR,
@@ -1070,6 +1082,12 @@ mod tests {
                 "qwen3",
                 "lightonocr",
                 NativeMultimodalGgufFamily::LightOnOcr,
+                RopePairing::HalfSplit,
+            ),
+            (
+                "qwen3",
+                "magevl",
+                NativeMultimodalGgufFamily::MageVl,
                 RopePairing::HalfSplit,
             ),
             (

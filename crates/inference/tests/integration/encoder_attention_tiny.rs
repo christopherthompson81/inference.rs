@@ -126,6 +126,7 @@ fn internvl(vb: ShardedVarBuilder, dev: &Device) -> anyhow::Result<Tensor> {
         pixels: image(dev)?,
         grid: (1, 1).into(),
         hash: 0,
+        frame: 0,
         token: 0,
     };
     Ok(InternVlTower::new(&cfg, TEXT_HIDDEN, &vb)?.encode(&image)?)
