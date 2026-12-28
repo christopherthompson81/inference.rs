@@ -16,7 +16,8 @@ use inference_nn::{
     gdn::RecurrentBatchKind,
     kv_cache::{
         AuxiliaryRecurrent, Dsv4CsaStream, Dsv4LayerKind, Dsv4LayerState, EitherCache, HybridCache,
-        HybridCacheConfig, HybridLayerType, KvCache, RecurrentLayerConfig, RecurrentStateSpec,
+        HybridCacheConfig, HybridLayerCache, HybridLayerType, KvCache, RecurrentLayerConfig,
+        RecurrentStateSpec,
     },
     layers::{Activation, RmsNorm, contains_tensor_or_uqff, embedding_with_legacy_tied_uqff},
     mhc::{HyperConnection, HyperHead, collapse, unweighted_rms_norm},
@@ -3055,12 +3056,20 @@ impl DeepseekV4 {
 
         let mut cache = self.cache.hybrid();
         // Direct non-pipeline calls start fresh when seqlen_offsets[bi] == 0.
-        if ctx.recurrent_metadata().is_none()
-            && let Some(pool) = cache.dsv4_compressor_mut()
-        {
-            for bi in 0..b {
-                if seqlen_offsets[bi] == 0 {
-                    pool.reset_slot(slots[bi]);
+        if ctx.recurrent_metadata().is_none() {
+            if let Some(pool) = cache.dsv4_compressor_mut() {
+                for bi in 0..b {
+                    if seqlen_offsets[bi] == 0 {
+                        pool.reset_slot(slots[bi]);
+                    }
+                }
+            }
+            // the rows share one length
+            if seqlen_offsets.iter().all(|&past| past == 0) {
+                for layer in &mut cache.caches {
+                    if let HybridLayerCache::Attention(kv) = layer {
+                        kv.reset();
+                    }
                 }
             }
         }
