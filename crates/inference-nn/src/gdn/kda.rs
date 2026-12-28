@@ -24,7 +24,11 @@ pub struct KdaConfig {
     pub norm_eps: f64,
     pub full_rank_forget: bool,
     pub full_rank_gate: bool,
+    /// Low-rank bottleneck width for `f_a_proj`/`f_b_proj`; defaults to `head_dim`.
+    pub decay_rank: Option<usize>,
     pub gate_lower_bound: Option<f32>,
+    /// Raon Delta Attention: separate write gate `rda_w_proj` folded into `v`.
+    pub rda_write_gate: bool,
     pub quantization_config: Option<QuantizedConfig>,
 }
 
@@ -81,23 +85,17 @@ struct LowRank {
 }
 
 impl LowRank {
-    fn load(cfg: &KdaConfig, name: char, vb: &ShardedVarBuilder) -> Result<Self> {
+    fn load(cfg: &KdaConfig, name: char, rank: usize, vb: &ShardedVarBuilder) -> Result<Self> {
         let q = &cfg.quantization_config;
         Ok(Self {
             down: ReplicatedLayer::new(
                 cfg.hidden_size,
-                cfg.head_dim,
+                rank,
                 q,
                 false,
                 vb.pp(format!("{name}_a_proj")),
             )?,
-            up: ReplicatedLayer::new(
-                cfg.head_dim,
-                cfg.width(),
-                q,
-                false,
-                vb.pp(format!("{name}_b_proj")),
-            )?,
+            up: ReplicatedLayer::new(rank, cfg.width(), q, false, vb.pp(format!("{name}_b_proj")))?,
         })
     }
 
@@ -113,9 +111,15 @@ enum KdaGate {
 }
 
 impl KdaGate {
-    fn load(cfg: &KdaConfig, name: char, full_rank: bool, vb: &ShardedVarBuilder) -> Result<Self> {
+    fn load(
+        cfg: &KdaConfig,
+        name: char,
+        full_rank: bool,
+        rank: usize,
+        vb: &ShardedVarBuilder,
+    ) -> Result<Self> {
         if !full_rank {
-            return Ok(Self::LowRank(LowRank::load(cfg, name, vb)?));
+            return Ok(Self::LowRank(LowRank::load(cfg, name, rank, vb)?));
         }
         Ok(Self::Full(ReplicatedLayer::new(
             cfg.hidden_size,
@@ -143,6 +147,7 @@ pub struct KimiDeltaAttention {
     forget: KdaGate,
     gate: KdaGate,
     b_proj: Arc<dyn QuantMethod>,
+    rda_w_proj: Option<Arc<dyn QuantMethod>>,
     dt_bias: Tensor,
     a_log: Tensor,
     o_norm: Tensor,
@@ -157,6 +162,7 @@ pub struct KdaReplayInputs {
     f: Tensor,
     gate: Tensor,
     b: Tensor,
+    delta: Option<Tensor>,
 }
 
 impl KdaReplayInputs {
@@ -166,6 +172,11 @@ impl KdaReplayInputs {
             f: self.f.contiguous()?.index_select(rows, 0)?,
             gate: self.gate.contiguous()?.index_select(rows, 0)?,
             b: self.b.contiguous()?.index_select(rows, 0)?,
+            delta: self
+                .delta
+                .as_ref()
+                .map(|d| d.contiguous()?.index_select(rows, 0))
+                .transpose()?,
         })
     }
 }
@@ -197,15 +208,21 @@ impl KimiDeltaAttention {
         } else {
             vb.clone()
         };
+        let decay_rank = cfg.decay_rank.unwrap_or(cfg.head_dim);
+        let rda_w_proj = cfg
+            .rda_write_gate
+            .then(|| ReplicatedLayer::new(h, cfg.heads, q, false, vb.pp("rda_w_proj")))
+            .transpose()?;
         let f32 = |t: Tensor| t.to_dtype(DType::F32);
         Ok(Self {
             q_proj: proj("q_proj")?,
             k_proj: proj("k_proj")?,
             v_proj: proj("v_proj")?,
             conv_weight,
-            forget: KdaGate::load(cfg, 'f', cfg.full_rank_forget, &forget_vb)?,
-            gate: KdaGate::load(cfg, 'g', cfg.full_rank_gate, &vb)?,
+            forget: KdaGate::load(cfg, 'f', cfg.full_rank_forget, decay_rank, &forget_vb)?,
+            gate: KdaGate::load(cfg, 'g', cfg.full_rank_gate, cfg.head_dim, &vb)?,
             b_proj: ReplicatedLayer::new(h, cfg.heads, q, false, vb.pp("b_proj"))?,
+            rda_w_proj,
             dt_bias: f32(forget_vb.get(width, "dt_bias")?)?,
             a_log: f32(forget_vb.get_unchecked("A_log")?.flatten_all()?)?,
             o_norm: f32(vb.pp("o_norm").get(cfg.head_dim, "weight")?)?,
@@ -214,32 +231,73 @@ impl KimiDeltaAttention {
         })
     }
 
+    fn project(&self, x: &Tensor) -> Result<KdaReplayInputs> {
+        let mixed = Tensor::cat(
+            &[
+                self.q_proj.forward(x)?,
+                self.k_proj.forward(x)?,
+                self.v_proj.forward(x)?,
+            ],
+            D::Minus1,
+        )?;
+        let f = self.forget.forward(x)?;
+        let gate = self.gate.forward(x)?;
+        let b = self.b_proj.forward(x)?;
+        let delta = self
+            .rda_w_proj
+            .as_ref()
+            .map(|proj| proj.forward(x))
+            .transpose()?;
+        Ok(KdaReplayInputs {
+            mixed,
+            f,
+            gate,
+            b,
+            delta,
+        })
+    }
+
     fn run_core(
         &self,
-        mixed: &Tensor,
-        f: &Tensor,
-        gate: &Tensor,
-        b: &Tensor,
+        inputs: &KdaReplayInputs,
         cache: &mut GdnLayerCache,
         batch_kind: RecurrentBatchKind,
     ) -> Result<Tensor> {
         let width = self.cfg.width();
         let convolved = super::backend::causal_conv1d(
-            mixed,
+            &inputs.mixed,
             &self.conv_weight,
             &self.cfg.dims(),
             cache,
             batch_kind,
         )?;
         let part = |i: usize| convolved.narrow(D::Minus1, i * width, width);
+        let q = part(0)?;
+        let k = part(1)?;
+        let v = part(2)?;
+        let v = if let Some(delta) = &inputs.delta {
+            let b_f32 = inputs.b.to_dtype(DType::F32)?;
+            let d_f32 = delta.to_dtype(DType::F32)?;
+            let erase = stable_softplus(&b_f32.neg()?)?;
+            let write = stable_softplus(&(&b_f32 + &d_f32)?.neg()?)?;
+            let ratio = (erase - write)?.exp()?;
+            let (batch, seq, _) = v.dims3()?;
+            v.reshape((batch, seq, self.cfg.heads, self.cfg.head_dim))?
+                .to_dtype(DType::F32)?
+                .broadcast_mul(&ratio.unsqueeze(D::Minus1)?)?
+                .to_dtype(v.dtype())?
+                .reshape((batch, seq, width))?
+        } else {
+            v
+        };
         crate::ops::kda(
             crate::ops::Kda {
-                q: &part(0)?,
-                k: &part(1)?,
-                v: &part(2)?,
-                f,
-                gate,
-                b,
+                q: &q,
+                k: &k,
+                v: &v,
+                f: &inputs.f,
+                gate: &inputs.gate,
+                b: &inputs.b,
                 dt_bias: &self.dt_bias,
                 a_log: &self.a_log,
                 norm_w: &self.o_norm,
@@ -260,22 +318,8 @@ impl KimiDeltaAttention {
         cache: &mut GdnLayerCache,
         batch_kind: RecurrentBatchKind,
     ) -> Result<Tensor> {
-        let mixed = Tensor::cat(
-            &[
-                self.q_proj.forward(x)?,
-                self.k_proj.forward(x)?,
-                self.v_proj.forward(x)?,
-            ],
-            D::Minus1,
-        )?;
-        let y = self.run_core(
-            &mixed,
-            &self.forget.forward(x)?,
-            &self.gate.forward(x)?,
-            &self.b_proj.forward(x)?,
-            cache,
-            batch_kind,
-        )?;
+        let inputs = self.project(x)?;
+        let y = self.run_core(&inputs, cache, batch_kind)?;
         self.o_proj.forward(&y)
     }
 
@@ -286,20 +330,10 @@ impl KimiDeltaAttention {
         cache: &mut GdnLayerCache,
         batch_kind: RecurrentBatchKind,
     ) -> Result<(Tensor, KdaReplayInputs)> {
-        let mixed = Tensor::cat(
-            &[
-                self.q_proj.forward(x)?,
-                self.k_proj.forward(x)?,
-                self.v_proj.forward(x)?,
-            ],
-            D::Minus1,
-        )?;
-        let f = self.forget.forward(x)?;
-        let gate = self.gate.forward(x)?;
-        let b = self.b_proj.forward(x)?;
-        let y = self.run_core(&mixed, &f, &gate, &b, cache, batch_kind)?;
+        let inputs = self.project(x)?;
+        let y = self.run_core(&inputs, cache, batch_kind)?;
         let out = self.o_proj.forward(&y)?;
-        Ok((out, KdaReplayInputs { mixed, f, gate, b }))
+        Ok((out, inputs))
     }
 
     /// Re-advances `cache` across the first `keep_rows` tokens of a prior [`Self::forward_replayable`] call.
@@ -312,18 +346,18 @@ impl KimiDeltaAttention {
         if keep_rows == 0 {
             return Ok(());
         }
-        let mixed = inputs.mixed.narrow(1, 0, keep_rows)?;
-        let f = inputs.f.narrow(1, 0, keep_rows)?;
-        let gate = inputs.gate.narrow(1, 0, keep_rows)?;
-        let b = inputs.b.narrow(1, 0, keep_rows)?;
-        let _ = self.run_core(
-            &mixed,
-            &f,
-            &gate,
-            &b,
-            cache,
-            RecurrentBatchKind::SpeculativeDecode,
-        )?;
+        let prefix = KdaReplayInputs {
+            mixed: inputs.mixed.narrow(1, 0, keep_rows)?,
+            f: inputs.f.narrow(1, 0, keep_rows)?,
+            gate: inputs.gate.narrow(1, 0, keep_rows)?,
+            b: inputs.b.narrow(1, 0, keep_rows)?,
+            delta: inputs
+                .delta
+                .as_ref()
+                .map(|d| d.narrow(1, 0, keep_rows))
+                .transpose()?,
+        };
+        let _ = self.run_core(&prefix, cache, RecurrentBatchKind::SpeculativeDecode)?;
         Ok(())
     }
 
@@ -341,4 +375,11 @@ impl KimiDeltaAttention {
         }
         uvb.pp("o_norm").add_tensor("weight", self.o_norm.clone());
     }
+}
+
+fn stable_softplus(x: &Tensor) -> Result<Tensor> {
+    let zero = x.zeros_like()?;
+    let pos = x.maximum(&zero)?;
+    let neg_abs = x.abs()?.neg()?;
+    pos + (neg_abs.exp()? + 1.0)?.log()?
 }

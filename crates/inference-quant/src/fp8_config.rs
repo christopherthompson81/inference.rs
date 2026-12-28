@@ -316,6 +316,17 @@ pub(crate) fn path_ends_with(path: &str, end: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
 }
 
+pub(crate) fn path_matches_exclusion(path: &str, pattern: &str) -> bool {
+    let trimmed = pattern.trim_end_matches('$');
+    if trimmed.contains(['*', '?', '[']) {
+        return glob_regex(trimmed).is_ok_and(|re| re.0.is_match(path));
+    }
+    if pattern.ends_with('$') {
+        return path == trimmed;
+    }
+    path_ends_with(path, pattern)
+}
+
 impl CheckpointTarget {
     fn compressed_tensors(raw: &str) -> Result<Self, String> {
         if raw == "Linear" {
@@ -530,8 +541,17 @@ impl CheckpointQuantConfig {
             }],
             ignore: modules_to_not_convert
                 .iter()
-                .map(|target| CheckpointTarget::PathEnd(target.clone()))
-                .collect(),
+                .map(|target| {
+                    let trimmed = target.trim_end_matches('$');
+                    if trimmed.contains(['*', '?', '[']) {
+                        Ok(CheckpointTarget::Glob(glob_regex(trimmed)?))
+                    } else if target.ends_with('$') {
+                        Ok(CheckpointTarget::Exact(trimmed.to_string()))
+                    } else {
+                        Ok(CheckpointTarget::PathEnd(target.clone()))
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()?,
         })
     }
 
@@ -803,7 +823,12 @@ pub(crate) fn checkpoint_linear_b(
         fused_partitions,
     )?;
     let weight = vb.get_with_hints_dtype((out_dim, in_dim), "weight", hints, DType::F8E4M3)?;
-    let weight_scale = vb.get_with_hints_dtype(scale_shape, scale_name, scale_hints, DType::F32)?;
+    let weight_scale = if vb.stored_dtype(scale_name) == Some(DType::U8.into()) {
+        let raw = vb.get_with_hints_dtype(scale_shape, scale_name, scale_hints, DType::U8)?;
+        decode_e8m0_to_f32(&raw)?
+    } else {
+        vb.get_with_hints_dtype(scale_shape, scale_name, scale_hints, DType::F32)?
+    };
     let weight_shape: [usize; 2] = weight.dims2().map(|(rows, cols)| [rows, cols])?;
     let weight_scale = spec.weight_scale.normalize(weight_scale, weight_shape)?;
     let activation_scale = if spec.activation == Fp8ActivationMode::StaticTensor {
@@ -849,6 +874,24 @@ pub(crate) fn checkpoint_linear_b(
         bias,
         dequant_dtype,
     })
+}
+
+// MXFP8 E8M0 scale bytes: 0 is 2^-127 (subnormal), otherwise 2^(s - 127)
+fn decode_e8m0_to_f32(scales: &Tensor) -> CandleResult<Tensor> {
+    let shape = scales.shape().clone();
+    let dev = scales.device().clone();
+    let bytes: Vec<u8> = scales.flatten_all()?.to_vec1()?;
+    let values: Vec<f32> = bytes
+        .into_iter()
+        .map(|s| {
+            if s == 0 {
+                2f32.powi(-127)
+            } else {
+                f32::from_bits(u32::from(s) << 23)
+            }
+        })
+        .collect();
+    Tensor::from_vec(values, shape, &dev)
 }
 
 struct Fp8Weights {

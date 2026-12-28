@@ -54,6 +54,7 @@ mod moonvit_inputs;
 pub mod nemochonk;
 pub mod plm;
 pub mod prompts;
+pub mod raon1_mini;
 mod recurrent_pass;
 #[cfg(test)]
 mod resize_tests;

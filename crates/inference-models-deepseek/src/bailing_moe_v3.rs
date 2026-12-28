@@ -220,13 +220,16 @@ impl BailingMoeV3Config {
                 norm_eps: self.rms_norm_eps,
                 full_rank_forget: true,
                 full_rank_gate: true,
+                decay_rank: None,
                 gate_lower_bound: Some(self.kda_lower_bound),
+                rda_write_gate: false,
                 quantization_config: self.quantization_config.clone(),
             },
             full_layers: (0..self.num_hidden_layers)
                 .map(|layer| self.is_full_attention(layer))
                 .collect(),
             rotary: true,
+            raon_mhc: None,
             names: KdaMlaNames {
                 embed_tokens: "word_embeddings",
                 attention: "attention",

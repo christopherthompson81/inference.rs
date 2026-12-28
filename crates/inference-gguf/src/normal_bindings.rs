@@ -103,6 +103,9 @@ fn named_bindings(
     if matches!(loader, NormalLoaderType::KimiLinear) {
         return kimi_linear_bindings(archive, architecture);
     }
+    if matches!(loader, NormalLoaderType::Raon1Mini) {
+        return raon1_mini_bindings(archive, architecture);
+    }
     if matches!(loader, NormalLoaderType::KimiK3) {
         return kimi_k3_bindings(archive, architecture);
     }
@@ -1080,6 +1083,67 @@ fn kimi_linear_bindings(
             // log(-(-exp(A_log)))
             "ssm_a" => (format!("{a}.A_log"), tensor().affine(-1.0, 0.0).log()),
             "ssm_dt" => (format!("{a}.dt_bias"), tensor()),
+            role => {
+                let Some((_, module)) = KIMI_KDA_ROLES.iter().find(|(r, _)| *r == role) else {
+                    continue;
+                };
+                (format!("{a}.{module}.{suffix}"), tensor())
+            }
+        };
+        bindings.insert(target, binding);
+    }
+    Ok(bindings)
+}
+
+const RAON1_MOE_RENAMES: [(&str, &str); 3] = [
+    (".mlp.experts.", ".moe.experts."),
+    (".mlp.shared_experts.", ".moe.shared_experts."),
+    (".mlp.gate.", ".moe.gate."),
+];
+
+fn raon1_mini_bindings(
+    archive: &GgufArchive,
+    architecture: CanonicalGgufArchitecture,
+) -> Result<GgufBindingMap> {
+    let kernel_key = format!("{}.ssm.conv_kernel", architecture.as_str());
+    let kernel = metadata_usize(archive, &kernel_key)?;
+    let deepseek = build_normal_bindings(archive, &NormalLoaderType::DeepSeekV3, architecture)?;
+    let mut bindings: GgufBindingMap = deepseek
+        .iter()
+        .filter(|(name, _)| !name.contains(".mamba."))
+        .map(|(name, binding)| {
+            let renamed = RAON1_MOE_RENAMES
+                .iter()
+                .find(|(from, _)| name.contains(from))
+                .map_or_else(|| name.to_string(), |(from, to)| name.replacen(from, to, 1));
+            (renamed, binding.clone())
+        })
+        .collect();
+    for name in archive.tensors().keys() {
+        let Some((layer, role, suffix)) = parse_block_tensor(name) else {
+            continue;
+        };
+        let p = format!("model.layers.{layer}");
+        let a = format!("{p}.self_attn");
+        let tensor = || GgufTensorBinding::tensor(name);
+        let (target, binding) = match role {
+            "ssm_conv1d_q" | "ssm_conv1d_k" | "ssm_conv1d_v" => {
+                let which = &role[role.len() - 1..];
+                (
+                    format!("{a}.{which}_conv1d.weight"),
+                    kda_conv(archive, name, kernel)?,
+                )
+            }
+            "ssm_a" => (format!("{a}.A_log"), tensor().affine(-1.0, 0.0).log()),
+            "ssm_dt" => (format!("{a}.dt_bias"), tensor()),
+            "ssm_rda" => (format!("{a}.rda_w_proj.{suffix}"), tensor()),
+            "ssm_g" | "attn_gate" => (format!("{a}.g_proj.{suffix}"), tensor()),
+            "hc_attn_fn" => (format!("{p}.self_attn_raon_mhc.fn.{suffix}"), tensor()),
+            "hc_attn_base" => (format!("{p}.self_attn_raon_mhc.base.{suffix}"), tensor()),
+            "hc_attn_scale" => (format!("{p}.self_attn_raon_mhc.scale.{suffix}"), tensor()),
+            "hc_ffn_fn" => (format!("{p}.mlp_raon_mhc.fn.{suffix}"), tensor()),
+            "hc_ffn_base" => (format!("{p}.mlp_raon_mhc.base.{suffix}"), tensor()),
+            "hc_ffn_scale" => (format!("{p}.mlp_raon_mhc.scale.{suffix}"), tensor()),
             role => {
                 let Some((_, module)) = KIMI_KDA_ROLES.iter().find(|(r, _)| *r == role) else {
                     continue;

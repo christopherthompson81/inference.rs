@@ -363,6 +363,7 @@ class NormalLoaderType(str, Enum):
     HY_V4 = "hy_v4"
     HY_V4_FLASH = "hy_v4_flash"
     XING4_0 = "xing4_0"
+    RAON1 = "raon1"
     QWEN3NEXT = "qwen3next"
     QWEN3_5 = "qwen3_5"
     QWEN3_5MOE = "qwen3_5moe"
