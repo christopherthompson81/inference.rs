@@ -34,7 +34,7 @@ use crate::{
     ops::{MoeRouterScoreFunction, MoeRouterSelectedWeight, MoeRouterTopKConfig, TopKLastDimOp},
     paged_attention::{
         AttentionImplementation, AuxiliaryPagedKvCacheConfig, AuxiliaryPagedLayers, KvCacheLayout,
-        ModelConfigLike, ModelConfigMetadata, PagedAttention,
+        ModelConfigLike, ModelConfigMetadata, PagedAttention, as_cached,
     },
     serde_default_fn,
     utils::{progress::NiceProgressBar, unvarbuilder::UnVarBuilder},
@@ -921,8 +921,14 @@ impl Attention {
                     let offset = batch.cached_lens[b];
                     let total_len = offset + batch.cur_lens[b];
                     let (k, v, ik) = if offset == 0 {
-                        let rows = |t: &Tensor| t.i(b)?.transpose(0, 1)?.contiguous();
-                        (rows(&k)?, rows(&v)?, ik.i((b, 0))?.contiguous()?)
+                        let rows = |t: &Tensor, cache: &Tensor| {
+                            as_cached(&t.i(b)?.transpose(0, 1)?, cache)?.contiguous()
+                        };
+                        (
+                            rows(&k, &key_cache)?,
+                            rows(&v, &value_cache)?,
+                            as_cached(&ik.i((b, 0))?, &aux_k)?.contiguous()?,
+                        )
                     } else {
                         let (k, v) = gather_standard_paged_kv(
                             (&key_cache, &value_cache),

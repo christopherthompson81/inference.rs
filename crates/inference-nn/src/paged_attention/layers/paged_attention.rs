@@ -187,8 +187,32 @@ fn is_hnd_quant_cache(key_cache: &Tensor) -> bool {
         && inference_paged_attn::kv_quant::is_quant_cache(key_cache.dtype())
 }
 
+// The CPU's float cache of whole rows, `[blocks, kv heads, block size, head size]`.
+fn is_cpu_row_cache(key_cache: &Tensor) -> bool {
+    key_cache.device().is_cpu() && key_cache.rank() == 4 && !is_hnd_quant_cache(key_cache)
+}
+
+/// A step's fresh rows as `cache` hands them back, for a model that reads them in place of its cache on a first prompt:
+/// a half CPU cache rounds them, and unrounded ones would select and score otherwise than a kept prefix's.
+pub fn as_cached(rows: &Tensor, cache: &Tensor) -> Result<Tensor> {
+    if is_cpu_row_cache(cache) {
+        rows.to_dtype(cache.dtype())
+    } else {
+        Ok(rows.clone())
+    }
+}
+
+// A CPU row cache's prompts attend in its type, as its decode does; ALiBi's scores take the query's.
+fn gathered_kv_dtype(key_cache: &Tensor, query: &Tensor, has_alibi: bool) -> DType {
+    if is_cpu_row_cache(key_cache) && !has_alibi {
+        key_cache.dtype()
+    } else {
+        query.dtype()
+    }
+}
+
 fn cache_block_size(key_cache: &Tensor, value_cache: &Tensor) -> Result<usize> {
-    if is_hnd_quant_cache(key_cache) {
+    if is_hnd_quant_cache(key_cache) || is_cpu_row_cache(key_cache) {
         return Ok(key_cache.dims4()?.2);
     }
     match AttentionBackendKind::from_cache(key_cache, value_cache) {
@@ -205,6 +229,10 @@ fn cache_kv_shape(
 ) -> Result<(usize, usize)> {
     if is_hnd_quant_cache(key_cache) {
         return Ok((key_cache.dims4()?.1, query_head_size));
+    }
+    if is_cpu_row_cache(key_cache) {
+        let (_, num_kv_heads, _, head_size) = key_cache.dims4()?;
+        return Ok((num_kv_heads, head_size));
     }
     match AttentionBackendKind::from_cache(key_cache, value_cache) {
         AttentionBackendKind::FlashInfer => {
@@ -891,31 +919,26 @@ fn prefix_gather_causal_mask(
     device: &Device,
 ) -> Result<AttentionMask> {
     let batch = query_lens.len();
-    let mut mask = Vec::with_capacity(batch * q_max * kv_max);
-    for (batch_idx, (&q_len, &kv_len)) in query_lens.iter().zip(kv_lens.iter()).enumerate() {
-        let prefix_len = kv_len.saturating_sub(q_len);
-        for q_idx in 0..q_max {
-            for kv_idx in 0..kv_max {
-                let masked = if q_idx >= q_len {
-                    kv_idx != 0
-                } else if kv_idx >= kv_len {
-                    true
-                } else {
-                    let q_pos = prefix_len + q_idx;
-                    let future = kv_idx > q_pos;
-                    let too_old = sliding_window
-                        .is_some_and(|window| q_pos >= window && kv_idx <= q_pos - window)
-                        && !keep.is_some_and(|keep| kv_idx < keep[batch_idx]);
-                    let mm_prefix = mm_prefix_ranges
-                        .and_then(|ranges| ranges.get(batch_idx))
-                        .is_some_and(|ranges| {
-                            ranges.iter().any(|&(start, end)| {
-                                q_pos >= start && q_pos < end && kv_idx >= start && kv_idx < end
-                            })
-                        });
-                    (future || too_old) && !mm_prefix
-                };
-                mask.push(if masked { f32::NEG_INFINITY } else { 0.0 });
+    let mut mask = vec![f32::NEG_INFINITY; batch * q_max * kv_max];
+    // whole ranges at a time: a long prompt's chunk has tens of millions of cells, in every layer
+    for (row_idx, row) in mask.chunks_exact_mut(kv_max.max(1)).enumerate() {
+        let (batch_idx, q_idx) = (row_idx / q_max, row_idx % q_max);
+        let (q_len, kv_len) = (query_lens[batch_idx], kv_lens[batch_idx]);
+        if q_idx >= q_len {
+            row[0] = 0.0;
+            continue;
+        }
+        let q_pos = kv_len.saturating_sub(q_len) + q_idx;
+        let seen = (q_pos + 1).min(kv_len);
+        let oldest = sliding_window.map_or(0, |window| (q_pos + 1).saturating_sub(window));
+        row[oldest.min(seen)..seen].fill(0.0);
+        if let Some(keep) = keep {
+            row[..keep[batch_idx].min(seen)].fill(0.0);
+        }
+        let ranges = mm_prefix_ranges.and_then(|ranges| ranges.get(batch_idx));
+        for &(start, end) in ranges.into_iter().flatten() {
+            if (start..end).contains(&q_pos) {
+                row[start.min(kv_len)..end.min(kv_len)].fill(0.0);
             }
         }
     }
@@ -1721,7 +1744,7 @@ impl PagedAttention {
             &cu_kv,
             num_kv_tokens,
             ctx.dims.head_size,
-            tensors.query.dtype(),
+            gathered_kv_dtype(key_cache_ref, tensors.query, ctx.alibi.is_some()),
         )?;
         if let Some(alibi) = ctx.alibi {
             let output = attend_with_alibi(AlibiSequences {
@@ -2131,6 +2154,19 @@ impl PagedAttention {
             return Ok(Some(att));
         }
 
+        let cpu_rows;
+        let tensors = match key_cache.as_ref() {
+            Some(cache) if is_cpu_row_cache(cache) => {
+                let dtype = cache.dtype();
+                cpu_rows = (tensors.key.to_dtype(dtype)?, tensors.value.to_dtype(dtype)?);
+                PagedForwardTensors {
+                    key: &cpu_rows.0,
+                    value: &cpu_rows.1,
+                    ..tensors
+                }
+            }
+            _ => tensors,
+        };
         let written = tensors;
         // attention over fresh rows reads them as an NVFP4 cache would hand them back, as the model was trained
         #[cfg(all(feature = "cuda", target_family = "unix"))]
@@ -2365,7 +2401,7 @@ impl PagedAttention {
             &cu_kv,
             num_kv_tokens,
             ctx.dims.head_size,
-            query.dtype(),
+            gathered_kv_dtype(key_cache, query, ctx.alibi.is_some()),
         )?;
         let q_4d = query.reshape((query_rows, ctx.dims.attention_heads, 1, ctx.dims.head_size))?;
         if let Some(alibi) = ctx.alibi {

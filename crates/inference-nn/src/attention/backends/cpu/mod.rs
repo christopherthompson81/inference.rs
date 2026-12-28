@@ -1,13 +1,7 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
-#[cfg(target_arch = "x86_64")]
-mod avx;
-mod elem;
 mod full;
 mod mask;
-#[cfg(target_arch = "aarch64")]
-mod neon;
-mod prefetch;
 mod single_q;
 #[cfg(test)]
 mod tests;
@@ -18,8 +12,8 @@ use std::iter::Sum;
 
 use crate::attention::SdpaParams;
 
-use elem::ElemOps;
-pub use elem::fast_exp;
+use inference_tensor::cpu::attention::ElemOps;
+pub use inference_tensor::cpu::attention::fast_exp;
 use mask::MaskInfo;
 
 const SINGLE_Q_STACK_DV: usize = 256;

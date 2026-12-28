@@ -176,7 +176,7 @@ unsafe fn softmax_row_f32_avx512(row: &mut [f32], m: f32) -> f32 {
         }
         let mut sum = _mm512_reduce_add_ps(sumv);
         for v in &mut row[main..] {
-            let e = super::elem::fast_exp(*v - m);
+            let e = super::fast_exp(*v - m);
             *v = e;
             sum += e;
         }
@@ -250,7 +250,7 @@ pub(super) fn softmax_row_f32(row: &mut [f32], m: f32) -> f32 {
     }
     let mut sum = 0f32;
     for v in row.iter_mut() {
-        *v = super::elem::fast_exp(*v - m);
+        *v = super::fast_exp(*v - m);
         sum += *v;
     }
     sum
@@ -681,7 +681,7 @@ pub(super) fn avx2_f16c() -> bool {
 }
 
 /// A K/V element the 256-bit tile kernels read.
-pub(super) trait Load256: super::elem::ElemOps {
+pub(super) trait Load256: super::ElemOps {
     /// # Safety
     /// `p` holds 8 elements and the CPU has AVX2 and F16C.
     unsafe fn load(p: *const Self) -> core::arch::x86_64::__m256;
@@ -905,10 +905,10 @@ pub(super) fn pv_tile_256<T: Load256>(
     tile_stride: usize,
 ) -> bool {
     let bn = be - bs;
-    if avx512() || !avx2_f16c() || bn > super::full::KV_BLOCK {
+    if avx512() || !avx2_f16c() || bn > super::KV_BLOCK {
         return false;
     }
-    let mut rows = [std::ptr::null(); super::full::KV_BLOCK];
+    let mut rows = [std::ptr::null(); super::KV_BLOCK];
     for (kv, row) in rows.iter_mut().enumerate().take(bn) {
         let base = v_row_of(bs + kv);
         *row = v_data[base..base + dv].as_ptr();
@@ -1108,7 +1108,7 @@ unsafe fn softmax_row_f32_avx2(row: &mut [f32], m: f32) -> f32 {
         let s = _mm_hadd_ps(s, s);
         let mut sum = _mm_cvtss_f32(s);
         for v in &mut row[main..] {
-            let e = super::elem::fast_exp(*v - m);
+            let e = super::fast_exp(*v - m);
             *v = e;
             sum += e;
         }

@@ -57,9 +57,11 @@ const KV_SEPARATOR: char = '/';
 /// The activation dtype an unquantized cache takes its element type from: Vulkan's f32 and bf16 activations keep the
 /// cache in f16 (its attention kernels read f16 caches), half an f32 context, as do CUDA's f32 ones for a model with
 /// residual activations (in their scope: its prompts run on fattn, which reads half caches; other f32 models' paths
-/// read an f32 cache).
+/// read an f32 cache), and the CPU's where the plain cache is f16 too.
 pub fn cache_activation_dtype(act_dtype: DType, device: &Device) -> DType {
+    let cpu_half = || !inference_tensor::quantized::cpu_exact() && crate::kv_cache::cpu_kv_f16();
     let half = device.is_vulkan()
+        || device.is_cpu() && act_dtype == DType::F32 && cpu_half()
         || device.is_cuda() && inference_tensor::residual::residual_activations();
     if half && act_dtype == DType::F32 || device.is_vulkan() && act_dtype == DType::BF16 {
         DType::F16
@@ -634,7 +636,8 @@ impl CacheEngine {
             };
             let requested_kv_cache_layout = model_config.kv_cache_layout_for_layer(layer_idx);
             // Vulkan's and the CPU's kernels read quantized caches as the HND rows CUDA's do, and float ones in vLLM's
-            // layout; Vulkan's unattended auxiliary layers (QSA's indexer) keep a row a cell, as their owner reads them
+            // layout, but for the CPU's vector kernels, which read rows too; Vulkan's unattended auxiliary layers (QSA's
+            // indexer) keep a row a cell, as their owner reads them
             let unattended_auxiliary = layer_idx
                 >= model_config.num_layers() - model_config.auxiliary_paged_layers()
                 && !model_config.layer_is_attended(layer_idx);
@@ -642,7 +645,14 @@ impl CacheEngine {
                 cache_config.layer_type(layer_idx),
                 PagedCacheType::Quant { .. } | PagedCacheType::Nvfp4
             );
-            let hnd = (device.is_vulkan() || device.is_cuda()) && unattended_auxiliary
+            let cpu_rows = device.is_cpu()
+                && !matches!(requested_kv_cache_layout, KvCacheLayout::Mla { .. })
+                && model_config.v_head_dim_for_layer(layer_idx)
+                    <= model_config.k_head_dim_for_layer(layer_idx)
+                && inference_tensor::cpu::attention::has_row_kernels(dtype)
+                && !inference_tensor::quantized::cpu_exact();
+            let hnd = cpu_rows
+                || (device.is_vulkan() || device.is_cuda()) && unattended_auxiliary
                 || device.is_vulkan() && quantized
                 || device.is_cpu() && quantized;
             let kv_cache_layout = if hnd {

@@ -2,17 +2,14 @@ use inference_tensor::{Device, Result, Tensor, WithDType};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
-use super::{
-    CpuAttnCtx, SINGLE_Q_STACK_DV,
-    elem::{ElemOps, fast_exp},
-    prefetch::prefetch,
-    threading::FLASH_ATTN_POOL,
+use inference_tensor::cpu::attention::{
+    ElemOps, KV_BLOCK, fast_exp, prefetch, simd_max_f32, simd_softmax_row_f32,
 };
+
+use super::{CpuAttnCtx, SINGLE_Q_STACK_DV, threading::FLASH_ATTN_POOL};
 
 // q rows sharing K/V per pass; bounds the online-softmax state kept in registers/stack
 const Q_BLOCK: usize = 8;
-// kv positions scored per tile; keeps the score tile and softmax pass in L1
-pub(super) const KV_BLOCK: usize = 128;
 const F32_MAGNITUDE_BITS: u32 = 0x7fff_ffff;
 const NEG_INFINITY_BITS: u32 = 0xff80_0000;
 
@@ -328,7 +325,7 @@ where
             }
             let tile_row = &mut s_tile[j * KV_BLOCK..j * KV_BLOCK + bn];
             let live = &mut tile_row[lo - bs..hi - bs];
-            let bmax = super::elem::simd_max_f32(live);
+            let bmax = simd_max_f32(live);
             // a fully masked tile before any live key would softmax against a -inf max into NaN
             if bmax == f32::NEG_INFINITY {
                 live.fill(0.0);
@@ -345,7 +342,7 @@ where
                 m[j] = bmax;
             }
             let mj = m[j];
-            let local_sum = super::elem::simd_softmax_row_f32(live, mj);
+            let local_sum = simd_softmax_row_f32(live, mj);
             s[j] += local_sum;
         }
 
@@ -433,10 +430,8 @@ fn score_rows<T: ElemOps>(
     let mut kv_pos = lo;
     while kv_pos + 4 <= hi {
         if kv_pos + 8 <= hi {
-            unsafe {
-                super::prefetch::prefetch(k_row(kv_pos + 4).as_ptr() as *const u8);
-                super::prefetch::prefetch(k_row(kv_pos + 6).as_ptr() as *const u8);
-            }
+            prefetch(k_row(kv_pos + 4).as_ptr() as *const u8);
+            prefetch(k_row(kv_pos + 6).as_ptr() as *const u8);
         }
         let dots = T::dot4(
             q_row,
@@ -524,10 +519,8 @@ fn compute_full_qblock<T>(
                 b_i * ctx.k.stride[0] + next_pos * ctx.k.stride[1] + k_head * ctx.k.stride[2];
             let next_v_base =
                 b_i * ctx.v.stride[0] + next_pos * ctx.v.stride[1] + v_head * ctx.v.stride[2];
-            unsafe {
-                prefetch(ctx.k.data.as_ptr().add(next_k_base) as *const u8);
-                prefetch(ctx.v.data.as_ptr().add(next_v_base) as *const u8);
-            }
+            prefetch(ctx.k.data[next_k_base..].as_ptr().cast());
+            prefetch(ctx.v.data[next_v_base..].as_ptr().cast());
         }
 
         let k_base = b_i * ctx.k.stride[0] + kv_pos * ctx.k.stride[1] + k_head * ctx.k.stride[2];
@@ -564,10 +557,10 @@ fn compute_full_qblock<T>(
             let mut vs = 1.0f32;
             if s_val > m[j] {
                 m[j] = s_val;
-                ms = super::elem::fast_exp(m_old - m[j]);
+                ms = fast_exp(m_old - m[j]);
                 T::scale_acc(acc, ms);
             } else {
-                vs = super::elem::fast_exp(s_val - m[j]);
+                vs = fast_exp(s_val - m[j]);
             }
             T::mad(acc, v_row, vs);
             s[j] = s[j] * ms + vs;
@@ -631,10 +624,8 @@ where
                 b_i * ctx.k.stride[0] + next_pos * ctx.k.stride[1] + k_head * ctx.k.stride[2];
             let next_v_base =
                 b_i * ctx.v.stride[0] + next_pos * ctx.v.stride[1] + v_head * ctx.v.stride[2];
-            unsafe {
-                prefetch(ctx.k.data.as_ptr().add(next_k_base) as *const u8);
-                prefetch(ctx.v.data.as_ptr().add(next_v_base) as *const u8);
-            }
+            prefetch(ctx.k.data[next_k_base..].as_ptr().cast());
+            prefetch(ctx.v.data[next_v_base..].as_ptr().cast());
         }
 
         let mv = ctx

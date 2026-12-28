@@ -43,8 +43,8 @@ pub use inference_paged_attn::kv_quant::is_quant_cache;
 use inference_tensor::{DType, Device};
 pub use input_metadata::{PagedAttentionInputMetadata, PagedAttentionMeta};
 pub use kv_cache_manager::KVCacheManager;
-pub use layers::paged_attention::gather_quantized_kv;
 pub use layers::paged_attention::stage_vulkan_host_pages;
+pub use layers::paged_attention::{as_cached, gather_quantized_kv};
 pub use layers::{GatheredAttention, PagedAttention, SelectedAttention, TreeAttention};
 pub use scales::{Fp8AttentionScales, load_fp8_attention_scales};
 
@@ -1163,9 +1163,10 @@ mod tests {
             kv_bytes_per_token(&plan, DType::F32, &vk, &model, false),
             kv_bytes_per_token(&plan, DType::F16, &Device::Cpu, &model, false)
         );
-        assert_ne!(
-            kv_bytes_per_token(&plan, DType::F32, &Device::Cpu, &model, false),
-            kv_bytes_per_token(&plan, DType::F16, &Device::Cpu, &model, false)
+        let (bytes, denominator) = kv_bytes_per_token(&plan, DType::F32, &vk, &model, false);
+        assert_eq!(
+            bytes,
+            2 * 2 * (64 + 64) * DType::F16.size_in_bytes() * denominator
         );
     }
 
