@@ -454,6 +454,16 @@ fn cuda_model_matrix_matches_its_gap_list() {
     check(&device, "cuda");
 }
 
+#[cfg(feature = "metal")]
+#[test]
+fn metal_model_matrix_matches_its_gap_list() {
+    let Ok(device) = Device::new_metal(0) else {
+        eprintln!("skipping: no Metal device");
+        return;
+    };
+    check(&device, "metal");
+}
+
 #[cfg(feature = "vulkan")]
 #[test]
 fn vulkan_model_matrix_matches_its_gap_list() {
