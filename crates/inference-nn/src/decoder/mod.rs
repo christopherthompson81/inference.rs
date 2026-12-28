@@ -573,6 +573,8 @@ pub struct DecoderSpec {
     pub value_dim: Option<usize>,
     /// Multiplies the values.
     pub value_scale: Option<f64>,
+    /// Per-layer scalar lambda under `self_attn` mixing token embeddings into V's input: `lerp(x0, attn_in, sigmoid(lambda))` (Ripple).
+    pub value_res_lambda: Option<&'static str>,
     pub sinks: Option<SinkSpec>,
     /// Routed experts in place of `v_proj`, on the layers whose feed-forward routes over experts too.
     pub value_experts: Option<ValueExpertsSpec>,
@@ -626,6 +628,8 @@ pub struct DecoderSpec {
     /// Tokens the model is trained on and never writes: their logits become the lowest there is (Chameleon's images).
     pub muted_tokens: Vec<u32>,
     pub mlp: MlpKind,
+    /// Per-layer SwiGLU clamp threshold (`gate <= limit`, `up in [-limit, limit]`); empty or `<= 0.0` disables.
+    pub swiglu_clamp: Vec<f64>,
     /// Each layer's learned activation, for the ungated MLP in place of `hidden_act`; empty for none.
     pub xielu: Vec<XIelu>,
     /// Biases on the gated MLP's projections.
@@ -1060,6 +1064,7 @@ pub struct FullAttention {
     head_dim: usize,
     value_dim: usize,
     value_scale: Option<f64>,
+    value_res_lambda: Option<(&'static str, Tensor)>,
     // the spec's name for the sinks in `sdpa_params`
     sinks_name: Option<&'static str>,
     rotary_emb: Option<Arc<LayerRope>>,
@@ -1107,6 +1112,24 @@ pub trait LayerAttention: Send + Sync + 'static {
         layer_idx: usize,
         flash: Option<&FlashParams>,
     ) -> Result<Tensor>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_embed(
+        &self,
+        xs: &Tensor,
+        _embed_skip: Option<&Tensor>,
+        attention_mask: &AttentionMask,
+        kv_cache: Option<&mut KvCache>,
+        ctx: &mut ModelForwardContext<'_>,
+        layer_idx: usize,
+        flash: Option<&FlashParams>,
+    ) -> Result<Tensor> {
+        self.forward(xs, attention_mask, kv_cache, ctx, layer_idx, flash)
+    }
+
+    fn uses_value_residual(&self) -> bool {
+        false
+    }
 
     /// The window this layer slides over, which picks its mask.
     fn sliding_window(&self) -> Option<usize> {
@@ -1484,16 +1507,19 @@ impl LayerBuilder for StandardLayers<'_> {
                 down_name,
                 |in_dim, out_dim, vb| spec.replicated_linear(in_dim, out_dim, false, vb),
             )?),
-            MlpKind::Gated => Box::new(Mlp::new_named(
-                place(ffn),
-                spec.hidden_size,
-                intermediate_size,
-                &spec.quantization_config,
-                act,
-                spec.mlp_bias,
-                spec.module_names.mlp,
-                load.comm,
-            )?),
+            MlpKind::Gated => Box::new(
+                Mlp::new_named(
+                    place(ffn),
+                    spec.hidden_size,
+                    intermediate_size,
+                    &spec.quantization_config,
+                    act,
+                    spec.mlp_bias,
+                    spec.module_names.mlp,
+                    load.comm,
+                )?
+                .with_swiglu_clamp(spec.swiglu_clamp.get(load.layer_idx).copied()),
+            ),
             MlpKind::MergedGateUp => Box::new(Mlp::new_merged_named(
                 place(ffn),
                 spec.hidden_size,
@@ -1783,6 +1809,19 @@ impl FullAttention {
                 Ok(((module, tensor), g))
             })
             .transpose()?;
+        let value_res_lambda = spec
+            .value_res_lambda
+            .map(|name| -> Result<_> {
+                let v_vb = mapper.set_device(layer_idx, vb.clone(), false);
+                let lambda = if v_vb.tensor_shape(name).is_some_and(|s| s.is_empty()) {
+                    v_vb.get_with_hints_dtype((), name, Default::default(), DType::F32)?
+                        .reshape(1)?
+                } else {
+                    v_vb.get_with_hints_dtype(1, name, Default::default(), DType::F32)?
+                };
+                Ok((name, lambda))
+            })
+            .transpose()?;
         Ok(Self {
             qkv,
             o_proj,
@@ -1798,6 +1837,7 @@ impl FullAttention {
             head_dim,
             value_dim,
             value_scale: spec.value_scale,
+            value_res_lambda,
             sinks_name,
             rotary_emb: (spec.alibi.is_none() && !spec.no_rope_layers.contains(&layer_idx))
                 .then_some(rotary_emb),
@@ -1820,9 +1860,11 @@ impl FullAttention {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attend(
         &self,
         xs: &Tensor,
+        embed_skip: Option<&Tensor>,
         attention_mask: &AttentionMask,
         kv_cache: Option<&mut KvCache>,
         ctx: &mut ModelForwardContext<'_>,
@@ -1830,18 +1872,45 @@ impl FullAttention {
         flash: Option<&FlashParams>,
     ) -> Result<Tensor> {
         let (b_sz, q_len, _) = xs.dims3()?;
-        let (q, k, v) = match &self.qkv {
-            QkvProj::Split {
-                q,
-                k,
-                v: ValueProj::Proj(v),
-            } => crate::ops::qkv_projections(xs, &**q, &**k, &**v)?,
-            QkvProj::Split {
-                q,
-                k,
-                v: ValueProj::Experts(v),
-            } => (q.forward(xs)?, k.forward(xs)?, v.forward(xs)?),
-            QkvProj::Fused(qkv) => {
+        let v_input = if let (Some((_, lambda)), Some(x0)) = (&self.value_res_lambda, embed_skip) {
+            let mix = inference_tensor::nn::ops::sigmoid(lambda)?;
+            let xs_f = xs.to_dtype(DType::F32)?;
+            let x0_f = x0.to_dtype(DType::F32)?;
+            let diff = (&xs_f - &x0_f)?;
+            Some((x0_f + diff.broadcast_mul(&mix)?)?.to_dtype(xs.dtype())?)
+        } else {
+            None
+        };
+        let (q, k, v) = match (&self.qkv, &v_input) {
+            (
+                QkvProj::Split {
+                    q,
+                    k,
+                    v: ValueProj::Proj(v),
+                },
+                Some(v_in),
+            ) => (q.forward(xs)?, k.forward(xs)?, v.forward(v_in)?),
+            (
+                QkvProj::Split {
+                    q,
+                    k,
+                    v: ValueProj::Proj(v),
+                },
+                None,
+            ) => crate::ops::qkv_projections(xs, &**q, &**k, &**v)?,
+            (
+                QkvProj::Split {
+                    q,
+                    k,
+                    v: ValueProj::Experts(v),
+                },
+                v_in,
+            ) => (
+                q.forward(xs)?,
+                k.forward(xs)?,
+                v.forward(v_in.as_ref().unwrap_or(xs))?,
+            ),
+            (QkvProj::Fused(qkv), _) => {
                 let qkv = qkv.forward(xs)?;
                 let q_size = self.num_heads * self.head_dim;
                 let k_size = self.num_kv_heads * self.head_dim;
@@ -2117,11 +2186,34 @@ impl LayerAttention for AttentionBlock {
         layer_idx: usize,
         flash: Option<&FlashParams>,
     ) -> Result<Tensor> {
+        self.forward_with_embed(xs, None, attention_mask, kv_cache, ctx, layer_idx, flash)
+    }
+    fn forward_with_embed(
+        &self,
+        xs: &Tensor,
+        embed_skip: Option<&Tensor>,
+        attention_mask: &AttentionMask,
+        kv_cache: Option<&mut KvCache>,
+        ctx: &mut ModelForwardContext<'_>,
+        layer_idx: usize,
+        flash: Option<&FlashParams>,
+    ) -> Result<Tensor> {
         match self {
-            Self::Full(attn) => attn.attend(xs, attention_mask, kv_cache, ctx, layer_idx, flash),
+            Self::Full(attn) => attn.attend(
+                xs,
+                embed_skip,
+                attention_mask,
+                kv_cache,
+                ctx,
+                layer_idx,
+                flash,
+            ),
             Self::Linear { proj, .. } => proj.forward(xs),
             Self::NoOp => Ok(xs.clone()),
         }
+    }
+    fn uses_value_residual(&self) -> bool {
+        matches!(self, Self::Full(attn) if attn.value_res_lambda.is_some())
     }
     fn sliding_window(&self) -> Option<usize> {
         match self {
@@ -2167,6 +2259,9 @@ impl LayerAttention for AttentionBlock {
         attn.qk_norm_residual(uvb);
         if let (Some(name), Some(sinks)) = (attn.sinks_name, &attn.sdpa_params.sinks) {
             uvb.add_tensor(name, sinks.clone());
+        }
+        if let Some((name, lambda)) = &attn.value_res_lambda {
+            uvb.add_tensor(name, lambda.clone());
         }
         if let Some(gate) = &attn.output_gate {
             gate.add_residual(uvb);
@@ -2662,9 +2757,15 @@ impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
             Some(input) => input.forward(xs)?,
             None => xs.clone(),
         };
-        let xs =
-            self.self_attn
-                .forward(&normed, attention_mask, kv_cache, ctx, layer_idx, flash)?;
+        let xs = self.self_attn.forward_with_embed(
+            &normed,
+            embed_skip,
+            attention_mask,
+            kv_cache,
+            ctx,
+            layer_idx,
+            flash,
+        )?;
         let xs = match &self.layer_gains {
             Some(gains) => xs
                 .to_dtype(DType::F32)?
@@ -3366,7 +3467,9 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
         let embed_skip = self
             .layers
             .first()
-            .is_some_and(|layer| layer.layer_gains.is_some())
+            .is_some_and(|layer| {
+                layer.layer_gains.is_some() || layer.self_attn.uses_value_residual()
+            })
             .then(|| xs.clone());
         xs = self.spread(xs)?;
         let passes = (0..self.loops.count).flat_map(|_| self.layers.iter().enumerate());

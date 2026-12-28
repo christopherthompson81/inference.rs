@@ -3223,6 +3223,7 @@ pub struct Mlp {
     pub down: Arc<dyn QuantMethod>,
     merged_gate_up: Option<crate::ops::MergedDenseProjection>,
     act: Activation,
+    swiglu_clamp: Option<f64>,
     params: Vec<usize>,
 }
 
@@ -3353,6 +3354,7 @@ impl Mlp {
             )?,
             merged_gate_up,
             act: hidden_act,
+            swiglu_clamp: None,
             params: vec![hidden_size, intermediate_size],
         })
     }
@@ -3437,6 +3439,7 @@ impl Mlp {
             )?,
             merged_gate_up,
             act: hidden_act,
+            swiglu_clamp: None,
             params: vec![hidden_size, intermediate_size],
         })
     }
@@ -3450,7 +3453,20 @@ impl Mlp {
         Self::new(vb, params[0], params[1], &None, act, comm)
     }
 
+    pub fn with_swiglu_clamp(mut self, limit: Option<f64>) -> Self {
+        self.swiglu_clamp = limit.filter(|&v| v > 0.0);
+        self
+    }
+
     fn forward_gate_up(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+        let (gate_clamped, up_clamped);
+        let (gate, up) = if let Some(limit) = self.swiglu_clamp {
+            gate_clamped = gate.minimum(limit)?;
+            up_clamped = up.clamp(-limit, limit)?;
+            (&gate_clamped, &up_clamped)
+        } else {
+            (gate, up)
+        };
         if let Some(output) =
             crate::ops::try_fused_gated_projection(gate, up, self.act, &*self.down)?
         {
@@ -3462,6 +3478,11 @@ impl Mlp {
 
     fn forward_packed_gate_up(&self, gate_up: Tensor) -> Result<Tensor> {
         let split_size = gate_up.dim(D::Minus1)? / 2;
+        if self.swiglu_clamp.is_some() {
+            let gate = gate_up.narrow(D::Minus1, 0, split_size)?;
+            let up = gate_up.narrow(D::Minus1, split_size, split_size)?;
+            return self.forward_gate_up(&gate, &up);
+        }
         match crate::ops::try_fused_split_glu_quantized_forward(
             &gate_up,
             split_size,
@@ -3548,6 +3569,10 @@ impl Mlp {
                     self.forward_gate_up(&gate, &up)?
                 }
             }
+        } else if self.swiglu_clamp.is_some() {
+            let gate = self.gate.forward(xs)?;
+            let up = self.up.forward(xs)?;
+            self.forward_gate_up(&gate, &up)?
         } else {
             crate::ops::quantized_ffn(xs, &*self.gate, &*self.up, &*self.down, self.act)?
         };
@@ -3609,6 +3634,7 @@ impl MlpLayer for Mlp {
             // Delta-modified copies no longer alias the packed weight; run the projections separately
             merged_gate_up: None,
             act: self.act,
+            swiglu_clamp: self.swiglu_clamp,
             params: self.params.clone(),
         }))
     }

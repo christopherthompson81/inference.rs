@@ -71,6 +71,7 @@ mod paddleocr_vl_tests;
 pub mod plamo;
 pub mod plamo3;
 pub mod refact;
+pub mod ricursive;
 mod rope_encoder;
 pub mod seed_oss;
 pub mod smallthinker;
@@ -147,6 +148,7 @@ inference_nn::json_config!(
     paddleocr_vl::config::Config,
     plamo::PlamoConfig,
     plamo3::Plamo3Config,
+    ricursive::RicursiveConfig,
     seed_oss::Config,
     smallthinker::SmallThinkerConfig,
     spark2_5::Spark2_5Config,

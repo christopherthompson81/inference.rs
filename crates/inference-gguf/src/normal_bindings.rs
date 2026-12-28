@@ -1883,7 +1883,8 @@ fn bind_block_tensor(
             | NormalLoaderType::Plamo3
             | NormalLoaderType::Beam
             | NormalLoaderType::Grok
-            | NormalLoaderType::Ergo => {
+            | NormalLoaderType::Ergo
+            | NormalLoaderType::Ricursive => {
                 format!("{p}.pre_feedforward_layernorm.{suffix}")
             }
             NormalLoaderType::GLM4 => format!("{p}.post_attention_layernorm.{suffix}"),
@@ -1925,7 +1926,8 @@ fn bind_block_tensor(
             | NormalLoaderType::Plamo3
             | NormalLoaderType::Beam
             | NormalLoaderType::Grok
-            | NormalLoaderType::Ergo => {
+            | NormalLoaderType::Ergo
+            | NormalLoaderType::Ricursive => {
                 format!("{p}.post_feedforward_layernorm.{suffix}")
             }
             _ => return Ok(()),
@@ -1971,11 +1973,14 @@ fn bind_block_tensor(
         "attn_gate"
             if matches!(
                 loader,
-                NormalLoaderType::Dots3Note | NormalLoaderType::Step3p5
+                NormalLoaderType::Dots3Note
+                    | NormalLoaderType::Step3p5
+                    | NormalLoaderType::Ricursive
             ) =>
         {
             Some(format!("{p}.self_attn.g_proj.{suffix}"))
         }
+        "attn_vres_lambda" => Some(format!("{p}.self_attn.value_res_lambda")),
         "attn_gate" if matches!(loader, NormalLoaderType::Lfm3) => {
             Some(format!("{p}.self_attn.gate_proj.{suffix}"))
         }

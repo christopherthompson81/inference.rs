@@ -76,6 +76,7 @@ mod paddleocr_vl;
 mod plamo;
 mod plamo3;
 mod refact;
+mod ricursive;
 mod seed_oss;
 mod smallthinker;
 mod spark2_5;
@@ -146,6 +147,7 @@ pub use paddleocr_vl::*;
 pub use plamo::*;
 pub use plamo3::*;
 pub use refact::*;
+pub use ricursive::*;
 pub use seed_oss::*;
 pub use smallthinker::*;
 pub use spark2_5::*;
@@ -213,6 +215,7 @@ inference_nn::boxed_loaders!(
     OlmoeLoader,
     Plamo3Loader,
     PlamoLoader,
+    RicursiveLoader,
     SarvamMoeLoader,
     SeedOssLoader,
     SmallThinkerLoader,

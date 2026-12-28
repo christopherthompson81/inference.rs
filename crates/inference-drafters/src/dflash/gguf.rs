@@ -120,6 +120,20 @@ pub(super) fn config(archive: &GgufArchive) -> Result<serde_json::Value> {
             .collect::<Result<Vec<_>>>()?,
         None => vec![optional("attention.sliding_window").is_some(); layers],
     };
+    let rope_pattern = match meta("attention.rope_pattern") {
+        Some(val) => match val.to_vec() {
+            Ok(arr) => Some(
+                arr.iter()
+                    .map(|v| v.to_bool().map_err(inference_tensor::Error::msg))
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+            Err(_) => Some(vec![
+                val.to_bool().map_err(inference_tensor::Error::msg)?;
+                layers
+            ]),
+        },
+        None => None,
+    };
     let markov = archive.tensor_info(MARKOV_W1).ok();
     let vocab_rows = archive.tensor_info(SELECTOR_PREDECESSOR).ok().or(markov);
     let vocab = match vocab_rows {
@@ -246,6 +260,7 @@ pub(super) fn config(archive: &GgufArchive) -> Result<serde_json::Value> {
         "rope_theta": real("rope.freq_base"),
         "sliding_window": window,
         "layer_types": sliding.iter().map(|&s| if s { SLIDING } else { FULL }).collect::<Vec<_>>(),
+        "rope_pattern": rope_pattern,
         "is_causal": flag("attention.causal"),
         "dflash_config": dflash,
     }))

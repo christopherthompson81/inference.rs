@@ -780,6 +780,11 @@ impl SupportedArch for NormalLoaderType {
                     ex!("GeneralReasoning/Relic-Y2K-20B-Chat"),
                 ],
             },
+            Self::Ricursive => ArchMetadata {
+                families: &["Ripple"],
+                modalities: m,
+                examples: &[ex!("ricursiveAI/Ripple-65B-Preview")],
+            },
             Self::K2Horizon => ArchMetadata {
                 families: &["K2 Horizon"],
                 modalities: m,

@@ -23,6 +23,7 @@ mod pre_hashes;
 mod qwen;
 #[cfg(test)]
 mod reference_tests;
+mod ricursive;
 mod rwkv;
 mod ssm;
 mod text;
@@ -623,6 +624,7 @@ enum Architecture {
     NemoChonk,
     Ergo,
     MistralLarge4,
+    Ricursive,
 }
 
 fn match_hf_class(class: &str) -> Option<Architecture> {
@@ -918,6 +920,7 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
             Some(Architecture::Inkling2 { looped: true })
         }
         "ErgoForCausalLM" => Some(Architecture::Ergo),
+        "RicursiveForCausalLM" => Some(Architecture::Ricursive),
         _ => None,
     }
 }
@@ -1086,6 +1089,7 @@ impl HfGgufSource {
             Architecture::NemoChonk => nemochonk::convert(&checkpoint, outtype, options)?,
             Architecture::Ergo => ergo::convert(&checkpoint, outtype, options)?,
             Architecture::MistralLarge4 => mistral_large4::convert(&checkpoint, outtype, options)?,
+            Architecture::Ricursive => ricursive::convert(&checkpoint, outtype, options)?,
         };
         let mut plans = HashMap::new();
         let mut tensor_order = Vec::new();
