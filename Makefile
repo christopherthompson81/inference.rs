@@ -14,8 +14,7 @@ docs-regen:
 	python3 docs/scripts/render_examples.py
 
 docs-check:
-	cargo test -p inference-cli docgen::cli_reference_matches_committed
-	cargo test -p inference-server-core openapi_matches_committed
-	cargo test -p inference-selection supported_models_matches_committed
+	cargo test -p inference-cli -p inference-server-core -p inference-selection --lib --bins matches_committed
+	python3 bindings/python/scripts/generate_types.py --check
 	python3 docs/scripts/render_python_api.py --check
 	python3 bindings/scripts/generate_native.py --check

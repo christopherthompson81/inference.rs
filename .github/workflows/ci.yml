@@ -91,6 +91,18 @@ jobs:
       - run: cargo test --workspace --no-fail-fast --doc
       - run: cargo build --workspace --example text_generation --example streaming --example multimodal_basic
 
+  # A new model's loader row changes these files, and PRs skip the test job that compares them
+  generated-docs:
+    name: Generated docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: make docs-check
+
   typos:
     name: Typos
     runs-on: ubuntu-latest
