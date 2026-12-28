@@ -367,6 +367,7 @@ class NormalLoaderType(str, Enum):
     QWEN3_5 = "qwen3_5"
     QWEN3_5MOE = "qwen3_5moe"
     QWEN4EXP = "qwen4exp"
+    CLOVER_MOE = "clover_moe"
     OLMO = "olmo"
     OLMO2 = "olmo2"
     OLMO3 = "olmo3"

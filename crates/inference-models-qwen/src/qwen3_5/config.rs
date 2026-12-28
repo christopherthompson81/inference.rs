@@ -384,6 +384,9 @@ pub struct TextConfig {
     pub moe_intermediate_size: usize,
     #[serde(default)]
     pub shared_expert_intermediate_size: usize,
+    // Clover sets `num_shared_experts: 0` when a checkpoint omits the shared expert
+    #[serde(default)]
+    pub num_shared_experts: Option<usize>,
     #[serde(default = "default_true")]
     pub norm_topk_prob: bool,
     #[serde(default)]
@@ -626,7 +629,9 @@ impl TextConfig {
                 self.num_experts
             );
         }
-        if self.moe_intermediate_size == 0 || self.shared_expert_intermediate_size == 0 {
+        if self.moe_intermediate_size == 0
+            || (self.has_shared_expert() && self.shared_expert_intermediate_size == 0)
+        {
             inference_tensor::bail!(
                 "Qwen3.5 MoE needs nonzero moe_intermediate_size and shared_expert_intermediate_size"
             );
@@ -642,6 +647,10 @@ impl TextConfig {
     /// Every decoder layer is sparse when the config names experts.
     pub fn is_moe(&self) -> bool {
         self.num_experts > 0
+    }
+
+    pub fn has_shared_expert(&self) -> bool {
+        self.num_shared_experts != Some(0)
     }
 
     pub fn dense_intermediate_size(&self) -> inference_tensor::Result<usize> {

@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 141;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 142;
 
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 139;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 140;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -32,6 +32,7 @@ pub enum CanonicalGgufArchitecture {
     Qwen35,
     Qwen35Moe,
     Qwen4Exp,
+    CloverMoe,
     Starcoder2,
     DeepSeek2,
     /// DeepSeek-V2's tensors and metadata under its own name.
@@ -179,6 +180,7 @@ impl CanonicalGgufArchitecture {
             Self::Qwen35 => "qwen35",
             Self::Qwen35Moe => "qwen35moe",
             Self::Qwen4Exp => "qwen4exp",
+            Self::CloverMoe => "clover_moe",
             Self::Starcoder2 => "starcoder2",
             Self::DeepSeek2 => "deepseek2",
             Self::Mistral4 => "mistral4",
@@ -333,6 +335,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "qwen35" => Ok(Self::Qwen35),
             "qwen35moe" => Ok(Self::Qwen35Moe),
             "qwen4exp" => Ok(Self::Qwen4Exp),
+            "clover_moe" => Ok(Self::CloverMoe),
             "starcoder2" => Ok(Self::Starcoder2),
             "deepseek2" => Ok(Self::DeepSeek2),
             "mistral4" => Ok(Self::Mistral4),
@@ -739,6 +742,17 @@ const QWEN35_MOE_METADATA: &[&str] = &[
     "{arch}.ssm.state_size",
     "{arch}.ssm.time_step_rank",
 ];
+const CLOVER_MOE_METADATA: &[&str] = &[
+    "{arch}.expert_count",
+    "{arch}.expert_used_count",
+    "{arch}.expert_feed_forward_length",
+    "{arch}.expert_shared_count",
+    "{arch}.ssm.conv_kernel",
+    "{arch}.ssm.group_count",
+    "{arch}.ssm.inner_size",
+    "{arch}.ssm.state_size",
+    "{arch}.ssm.time_step_rank",
+];
 const LFM2_METADATA: &[&str] = &["{arch}.shortconv.l_cache"];
 const LFM3_METADATA: &[&str] = &[
     "{arch}.shortconv.l_cache",
@@ -840,6 +854,7 @@ const QWEN3_NEXT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Qwen3Next];
 const QWEN35_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Qwen3_5];
 const QWEN35_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Qwen3_5Moe];
 const QWEN4EXP_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Qwen4Exp];
+const CLOVER_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::CloverMoe];
 const STARCODER2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Starcoder2];
 const DEEPSEEK2_LOADERS: &[NormalLoaderType] = &[
     NormalLoaderType::DeepSeekV2,
@@ -1108,6 +1123,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: QWEN35_MOE_METADATA,
         required_tensors: QWEN4EXP_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::CloverMoe,
+        compatible_loaders: CLOVER_MOE_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: CLOVER_MOE_METADATA,
+        required_tensors: QWEN35_MOE_TENSORS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -2486,6 +2509,17 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
         ],
     },
     NativeModelAdapter {
+        loader: NormalLoaderType::CloverMoe,
+        architectures: &[CanonicalGgufArchitecture::CloverMoe],
+        layouts: &[
+            GgufLayout::Direct,
+            GgufLayout::StackedExperts,
+            GgufLayout::PerLayerInventory,
+            GgufLayout::Qwen35SplitQkvzSplitBetaAlpha,
+            GgufLayout::ShiftedRmsNorm,
+        ],
+    },
+    NativeModelAdapter {
         loader: NormalLoaderType::Lfm2,
         architectures: &[CanonicalGgufArchitecture::Lfm2],
         layouts: &[
@@ -3793,6 +3827,51 @@ mod tests {
         schema.validate(&descriptor).unwrap();
         let resolved = resolve_native_adapter(&descriptor, None).unwrap();
         assert_eq!(resolved.adapter.loader, NormalLoaderType::Qwen4Exp);
+    }
+
+    #[test]
+    fn clover_moe_metadata_and_inventory_resolve_without_mrope_sections() {
+        let metadata = [
+            "general.architecture",
+            "clover_moe.context_length",
+            "clover_moe.embedding_length",
+            "clover_moe.block_count",
+            "clover_moe.attention.head_count",
+            "clover_moe.vocab_size",
+            "clover_moe.attention.layer_norm_rms_epsilon",
+            "clover_moe.expert_count",
+            "clover_moe.expert_used_count",
+            "clover_moe.expert_feed_forward_length",
+            "clover_moe.expert_shared_count",
+            "clover_moe.attention.recurrent_layers",
+            "clover_moe.ssm.conv_kernel",
+            "clover_moe.ssm.group_count",
+            "clover_moe.ssm.inner_size",
+            "clover_moe.ssm.state_size",
+            "clover_moe.ssm.time_step_rank",
+        ];
+        let tensors = [
+            "token_embd.weight",
+            "blk.0.ffn_gate_inp.weight",
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+            "blk.0.ssm_a",
+            "blk.0.ssm_conv1d.weight",
+            "blk.0.ssm_alpha.weight",
+            "blk.0.ssm_beta.weight",
+        ];
+        let descriptor = GgufDescriptor::new("clover_moe", &metadata, &tensors).unwrap();
+        assert_eq!(
+            descriptor.architecture,
+            CanonicalGgufArchitecture::CloverMoe
+        );
+        schema_for(descriptor.architecture)
+            .validate(&descriptor)
+            .unwrap();
+        let resolved = resolve_native_adapter(&descriptor, None).unwrap();
+        assert_eq!(resolved.adapter.loader, NormalLoaderType::CloverMoe);
+        assert_eq!(resolved.reason, ResolutionReason::SingleCandidate);
     }
 
     #[test]

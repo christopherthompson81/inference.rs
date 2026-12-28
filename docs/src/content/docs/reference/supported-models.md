@@ -86,6 +86,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Qwen3_5ForCausalLM` | Qwen3.5 | No published example |
 | `Qwen3_5MoeForCausalLM` | Qwen3.5 MoE | No published example |
 | `Qwen4ExpForCausalLM` | Qwen3.8-Flash-Next, Qwen4 MoE | No published example |
+| `CloverMoeModelLM` | Clover | <details><summary><code>Diffuspace/Clover-35B-A3B-Preview</code></summary><code>inference run -m Diffuspace/Clover-35B-A3B-Preview</code></details> |
 | `OlmoForCausalLM` | OLMo 1 | <details><summary><code>allenai/OLMo-1B-0724-hf</code></summary><code>inference run -m allenai/OLMo-1B-0724-hf</code></details> |
 | `Olmo2ForCausalLM` | OLMo 2 | <details><summary><code>allenai/OLMo-2-0425-1B-Instruct</code></summary><code>inference run -m allenai/OLMo-2-0425-1B-Instruct</code></details> |
 | `Olmo3ForCausalLM` | Olmo 3 | <details><summary><code>allenai/Olmo-3-7B-Instruct</code></summary><code>inference run -m allenai/Olmo-3-7B-Instruct</code></details> |

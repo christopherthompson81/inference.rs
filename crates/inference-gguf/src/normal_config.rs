@@ -260,6 +260,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
         build: build_qwen4exp,
     },
     NormalConfigBuilder {
+        loader: NormalLoaderType::CloverMoe,
+        build: build_clover_moe,
+    },
+    NormalConfigBuilder {
         loader: NormalLoaderType::Lfm2,
         build: build_lfm2,
     },
@@ -6514,9 +6518,59 @@ fn build_qwen35_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(JsonValue::Object(config))
 }
 
+fn build_clover_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    reject_unsupported_rope_scaling(metadata, "Clover MoE")?;
+    let moe_intermediate_size = metadata.required_usize("expert_feed_forward_length")?;
+    let num_shared_experts = metadata.required_usize("expert_shared_count")?;
+    let shared_expert_intermediate_size = if num_shared_experts > 0 {
+        metadata.required_usize("expert_shared_feed_forward_length")?
+    } else {
+        0
+    };
+    let intermediate_size = match metadata.optional_usize("feed_forward_length")? {
+        Some(intermediate_size) => intermediate_size,
+        None if shared_expert_intermediate_size > 0 => shared_expert_intermediate_size,
+        None => moe_intermediate_size,
+    };
+    let fields = StandardFields::read_with_intermediate_size(metadata, None, intermediate_size)?;
+    let mut config = qwen35_text_config_inner(metadata, fields, false)?;
+    config.insert("moe_intermediate_size".into(), json!(moe_intermediate_size));
+    config.insert(
+        "shared_expert_intermediate_size".into(),
+        json!(shared_expert_intermediate_size),
+    );
+    config.insert("num_shared_experts".into(), json!(num_shared_experts));
+    config.insert(
+        "num_experts_per_tok".into(),
+        json!(metadata.required_usize("expert_used_count")?),
+    );
+    config.insert(
+        "num_experts".into(),
+        json!(metadata.required_usize("expert_count")?),
+    );
+    config.insert(
+        "norm_topk_prob".into(),
+        json!(
+            metadata
+                .optional_bool("expert_weights_norm")?
+                .unwrap_or(true)
+        ),
+    );
+    config.insert("mlp_only_layers".into(), json!([]));
+    Ok(JsonValue::Object(config))
+}
+
 fn qwen35_text_config(
     metadata: &MetadataView<'_>,
     fields: StandardFields,
+) -> SynthesisResult<serde_json::Map<String, JsonValue>> {
+    qwen35_text_config_inner(metadata, fields, true)
+}
+
+fn qwen35_text_config_inner(
+    metadata: &MetadataView<'_>,
+    fields: StandardFields,
+    require_mrope_sections: bool,
 ) -> SynthesisResult<serde_json::Map<String, JsonValue>> {
     let rotary_dim = metadata.required_usize("rope.dimension_count")?;
     let partial_rotary_factor = ratio_f64(
@@ -6546,30 +6600,40 @@ fn qwen35_text_config(
             fields.head_dim
         )));
     }
-    let mut mrope_section = metadata.required_usize_values("rope.dimension_sections")?;
-    while mrope_section.last() == Some(&0) {
-        mrope_section.pop();
-    }
-    if mrope_section.len() != 3 || mrope_section.contains(&0) {
-        return Err(NormalConfigSynthesisError::new(format!(
-            "GGUF metadata `{}` must contain three non-zero MRoPE sections",
-            metadata.key("rope.dimension_sections")
-        )));
-    }
-    let section_width = mrope_section.iter().try_fold(0usize, |sum, width| {
-        sum.checked_add(*width)
-            .ok_or_else(|| NormalConfigSynthesisError::new("Qwen3.5 MRoPE section width overflow"))
-    })?;
-    let represented_rotary_dim = section_width.checked_mul(2).ok_or_else(|| {
-        NormalConfigSynthesisError::new("Qwen3.5 MRoPE rotary dimension overflow")
-    })?;
-    if represented_rotary_dim != rotary_dim {
-        return Err(NormalConfigSynthesisError::new(format!(
-            "GGUF metadata `{}` spans {} rotary dimensions, expected {rotary_dim}",
-            metadata.key("rope.dimension_sections"),
-            represented_rotary_dim
-        )));
-    }
+    let mrope_section = if require_mrope_sections {
+        Some(metadata.required_usize_values("rope.dimension_sections")?)
+    } else {
+        metadata.optional_usize_values("rope.dimension_sections")?
+    };
+    let mrope_section = if let Some(mut mrope_section) = mrope_section {
+        while mrope_section.last() == Some(&0) {
+            mrope_section.pop();
+        }
+        if mrope_section.len() != 3 || mrope_section.contains(&0) {
+            return Err(NormalConfigSynthesisError::new(format!(
+                "GGUF metadata `{}` must contain three non-zero MRoPE sections",
+                metadata.key("rope.dimension_sections")
+            )));
+        }
+        let section_width = mrope_section.iter().try_fold(0usize, |sum, width| {
+            sum.checked_add(*width).ok_or_else(|| {
+                NormalConfigSynthesisError::new("Qwen3.5 MRoPE section width overflow")
+            })
+        })?;
+        let represented_rotary_dim = section_width.checked_mul(2).ok_or_else(|| {
+            NormalConfigSynthesisError::new("Qwen3.5 MRoPE rotary dimension overflow")
+        })?;
+        if represented_rotary_dim != rotary_dim {
+            return Err(NormalConfigSynthesisError::new(format!(
+                "GGUF metadata `{}` spans {} rotary dimensions, expected {rotary_dim}",
+                metadata.key("rope.dimension_sections"),
+                represented_rotary_dim
+            )));
+        }
+        Some(mrope_section)
+    } else {
+        None
+    };
     let value_head_count = metadata.required_usize("ssm.time_step_rank")?;
     let key_head_count = metadata.required_usize("ssm.group_count")?;
     if key_head_count == 0
@@ -6591,25 +6655,48 @@ fn qwen35_text_config(
     config.remove("sliding_window");
     config.insert("hidden_act".into(), json!("silu"));
     config.insert("head_dim".into(), json!(fields.head_dim));
-    config.insert(
-        "rope_parameters".into(),
-        json!({
-            "rope_theta": fields.rope_theta,
-            "mrope_section": mrope_section,
-            "partial_rotary_factor": partial_rotary_factor,
-        }),
-    );
-    let full_attention_interval = metadata.required_usize("full_attention_interval")?;
-    if full_attention_interval == 0 || full_attention_interval > fields.num_hidden_layers {
-        return Err(NormalConfigSynthesisError::new(format!(
-            "Qwen3.5 full attention interval {full_attention_interval} is invalid for {} layers",
-            fields.num_hidden_layers
-        )));
+    let mut rope_params = serde_json::Map::new();
+    rope_params.insert("rope_theta".into(), json!(fields.rope_theta));
+    if let Some(mrope_section) = mrope_section {
+        rope_params.insert("mrope_section".into(), json!(mrope_section));
     }
-    config.insert(
-        "full_attention_interval".into(),
-        json!(full_attention_interval),
-    );
+    rope_params.insert("partial_rotary_factor".into(), json!(partial_rotary_factor));
+    config.insert("rope_parameters".into(), JsonValue::Object(rope_params));
+    let recurrent_layers =
+        metadata.bool_array("attention.recurrent_layers", fields.num_hidden_layers)?;
+    if let Some(recurrent) = recurrent_layers {
+        let layer_types: Vec<&str> = recurrent
+            .into_iter()
+            .map(|is_recr| {
+                if is_recr {
+                    "linear_attention"
+                } else {
+                    "full_attention"
+                }
+            })
+            .collect();
+        config.insert("layer_types".into(), json!(layer_types));
+        let full_attention_interval = metadata
+            .optional_usize("full_attention_interval")?
+            .filter(|&v| v > 0 && v <= fields.num_hidden_layers)
+            .unwrap_or(1);
+        config.insert(
+            "full_attention_interval".into(),
+            json!(full_attention_interval),
+        );
+    } else {
+        let full_attention_interval = metadata.required_usize("full_attention_interval")?;
+        if full_attention_interval == 0 || full_attention_interval > fields.num_hidden_layers {
+            return Err(NormalConfigSynthesisError::new(format!(
+                "Qwen3.5 full attention interval {full_attention_interval} is invalid for {} layers",
+                fields.num_hidden_layers
+            )));
+        }
+        config.insert(
+            "full_attention_interval".into(),
+            json!(full_attention_interval),
+        );
+    }
     config.insert(
         "linear_conv_kernel_dim".into(),
         json!(metadata.required_usize("ssm.conv_kernel")?),
@@ -7649,6 +7736,7 @@ mod tests {
                 | NormalLoaderType::Qwen3Next
                 | NormalLoaderType::Qwen3_5Moe
                 | NormalLoaderType::Qwen4Exp
+                | NormalLoaderType::CloverMoe
                 | NormalLoaderType::Lfm2Moe
                 | NormalLoaderType::GraniteMoe
                 | NormalLoaderType::GraniteMoeShared
@@ -8137,6 +8225,7 @@ mod tests {
                 | NormalLoaderType::Qwen3_5
                 | NormalLoaderType::Qwen3_5Moe
                 | NormalLoaderType::Qwen4Exp
+                | NormalLoaderType::CloverMoe
                 | NormalLoaderType::GraniteMoeHybrid
                 | NormalLoaderType::NemotronH
                 | NormalLoaderType::NemotronHPuzzle
@@ -8204,6 +8293,7 @@ mod tests {
                 | NormalLoaderType::Qwen3_5
                 | NormalLoaderType::Qwen3_5Moe
                 | NormalLoaderType::Qwen4Exp
+                | NormalLoaderType::CloverMoe
         ) {
             insert_u32(&mut metadata, architecture, "full_attention_interval", 4);
             tensors.extend(
@@ -8217,13 +8307,18 @@ mod tests {
             }
             if matches!(
                 architecture,
-                CanonicalGgufArchitecture::Qwen35Moe | CanonicalGgufArchitecture::Qwen4Exp
+                CanonicalGgufArchitecture::Qwen35Moe
+                    | CanonicalGgufArchitecture::Qwen4Exp
+                    | CanonicalGgufArchitecture::CloverMoe
             ) {
                 tensors.extend(
                     ["blk.1.ssm_alpha.weight", "blk.1.ssm_beta.weight"]
                         .into_iter()
                         .map(str::to_string),
                 );
+            }
+            if architecture == CanonicalGgufArchitecture::CloverMoe {
+                insert_u32(&mut metadata, architecture, "expert_shared_count", 1);
             }
             if matches!(
                 architecture,
@@ -8680,7 +8775,8 @@ mod tests {
             }
             NormalLoaderType::Qwen3_5
             | NormalLoaderType::Qwen3_5Moe
-            | NormalLoaderType::Qwen4Exp => assert_deserializes(
+            | NormalLoaderType::Qwen4Exp
+            | NormalLoaderType::CloverMoe => assert_deserializes(
                 loader,
                 config,
                 inference_models_qwen::qwen3_5::TextConfig::from_json,
@@ -9836,6 +9932,44 @@ mod tests {
         assert_eq!(cfg.xielu_alpha_p.as_deref(), Some(&[0.75, 2.0][..]));
         assert_eq!(cfg.xielu_beta.as_deref(), Some(&[0.5, 0.5][..]));
         assert_eq!(cfg.xielu_eps.as_deref().map(<[_]>::len), Some(2));
+    }
+
+    #[test]
+    fn clover_moe_synthesizes_without_mrope_sections_and_supports_recurrent_layers_and_zero_shared_experts()
+     {
+        let loader = NormalLoaderType::CloverMoe;
+        let architecture = CanonicalGgufArchitecture::CloverMoe;
+        let (mut metadata, tensors) = fixture(&loader, architecture);
+        metadata.remove("clover_moe.full_attention_interval");
+        metadata.insert(
+            "clover_moe.attention.recurrent_layers".into(),
+            GgufValue::Array(vec![
+                GgufValue::Bool(true),
+                GgufValue::Bool(false),
+                GgufValue::Bool(true),
+                GgufValue::Bool(false),
+            ]),
+        );
+        insert_u32(&mut metadata, architecture, "expert_shared_count", 0);
+        metadata.remove("clover_moe.expert_shared_feed_forward_length");
+
+        let config = synthesize_normal_config_value(&loader, &metadata, &tensors).unwrap();
+        assert!(config["rope_parameters"].get("mrope_section").is_none());
+        assert_eq!(config["num_shared_experts"], json!(0));
+        assert_eq!(config["shared_expert_intermediate_size"], json!(0));
+        assert_eq!(
+            config["layer_types"],
+            json!([
+                "linear_attention",
+                "full_attention",
+                "linear_attention",
+                "full_attention"
+            ])
+        );
+        let parsed =
+            inference_models_qwen::qwen3_5::TextConfig::from_json(&config.to_string()).unwrap();
+        parsed.validate().unwrap();
+        assert!(!parsed.has_shared_expert());
     }
 
     #[test]

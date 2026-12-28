@@ -41,10 +41,21 @@ const MTP_LAYERS: &str = r"^mtp\.layers\.(\d+)";
 const MTP_PREFIX: &str = "mtp.";
 const VISION_COMPONENT: &str = "visual";
 
+// Clover checkpoints carry block-diffusion weights unused in autoregressive inference
+const CLOVER_DIFFUSION_SUFFIXES: [&str; 4] = [
+    ".conv_right_weight",
+    ".bd_softmax_logit_scale",
+    ".bd_softmax_history_bias",
+    ".bd_softmax_history_c",
+];
+
 // What a loader skips of a checkpoint takes nothing: the MTP head unless asked for, the vision tower when text-only
 pub(super) fn skipped_tensor_bytes(tensor_name: &str, mtp: bool, vision: bool) -> Option<usize> {
     let skipped = (!mtp && tensor_name.starts_with(MTP_PREFIX))
-        || (!vision && tensor_name.split('.').any(|part| part == VISION_COMPONENT));
+        || (!vision && tensor_name.split('.').any(|part| part == VISION_COMPONENT))
+        || CLOVER_DIFFUSION_SUFFIXES
+            .iter()
+            .any(|suffix| tensor_name.ends_with(suffix));
     skipped.then_some(0)
 }
 // A built-in MTP head's routed expert stacks, which stay on the GPU while the model's are offloaded
@@ -133,9 +144,14 @@ fn feed_forward_elems(
         return Ok(cfg.hidden_size * cfg.dense_intermediate_size()? * 3 / weight_pack_factor);
     }
     let experts = cfg.hidden_size * cfg.moe_intermediate_size * 3 * cfg.num_experts;
-    let shared_expert = cfg.hidden_size * cfg.shared_expert_intermediate_size * 3;
+    let shared_expert = if cfg.has_shared_expert() {
+        cfg.hidden_size * cfg.shared_expert_intermediate_size * 3
+    } else {
+        0
+    };
     // router and shared expert gate stay unpacked
-    let gates = cfg.hidden_size * cfg.num_experts + cfg.hidden_size;
+    let gates =
+        cfg.hidden_size * cfg.num_experts + usize::from(cfg.has_shared_expert()) * cfg.hidden_size;
     Ok((experts + shared_expert) / weight_pack_factor + gates)
 }
 
