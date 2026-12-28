@@ -323,8 +323,6 @@ mod tests {
         const CACHES: [usize; 2] = [70, 1030];
         const PACKED_QUERIES: usize = 20;
         const PACKED_CACHES: [usize; BATCH] = [70, 41];
-        // these sizes' one-query kernels index the sinks by batch row, not by head, so only a batch of one is right
-        const ONE_ROW_DECODES: [usize; 4] = [64, 96, 128, 256];
         // (key, value) head sizes: every one the kernels are built for, others, and MiMo V2's narrower values
         const HEAD_DIMS: [(usize, usize); 14] = [
             (16, 16),
@@ -357,7 +355,7 @@ mod tests {
                 softcap: None,
                 softmax_scale: 1. / (head_dim as f32).sqrt(),
                 sliding_window: window,
-                sinks: Some(Tensor::new(&[0.5f32, -1., 4., 0.], device)?),
+                sinks: Some(Tensor::new(&[2f32, -1., 9., 5.], device)?),
                 chunk: None,
             })
         }
@@ -419,13 +417,9 @@ mod tests {
                         (PROMPT, PROMPT, Some(WINDOW)),
                     ] {
                         let decode = queries == 1;
-                        let batch = match decode && ONE_ROW_DECODES.contains(&dim) {
-                            true => 1,
-                            false => BATCH,
-                        };
-                        let q = random(batch, HEADS, queries, dim, dtype)?;
-                        let k = random(batch, KV_HEADS, keys, dim, dtype)?;
-                        let v = random(batch, KV_HEADS, keys, v_dim, dtype)?;
+                        let q = random(BATCH, HEADS, queries, dim, dtype)?;
+                        let k = random(BATCH, KV_HEADS, keys, dim, dtype)?;
+                        let v = random(BATCH, KV_HEADS, keys, v_dim, dtype)?;
                         let mask = causal(queries, keys, window)?;
                         let want = Sdpa.run_attention(
                             &q,
