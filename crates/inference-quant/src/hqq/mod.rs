@@ -291,10 +291,9 @@ impl HqqBits {
                     use inference_tensor::MetalStorage;
 
                     let dev = device.as_metal_device()?;
+                    let wq = wq_in.to_dtype(DType::U8)?;
                     let encoder = dev.command_encoder()?;
                     encoder.set_label("hqq_pack_4bit");
-
-                    let wq = wq_in.to_dtype(DType::U8)?;
                     let (wq_storage, _wq_layout) = wq.storage_and_layout();
                     let wq_storage = match &*wq_storage {
                         Storage::Metal(s) => s,
