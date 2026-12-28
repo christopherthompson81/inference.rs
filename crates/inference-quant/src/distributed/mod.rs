@@ -152,14 +152,14 @@ impl Comm {
         world_size: usize,
     ) -> Result<Self> {
         #[cfg(all(feature = "cuda", feature = "nccl"))]
-        if use_nccl() {
+        if world_size >= MIN_NCCL_WORLD_SIZE && use_nccl() {
             return Ok(Self::Nccl(nccl::NcclComm::from_device(
                 id, dev, rank, world_size,
             )?));
         }
 
         #[cfg(feature = "ring")]
-        {
+        if world_size > 1 {
             return Ok(Self::Ring(ring::RingComm::from_device(
                 id, dev, rank, world_size,
             )?));
