@@ -102,7 +102,7 @@ const VULKAN_TOL: f32 = 2e-2;
 const LING3_VL: &str = "ling3_vl";
 const LING3_VL_CUDA_TOL: f32 = 2.5e-1;
 // a mistake the script tried must move some logit by this much
-const VISIBLE: f32 = 5.0 * CUDA_TOL;
+const VISIBLE: f32 = 0.3;
 // one of an image's 256 levels is 40 times this
 const PIXEL_TOL: f32 = 2e-4;
 // the script records every such value of a tower's features, which reach 6
