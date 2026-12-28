@@ -207,21 +207,18 @@ impl QuantMethod for FP8Linear {
         // Batch matrix multiplication
         maybe_init_cublas_lt_wrapper(x.device().clone());
 
-        // cuBLASLt FP8 GEMMs return NOT_SUPPORTED below sm_89, so those GPUs dequantize instead
-        let cublaslt = CUBLASLT_CONTROLLER
-            .get_for_device(x.device())
-            .filter(|_| crate::fp8_tensor_cores(x.device()));
+        // cuBLASLt FP8 GEMMs return NOT_SUPPORTED below sm_89 and require non-empty, 16-byte aligned N and K
+        let (n, k) = self.lin.weight().dims2()?;
+        let cublaslt = CUBLASLT_CONTROLLER.get_for_device(x.device()).filter(|_| {
+            x.elem_count() > 0
+                && crate::fp8_tensor_cores(x.device())
+                && n.is_multiple_of(16)
+                && k.is_multiple_of(16)
+        });
         match cublaslt {
             Some(handle) => {
-                let n_dims = x.dims().len();
-                if n_dims < 3 {
-                    inference_tensor::bail!(
-                        "FP8Linear `matmul` via cuBLASlt expects `x` to have at least 3 dimensions"
-                    );
-                }
-                // Set up target shape
                 let mut tgt_shape = x.dims().to_vec();
-                *tgt_shape.last_mut().unwrap() = self.lin.weight().dim(0)?;
+                *tgt_shape.last_mut().unwrap() = n;
 
                 // cuBLASLt writes BF16; callers get their activation dtype back, as from every other path
                 let out_dtype = match x.dtype() {
@@ -229,46 +226,40 @@ impl QuantMethod for FP8Linear {
                     dtype => dtype,
                 };
 
-                // Flatten for correct dims
-                let mut x = x.flatten_to(D::Minus(3))?;
+                // Collapse all leading dims into M so batch size matches weight's (1, N, K).
+                let total_rows = x.elem_count() / k;
+                let x = x.reshape((1, total_rows, k))?;
 
-                // Prepare the b tensor. If it is not quantized, quantize it
-                let mut dequant_x_scale = self.dequant_x_scale.clone();
-                if !matches!(x.dtype(), DType::F8E4M3) {
-                    let QuantizationResult {
-                        qw,
-                        quantize_scale: _,
-                        dequantize_scale,
-                    } = Self::quantize(&x, DType::F8E4M3)?;
-                    x = qw;
-                    dequant_x_scale = dequantize_scale;
-                }
-
-                // Handle bias
-                let beta = match self.lin.bias().is_some() {
-                    true => Some(1.0),
-                    false => None,
+                // Quantize activations per row so one request's range never alters another's scale.
+                let (b, matmul_x_scale, row_scale) = if matches!(x.dtype(), DType::F8E4M3) {
+                    (x, self.dequant_x_scale.clone(), None)
+                } else {
+                    let (qw, row_scale) = Self::quantize_per_row(&x, DType::F8E4M3)?;
+                    let unit_scale = Tensor::ones((), DType::F32, x.device())?;
+                    (qw, unit_scale, Some(row_scale))
                 };
 
-                // Naming
                 let a = self.lin.weight().unsqueeze(0)?;
-                let b = x;
-
-                handle
-                    .batch_matmul_f8(
-                        &a,
-                        &b,
-                        &self.dequant_w_scale,
-                        &dequant_x_scale,
-                        &self.quant_scale,
-                        self.lin.bias(),
-                        None,
-                        beta,
-                        None,
-                        None,
-                    )?
-                    .reshape(tgt_shape)?
-                    .to_dtype(out_dtype)
+                let mut out = handle.batch_matmul_f8(
+                    &a,
+                    &b,
+                    &self.dequant_w_scale,
+                    &matmul_x_scale,
+                    &self.quant_scale,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                if let Some(row_scale) = row_scale {
+                    out = out.broadcast_mul(&row_scale.to_dtype(out.dtype())?)?;
+                }
+                let mut out = out.reshape(tgt_shape)?.to_dtype(out_dtype)?;
+                if let Some(bias) = self.lin.bias() {
+                    out = out.broadcast_add(&bias.to_dtype(out_dtype)?)?;
+                }
+                Ok(out)
             }
             None => {
                 #[cfg(feature = "cuda")]
@@ -404,7 +395,13 @@ impl QuantizedSerde for FP8Linear {
 mod tests {
     use super::*;
 
-    inference_tensor::gpu_cases!(cuda_cases, [cuda_fp8_layer_matches_its_dequantized_weight]);
+    inference_tensor::gpu_cases!(
+        cuda_cases,
+        [
+            cuda_fp8_layer_matches_its_dequantized_weight,
+            cuda_fp8_layer_row_does_not_depend_on_batch_neighbours,
+        ]
+    );
 
     fn cuda_fp8_layer_matches_its_dequantized_weight() -> Result<()> {
         const N: usize = 70;
@@ -466,6 +463,65 @@ mod tests {
             let rows = on_gpu.embedding_forward(&ids.to_device(&gpu)?, dtype)?;
             near("embedding", rows, on_cpu.embedding_forward_raw(&ids)?)?;
         }
+        Ok(())
+    }
+
+    fn cuda_fp8_layer_row_does_not_depend_on_batch_neighbours() -> Result<()> {
+        const N: usize = 64;
+        const K: usize = 128;
+        const OUTLIER_SCALE: f64 = 1000.0;
+        const TOLERANCE: f32 = 1e-2;
+        let gpu = Device::new_cuda(0)?;
+        let weight = Tensor::randn(0f32, 0.05, (N, K), &gpu)?.to_dtype(DType::BF16)?;
+        let bias = Tensor::randn(0f32, 0.05, N, &gpu)?.to_dtype(DType::BF16)?;
+        let layer = FP8Linear::new(QuantMethodConfig::FP8 {
+            lin: Linear::new(weight, Some(bias)),
+            dtype: DType::F8E4M3,
+        })?;
+        let row0 = Tensor::randn(0f32, 1.0, (1, 1, K), &gpu)?.to_dtype(DType::BF16)?;
+        let outlier =
+            (Tensor::randn(0f32, 1.0, (1, 1, K), &gpu)?.to_dtype(DType::BF16)? * OUTLIER_SCALE)?;
+        let alone = layer.forward(&row0)?.to_dtype(DType::F32)?;
+        let expected = row0
+            .to_dtype(DType::F32)?
+            .broadcast_matmul(&layer.dequantize_w()?.t()?)?
+            .broadcast_add(&layer.lin.bias().unwrap().to_dtype(DType::F32)?)?;
+        let ref_largest = expected.abs()?.max_all()?.to_scalar::<f32>()?;
+        let ref_diff = (&alone - &expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            ref_diff <= 5e-2 * ref_largest,
+            "aligned cuBLASLt FP8 output drifted from dequantized reference: {ref_diff} of {ref_largest}"
+        );
+
+        // Packed sequence layout (1, 2, K), as under PagedAttention
+        let packed = Tensor::cat(&[&row0, &outlier], 1)?;
+        let packed_row0 = layer
+            .forward(&packed)?
+            .narrow(1, 0, 1)?
+            .to_dtype(DType::F32)?;
+        let packed_diff = (&packed_row0 - &alone)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            packed_diff <= TOLERANCE,
+            "packed batch neighbour moved row 0 by {packed_diff}"
+        );
+
+        // Batched layout (2, 1, K)
+        let batched = Tensor::cat(&[&row0, &outlier], 0)?;
+        let batched_row0 = layer
+            .forward(&batched)?
+            .narrow(0, 0, 1)?
+            .to_dtype(DType::F32)?;
+        let batched_diff = (&batched_row0 - &alone)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            batched_diff <= TOLERANCE,
+            "batched neighbour moved row 0 by {batched_diff}"
+        );
         Ok(())
     }
 
