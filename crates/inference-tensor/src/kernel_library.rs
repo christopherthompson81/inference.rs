@@ -111,9 +111,13 @@ fn arch_number(arch: &str) -> usize {
     arch.trim_end_matches(['a', 'f']).parse().unwrap_or(0)
 }
 
-/// The arch among `archs` each of `caps` runs best, which all must agree on; the highest when there is no GPU.
+/// The arch among `archs` each of `caps` runs best, deduplicated, plus each device's index into that list.
+/// When `caps` is empty (no GPU), returns the highest built arch.
 // code gated on a device's compute capability assumes its kernels were compiled for exactly this arch
-pub fn pick_arch<'a>(archs: &[&'a str], caps: &[usize]) -> Result<&'a str, String> {
+pub fn pick_archs<'a>(
+    archs: &[&'a str],
+    caps: &[usize],
+) -> Result<(Vec<&'a str>, Vec<usize>), String> {
     let best = |cc: usize| {
         archs
             .iter()
@@ -121,32 +125,44 @@ pub fn pick_arch<'a>(archs: &[&'a str], caps: &[usize]) -> Result<&'a str, Strin
             .filter(|&arch| runs_on(arch, cc))
             .max_by_key(|arch| arch_number(arch))
     };
-    let Some(&first) = caps.first() else {
-        return archs
+    if caps.is_empty() {
+        let highest = archs
             .iter()
             .copied()
             .max_by_key(|arch| arch_number(arch))
-            .ok_or_else(|| "this build has no CUDA kernels".to_string());
-    };
-    let wanted = best(first);
-    for &cc in caps {
-        match (best(cc), wanted) {
-            (Some(arch), Some(want)) if arch == want => {}
-            (None, _) | (_, None) => {
-                return Err(format!(
-                    "a GPU of compute capability {cc} has no kernels in this build (built for sm_{})",
-                    archs.join(", sm_")
-                ));
-            }
-            _ => {
-                return Err(format!(
-                    "the visible GPUs (compute capabilities {caps:?}) need kernels for different archs, and a \
-                     process loads one; set CUDA_VISIBLE_DEVICES to GPUs of one arch"
-                ));
-            }
-        }
+            .ok_or_else(|| "this build has no CUDA kernels".to_string())?;
+        return Ok((vec![highest], Vec::new()));
     }
-    wanted.ok_or_else(|| "no GPU".to_string())
+    let mut unique: Vec<&'a str> = Vec::new();
+    let mut by_device = Vec::with_capacity(caps.len());
+    for &cc in caps {
+        let Some(arch) = best(cc) else {
+            return Err(format!(
+                "a GPU of compute capability {cc} has no kernels in this build (built for sm_{})",
+                archs.join(", sm_")
+            ));
+        };
+        let idx = match unique.iter().position(|&a| a == arch) {
+            Some(idx) => idx,
+            None => {
+                unique.push(arch);
+                unique.len() - 1
+            }
+        };
+        by_device.push(idx);
+    }
+    Ok((unique, by_device))
+}
+
+/// The arch among `archs` each of `caps` runs best when all agree; errors on mixed archs.
+pub fn pick_arch<'a>(archs: &[&'a str], caps: &[usize]) -> Result<&'a str, String> {
+    let (unique, _) = pick_archs(archs, caps)?;
+    if unique.len() > 1 {
+        return Err(format!(
+            "the visible GPUs (compute capabilities {caps:?}) need kernels for different archs"
+        ));
+    }
+    Ok(unique[0])
 }
 
 /// Whether SASS built for `arch` (`86`, `90a`, `121f`) runs on a device of compute capability `cc`.
@@ -161,28 +177,63 @@ pub(crate) fn runs_on(arch: &str, cc: usize) -> bool {
 }
 
 #[cfg(unix)]
-static PROCESS_ARCH_DIR: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+struct ProcessArchs {
+    dirs: Vec<String>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    by_device: Vec<usize>,
+}
 
-/// Pins the process's kernel arch dir (`sm86`) to the compute capabilities of the devices it will use.
 #[cfg(unix)]
-pub fn select_arch_for_caps(caps: &[usize]) -> Result<&'static str, String> {
-    PROCESS_ARCH_DIR
+fn process_archs() -> Result<&'static ProcessArchs, String> {
+    static ARCHS: std::sync::OnceLock<Result<ProcessArchs, String>> = std::sync::OnceLock::new();
+    ARCHS
         .get_or_init(|| {
-            pick_arch(built_archs(), caps).map(|arch| format!("{ARCH_DIR_PREFIX}{arch}"))
+            let (unique, by_device) = pick_archs(built_archs(), device_caps())?;
+            let dirs = unique
+                .into_iter()
+                .map(|arch| format!("{ARCH_DIR_PREFIX}{arch}"))
+                .collect();
+            Ok(ProcessArchs { dirs, by_device })
         })
-        .as_deref()
+        .as_ref()
         .map_err(Clone::clone)
 }
 
-/// The arch dir (`sm86`) this process opens kernel libraries from, or why there is none.
+/// The arch dirs (`["sm120a", "sm86"]`) this process opens kernel libraries from, one per distinct GPU arch.
+#[cfg(unix)]
+pub fn process_arch_dirs() -> Result<&'static [String], String> {
+    process_archs().map(|a| a.dirs.as_slice())
+}
+
+/// The arch dir (`sm86`) this process opens kernel libraries from when all visible GPUs share one arch.
 #[cfg(unix)]
 pub fn process_arch_dir() -> Result<&'static str, String> {
-    PROCESS_ARCH_DIR
-        .get_or_init(|| {
-            pick_arch(built_archs(), device_caps()).map(|arch| format!("{ARCH_DIR_PREFIX}{arch}"))
-        })
-        .as_deref()
-        .map_err(Clone::clone)
+    let dirs = process_arch_dirs()?;
+    if dirs.len() > 1 {
+        return Err(format!(
+            "multiple GPU archs are visible ({}); use process_arch_dirs",
+            dirs.join(", ")
+        ));
+    }
+    Ok(dirs[0].as_str())
+}
+
+/// Index into a `kernel_library!` table list for the calling thread's current CUDA device.
+#[cfg(unix)]
+pub fn current_arch_index() -> usize {
+    let Ok(archs) = process_archs() else {
+        return 0;
+    };
+    if archs.dirs.len() <= 1 {
+        return 0;
+    }
+    #[cfg(feature = "cuda")]
+    if let Some(ordinal) = crate::cuda_backend::current_device_ordinal()
+        && let Some(&idx) = archs.by_device.get(ordinal)
+    {
+        return idx;
+    }
+    0
 }
 
 /// Where `lib<name>.so` is looked for, under `arch_dir` (`sm86`) of: the override, this code's dir, its `kernels/`, the build's.
@@ -252,12 +303,10 @@ pub fn user_cache() -> Option<std::path::PathBuf> {
         })
 }
 
-/// Opens kernel library `name`, from the first of [`candidates`] that exists, refusing one whose build id is not
-/// `id` (empty when this build made no kernels).
+/// Opens kernel library `name` for `arch_dir`, from the first of [`candidates`] that exists, refusing one whose build
+/// id is not `id` (empty when this build made no kernels).
 #[cfg(unix)]
-pub fn open(name: &str, built: &str, id: &str) -> Result<Library, String> {
-    let arch_dir = process_arch_dir()
-        .map_err(|error| format!("CUDA kernel library `lib{name}.so`: {error}"))?;
+pub fn open_for_arch(name: &str, built: &str, id: &str, arch_dir: &str) -> Result<Library, String> {
     let tried = candidates(name, built, arch_dir);
     let mut fetched = None;
     if !tried.iter().any(|p| p.is_file())
@@ -326,6 +375,25 @@ pub fn open(name: &str, built: &str, id: &str) -> Result<Library, String> {
     Ok(library)
 }
 
+/// Opens kernel library `name` for every distinct visible GPU arch.
+#[cfg(unix)]
+pub fn open_all(name: &str, built: &str, id: &str) -> Result<Vec<Library>, String> {
+    let arch_dirs = process_arch_dirs()
+        .map_err(|error| format!("CUDA kernel library `lib{name}.so`: {error}"))?;
+    arch_dirs
+        .iter()
+        .map(|arch_dir| open_for_arch(name, built, id, arch_dir))
+        .collect()
+}
+
+/// Opens kernel library `name` for the first visible GPU arch.
+#[cfg(unix)]
+pub fn open(name: &str, built: &str, id: &str) -> Result<Library, String> {
+    let arch_dirs = process_arch_dirs()
+        .map_err(|error| format!("CUDA kernel library `lib{name}.so`: {error}"))?;
+    open_for_arch(name, built, id, &arch_dirs[0])
+}
+
 /// An `extern "C"` block whose functions live in kernel library `library` (built at `path`), called through a table.
 #[cfg(unix)]
 #[macro_export]
@@ -348,42 +416,57 @@ macro_rules! kernel_library {
             $( $(#[$attr])* $name: ::std::option::Option<unsafe extern "C" fn( $( $ty ),* ) $( -> $ret )?>, )*
         }
 
-        static KERNEL_TABLE: ::std::sync::OnceLock<::std::result::Result<KernelTable, ::std::string::String>> =
-            ::std::sync::OnceLock::new();
+        static KERNEL_TABLES: ::std::sync::OnceLock<
+            ::std::result::Result<::std::vec::Vec<KernelTable>, ::std::string::String>,
+        > = ::std::sync::OnceLock::new();
 
         #[allow(unused_doc_comments)]
-        fn kernel_table() -> ::std::result::Result<&'static KernelTable, ::std::string::String> {
-            KERNEL_TABLE
+        fn kernel_tables() -> ::std::result::Result<&'static [KernelTable], ::std::string::String> {
+            KERNEL_TABLES
                 .get_or_init(|| {
-                    let library = $crate::kernel_library::open($lib, $path, $id)?;
-                    ::std::result::Result::Ok(KernelTable {
-                        kernel_library_path: library.path().to_path_buf(),
-                        $(
-                            $(#[$attr])*
-                            // SAFETY: `open` checked the library is this binary's own build, from the same header
-                            $name: library
-                                .symbol(
-                                    ::std::ffi::CStr::from_bytes_with_nul(concat!(stringify!($name), "\0").as_bytes())
-                                        .map_err(|error| error.to_string())?,
-                                )
-                                .ok()
-                                .map(|address| unsafe {
-                                    ::std::mem::transmute::<
-                                        *mut ::std::ffi::c_void,
-                                        unsafe extern "C" fn( $( $ty ),* ) $( -> $ret )?,
-                                    >(address)
-                                }),
-                        )*
-                    })
+                    let libraries = $crate::kernel_library::open_all($lib, $path, $id)?;
+                    libraries
+                        .into_iter()
+                        .map(|library| {
+                            ::std::result::Result::Ok(KernelTable {
+                                kernel_library_path: library.path().to_path_buf(),
+                                $(
+                                    $(#[$attr])*
+                                    // SAFETY: `open_all` checked each library is this binary's own build, from the same header
+                                    $name: library
+                                        .symbol(
+                                            ::std::ffi::CStr::from_bytes_with_nul(concat!(stringify!($name), "\0").as_bytes())
+                                                .map_err(|error| error.to_string())?,
+                                        )
+                                        .ok()
+                                        .map(|address| unsafe {
+                                            ::std::mem::transmute::<
+                                                *mut ::std::ffi::c_void,
+                                                unsafe extern "C" fn( $( $ty ),* ) $( -> $ret )?,
+                                            >(address)
+                                        }),
+                                )*
+                            })
+                        })
+                        .collect()
                 })
-                .as_ref()
+                .as_deref()
                 .map_err(::std::clone::Clone::clone)
+        }
+
+        fn kernel_table() -> ::std::result::Result<&'static KernelTable, ::std::string::String> {
+            let tables = kernel_tables()?;
+            if tables.len() == 1 {
+                ::std::result::Result::Ok(&tables[0])
+            } else {
+                ::std::result::Result::Ok(&tables[$crate::kernel_library::current_arch_index()])
+            }
         }
 
         /// Loads this kernel library now, so a missing one fails at model load rather than at the first launch.
         #[allow(dead_code)]
         pub fn ensure_loaded() -> ::std::result::Result<(), ::std::string::String> {
-            kernel_table().map(|_| ())
+            kernel_tables().map(|_| ())
         }
 
         $(
@@ -443,19 +526,25 @@ mod tests {
 
     #[test]
     fn the_arch_picked_is_the_one_each_gpu_runs_best() {
-        let archs = ["80", "86", "90a", "121f"];
+        let archs = ["80", "86", "90a", "120a", "121f"];
         assert_eq!(pick_arch(&archs, &[86]), Ok("86"));
         assert_eq!(pick_arch(&archs, &[89]), Ok("86"));
         assert_eq!(pick_arch(&archs, &[86, 89]), Ok("86"));
         assert_eq!(pick_arch(&archs, &[90]), Ok("90a"));
         assert_eq!(pick_arch(&archs, &[121]), Ok("121f"));
         assert_eq!(pick_arch(&archs, &[]), Ok("121f"));
-        // an 8.0 copy would run on 8.9 too, but kernels gated on 8.6 features would find their bodies compiled out
-        let mixed = pick_arch(&archs, &[80, 89]).unwrap_err();
-        assert!(mixed.contains("CUDA_VISIBLE_DEVICES"), "{mixed}");
-        assert!(pick_arch(&archs, &[86, 90]).is_err());
-        assert!(pick_arch(&archs, &[75]).is_err());
-        assert!(pick_arch(&["90a"], &[100]).is_err());
+        // mixed-arch hosts get one table per distinct arch and a per-device index
+        assert_eq!(
+            pick_archs(&archs, &[80, 89]),
+            Ok((vec!["80", "86"], vec![0, 1]))
+        );
+        assert_eq!(
+            pick_archs(&archs, &[120, 86, 120]),
+            Ok((vec!["120a", "86"], vec![0, 1, 0]))
+        );
+        assert!(pick_arch(&archs, &[80, 89]).is_err());
+        assert!(pick_archs(&archs, &[75]).is_err());
+        assert!(pick_archs(&["90a"], &[100]).is_err());
     }
 
     #[test]

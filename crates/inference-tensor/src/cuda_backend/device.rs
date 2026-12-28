@@ -108,6 +108,18 @@ pub fn device_compute_cap(ordinal: usize) -> Result<usize> {
     Ok((major * 10 + minor) as usize)
 }
 
+/// Ordinal of the CUDA device bound to the calling thread, or `None` if no context is current.
+pub fn current_device_ordinal() -> Option<usize> {
+    if !unsafe { cudarc::driver::sys::is_culib_present() } {
+        return None;
+    }
+    let mut device: cudarc::driver::sys::CUdevice = 0;
+    // SAFETY: `cuCtxGetDevice` writes to `device` and succeeds only when a CUDA context is bound.
+    let status = unsafe { cudarc::driver::sys::cuCtxGetDevice(&mut device) };
+    (status == cudarc::driver::sys::CUresult::CUDA_SUCCESS && device >= 0)
+        .then_some(device as usize)
+}
+
 // cudarc panics when it cannot load a library; this turns a host without one into an error instead.
 fn require_lib(present: bool, lib: &str) -> Result<()> {
     if !present {

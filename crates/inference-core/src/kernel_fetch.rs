@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use inference_tensor::kernel_library::{
     ARCH_DIR_PREFIX, BUILD_DIR_LOCK, Fetch, build_cache_root, download_dir, download_root,
-    process_arch_dir, set_fetcher,
+    process_arch_dirs, set_fetcher,
 };
 
 use crate::verified_download::{Expected, PARTIAL_SUFFIX, download, get, on_thread};
@@ -192,7 +192,7 @@ pub fn fetch_kernels(set: KernelSet) -> Result<FetchReport> {
         );
     }
     install();
-    let arch_dir = process_arch_dir().map_err(anyhow::Error::msg)?;
+    let arch_dir = process_arch_dirs().map_err(anyhow::Error::msg)?.join(", ");
     let download_dir =
         download_dir().context("no HOME or INFERENCE_KERNEL_CACHE for the kernel cache")?;
     inference_nn::cuda::ensure_kernels_loaded().map_err(anyhow::Error::msg)?;
@@ -200,7 +200,7 @@ pub fn fetch_kernels(set: KernelSet) -> Result<FetchReport> {
         inference_quant::ensure_gguf_type_kernels(ty).map_err(anyhow::Error::msg)?;
     }
     Ok(FetchReport {
-        arch_dir: arch_dir.to_string(),
+        arch_dir,
         download_dir,
     })
 }

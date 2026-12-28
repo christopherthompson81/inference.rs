@@ -262,3 +262,54 @@ async fn a_drafter_drafts_for_a_target_split_across_gpu_and_cpu() -> anyhow::Res
     }
     Ok(())
 }
+
+// Half the target's layers on each GPU: taps cross devices, auxiliary paged KV and drafter CUDA graphs stay on the head
+#[tokio::test]
+async fn a_drafter_drafts_for_a_target_split_across_two_gpus() -> anyhow::Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Ok(());
+    }
+    if inference_tensor::Device::new_cuda(0).is_err()
+        || inference_tensor::Device::new_cuda(1).is_err()
+    {
+        eprintln!("SKIP: fewer than two CUDA devices");
+        return Ok(());
+    }
+    let checkpoint = support::tiny_llama_checkpoint_with(serde_json::json!({
+        "num_hidden_layers": LAYERS
+    }))?;
+    let drafter = tiny_eagle3::tiny_eagle3(&SHAPE)?;
+    let request =
+        || RequestBuilder::from(TextMessages::new().add_message(TextMessageRole::User, PROMPT));
+
+    let single = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_dtype(ModelDType::BF16)
+        .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+        .with_device_layers(vec![format!("0:{LAYERS}")])
+        .build()
+        .await?;
+    let (expected, _) = traces::greedy(&single, request(), MAX_LEN).await?;
+    drop(single);
+
+    let split_layers = vec![format!("0:{GPU_LAYERS}"), format!("1:{GPU_LAYERS}")];
+    let split_drafting = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_dtype(ModelDType::BF16)
+        .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+        .with_device_layers(split_layers)
+        .with_mtp_model(drafter.path().to_string_lossy(), Some(N_PREDICT))
+        .build()
+        .await?;
+    let (actual, _) = traces::greedy(&split_drafting, request(), MAX_LEN).await?;
+    let drafts: usize = split_drafting
+        .speculative_stats()?
+        .data
+        .iter()
+        .map(|m| m.drafts)
+        .sum();
+    anyhow::ensure!(drafts > 0, "the two-GPU EAGLE-3 drafter never drafted");
+    anyhow::ensure!(
+        traces::close(&expected, &actual, LOGPROB_TOLERANCE),
+        "two-GPU drafting changed greedy decoding: {expected:?} vs {actual:?}"
+    );
+    Ok(())
+}
