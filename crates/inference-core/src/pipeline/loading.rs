@@ -160,15 +160,6 @@ pub(crate) struct LoadDevices {
 pub(crate) fn ensure_cuda_kernels(devices: &[Device]) -> Result<()> {
     #[cfg(feature = "cuda")]
     if devices.iter().any(Device::is_cuda) {
-        #[cfg(unix)]
-        {
-            let caps = devices
-                .iter()
-                .filter_map(|d| d.as_cuda_device().ok().map(|c| c.compute_cap()))
-                .collect::<Vec<_>>();
-            inference_tensor::kernel_library::select_arch_for_caps(&caps)
-                .map_err(anyhow::Error::msg)?;
-        }
         crate::kernel_fetch::install();
         inference_nn::cuda::ensure_kernels_loaded().map_err(anyhow::Error::msg)?;
     }
