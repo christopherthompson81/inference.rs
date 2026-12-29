@@ -10,9 +10,15 @@ use candle_metal_kernels::{
 use objc2_foundation::NSURL;
 use objc2_metal::{MTLCaptureDescriptor, MTLCaptureDestination, MTLCaptureManager};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock};
 
 use super::MetalError;
+
+// gives a buffer only the bytes asked for: Metal's validation checks a kernel against its buffers' lengths
+const EXACT_BUFFERS_ENV: &str = "INFERENCE_RS_METAL_EXACT_BUFFERS";
+
+static EXACT_BUFFERS: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os(EXACT_BUFFERS_ENV).is_some());
 
 /// Unique identifier for metal devices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -224,7 +230,7 @@ impl MetalDevice {
         if let Some(b) = find_available_buffer(size, &buffers) {
             return Ok(b.clone());
         }
-        let size = buf_size(size);
+        let size = pooled_size(size);
         let subbuffers = buffers.entry(size).or_insert(vec![]);
 
         let new_buffer = self
@@ -311,7 +317,7 @@ impl MetalDevice {
             // Cloning also ensures we increment the strong count
             return Ok(b.clone());
         }
-        let size = buf_size(size);
+        let size = pooled_size(size);
         let subbuffers = buffers.entry(size).or_insert(vec![]);
 
         let new_buffer = self
@@ -349,6 +355,15 @@ impl MetalDevice {
 
 fn buf_size(size: usize) -> usize {
     size.next_power_of_two()
+}
+
+fn pooled_size(size: usize) -> usize {
+    if *EXACT_BUFFERS {
+        // Metal makes no zero-length buffer
+        size.max(1)
+    } else {
+        buf_size(size)
+    }
 }
 
 /// Applies the [`BufferBuilder`] label, clearing any stale label on a reused pooled buffer.
@@ -451,6 +466,10 @@ impl<'a> ReadyBufferBuilder<'a> {
 }
 
 fn find_available_buffer(size: usize, buffers: &BufferMap) -> Option<Arc<Buffer>> {
+    if *EXACT_BUFFERS {
+        let fitting = buffers.get(&pooled_size(size))?;
+        return fitting.iter().find(|b| Arc::strong_count(b) == 1).cloned();
+    }
     let mut best_buffer: Option<&Arc<Buffer>> = None;
     let mut best_buffer_size = usize::MAX;
     for (buffer_size, subbuffers) in buffers.iter() {
@@ -538,6 +557,99 @@ mod tests {
             threads
                 .into_iter()
                 .try_for_each(|thread| thread.join().expect("the thread panicked"))
+        })
+    }
+
+    // f32s one kernel copies through threadgroup memory
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct Copied {
+        read: u32,
+        written: u32,
+        held: u32,
+    }
+
+    const ELEMENTS: u32 = 5;
+    const HELD: u32 = 4;
+    const INSIDE: Copied = Copied {
+        read: ELEMENTS,
+        written: ELEMENTS,
+        held: HELD,
+    };
+
+    // copies between buffers of ELEMENTS f32s, through room for HELD
+    fn copy_elements(copied: Copied) -> Result<()> {
+        use candle_metal_kernels::metal::ComputeCommandEncoder;
+        use objc2_metal::MTLSize;
+        const SOURCE: &str = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            struct Copied { uint read, written, held; };
+            kernel void copy(device const float* in [[buffer(0)]], device float* out [[buffer(1)]],
+                             constant Copied& copied [[buffer(2)]], threadgroup float* held [[threadgroup(0)]]) {
+                float sum = 0;
+                for (uint i = 0; i < copied.read; i++) sum += in[i];
+                for (uint i = 0; i < copied.held; i++) held[i] = sum;
+                for (uint i = 0; i < copied.written; i++) out[i] = held[i % copied.held];
+            }"#;
+        const ONE: MTLSize = MTLSize {
+            width: 1,
+            height: 1,
+            depth: 1,
+        };
+        let device = crate::Device::new_metal(0)?;
+        let device = device.as_metal_device()?;
+        let library = device
+            .device
+            .new_library_with_source(SOURCE, None)
+            .map_err(MetalError::from)?;
+        let function = library
+            .get_function("copy", None)
+            .map_err(MetalError::from)?;
+        let pipeline = device
+            .device
+            .new_compute_pipeline_state_with_function(&function)
+            .map_err(MetalError::from)?;
+        let input = device.new_buffer_with_data(&[1f32; ELEMENTS as usize])?;
+        let output = device.new_buffer(ELEMENTS as usize, DType::F32, "out")?;
+        {
+            let guard = device.command_encoder()?;
+            let encoder: &ComputeCommandEncoder = guard.as_ref();
+            encoder.set_compute_pipeline_state(&pipeline);
+            encoder.set_input_buffer(0, Some(&input), 0);
+            encoder.set_output_buffer(1, Some(&output), 0);
+            encoder.set_bytes(2, &copied);
+            encoder.set_threadgroup_memory_length(0, HELD as usize * size_of::<f32>());
+            encoder.dispatch_thread_groups(ONE, ONE);
+        }
+        device.wait_until_completed()
+    }
+
+    // Metal reports these only under the validation deep_checks.sh --metal-bounds turns on, which fails without a report
+    #[test]
+    #[ignore = "reads past its buffer"]
+    fn one_element_past_the_end_read() -> Result<()> {
+        copy_elements(Copied {
+            read: ELEMENTS + 1,
+            ..INSIDE
+        })
+    }
+
+    #[test]
+    #[ignore = "writes past its buffer"]
+    fn one_element_past_the_end_written() -> Result<()> {
+        copy_elements(Copied {
+            written: ELEMENTS + 1,
+            ..INSIDE
+        })
+    }
+
+    #[test]
+    #[ignore = "writes past its threadgroup memory"]
+    fn one_element_past_the_end_of_threadgroup_memory() -> Result<()> {
+        copy_elements(Copied {
+            held: HELD + 1,
+            ..INSIDE
         })
     }
 

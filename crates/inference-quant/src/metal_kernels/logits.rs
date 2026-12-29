@@ -54,7 +54,7 @@ pub fn call_topk_logits_packed(
     <i32 as EncoderParam>::set_param(encoder, 6, k as i32);
     <i32 as EncoderParam>::set_param(encoder, 7, chunk_size as i32);
     <f32 as EncoderParam>::set_param(encoder, 8, inv_temperature);
-    encoder.set_threadgroup_memory_length(0, chunk_size);
+    encoder.set_threadgroup_memory_length(0, chunk_size.next_multiple_of(THREADGROUP_MEMORY_ALIGN));
     let group = MTLSize {
         width: 1024,
         height: 1,
@@ -75,7 +75,9 @@ pub fn call_topk_logits_packed(
     encoder.set_output_buffer(4, Some(packed_out), 0);
     <i32 as EncoderParam>::set_param(encoder, 5, nblocks as i32);
     <i32 as EncoderParam>::set_param(encoder, 6, k as i32);
-    encoder.set_threadgroup_memory_length(0, (nblocks * k).max(1));
+    let taken_bytes = (nblocks * k).max(1);
+    encoder
+        .set_threadgroup_memory_length(0, taken_bytes.next_multiple_of(THREADGROUP_MEMORY_ALIGN));
     encoder.dispatch_thread_groups(
         MTLSize {
             width: 1,

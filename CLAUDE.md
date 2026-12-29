@@ -57,6 +57,8 @@ scripts/local_ci.sh [--lint] [--tests] [--cuda] [--metal] [--vulkan] [--gaps] [-
 
 # Deep checks on real checkpoints (reference parity, end-to-end real weights), on request; not part of local_ci.sh
 scripts/deep_checks.sh
+# The Metal kernels under Metal's own validation (macOS): fails on an access past a buffer, which results can hide
+scripts/deep_checks.sh --metal-bounds
 
 # Every run records what its modes built (target/debug/.ledger) and deletes what no mode recorded in 3 days; a build by
 # hand outside the modes survives a day. --sweep deletes all but the selected modes' artifacts (on-request examples too).

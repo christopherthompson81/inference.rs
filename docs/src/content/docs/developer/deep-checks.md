@@ -48,6 +48,30 @@ set in `~/.cargo/config.toml` under `[env]` (build scripts track those variables
 `iq4_xs_greedy_continuation_matches_llama_cpp` compares against a continuation recorded with mainline `llama-simple
 -n 32` on the same file, so it needs no reference build.
 
+## Metal buffer bounds
+
+`scripts/deep_checks.sh --metal-bounds` (macOS) runs the Metal tests under Metal's own validation and fails on a kernel
+that reads or writes past a buffer or its threadgroup memory. The tests compare results, which such a kernel can leave
+right. It needs no checkpoint. Run it after changing a Metal kernel, its dispatch or the size of a buffer it takes. A
+test name after the flag narrows it: `scripts/deep_checks.sh --metal-bounds paged`.
+
+It covers `inference-tensor`, `inference-quant`, `inference-paged-attn` and `inference-nn`, the Metal model matrix and
+the few model tests that run kernels the matrix does not. On an M5 the tests take one and a half to three minutes, and
+about eight when macOS has not yet compiled the instrumented kernels. The largest, the quantized op matrix, holds 6 GB
+instead of 1.
+
+Metal only logs what it finds, so `scripts/metal_bounds.py` runs each test, reads its log and fails it on a report that
+is not in its `KNOWN` list, which gives the reason for each entry. The first tests it runs go past a buffer on purpose,
+and the run stops if Metal does not report them.
+
+- `INFERENCE_RS_METAL_EXACT_BUFFERS`, which the script sets, gives each buffer only the bytes asked for. Buffers are
+  otherwise rounded up to a power of two and reused for smaller tensors, which hides an overrun inside the spare room.
+- Validation changes the results of a few kernels (`softmax_last_dim` in 16 bits, and GGUF products with F16, Q4_0, Q4_1
+  and Q8_0 weights), so a failed comparison does not fail the run. The summary names those tests, as a test stops at its
+  first failed assertion. The matrices compare after their last case, so they always run whole.
+- It cannot see an access that stays inside a buffer but outside the tensor, such as one past a slice of a larger tensor
+  or a KV cache block, an uninitialized read, or a kernel no test runs. Metal reports the first bad access of a dispatch.
+
 ## GGUF perplexity parity
 
 `scripts/gguf_perplexity_parity.sh <llama-perplexity> <gguf-dir> [text] [tolerance]` scores every `*.gguf` in a

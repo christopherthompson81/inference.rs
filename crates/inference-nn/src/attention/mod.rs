@@ -1852,6 +1852,68 @@ mod tests {
         Ok(())
     }
 
+    // head 512 in BF16 has kernels of its own: one for a masked query, one for a masked prompt
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_masked_head_512_attention_matches_the_cpu() -> CandleResult<()> {
+        const HEAD_DIM: usize = 512;
+        const HEADS: usize = 4;
+        const BATCH: usize = 2;
+        // a bf16 rounding of the values and of the output
+        const TOLERANCE: f32 = 1.5e-2;
+        let metal = Device::new_metal(0)?;
+        let params = SdpaParams {
+            n_kv_groups: 2,
+            softcap: None,
+            softmax_scale: 1.0 / (HEAD_DIM as f32).sqrt(),
+            sliding_window: None,
+            sinks: None,
+            chunk: None,
+        };
+        // key counts on and off the kernels' steps of 32 and 64
+        for (q_len, k_len) in [(1, 64), (1, 70), (1, 7), (12, 64), (16, 70), (13, 70)] {
+            let states = |heads, len| {
+                Tensor::randn(0f32, 1f32, (BATCH, heads, len, HEAD_DIM), &Device::Cpu)?
+                    .to_dtype(DType::BF16)
+            };
+            let (q, k, v) = (
+                states(HEADS, q_len)?,
+                states(HEADS / 2, k_len)?,
+                states(HEADS / 2, k_len)?,
+            );
+            // each sequence of the batch hides other keys
+            let mask: Vec<f32> = (0..BATCH * q_len * k_len)
+                .map(|i| {
+                    let (row, key) = (i / k_len, i % k_len);
+                    let hidden = key % (row / q_len + 2) == 1 || key < row / q_len;
+                    if hidden { f32::NEG_INFINITY } else { 0. }
+                })
+                .collect();
+            let mask = Tensor::from_vec(mask, (BATCH, 1, q_len, k_len), &Device::Cpu)?;
+            let run = |device: &Device, dtype| -> CandleResult<Tensor> {
+                let on = |t: &Tensor| t.to_device(device)?.to_dtype(dtype);
+                Sdpa.run_attention_noflash(
+                    &on(&q)?,
+                    &on(&k)?,
+                    &on(&v)?,
+                    Some(&on(&mask)?),
+                    &params,
+                    false,
+                )?
+                .to_device(&Device::Cpu)?
+                .to_dtype(DType::F32)
+            };
+            let (got, want) = (run(&metal, DType::BF16)?, run(&Device::Cpu, DType::F32)?);
+            let off = (got - &want)?.sqr()?.mean_all()?.to_scalar::<f32>()?.sqrt();
+            let size = want.sqr()?.mean_all()?.to_scalar::<f32>()?.sqrt();
+            assert!(
+                off <= TOLERANCE * size,
+                "{q_len} queries, {k_len} keys: off by {off} of {size}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn eager_mask_unit_window_keeps_only_current_token() -> CandleResult<()> {
         let mask = eager_attention_mask(1, 3, true, Some(1), DType::F32, &Device::Cpu)?
