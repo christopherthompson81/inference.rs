@@ -563,6 +563,12 @@ impl CudaDevice {
         Ok(Some(cached))
     }
 
+    /// Whether this thread warms up or captures a graph: both must run the same kernels, as the capture reads the
+    /// parameters its warmup uploaded.
+    pub fn in_cuda_graph_pass(&self) -> bool {
+        cuda_graph_htod_cache_enabled() || self.cuda_graph_capture_active()
+    }
+
     fn cuda_graph_capture_active(&self) -> bool {
         matches!(
             self.stream.capture_status(),

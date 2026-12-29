@@ -100,7 +100,7 @@ impl UnquantLinear {
         let slots = tokens * k;
         // the CPU's matmul reads an expert in place, so grouping pays from the first row
         let few = !a.device().is_cpu() && slots <= GROUPED_GATHER_MIN_SLOTS;
-        if few || capturing(a.device())? {
+        if few || in_graph_pass(a.device()) {
             return Ok(None);
         }
         rows_by_expert(a, indices, &|e| self.w.get(e)).map(Some)
@@ -172,19 +172,14 @@ pub(crate) fn rows_by_expert(
         .reshape((tokens, k, ()))
 }
 
-// whether `device`'s stream is capturing a graph, when a host read would break the capture
-pub(crate) fn capturing(device: &Device) -> Result<bool> {
+// whether a graph is warmed up or captured on `device`, when a host read would break the capture
+pub(crate) fn in_graph_pass(device: &Device) -> bool {
     #[cfg(feature = "cuda")]
     if let Device::Cuda(dev) = device {
-        let status = dev
-            .cuda_stream()
-            .capture_status()
-            .map_err(inference_tensor::Error::wrap)?;
-        return Ok(status
-            != inference_tensor::cuda::cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE);
+        return dev.in_cuda_graph_pass();
     }
     let _ = device;
-    Ok(false)
+    false
 }
 
 impl QuantMethod for UnquantLinear {

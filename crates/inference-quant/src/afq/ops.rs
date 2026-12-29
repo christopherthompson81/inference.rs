@@ -345,7 +345,7 @@ fn make_dummy_indices(x: &Tensor) -> Result<Tensor> {
     Tensor::arange(0u32, batch.iter().product::<usize>() as u32, x.device())?.reshape(batch)
 }
 
-// `rows_by_expert` with no host reads, for graph captures: every slot reads its own copy of its expert's weight
+// `rows_by_expert` with no host reads, for graphs: every slot reads its own copy of its expert's weight
 fn rows_by_slot(
     x: &Tensor,
     (w, scales, biases): (&Tensor, &Tensor, &Tensor),
@@ -440,7 +440,7 @@ pub(crate) fn afq_mm_op(
         let rows_per = x.elem_count() / (tokens * in_dim);
         let rows = x.contiguous()?.reshape((tokens, rows_per, in_dim))?;
         let ids = experts.contiguous()?.reshape((tokens, k))?;
-        let y = if crate::unquantized::capturing(x.device())? {
+        let y = if crate::unquantized::in_graph_pass(x.device()) {
             rows_by_slot(&rows, (w, scales, biases), &ids, group_size, bits)?
         } else {
             let weight = |e: usize| {

@@ -55,6 +55,8 @@ mod clustered_head;
 pub mod exl3;
 #[cfg(feature = "metal")]
 mod fp4_metal;
+#[cfg(all(test, feature = "cuda"))]
+mod gather_graph_tests;
 mod gguf;
 mod gptq;
 mod host_memory;
