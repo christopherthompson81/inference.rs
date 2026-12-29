@@ -428,6 +428,16 @@ music_generation(request: types.MusicGenerationRequest | str) -> Blob
 
 A song; its MIME type carries the sample rate and channel count, or names JSON (`details`).
 
+### `Engine.music_generation_stream`
+
+```text
+music_generation_stream(
+    request: types.MusicGenerationRequest | str,
+) -> Stream
+```
+
+A song that `cancel` stops part way: one event, `done` (a MusicWithDetails), `canceled` or `error`.
+
 ### `Engine.transcription`
 
 ```text

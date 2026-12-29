@@ -18,6 +18,7 @@ def _named(schema: dict):
 
 CHAT_EVENTS = _named({"chunk": types.ChatCompletionChunkResponse})
 COMPLETION_EVENTS = _named({"chunk": types.CompletionChunkResponse})
+MUSIC_EVENTS = _named({"done": types.MusicWithDetails})
 
 
 def _parsed(stream: Stream, parse) -> Stream:
@@ -230,6 +231,10 @@ class Engine:
     def music_generation(self, request: types.MusicGenerationRequest | str) -> Blob:
         """A song; its MIME type carries the sample rate and channel count, or names JSON (`details`)."""
         return self.json.music_generation(to_json(request))
+
+    def music_generation_stream(self, request: types.MusicGenerationRequest | str) -> Stream:
+        """A song that `cancel` stops part way: one event, `done` (a MusicWithDetails), `canceled` or `error`."""
+        return _parsed(self.json.music_generation_stream(to_json(request)), MUSIC_EVENTS)
 
     def transcription(self, audio: bytes, request: types.TranscriptionRequest | str = "{}") -> Blob:
         """The transcript of encoded audio, in the request's response_format (the blob's MIME type names it)."""

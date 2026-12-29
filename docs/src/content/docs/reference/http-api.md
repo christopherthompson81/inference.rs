@@ -37,6 +37,10 @@ Each successful load is kept on the server under its `model_id`, its request wit
 
 `POST /v1/audio/vad` takes a multipart form with the audio as `file` (WAV, MP3, FLAC, OGG, ...) and returns `{"duration", "segments": [{"start", "end"}], "chunk_seconds"}`, times in seconds, from a voice activity model such as Silero VAD. The optional fields are the reference `get_speech_timestamps` parameters: `threshold` (0.5), `neg_threshold` (`threshold - 0.15`), `min_speech_duration_ms` (250), `max_speech_duration_s` (unbounded), `min_silence_duration_ms` (100) and `speech_pad_ms` (30). `return_probabilities=true` adds `probabilities`, one speech probability per `chunk_seconds` (32 ms). See [speech models](/guides/models/use-speech-models/).
 
+## Music
+
+`POST /v1/audio/music` takes a style as `prompt` and `lyrics`, and returns a song as `wav` or `pcm`. `X-Finish-Reason` is `stop` or `length`; `details` answers with JSON that carries the audio, its `duration`, `finish_reason` and `score`. Closing the connection stops the song. See [music models](/guides/models/use-music-models/) for every field and for the license of the weights.
+
 ## Audio buffers
 
 `POST /v1/audio/buffers` opens a clip that is pushed while it is recorded (`POST /v1/audio/buffers/{id}/append`, raw 16-bit PCM) and that a chat request then names by its `buffer://` URL. See [speech models](/guides/models/use-speech-models/#audio-buffers).

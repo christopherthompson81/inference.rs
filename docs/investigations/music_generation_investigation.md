@@ -1,8 +1,8 @@
 # Music generation: YuE2-3B and MiniMax-Music3
 
-Songs from lyrics and a description (#1713). Neither model is here yet, nor a route for them. Runs 1 to 5 are stage 1:
-licenses, architecture, fit, API and order. No weights were downloaded and no model was run; sizes come from configs, file
-lists and safetensors headers read by range request.
+Songs from lyrics and a description (#1713). YuE2-3B is ported, behind `/v1/audio/music`; MiniMax-Music3 waits. Runs 1 to 5
+chose between them (licenses, architecture, fit, API and order) without weights, with sizes from configs, file lists and
+safetensors headers read by range request. The rest is YuE2.
 
 ## Run 1 - 2026-12-29 15:27
 
@@ -327,3 +327,44 @@ Finding, all as they should:
 | the flow never asks whether to stop | both tests of stopping |
 | a request never counts as gone | the engine's test of stopping |
 | only a cancel is missed, a dropped caller is not | the engine's test of stopping |
+
+## Run 14 - 2026-12-29 17:12
+
+Command: a CUDA build of the server on the RTX 5080, bf16, `POST /v1/audio/music` with 56 words of invented lyrics (a verse
+and a chorus), two styles.
+
+Question: does the real model write a song, in what time and memory, and does a dropped request stop?
+
+Finding:
+
+| Song | Length | Took | Per second of audio | Peak memory | RMS | Samples at full scale | Half seconds under -50 dB |
+|---|---|---|---|---|---|---|---|
+| folk, 92 bpm | 56.3 s | 15.4 s | 0.27 s | 11,062 MiB | -16.5 dB | 35 of 5.4 million | none |
+| pop, 118 bpm | 37.7 s | 9.7 s | 0.26 s | 11,670 MiB | -16.4 dB | 8 of 3.6 million | 2.7% |
+
+Loaded, the model takes 8,210 MiB. Both songs ended themselves; one asked for at most 10 s ended with `length`. The two
+channels differ (side level about -21 dB). The folk song's score asks for 92 quarter notes a minute, as its style does.
+After a client left 3 s and 12 s into a song, a one-second song was answered in 0.29 s and 0.24 s.
+
+## Run 15 - 2026-12-29 17:21
+
+Command: Qwen3-ASR-1.7B and Parakeet TDT 0.6B v3 over both songs, through `/v1/audio/transcriptions`; then the publisher's
+example song, uncut.
+
+Question: are the lyrics sung, and what does a whole song take?
+
+Finding: both recognizers are 2 words of 56 off on the folk song and 1 on the pop song. The example ran 213.4 s, took
+76.3 s and peaked at 11,382 MiB; the publisher gives 71 s and 11.0 to 11.2 GiB for one of 215 s on an RTX 4090.
+
+Implication: it sings what it is asked, near the publisher's speed and memory. Nobody has listened: how it sounds is not
+known. Songs near the 360 s limit and guidance on the real weights were not run.
+
+## Run 16 - 2026-12-29 17:26
+
+Command: `scripts/local_ci.sh --bindings`, then the Python package over its CPU library and the real weights.
+
+Question: do the bindings write and cancel a song?
+
+Finding: the binding tests pass (59, 2 skipped; the C# checks too). In Python a 5 s song came as `audio/wav; rate=48000;
+channels=2`, a stream canceled after 2 s ended with `canceled` at 2.08 s, one left alone ended with `done`, and
+`max_duration` 500 was refused. The 5 s song took 370 s: this model is not for a CPU (a dev build, 8 cores' worth of load).
