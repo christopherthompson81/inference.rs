@@ -196,13 +196,11 @@ fn run_wan_image_encoder(i: &Inputs) -> inference_tensor::Result<Tensor> {
 }
 
 fn run_wan_transformer(i: &Inputs) -> inference_tensor::Result<Tensor> {
-    let dev = if i.is_reference() {
-        Device::Cpu
+    let (dev, dtype) = if i.is_reference() {
+        (Device::Cpu, DType::F32)
     } else {
-        i.device().clone()
+        (i.device().clone(), i.dtype())
     };
-    // WorldStereoTransformer hardcodes ACT_DTYPE = BF16 for its matmuls and residual stream
-    let act_dtype = DType::BF16;
     let wan_cfg = WanConfig {
         num_attention_heads: 2,
         attention_head_dim: 24,
@@ -257,21 +255,17 @@ fn run_wan_transformer(i: &Inputs) -> inference_tensor::Result<Tensor> {
             vec![32],
         ),
     ];
-    let vb = ShardedSafeTensors::wrap(
-        SeededWeights::with_unchecked(unchecked),
-        act_dtype,
-        dev.clone(),
-    );
+    let vb = ShardedSafeTensors::wrap(SeededWeights::with_unchecked(unchecked), dtype, dev.clone());
     let model = WorldStereoTransformer::new(&wan_cfg, &ws_cfg, vb)?;
     let (f, h, w) = (2, 4, 4);
-    let latents = seeded_input(&[36, f, h, w], 0xF103, DType::BF16, &dev)?;
-    let render_latent = seeded_input(&[16, f, h, w], 0xF104, DType::BF16, &dev)?;
-    let render_conditions = seeded_input(&[7, f, 8 * h, 8 * w], 0xF105, DType::BF16, &dev)?;
-    let camera_qt = seeded_input(&[f, 7], 0xF106, DType::BF16, &dev)?;
-    let ref_latent = seeded_input(&[36, 1, h, w], 0xF107, DType::BF16, &dev)?;
-    let ref_qt = seeded_input(&[1, 7], 0xF108, DType::BF16, &dev)?;
-    let text = seeded_input(&[1, 4, 32], 0xF109, DType::BF16, &dev)?;
-    let image = seeded_input(&[1, 4, 32], 0xF10A, DType::BF16, &dev)?;
+    let latents = seeded_input(&[36, f, h, w], 0xF103, dtype, &dev)?;
+    let render_latent = seeded_input(&[16, f, h, w], 0xF104, dtype, &dev)?;
+    let render_conditions = seeded_input(&[7, f, 8 * h, 8 * w], 0xF105, dtype, &dev)?;
+    let camera_qt = seeded_input(&[f, 7], 0xF106, dtype, &dev)?;
+    let ref_latent = seeded_input(&[36, 1, h, w], 0xF107, dtype, &dev)?;
+    let ref_qt = seeded_input(&[1, 7], 0xF108, dtype, &dev)?;
+    let text = seeded_input(&[1, 4, 32], 0xF109, dtype, &dev)?;
+    let image = seeded_input(&[1, 4, 32], 0xF10A, dtype, &dev)?;
     let cond = model.conditions(500.0, &text, &image)?;
     let inputs = StepInputs {
         latents: &latents,

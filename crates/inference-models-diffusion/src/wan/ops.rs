@@ -1,5 +1,5 @@
-//! Pieces the Wan transformer and its ControlNet share, in the reference's mixed precision: matmuls in bf16, norms and
-//! modulation in f32, the residual stream in bf16.
+//! Pieces the Wan transformer and its ControlNet share, in the reference's mixed precision: matmuls and the residual
+//! stream in the activation dtype (the one the weights load in, bf16 as released), norms and modulation in f32.
 
 use inference_nn::attention::{AttentionMask, FlashParams, Sdpa, SdpaParams};
 use inference_quant::ShardedVarBuilder;
@@ -11,7 +11,9 @@ use inference_tensor::{D, DType, Device, Module, Result, Tensor};
 
 use crate::qlinear::MaybeQuantLinear;
 
-pub(crate) const ACT_DTYPE: DType = DType::BF16;
+// the dtype the fused CUDA passes and the int8 attention take
+#[cfg(feature = "cuda")]
+const FUSED_DTYPE: DType = DType::BF16;
 const ROPE_THETA: f64 = 10_000.0;
 
 /// A linear whose input is cast to the activation dtype first: dense, or with GGUF-quantized weights (host-resident
@@ -21,6 +23,7 @@ pub(crate) enum Linear {
     Quantized {
         weight: Arc<QTensor>,
         bias: Option<Tensor>,
+        act: DType,
     },
 }
 
@@ -32,7 +35,7 @@ impl Linear {
                 in_dim, out_dim, true, vb,
             )?));
         };
-        let bias = vb.get(out_dim, "bias")?.to_dtype(ACT_DTYPE)?;
+        let bias = vb.get(out_dim, "bias")?;
         let quantized = source
             .mapped_blocks(&vb.prefix())
             .and_then(|blocks| Some((blocks.ty.candle()?, blocks)))
@@ -47,14 +50,23 @@ impl Linear {
         Ok(Self::Quantized {
             weight: Arc::new(QTensor::new(storage, blocks.dims.clone())?),
             bias: Some(bias),
+            act: vb.dtype(),
         })
     }
 
+    fn act_dtype(&self) -> Option<DType> {
+        match self {
+            Self::Dense(MaybeQuantLinear::Dense(l)) => Some(l.weight().dtype()),
+            Self::Dense(MaybeQuantLinear::Quantized(_)) => None,
+            Self::Quantized { act, .. } => Some(*act),
+        }
+    }
+
     pub(crate) fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let xs = xs.to_dtype(ACT_DTYPE)?;
+        let xs = xs.to_dtype(self.act_dtype().unwrap_or(xs.dtype()))?;
         match self {
             Self::Dense(l) => l.forward(&xs),
-            Self::Quantized { weight, bias } => {
+            Self::Quantized { weight, bias, .. } => {
                 let out =
                     inference_quant::MatMul.qmatmul(&xs, &QMatMul::QTensor(weight.clone()))?;
                 match bias {
@@ -76,11 +88,12 @@ impl Linear {
     pub(crate) fn to_device(&self, device: &Device) -> Result<Self> {
         match self {
             Self::Dense(l) => Ok(Self::Dense(l.to_device(device)?)),
-            Self::Quantized { weight, bias } => {
+            Self::Quantized { weight, bias, act } => {
                 let storage = QStorage::from_data(weight.data()?, device, weight.dtype())?;
                 Ok(Self::Quantized {
                     weight: Arc::new(QTensor::new(storage, weight.shape().clone())?),
                     bias: bias.as_ref().map(|b| b.to_device(device)).transpose()?,
+                    act: *act,
                 })
             }
         }
@@ -91,12 +104,14 @@ impl Linear {
         match self {
             Self::Dense(MaybeQuantLinear::Dense(l)) => Ok(Self::Quantized {
                 weight: Arc::new(QTensor::quantize(l.weight(), dtype)?),
-                bias: l.bias().map(|b| b.to_dtype(ACT_DTYPE)).transpose()?,
+                bias: l.bias().cloned(),
+                act: l.weight().dtype(),
             }),
             // already quantized (read from a GGUF), so it keeps its type
-            Self::Quantized { weight, bias } => Ok(Self::Quantized {
+            Self::Quantized { weight, bias, act } => Ok(Self::Quantized {
                 weight: weight.clone(),
                 bias: bias.clone(),
+                act: *act,
             }),
             _ => inference_tensor::bail!("only a dense linear can be quantized"),
         }
@@ -150,7 +165,7 @@ impl LayerNorm {
         modulation: Option<(&Tensor, &Tensor)>,
     ) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
-        if xs.device().is_cuda() && xs.dtype() == ACT_DTYPE {
+        if xs.device().is_cuda() && xs.dtype() == FUSED_DTYPE {
             let (shift, scale) = match modulation {
                 Some((shift, scale)) => (Some(shift.contiguous()?), Some(scale.contiguous()?)),
                 None => (None, None),
@@ -165,8 +180,12 @@ impl LayerNorm {
             );
         }
         match modulation {
-            Some((shift, scale)) => modulate(&self.forward(xs)?, shift, scale),
-            None => self.forward(xs)?.to_dtype(ACT_DTYPE),
+            Some((shift, scale)) => self
+                .forward(xs)?
+                .broadcast_mul(&(scale + 1.0)?)?
+                .broadcast_add(shift)?
+                .to_dtype(xs.dtype()),
+            None => self.forward(xs)?.to_dtype(xs.dtype()),
         }
     }
 
@@ -215,7 +234,7 @@ impl RmsNorm {
         rope: Option<&RopeTables>,
     ) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
-        if xs.device().is_cuda() && xs.dtype() == ACT_DTYPE {
+        if xs.device().is_cuda() && xs.dtype() == FUSED_DTYPE {
             return inference_nn::cuda::dit::rms_norm_rope(
                 xs,
                 &self.weight,
@@ -236,25 +255,17 @@ impl RmsNorm {
         let rms = (x.sqr()?.mean_keepdim(D::Minus1)? + self.eps)?.sqrt()?;
         x.broadcast_div(&rms)?
             .broadcast_mul(&self.weight)?
-            .to_dtype(ACT_DTYPE)
+            .to_dtype(xs.dtype())
     }
-}
-
-/// `norm(x) * (1 + scale) + shift` in f32, back to the activation dtype.
-pub(crate) fn modulate(normed: &Tensor, shift: &Tensor, scale: &Tensor) -> Result<Tensor> {
-    normed
-        .broadcast_mul(&(scale + 1.0)?)?
-        .broadcast_add(shift)?
-        .to_dtype(ACT_DTYPE)
 }
 
 /// `x + y * gate` in f32, back to the activation dtype.
 pub(crate) fn gated_residual(xs: &Tensor, ys: &Tensor, gate: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
-    if xs.device().is_cuda() && xs.dtype() == ACT_DTYPE && ys.dtype() == ACT_DTYPE {
+    if xs.device().is_cuda() && xs.dtype() == FUSED_DTYPE && ys.dtype() == FUSED_DTYPE {
         return inference_nn::cuda::dit::gated_residual(xs, ys, &gate.contiguous()?);
     }
-    (xs.to_dtype(DType::F32)? + ys.to_dtype(DType::F32)?.broadcast_mul(gate)?)?.to_dtype(ACT_DTYPE)
+    (xs.to_dtype(DType::F32)? + ys.to_dtype(DType::F32)?.broadcast_mul(gate)?)?.to_dtype(xs.dtype())
 }
 
 /// Per-token rotary tables `(cos, sin)`, each `[tokens, head_dim / 2]` (f32): Wan's 3D RoPE splits a head into frame,
@@ -319,7 +330,7 @@ impl RopeTables {
         let out2 = (x1.broadcast_mul(&sin)? + x2.broadcast_mul(&cos)?)?;
         Tensor::stack(&[out1, out2], 4)?
             .reshape((b, h, n, d))?
-            .to_dtype(ACT_DTYPE)
+            .to_dtype(xs.dtype())
     }
 }
 
@@ -341,7 +352,7 @@ pub(crate) fn self_attention(
     #[cfg(feature = "cuda")]
     if kind == AttentionKind::Int8Qk
         && q.device().is_cuda()
-        && q.dtype() == ACT_DTYPE
+        && q.dtype() == FUSED_DTYPE
         && inference_nn::cuda::int8_attention::HEAD_DIMS.contains(&q.dim(3)?)
     {
         let scale = 1.0 / (q.dim(3)? as f32).sqrt();
@@ -394,8 +405,8 @@ impl PatchConv {
         let weight = vb.get_unchecked("weight")?;
         let (o, i, _, kh, kw) = weight.dims5()?;
         Ok(Self {
-            weight: weight.reshape((o, i * kh * kw))?.to_dtype(ACT_DTYPE)?,
-            bias: vb.get_unchecked("bias")?.to_dtype(ACT_DTYPE)?,
+            weight: weight.reshape((o, i * kh * kw))?,
+            bias: vb.get_unchecked("bias")?,
             kh,
             kw,
         })
@@ -405,7 +416,7 @@ impl PatchConv {
         let (c, f, h, w) = xs.dims4()?;
         let (kh, kw) = (self.kh, self.kw);
         let patches = xs
-            .to_dtype(ACT_DTYPE)?
+            .to_dtype(self.weight.dtype())?
             .reshape((c, f, h / kh, kh, w / kw, kw))?
             .permute((1, 2, 4, 0, 3, 5))?
             .reshape((f * (h / kh) * (w / kw), c * kh * kw))?;
@@ -416,10 +427,10 @@ impl PatchConv {
 /// tanh-approximated GELU in f32, back to the activation dtype.
 pub(crate) fn gelu_tanh(xs: &Tensor) -> Result<Tensor> {
     // the CUDA bf16 kernel computes in f32 already
-    if xs.device().is_cuda() && xs.dtype() == ACT_DTYPE {
+    if xs.device().is_cuda() && xs.dtype() == DType::BF16 {
         return xs.gelu();
     }
-    xs.to_dtype(DType::F32)?.gelu()?.to_dtype(ACT_DTYPE)
+    xs.to_dtype(DType::F32)?.gelu()?.to_dtype(xs.dtype())
 }
 
 #[cfg(all(test, feature = "cuda"))]

@@ -777,3 +777,27 @@ Six capture points (park_splats_godot/godot_splats.jpg): the park reads as the p
 maple, trees, sky from the splats' own dome); the walker stands on the floor at all six; the frame at (3, 3) m, near
 the edge of the reconstructed neighbourhood, smears. 36 to 62 fps at 1600x900 on the RTX 3090 (desktop running).
 Against Run 24's point cloud and Run 30's converted assets this is the first scene that looks like the frames.
+
+## Run 32 - 2026-12-28 21:19
+
+**Question:** the model matrix has `wan_transformer` 0.41% (Vulkan) to 0.71% (CUDA) off its reference on NVIDIA GPUs,
+alike in F32, F16 and BF16, over the F32 limit of 0.2%. Which layer is wrong?
+
+**Finding:** none. The transformer computed in BF16 whatever it was asked for (`ACT_DTYPE`), and so did the CPU run the
+matrix takes as its F32 reference: the row compared two BF16 runs that round differently. The old code gives the same
+output bits for all three dtypes on each device. The CPU's own row read 0, being the reference, so it hid this.
+
+**Change:** the activation dtype is the one the weights load in. Every caller loads BF16, and BF16 output is
+bit-identical before and after on the CPU, an RTX 3090 and an RTX 5080. Error against a real F32 reference:
+
+```
+          CPU      CUDA 3090  CUDA 5080  Vulkan 3090/5080   limit
+f32       0        3.7e-4     3.7e-4     1.7e-4             2.0e-3
+bf16      9.8e-3   9.6e-3     8.9e-3     1.0e-2             2.0e-2
+f16       1.3e-3   1.3e-3     1.3e-3     1.3e-3             5.0e-3
+```
+
+CUDA's F32 error includes its attention, which rounds F32 prompts to F16. The released model was already compared, in
+the runs above: 2 and 6 blocks in BF16 are 0.47% and 0.50% off the reference implementation.
+
+**Not run:** Metal and AMD. Their gap lists are set to what these results predict.

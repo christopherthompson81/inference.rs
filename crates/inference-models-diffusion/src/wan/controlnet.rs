@@ -5,8 +5,8 @@ use inference_quant::ShardedVarBuilder;
 use inference_tensor::{DType, Result, Tensor};
 
 use super::ops::{
-    ACT_DTYPE, AttentionKind, LayerNorm, Linear, PatchConv, RmsNorm, RopeTables, gated_residual,
-    gelu_tanh, heads, self_attention,
+    AttentionKind, LayerNorm, Linear, PatchConv, RmsNorm, RopeTables, gated_residual, gelu_tanh,
+    heads, self_attention,
 };
 use super::transformer::StepInputs;
 
@@ -176,7 +176,7 @@ impl ControlNet {
             .reshape((n, c))?
             .broadcast_mul(&self.group_norm_weight)?
             .broadcast_add(&self.group_norm_bias)?
-            .to_dtype(ACT_DTYPE)
+            .to_dtype(tokens.dtype())
     }
 
     /// The state the ControlNet blocks run on, for a latent grid of `f x h x w`; the blocks then step it one at a time
