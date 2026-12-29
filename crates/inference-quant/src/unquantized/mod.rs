@@ -173,7 +173,7 @@ pub(crate) fn rows_by_expert(
 }
 
 // whether `device`'s stream is capturing a graph, when a host read would break the capture
-fn capturing(device: &Device) -> Result<bool> {
+pub(crate) fn capturing(device: &Device) -> Result<bool> {
     #[cfg(feature = "cuda")]
     if let Device::Cuda(dev) = device {
         let status = dev

@@ -345,6 +345,31 @@ fn make_dummy_indices(x: &Tensor) -> Result<Tensor> {
     Tensor::arange(0u32, batch.iter().product::<usize>() as u32, x.device())?.reshape(batch)
 }
 
+// `rows_by_expert` with no host reads, for graph captures: every slot reads its own copy of its expert's weight
+fn rows_by_slot(
+    x: &Tensor,
+    (w, scales, biases): (&Tensor, &Tensor, &Tensor),
+    ids: &Tensor,
+    group_size: AfqGroupSize,
+    bits: AfqBits,
+) -> Result<Tensor> {
+    let (tokens, _, in_dim) = x.dims3()?;
+    let k = ids.dim(1)?;
+    let ids = ids.flatten_all()?;
+    let w = afq_dequantize_op(
+        &w.index_select(&ids, 0)?,
+        &scales.index_select(&ids, 0)?,
+        &biases.index_select(&ids, 0)?,
+        group_size,
+        bits,
+    )?
+    .to_dtype(x.dtype())?;
+    x.broadcast_as((tokens, k, in_dim))?
+        .reshape((tokens * k, 1, in_dim))?
+        .matmul(&w.transpose(1, 2)?)?
+        .reshape((tokens, k, ()))
+}
+
 /// `x @ w^T`. With `experts` (u32), `w` is a stack `[experts, out, in]` and each id's weight multiplies the row of `x`
 /// its place among the ids broadcasts from: `x` is `[..batch, 1, in]`, the output `[..ids, 1, out]`.
 pub(crate) fn afq_mm_op(
@@ -413,21 +438,23 @@ pub(crate) fn afq_mm_op(
         let k = experts.dim(D::Minus1)?;
         let tokens = experts.elem_count() / k;
         let rows_per = x.elem_count() / (tokens * in_dim);
-        let weight = |e: usize| {
-            afq_dequantize_op(
-                &w.get(e)?,
-                &scales.get(e)?,
-                &biases.get(e)?,
-                group_size,
-                bits,
-            )?
-            .to_dtype(x.dtype())
+        let rows = x.contiguous()?.reshape((tokens, rows_per, in_dim))?;
+        let ids = experts.contiguous()?.reshape((tokens, k))?;
+        let y = if crate::unquantized::capturing(x.device())? {
+            rows_by_slot(&rows, (w, scales, biases), &ids, group_size, bits)?
+        } else {
+            let weight = |e: usize| {
+                afq_dequantize_op(
+                    &w.get(e)?,
+                    &scales.get(e)?,
+                    &biases.get(e)?,
+                    group_size,
+                    bits,
+                )?
+                .to_dtype(x.dtype())
+            };
+            crate::unquantized::rows_by_expert(&rows, &ids, &weight)?
         };
-        let y = crate::unquantized::rows_by_expert(
-            &x.contiguous()?.reshape((tokens, rows_per, in_dim))?,
-            &experts.contiguous()?.reshape((tokens, k))?,
-            &weight,
-        )?;
         let mut dims = experts.dims().to_vec();
         dims.extend([1, w.dim(1)?]);
         return y.reshape(dims);
@@ -635,7 +662,7 @@ mod cpu_tests {
         afq::ops::{afq_dequantize_op, afq_embedding_op},
     };
 
-    use super::afq_quantize_op;
+    use super::{afq_mm_op, afq_quantize_op, rows_by_slot};
 
     fn run_afq_cpu_roundtrip(bits: AfqBits) -> Result<f32> {
         let device = Device::Cpu;
@@ -702,6 +729,50 @@ mod cpu_tests {
             AfqBits::Eight,
         ] {
             run_afq_cpu_embedding(bits)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn slot_gathers_match_grouped_ones() -> Result<()> {
+        const EXPERTS: usize = 5;
+        const OUT: usize = 7;
+        let (tokens, k, group) = (3, 2, AfqGroupSize::Low);
+        let cols = 3 * group as usize;
+        let dev = Device::Cpu;
+        let ids = Tensor::new(&[[4u32, 1], [0, 4], [3, 3]], &dev)?;
+        for bits in [
+            AfqBits::Two,
+            AfqBits::Three,
+            AfqBits::Four,
+            AfqBits::Six,
+            AfqBits::Eight,
+        ] {
+            let weights = (0..EXPERTS)
+                .map(|_| {
+                    let w = Tensor::randn(0f32, 1f32, (OUT, cols), &dev)?;
+                    afq_quantize_op(&w, group, bits)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let w = Tensor::stack(&weights.iter().map(|w| &w.0).collect::<Vec<_>>(), 0)?;
+            let scales = Tensor::stack(&weights.iter().map(|w| &w.1).collect::<Vec<_>>(), 0)?;
+            let biases = Tensor::stack(&weights.iter().map(|w| &w.2).collect::<Vec<_>>(), 0)?;
+            for rows_per in [1, k] {
+                let x = Tensor::randn(0f32, 1f32, (tokens, rows_per, cols), &dev)?;
+                let slots = rows_by_slot(&x, (&w, &scales, &biases), &ids, group, bits)?;
+                let grouped = afq_mm_op(
+                    &x.reshape((tokens, rows_per, 1, cols))?,
+                    &w,
+                    &scales,
+                    &biases,
+                    Some(&ids),
+                    group,
+                    bits,
+                )?
+                .reshape((tokens, k, OUT))?;
+                let off = (slots - grouped)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(off < 1e-4, "{bits:?}, {rows_per} rows a token: {off}");
+            }
         }
         Ok(())
     }
