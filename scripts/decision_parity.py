@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Parity of a decision model's GGUF pair with llama.cpp, or with the Python its publisher ships, on /v1/systemone:
 choice, score and noul questions over text of several lengths, images, and audio where the projector takes it. Compares
-every probability and the prompt's token count. A confidence is derived from the probabilities and jumps where two options
-tie, so it is not compared.
+every probability and the prompt's token count. The confidence of a choice or a score is derived from the probabilities and
+jumps where two options tie, so it is not compared.
 
 Not part of local_ci.sh: it needs an `inference` and a llama.cpp build and the files in a local directory. --published
-runs the checkpoint's own Python, one question a prompt as we do; read it first.
+runs the checkpoint's own Python, --set-size questions a prompt; read it first.
 
 usage: decision_parity.py MODEL.gguf MMPROJ.gguf (--llama-server BINARY | --published CHECKPOINT) [--inference BINARY]
          [--port 18494] [--image FILE]... [--audio FILE.wav]... [--dtype auto] [--tolerance 0.06] [--mixed] [--alone]
-         [--multiple] [--number] [--box] [--value]
+         [--multiple] [--number] [--box] [--value] [--set-size N] [--score-readout median|mean|argmax] [--abstain-below SHARE]
          [--tok-model-id REPO --ocr PAGE.png RENDER.png TEXT.txt...]   (MiniCPM-OCR-Jev, which answers nothing else)
 """
 
@@ -85,6 +85,12 @@ VALUES = {
         "total": {"type": "number", "instructions": "What is the total price?"},
         "ordered": {"type": "date", "instructions": "When was it ordered?"}}),
 }
+# "I don't know" beside options the text says nothing of, and beside one it names
+UNKNOWN = {
+    "courier": {"type": "choice", "instructions": "Which courier brought it?", "criteria": {
+        "ups": "UPS", "dhl": "DHL", "post": "the post office", "idk": "I don't know."}},
+    "subject": QUESTIONS["topic"] | {"criteria": QUESTIONS["topic"]["criteria"] | {"I do not know": None}},
+}
 MEDIA_QUESTIONS = {
     "kind": {"type": "choice", "instructions": "What does the file hold?", "criteria": {
         "speech": "a person speaking", "text": "a page of text", "photo": "a photograph", "music": "music"}},
@@ -120,7 +126,7 @@ def answers(command, port, requests):
         server.wait()
 
 
-def published(checkpoint, requests):
+def published(checkpoint, requests, options):
     import torch
     from transformers import AutoModel
 
@@ -136,7 +142,7 @@ def published(checkpoint, requests):
                 path = Path(folder) / f"{i}.{kind.rpartition('/')[2]}"
                 path.write_bytes(base64.b64decode(data))
                 media.append({"type": kind[len("data:"):].partition("/")[0], "path": str(path)})
-            replies.append(model.system_one(body["state"], body["questions"], media, set_size=1))
+            replies.append(model.system_one(body["state"], body["questions"], media, **options))
     del model
     torch.cuda.empty_cache()
     return replies
@@ -204,6 +210,10 @@ def main():
     parser.add_argument("--number", action="store_true", help="also ask for numbers in a range (lfm3-d1)")
     parser.add_argument("--box", action="store_true", help="also ask where things are in each image (lfm3-d1)")
     parser.add_argument("--value", action="store_true", help="also read texts, numbers and dates (lfm3-d1)")
+    parser.add_argument("--set-size", type=int, help="questions a prompt (lfm3-d1), ours one by default")
+    parser.add_argument("--score-readout", choices=("median", "mean", "argmax"), help="how a score is read (lfm3-d1)")
+    parser.add_argument("--abstain-below", type=float,
+                        help="also ask choices with an \"I don't know\", with this share (lfm3-d1, llama.cpp only)")
     parser.add_argument("--ocr", action="append", nargs=3, metavar=("PAGE", "RENDER", "TEXT"), default=[])
     parser.add_argument("--tok-model-id")
     parser.add_argument("--dtype", default="auto")
@@ -233,11 +243,19 @@ def main():
                 body["questions"] = body["questions"] | BOXES
     if args.value:
         requests |= {name: {"state": state, "questions": questions} for name, (state, questions) in VALUES.items()}
+    if args.abstain_below:
+        if args.published:
+            parser.error("the published `system_one` has no `abstain_below`")
+        for name in STATES:
+            requests[name]["questions"] = requests[name]["questions"] | UNKNOWN
+    options = {"score_readout": args.score_readout, "abstain_below": args.abstain_below, "set_size": args.set_size}
+    options = {name: value for name, value in options.items() if value is not None}
+    requests = {name: body | options for name, body in requests.items()}
     if args.alone:
         requests = {f"{name}, {key}": body | {"questions": {key: question}}
                     for name, body in requests.items() for key, question in body["questions"].items()}
     if args.published:
-        reference = published(args.published, requests)
+        reference = published(args.published, requests, {"set_size": 1} | options)
     else:
         reference = answers([args.llama_server, "-m", str(args.model), "--mmproj", str(args.mmproj), "-np", "1",
                              "-ngl", "99", "-b", str(BATCH), "-ub", str(BATCH), "-c", str(BATCH), "--port",

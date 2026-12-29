@@ -544,11 +544,14 @@ Decision request: typed questions about a state, each answered by a decision mod
 
 | Field | Type | Default |
 | --- | --- | --- |
+| `abstain_below` | `float \| None` | optional |
 | `assets` | `dict[str, Any] \| None` | optional |
 | `files` | `list[str] \| None` | optional |
 | `images` | `list[str] \| None` | optional |
 | `model` | `str \| None` | optional |
 | `questions` | `dict[str, Any]` | required |
+| `score_readout` | `DecisionScoreReadout \| None` | optional |
+| `set_size` | `int \| None` | optional |
 | `state` | `dict[str, Any]` | required |
 
 
@@ -575,6 +578,19 @@ One typed question about the request's state.
 | `answers` | `dict[str, Any]` |
 | `model` | `str` |
 | `usage` | `DecisionUsage` |
+
+
+## `DecisionScoreReadout`
+
+How a `score` is read from the probabilities of its levels.
+
+Members and the names they are sent as; each member is a `str` enum whose `.value` is that name.
+
+| Member | Wire/config name |
+| --- | --- |
+| `DecisionScoreReadout.MEDIAN` | `'median'` |
+| `DecisionScoreReadout.MEAN` | `'mean'` |
+| `DecisionScoreReadout.ARGMAX` | `'argmax'` |
 
 
 ## `DecisionUsage`

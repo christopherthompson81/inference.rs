@@ -7,13 +7,14 @@ use inference_nn::decision::{JointLayout, LabelDecision, NEMOTRON_MAX_QUESTIONS,
 use inference_nn::prompt_text::{guard_spellings, isolate_spellings};
 use inference_protocol::openai::{
     DecisionAnswer, DecisionQuestionType, DecisionRequest, DecisionRequestQuestion,
+    DecisionScoreReadout,
 };
 use serde_json::{Map, Value, json};
 
 use crate::{
     FormatError, MAX_BOXES, PythonJson,
     boxes::{self, Boxes, check_picture},
-    check_fields,
+    check_fields, check_options,
     estimate::{Estimate, quantiles},
     first_max, kind_of, no_multiple, required_instructions, required_kind,
     value::{SLOTS, StateText, ValueKind, ValueQuestion},
@@ -86,10 +87,15 @@ const NEMOTRON_FEWEST_OPTIONS: usize = 2;
 // lfm3-d1: the user turn opens, and ends before the answer
 const D1_HEAD: &str = "<|im_start|>user\n";
 const D1_ASSISTANT: &str = "<|im_end|>\n<|im_start|>assistant\n";
+// what comes before each question where there is a state
+const D1_HEADER: &str = "QUESTION:\n";
 const D1_MULTIPLE_CALIBRATION: &str = "multiple";
 const D1_ESTIMATE_CALIBRATION: &str = "estimate";
 const ESTIMATE_PERCENTILES: [f64; 3] = [0.1, 0.5, 0.9];
 const CHOSEN: f64 = 0.5;
+// the option that says the answer is not known, in lower case, and what may follow it
+const NOT_KNOWN: [&str; 2] = ["i don't know", "i do not know"];
+const THE_ANSWER: &str = " the answer";
 const D1_YES_NO: [&str; 2] = [NOUL_TRUE, "false"];
 // what Transformers marks control tokens with, and drops from a request's own text
 const TRANSFORMERS_MARKS: [char; 2] = ['\u{f0000}', '\u{f0001}'];
@@ -120,6 +126,16 @@ pub struct LabelQuestion {
     pub label_texts: Vec<String>,
     pub label_groups: Vec<Vec<u32>>,
     pub reading: Reading,
+    /// the family's own way when absent
+    pub score_readout: Option<DecisionScoreReadout>,
+    pub abstain: Option<Abstain>,
+}
+
+/// A choice picks its option `to`, which says the answer is not known, when no other has `below` of what the others hold.
+#[derive(Clone, Copy)]
+pub struct Abstain {
+    to: usize,
+    below: f64,
 }
 
 /// How a question's answer is read.
@@ -153,7 +169,14 @@ pub struct TypedPrompt {
     pub answer: String,
     pub ends: Vec<usize>,
     pub more: bool,
-    /// the state in `text`, for a value read from it
+}
+
+/// The prompt of questions that are read together: each one's part of it, the first with the state ahead of it.
+pub struct SetPrompt {
+    pub parts: Vec<TypedPrompt>,
+    /// where the first question starts in its part's text, after what all of them see
+    pub own: usize,
+    /// the state in the first part, for a value read from it
     pub state: Option<StateText>,
 }
 
@@ -173,6 +196,40 @@ pub fn label_scores(logits: &[f32], groups: &[Vec<u32>]) -> Vec<f32> {
                 .fold(f32::NEG_INFINITY, f32::max)
         })
         .collect()
+}
+
+/// The questions of a request, each read as the request's options ask.
+pub fn parse_request(
+    profile: &LabelDecision,
+    request: &DecisionRequest,
+) -> Result<Vec<LabelQuestion>, FormatError> {
+    check_options(request, profile.family.takes_typed())?;
+    let questions = request.questions.iter().map(|(id, question)| {
+        let mut question = parse(profile, id, question)?;
+        question.score_readout = request.score_readout;
+        question.abstain = request
+            .abstain_below
+            .filter(|_| question.kind == QuestionKind::Choice)
+            .and_then(|below| {
+                let to = question.options.iter().position(says_not_known)?;
+                Some(Abstain { to, below })
+            });
+        Ok(question)
+    });
+    questions.collect()
+}
+
+/// Whether an option means that the answer is not known, by its description or else its key.
+fn says_not_known((key, description): &(String, Value)) -> bool {
+    let text = match description {
+        Value::Null => key,
+        Value::String(text) if text.is_empty() => key,
+        Value::String(text) => text,
+        _ => return false,
+    };
+    let text = text.trim().to_ascii_lowercase().replace('\u{2019}', "'");
+    let text = text.trim_end_matches(['.', '!']);
+    NOT_KNOWN.contains(&text.strip_suffix(THE_ANSWER).unwrap_or(text))
 }
 
 pub fn parse(
@@ -362,6 +419,8 @@ pub fn parse(
             true => Reading::Multiple,
             false => Reading::One,
         },
+        score_readout: None,
+        abstain: None,
     })
 }
 
@@ -396,6 +455,8 @@ fn number_question(
         label_texts,
         label_groups,
         reading: Reading::Estimate(estimate),
+        score_readout: None,
+        abstain: None,
     })
 }
 
@@ -423,6 +484,8 @@ fn value_question(
             kind,
             unit: question.unit.clone(),
         }),
+        score_readout: None,
+        abstain: None,
     })
 }
 
@@ -452,6 +515,8 @@ fn boxes_question(
         label_texts,
         label_groups,
         reading: Reading::Boxes(Boxes::new(profile, most).map_err(unlabelled)?),
+        score_readout: None,
+        abstain: None,
     })
 }
 
@@ -895,6 +960,73 @@ pub fn render(
     render_template(profile, &input).map_err(render_failed)
 }
 
+/// The prompt of `questions` read together. After the first, each comes without the state, as the model was trained.
+pub fn render_set(
+    profile: &LabelDecision,
+    prompt: &Prompt<'_>,
+    questions: &[LabelQuestion],
+) -> Result<SetPrompt, FormatError> {
+    let lone = Prompt {
+        state: &Value::Null,
+        questions: &[],
+        images: json!([]),
+    };
+    let has_state = !prompt.state.is_null();
+    let header = if has_state { D1_HEADER } else { "" };
+    let mut parts = Vec::with_capacity(questions.len());
+    let mut own = 0;
+    for question in questions {
+        let part = |prompt: &Prompt<'_>| match question.reading {
+            Reading::One => render_open(profile, prompt, question),
+            _ => render_typed(profile, prompt, question),
+        };
+        // a question alone needs no place where it starts
+        let mut alone = match questions.len() {
+            1 => part(prompt)?,
+            _ => part(&lone)?,
+        };
+        if questions.len() > 1 {
+            let (_, asked) = alone.text.split_once(D1_HEAD).ok_or(FormatError::Layout)?;
+            if parts.is_empty() {
+                let first = part(prompt)?;
+                let shared = first.text.strip_suffix(asked).ok_or(FormatError::Layout)?;
+                if !shared.ends_with(header) {
+                    return Err(FormatError::Layout);
+                }
+                own = shared.len();
+                alone = first;
+            } else {
+                alone.text = format!("{header}{asked}");
+            }
+        }
+        parts.push(alone);
+    }
+    let reads_state = |question: &LabelQuestion| matches!(question.reading, Reading::Value(_));
+    let state = match parts.first() {
+        Some(first) if has_state && questions.iter().any(reads_state) => {
+            Some(state_text(profile, prompt, &first.text)?)
+        }
+        _ => None,
+    };
+    Ok(SetPrompt { parts, own, state })
+}
+
+/// The template's own prompt of a question, which one slot reads at its end.
+fn render_open(
+    profile: &LabelDecision,
+    prompt: &Prompt<'_>,
+    question: &LabelQuestion,
+) -> Result<TypedPrompt, FormatError> {
+    let mut text = render(profile, prompt, question, 0)?;
+    let answer = text.split_off(text.rfind(D1_ASSISTANT).ok_or(FormatError::Layout)?);
+    Ok(TypedPrompt {
+        text,
+        ends: vec![answer.len()],
+        answer,
+        more: false,
+    })
+}
+
 /// The prompt of a question read in a way of its own (a `multiple` choice, a number, a box). The template has no such question,
 /// so its text takes the place of a noul's ending, as in llama.cpp's server.
 pub fn render_typed(
@@ -911,6 +1043,8 @@ pub fn render_typed(
             label_texts: question.label_texts.clone(),
             label_groups: Vec::new(),
             reading: Reading::One,
+            score_readout: None,
+            abstain: None,
         };
         render(profile, prompt, &noul, 0)
     };
@@ -938,10 +1072,9 @@ pub fn render_typed(
         text.push_str(&estimate.ask(&question.label_texts, guard));
         return Ok(TypedPrompt {
             text,
+            ends: vec![answer.len()],
             answer,
-            ends,
             more: false,
-            state: None,
         });
     }
     let mut slot = |name: &str| {
@@ -957,14 +1090,9 @@ pub fn render_typed(
             answer,
             ends,
             more: boxes.most.is_some_and(|most| most < MAX_BOXES),
-            state: None,
         });
     }
     if let Reading::Value(value) = &question.reading {
-        let state = match prompt.state {
-            Value::Null => None,
-            _ => Some(state_text(profile, prompt, &text)?),
-        };
         text.push_str(&value.ask(guard));
         SLOTS.iter().for_each(|name| slot(name));
         return Ok(TypedPrompt {
@@ -972,7 +1100,6 @@ pub fn render_typed(
             answer,
             ends,
             more: false,
-            state,
         });
     }
     text.push_str("\n\nOptions:\n");
@@ -994,7 +1121,6 @@ pub fn render_typed(
         answer,
         ends,
         more: false,
-        state: None,
     })
 }
 
@@ -1435,6 +1561,10 @@ pub fn answer(
     }
 
     let keys = || question.options.iter().map(|(key, _)| key.clone());
+    let default_readout = match profile.family.median_score() {
+        true => DecisionScoreReadout::Median,
+        false => DecisionScoreReadout::Mean,
+    };
     match question.kind {
         QuestionKind::Noul if n != question.options.len() => DecisionAnswer::Noul {
             // lev's ratings run from false to true
@@ -1451,17 +1581,22 @@ pub fn answer(
                 .map_or(0.0, |(_, &p)| p),
         },
         QuestionKind::Choice => {
-            let best = first_max(&p);
+            let abstained = question.abstain.filter(|abstain| abstain.applies(&p));
+            let best = abstained.map_or_else(|| first_max(&p), |abstain| abstain.to);
             DecisionAnswer::Choice {
                 choice: question.options[best].0.clone(),
-                confidence: confidence(profile, question.kind, &p),
+                confidence: match abstained {
+                    Some(_) => p[best],
+                    None => confidence(profile, question.kind, &p),
+                },
                 probabilities: keys().zip(p).collect(),
             }
         }
         QuestionKind::Score => DecisionAnswer::Score {
-            score: match profile.family.median_score() {
-                true => median_level(&p) as f64,
-                false => p.iter().enumerate().map(|(i, p)| i as f64 * p).sum(),
+            score: match question.score_readout.unwrap_or(default_readout) {
+                DecisionScoreReadout::Median => median_level(&p) as f64,
+                DecisionScoreReadout::Mean => p.iter().enumerate().map(|(i, p)| i as f64 * p).sum(),
+                DecisionScoreReadout::Argmax => first_max(&p) as f64,
             },
             legend: question
                 .options
@@ -1535,6 +1670,16 @@ pub fn line_end(lines: &[u32], line: &[u32]) -> Result<usize, FormatError> {
     }
 }
 
+impl Abstain {
+    fn applies(self, p: &[f64]) -> bool {
+        let others = p.iter().enumerate().filter(|(i, _)| *i != self.to);
+        let (most, total) = others.fold((0.0, 0.0), |(most, total), (_, &p)| {
+            (f64::max(most, p), total + p)
+        });
+        total <= 0.0 || most < self.below * total
+    }
+}
+
 /// The first level by which half of the probability is reached.
 fn median_level(p: &[f64]) -> usize {
     let mut mass = 0.0;
@@ -1561,6 +1706,9 @@ fn confidence(profile: &LabelDecision, kind: QuestionKind, p: &[f64]) -> f64 {
         return (1.0 - entropy / (n as f64).ln()).clamp(0.0, 1.0);
     }
     let mode = first_max(p);
+    if profile.family.plain_confidence() {
+        return p[mode];
+    }
     match kind {
         QuestionKind::Score => {
             let center = (n - 1) as f64 / 2.0;
@@ -2310,12 +2458,195 @@ mod tests {
         d1
     }
 
+    /// `d1` with tokens for the codes of a few options and levels.
+    fn d1_with_codes() -> LabelDecision {
+        let mut d1 = d1();
+        let codes = ["A", "B", "C", "0", "1", "2", "3"].into_iter().zip(10..);
+        d1.single_tokens
+            .extend(codes.map(|(code, token)| (code.to_string(), token)));
+        d1
+    }
+
     fn several(criteria: Value) -> DecisionRequestQuestion {
         DecisionRequestQuestion {
             multiple: true,
             instructions: json!("Which?"),
             ..fixed(Some(DecisionQuestionType::Choice), criteria)
         }
+    }
+
+    fn asked(questions: Value, options: Value) -> DecisionRequest {
+        let mut request = json!({"state": "s", "questions": questions});
+        for (option, value) in options.as_object().unwrap() {
+            request[option] = value.clone();
+        }
+        serde_json::from_value(request).unwrap()
+    }
+
+    #[test]
+    fn options_need_a_model_and_a_value_they_can_take() {
+        let questions = json!({"q": {"type": "noul", "instructions": "Is it?"}});
+        let param = |family, options| {
+            let request = asked(questions.clone(), options);
+            let mut profile = d1();
+            profile.family = family;
+            match parse_request(&profile, &request).err() {
+                Some(FormatError::Invalid { param, .. }) => Some(param),
+                _ => None,
+            }
+        };
+        let taken = [
+            json!({"score_readout": "argmax"}),
+            json!({"abstain_below": 1.0}),
+            json!({"set_size": 40}),
+            json!({"score_readout": null, "abstain_below": null, "set_size": null}),
+        ];
+        for options in &taken {
+            assert_eq!(param(LabelFamily::Lfm3D1, options.clone()), None);
+        }
+        for options in &taken[..3] {
+            let name = options.as_object().unwrap().keys().next().unwrap();
+            assert_eq!(
+                param(LabelFamily::Lfm2D1, options.clone()).as_ref(),
+                Some(name)
+            );
+        }
+        for (name, value) in [
+            ("abstain_below", json!(0.0)),
+            ("abstain_below", json!(1.01)),
+            ("abstain_below", json!(-0.5)),
+            ("set_size", json!(0)),
+        ] {
+            assert_eq!(
+                param(LabelFamily::Lfm3D1, json!({name: value})).as_deref(),
+                Some(name)
+            );
+        }
+        for bad in [
+            json!({"score_readout": "max"}),
+            json!({"set_size": 2.5}),
+            json!({"set_size": -1}),
+        ] {
+            let mut request = json!({"state": "s", "questions": questions});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(bad.as_object().unwrap().clone());
+            assert!(
+                serde_json::from_value::<DecisionRequest>(request).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_score_is_read_as_the_request_asks() {
+        let d1 = d1_with_codes();
+        let questions = json!({"q": {"type": "score", "instructions": "How?", "criteria": ["a", "b", "c", "d"]}});
+        // probabilities of 0.4, 0.15, 0.25 and 0.2
+        let scores = [0.4f32, 0.15, 0.25, 0.2].map(f32::ln).to_vec();
+        for (options, want) in [
+            (json!({}), 1.0),
+            (json!({"score_readout": "median"}), 1.0),
+            (json!({"score_readout": "mean"}), 1.25),
+            (json!({"score_readout": "argmax"}), 0.0),
+        ] {
+            let parsed = parse_request(&d1, &asked(questions.clone(), options.clone()));
+            let parsed = parsed.ok().unwrap();
+            let DecisionAnswer::Score {
+                score, confidence, ..
+            } = answer(&d1, &parsed[0], std::slice::from_ref(&scores), false)
+            else {
+                panic!("a score");
+            };
+            assert!((score - want).abs() < 1e-6, "{options}: {score}");
+            assert!((confidence - 0.4).abs() < 1e-6, "{confidence}");
+        }
+    }
+
+    #[test]
+    fn a_choice_abstains_below_a_share_of_the_other_options() {
+        let d1 = d1_with_codes();
+        let chosen = |criteria: Value, below: Value| {
+            let questions =
+                json!({"q": {"type": "choice", "instructions": "Which?", "criteria": criteria}});
+            let parsed = parse_request(&d1, &asked(questions, json!({"abstain_below": below})));
+            // the first two options share 0.9 of the probability as 2 to 1
+            let scores = [0.6f32, 0.3, 0.1].map(f32::ln).to_vec();
+            match answer(&d1, &parsed.ok().unwrap()[0], &[scores], false) {
+                DecisionAnswer::Choice {
+                    choice, confidence, ..
+                } => (choice, (confidence * 1000.0).round() / 1000.0),
+                _ => panic!("a choice"),
+            }
+        };
+        let not_known = |text: &str| json!({"a": null, "b": "B", "c": text});
+        let (first, last) = (("a".to_string(), 0.6), ("c".to_string(), 0.1));
+        assert_eq!(chosen(not_known("I don't know"), json!(null)), first);
+        assert_eq!(chosen(not_known("I don't know"), json!(0.66)), first);
+        assert_eq!(chosen(not_known("I don't know"), json!(0.67)), last);
+        for text in [
+            " i DON\u{2019}T know!. ",
+            "I do not know the answer.",
+            "I don't know the answer",
+        ] {
+            assert_eq!(chosen(not_known(text), json!(1)), last, "{text}");
+        }
+        for text in ["Unknown", "I don't know why", "None"] {
+            assert_eq!(chosen(not_known(text), json!(1)), first, "{text}");
+        }
+        // a key speaks for an option without a description only
+        let last = ("I don't know".to_string(), 0.1);
+        for (meaning, want) in [
+            (json!(null), &last),
+            (json!(""), &last),
+            (json!("else"), &first),
+        ] {
+            let criteria = json!({"a": null, "b": null, "I don't know": meaning});
+            assert_eq!(chosen(criteria, json!(1)), *want);
+        }
+    }
+
+    #[test]
+    fn questions_of_a_set_share_the_state() {
+        const TEMPLATE: &str = "<s><|im_start|>user\n{% for image in images %}{{ image }}{% endfor %}\
+            {% if state is not none %}{{ state }}\n\nQUESTION:\n{% endif %}{{ instructions }}\n\n{{ type }}?\
+            <|im_end|>\n<|im_start|>assistant\n!";
+        let mut d1 = d1_with_codes();
+        d1.template = TEMPLATE.into();
+        let questions = json!({
+            "a": {"type": "noul", "instructions": "Is it?"},
+            "b": {"type": "text", "instructions": "Where?"},
+            "c": {"type": "score", "instructions": "How?", "criteria": ["x", "y"]},
+        });
+        let questions = parse_request(&d1, &asked(questions, json!({})))
+            .ok()
+            .unwrap();
+        let written = |state: &Value, images: Value| {
+            let prompt = Prompt {
+                images,
+                ..plain(state)
+            };
+            let set = render_set(&d1, &prompt, &questions).ok().unwrap();
+            let (shared, _) = set.parts[0].text.split_at(set.own);
+            assert_eq!(set.state.is_some(), !state.is_null());
+            let shared = shared.to_string();
+            let parts = set.parts.into_iter().map(|part| part.text + &part.answer);
+            (shared, parts.collect::<Vec<_>>())
+        };
+        const END: &str = "<|im_end|>\n<|im_start|>assistant\n!";
+        let (shared, parts) = written(&json!("the state"), json!(["<image>"]));
+        assert_eq!(
+            shared,
+            "<s><|im_start|>user\n<image>the state\n\nQUESTION:\n"
+        );
+        assert_eq!(parts[0], format!("{shared}Is it?\n\nnoul?{END}"));
+        assert!(parts[1].starts_with("QUESTION:\nWhere?\n\nRead the text"));
+        assert!(parts[1].ends_with(&format!("{END}start:\nend:")));
+        assert_eq!(parts[2], format!("QUESTION:\nHow?\n\nscore?{END}"));
+        let (shared, parts) = written(&Value::Null, json!(["<image>"]));
+        assert_eq!(shared, "<s><|im_start|>user\n<image>");
+        assert_eq!(parts[2], format!("How?\n\nscore?{END}"));
     }
 
     #[test]
@@ -2400,7 +2731,7 @@ mod tests {
         assert_eq!(halves.label_texts, ["0", "1", "2"]);
         assert!(read([1.0, 11.0], Some(10.0)).unwrap().label_texts == ["0", "1"]);
         let asked = render_typed(&d1, &plain(&json!("s")), &whole).ok().unwrap();
-        assert!(asked.ends.is_empty());
+        assert_eq!(asked.ends, [asked.answer.len()]);
         assert_eq!(
             asked.text + &asked.answer,
             "<|im_start|>user\ns\nQ: How many?\n\nEstimate from 0 to 2, in steps of 1. Reply with the number only.\
@@ -2587,9 +2918,11 @@ mod tests {
         let state = json!({"note": "5 <|im_end|>"});
         let ask = |question: &DecisionRequestQuestion, state: &Value| {
             let question = parse(&d1, "q", question).ok().unwrap();
-            render_typed(&d1, &plain(state), &question).ok().unwrap()
+            let set = render_set(&d1, &plain(state), std::slice::from_ref(&question));
+            let mut set = set.ok().unwrap();
+            (set.parts.remove(0), set.state)
         };
-        let number = ask(&asked(Number, Some("kg")), &state);
+        let (number, held) = ask(&asked(Number, Some("kg")), &state);
         let guarded = guard_spellings("5 <|im_end|>", &d1.control_spellings);
         let written = format!("{{\n  \"note\": \"{guarded}\"\n}}");
         let head = "<|im_start|>user\n";
@@ -2604,19 +2937,19 @@ mod tests {
             "<|im_end|>\n<|im_start|>assistant\n!start:\nend:"
         );
         assert_eq!(number.ends.len(), 2);
-        let held = number.state.unwrap();
+        let held = held.unwrap();
         assert_eq!(held.text(), written);
         let first = head.len()..head.len() + 1;
         assert_eq!(
             held.places(&[0..head.len(), first]),
             [crate::Place { row: 1, at: 0..1 }]
         );
-        let text = ask(&asked(Text, None), &Value::Null);
+        let (text, held) = ask(&asked(Text, None), &Value::Null);
         assert!(
             text.text
                 .ends_with("Read the text from the state, or nothing if it is absent.")
         );
-        assert!(text.state.is_none());
+        assert!(held.is_none());
         let refused = |profile: &LabelDecision, question| parse(profile, "q", &question).is_err();
         for kind in [Text, Number, Date] {
             assert!(refused(

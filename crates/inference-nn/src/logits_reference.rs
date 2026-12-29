@@ -254,9 +254,20 @@ pub fn score_rows_host(
 pub trait RowScorer: Send + Sync {
     fn score(&self, logits: &Tensor) -> inference_tensor::Result<()>;
 
-    /// Whether it takes the normed hidden states the head reads instead, `(rows, width)`, a forward's all at once.
-    fn reads_hidden(&self) -> bool {
-        false
+    /// How many of a forward's last rows `score` takes, all by default.
+    fn last_rows(&self) -> Option<usize> {
+        None
+    }
+
+    /// Takes the normed hidden states the head reads, `(rows, width)`, a forward's all at once and before its logits.
+    fn score_hidden(&self, _hidden: &Tensor) -> inference_tensor::Result<()> {
+        Ok(())
+    }
+
+    /// The lengths of the groups of tokens the prompt ends in, which a bidirectional prompt hides from each other: a
+    /// group reads itself and what comes before all of them, which reads everything.
+    fn prompt_groups(&self) -> &[usize] {
+        &[]
     }
 }
 

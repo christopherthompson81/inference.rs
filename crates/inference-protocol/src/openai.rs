@@ -2180,6 +2180,18 @@ pub struct DecisionRequestQuestion {
     pub max: Option<usize>,
 }
 
+/// How a `score` is read from the probabilities of its levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, inference_json::FromJson, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionScoreReadout {
+    /// The first level by which half of the probability is reached.
+    Median,
+    /// The expected level, which can fall between two.
+    Mean,
+    /// The most probable level.
+    Argmax,
+}
+
 /// Decision request: typed questions about a state, each answered by a decision model in one pass. It takes the shape
 /// of TypeSafe's System One API, which `/v1/systemone` also serves.
 #[derive(Debug, Clone, inference_json::FromJson, Serialize, ToSchema)]
@@ -2204,6 +2216,19 @@ pub struct DecisionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub assets: Option<Value>,
+    /// How every `score` of the request is read, its median by default. Only lfm3-d1 and lfm3-d1-omni take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_readout: Option<DecisionScoreReadout>,
+    /// Over 0 and at most 1: a `choice` with an "I don't know" option picks it when no other option has at least this
+    /// share of the probability of the others together. Only lfm3-d1 and lfm3-d1-omni take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = 0.6)]
+    pub abstain_below: Option<f64>,
+    /// How many questions share one prompt, 1 by default. More read the state fewer times, but then an answer depends
+    /// a little on the questions beside it. Only lfm3-d1 and lfm3-d1-omni take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
+    pub set_size: Option<usize>,
 }
 
 /// The edges of a box, as fractions of the picture's height and width from its top left corner.

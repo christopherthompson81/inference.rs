@@ -5,7 +5,7 @@ use anyhow::Error as AnyhowError;
 use futures::future::join_all;
 use indexmap::IndexMap;
 use inference_core::{InferenceRs, ModelCategory, RequestMessage};
-use inference_models_decision::{FormatError, as_text, head};
+use inference_models_decision::{FormatError, as_text, check_options, head};
 
 use crate::{
     api_error::{ApiError, ApiErrorKind},
@@ -84,6 +84,7 @@ pub(crate) async fn decide(
             ApiError::invalid_request(NO_DECISIONS),
         )));
     }
+    check_options(&request, false)?;
     let questions = request
         .questions
         .iter()

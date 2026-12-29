@@ -522,6 +522,15 @@ impl<'a> ModelForwardContext<'a> {
         self
     }
 
+    fn scorer(&self) -> Option<&crate::logits_reference::RowScorerHandle> {
+        self.cache.row_scorer().or(self.row_scorer)
+    }
+
+    /// The groups a scoring request's prompt ends in ([`crate::logits_reference::RowScorer::prompt_groups`]).
+    pub fn prompt_groups(&self) -> &[usize] {
+        self.scorer().map_or(&[], |scorer| scorer.0.prompt_groups())
+    }
+
     pub fn with_decode_token_window(mut self, window: Option<&'a Tensor>) -> Self {
         self.decode_token_window = window;
         self
@@ -621,18 +630,18 @@ impl<'a> ModelForwardContext<'a> {
             Some(cap) => inference_quant::softcap(&logits, cap),
             None => Ok(logits),
         };
-        let scorer = self.cache.row_scorer().or(self.row_scorer);
-        let Some(scorer) = scorer.filter(|_| self.needs_logits()) else {
+        let Some(scorer) = self.scorer().filter(|_| self.needs_logits()) else {
             return capped(self.lm_head(head, xs)?);
         };
         if xs.rank() != 3 || xs.dim(0)? != 1 {
             return capped(self.lm_head(head, xs)?);
         }
         let rows = xs.dim(1)?;
-        if scorer.0.reads_hidden() {
-            scorer.0.score(&xs.squeeze(0)?)?;
-            return Tensor::zeros((1, rows, 1), DType::F32, xs.device());
-        }
+        scorer.0.score_hidden(&xs.squeeze(0)?)?;
+        let skipped = scorer
+            .0
+            .last_rows()
+            .map_or(0, |last| rows.saturating_sub(last));
         #[cfg(feature = "cuda")]
         let exl3 = head.exl3_layer().is_some();
         #[cfg(not(feature = "cuda"))]
@@ -642,7 +651,7 @@ impl<'a> ModelForwardContext<'a> {
         } else {
             xs
         };
-        for first in (0..rows).step_by(LM_HEAD_DEVICE_ROWS) {
+        for first in (skipped..rows).step_by(LM_HEAD_DEVICE_ROWS) {
             let n = LM_HEAD_DEVICE_ROWS.min(rows - first);
             let logits = capped(head.forward(&xs.narrow(1, first, n)?.contiguous()?)?)?;
             scorer.0.score(&logits.squeeze(0)?)?;

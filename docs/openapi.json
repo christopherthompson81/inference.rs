@@ -6805,6 +6805,15 @@
           "questions"
         ],
         "properties": {
+          "abstain_below": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Over 0 and at most 1: a `choice` with an \"I don't know\" option picks it when no other option has at least this\nshare of the probability of the others together. Only lfm3-d1 and lfm3-d1-omni take it.",
+            "example": 0.6
+          },
           "assets": {
             "type": [
               "object",
@@ -6834,6 +6843,25 @@
           "questions": {
             "type": "object",
             "description": "Question id to question; each is answered on its own."
+          },
+          "score_readout": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DecisionScoreReadout",
+                "description": "How every `score` of the request is read, its median by default. Only lfm3-d1 and lfm3-d1-omni take it."
+              }
+            ]
+          },
+          "set_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "How many questions share one prompt, 1 by default. More read the state fewer times, but then an answer depends\na little on the questions beside it. Only lfm3-d1 and lfm3-d1-omni take it.",
+            "minimum": 1
           },
           "state": {
             "type": "object",
@@ -6930,6 +6958,15 @@
             "$ref": "#/components/schemas/DecisionUsage"
           }
         }
+      },
+      "DecisionScoreReadout": {
+        "type": "string",
+        "description": "How a `score` is read from the probabilities of its levels.",
+        "enum": [
+          "median",
+          "mean",
+          "argmax"
+        ]
       },
       "DecisionUsage": {
         "type": "object",

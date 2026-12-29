@@ -895,3 +895,95 @@ range, a time or a fraction gives null) move anything?
 start a token apart, and one number is at the line.
 
 **Implies:** done for d1-2B. d1-Omni's weights were not run, nor values beside an audio clip.
+
+## Run 53 - 2026-12-29 13:16
+
+**Command:** 60 requests to the published d1-2B as a black box (bf16, RTX 5080), with and without `score_readout`, `abstain_below` and
+`set_size`, beside llama.cpp's `server-decision.cpp` (MIT, 6e5718293) and its README
+
+**Question:** what does each option of a request mean, and which questions take it?
+
+**Finding:**
+
+- `score_readout` is `median` (the default), `mean` or `argmax`, exactly in lower case; it moves the `score` and nothing else.
+- `set_size` is a whole number from 1 (`1.0` and `true` are refused), 16 by default. The state is counted once per set: 5 questions
+  take 362 tokens alone, 290 by twos and 218 together. The last set may be smaller, and 100 is fine.
+- The published `system_one` has no `abstain_below` (a `TypeError`), and the model card does not name it. llama.cpp's server has it, with
+  a test: a `choice` picks its "I don't know" option when the best other one has less than this share of the others' probability.
+- The confidence of a choice or a score is the probability of the most probable option, in both. Ours was TypeSafe's formula.
+
+**Implies:** no meaning is open. `abstain_below` follows llama.cpp, the only reference there is. Our confidence was wrong for d1 and
+is fixed. The parity script did not show it, as it leaves the confidence of a choice and a score out.
+
+## Run 54 - 2026-12-29 13:58
+
+**Command:** `scripts/decision_parity.py d1-2B-BF16.gguf mmproj-d1-2B-Q8_0.gguf --published d1-2B --multiple --number --box --value` with
+four pictures (RTX 5080), three times: `--alone`; `--set-size 16 --score-readout mean`; `--set-size 3 --score-readout argmax`
+
+**Question:** is a set laid out and masked as the published one is? Each question sees the state and itself, the state sees all, and
+the sliding layers and the convolutions know of no sets.
+
+**Finding:** `--alone` passes with the numbers of Run 50. In sets the prompts have the same length, no choice, score, text, number, date or
+span differs, probabilities are 0.0001 to 0.006 off on average, and the `found` of a value or a `box` is within 0.012. Two things fail the script:
+
+- An end of a number's interval is one value of its grid further on (0.1 of the range) in two pictures at 16, and in one text at 3 (0.125).
+- At 3, picture 0 (the dense dot grid) has 12 circles for 9. The presences are within 0.036, so the last three are just over 0.5 in ours and just under in theirs.
+
+Questions whose instructions start with a line break or blanks, an empty state and none also agree in length, and within 0.022.
+
+**Implies:** the layout and the mask are right. Whether the intervals are rounding is the next run.
+
+## Run 55 - 2026-12-29 14:03
+
+**Command:** the same script with `--llama-server`, on texts, `--multiple --number`: `--alone --abstain-below 0.6 --score-readout mean`,
+then `--set-size 4 --abstain-below 0.95 --score-readout argmax`
+
+**Question:** does llama.cpp abstain where ours does?
+
+**Finding:** the first passes, within 0.017. In the second every choice and score agrees and all probabilities are within 0.014, but two
+interval ends are one value of their grid apart (0.125 and 0.05), which fails it. Dead end before that: the installed llama.cpp has no kernels for the
+RTX 5080 and aborts there, so its side ran on the CPU.
+
+**Implies:** `abstain_below` and `set_size` do what llama.cpp's do.
+
+## Run 56 - 2026-12-29 14:08
+
+**Command:** 60 requests of 10 questions in random order, in sets of 1, 2, 3, 5 or 16: the published model in bf16, the same in f32, and ours
+
+**Question:** are the interval ends of Runs 54 and 55 rounding?
+
+**Finding:** the quantiles that differ, of 690 in sets, and how far other probabilities are off:
+
+| Pair | Quantiles | Over one step | Mean | Worst |
+|---|---|---|---|---|
+| published bf16, published f32 | 82 | 6 | 0.00046 | 0.0197 |
+| published bf16, ours | 109 | 12 | 0.00051 | 0.0206 |
+| published f32, ours | 80 | 3 | 0.00041 | 0.0151 |
+
+**Implies:** yes. Ours is as near to the published f32 as the published bf16 is.
+
+## Run 57 - 2026-12-29 14:10
+
+**Command:** requests of 16 yes or no questions over HTTP (RTX 5080), against the build before this work, both alternating
+
+**Question:** what does a set save, and did the default get slower?
+
+**Finding:** the machine was shared, and a short request takes either 65 ms or about 155 ms from any build, so only the fastest of each
+counts. Over a state of 3000 tokens 16 questions take 1.85 s alone (1.87 s before), 0.61 s in fours
+and 0.21 s together. Over a short state it is 66 ms alone (65 ms before) and 47 ms together. A first version read every question from kept
+rows, as a set is; for 16 lone questions that took 126 ms at best against 66 ms, since those prompts do not batch.
+
+**Implies:** a lone question that is read at its prompt's end keeps the sampled path. The default is then as fast as before.
+`set_size` stays opt-in: it moves the answers.
+
+## Run 58 - 2026-12-29 15:19
+
+**Command:** `--alone` and `--set-size 16` of Run 54 again, on the final code; and the tiny tests with one option broken at a time
+
+**Question:** did the last changes move anything, and does a test fail when an option is ignored?
+
+**Finding:** the numbers are those of Run 54: `--alone` passes, and at 16 only the two interval ends fail. With `set_size` ignored, or
+the questions of a set not hidden from each other, the test of a set fails; with `score_readout` or `abstain_below` ignored, the test of
+the scores and choices does.
+
+**Implies:** done for d1-2B. d1-Omni's weights were not run with the options, nor a set beside an audio clip.
