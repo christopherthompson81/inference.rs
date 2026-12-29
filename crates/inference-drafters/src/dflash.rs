@@ -802,7 +802,7 @@ enum ContextProjection {
         tap_norms: Vec<RmsNorm>,
         fc: Arc<dyn QuantMethod>,
         hidden_norm: RmsNorm,
-        kv_proj: Arc<dyn QuantMethod>,
+        kv_proj: gguf::FusedLinear,
     },
     DFlare(crate::inkling::DFlareContext),
 }
@@ -1684,7 +1684,7 @@ pub(crate) fn topk_rows(logits: &Tensor, k: usize) -> Result<TopkRows> {
 }
 
 struct DFlashLayer {
-    qkv_proj: Arc<dyn QuantMethod>,
+    qkv_proj: gguf::FusedLinear,
     o_proj: Arc<dyn QuantMethod>,
     // None on a drafter that norms neither
     qk_norms: Option<(RmsNorm, RmsNorm)>,
@@ -3389,9 +3389,14 @@ impl DFlashDraftModel {
             }
         };
         // a GGUF drafter's projections keep their blocks, stacked where the drafter fuses them
-        let stacked = |names: &[String]| {
+        let fused = |names: &[String]| {
             gguf.as_ref()
-                .map(|archive| gguf::stacked_linear(archive, names, 1.0, device))
+                .map(|archive| gguf::FusedLinear::open(archive, names, device))
+                .transpose()
+        };
+        let stored = |name: String| {
+            gguf.as_ref()
+                .map(|archive| gguf::stacked_linear(archive, &[name], 1.0, device))
                 .transpose()
         };
         let layer_tensors = |i: usize, names: &[&str]| {
@@ -3455,19 +3460,21 @@ impl DFlashDraftModel {
             if let Some([_, k, v]) = &qkv_weights {
                 context_kv_weights.extend([k.clone(), v.clone()]);
             }
-            let qkv_proj = match stacked(&layer_tensors(
+            let qkv_proj = match fused(&layer_tensors(
                 i,
                 &["attn_q.weight", "attn_k.weight", "attn_v.weight"],
             ))? {
                 Some(linear) => linear,
-                None => linears.linear(&format!("layers.{i}.qkv_proj"), || {
-                    let weights = qkv_weights
-                        .as_ref()
-                        .expect("read unless a cache holds every projection");
-                    Tensor::cat(weights, 0)
-                })?,
+                None => linears
+                    .linear(&format!("layers.{i}.qkv_proj"), || {
+                        let weights = qkv_weights
+                            .as_ref()
+                            .expect("read unless a cache holds every projection");
+                        Tensor::cat(weights, 0)
+                    })?
+                    .into(),
             };
-            let o_proj = match stacked(&layer_tensors(i, &["attn_output.weight"]))? {
+            let o_proj = match stored(gguf::layer_tensor(i, "attn_output.weight"))? {
                 Some(linear) => linear,
                 None => linears.linear(&format!("layers.{i}.o_proj"), || {
                     let name = ["o_proj", "out_proj"]
@@ -3599,16 +3606,18 @@ impl DFlashDraftModel {
             let context_kv = (0..cfg.num_hidden_layers)
                 .flat_map(|i| layer_tensors(i, &["attn_k.weight", "attn_v.weight"]))
                 .collect::<Vec<_>>();
-            let kv_proj = match stacked(&context_kv)? {
+            let kv_proj = match fused(&context_kv)? {
                 Some(linear) => linear,
-                None => linears.linear("context_kv_proj", || {
-                    Tensor::cat(&context_kv_weights.iter().collect::<Vec<_>>(), 0)
-                })?,
+                None => linears
+                    .linear("context_kv_proj", || {
+                        Tensor::cat(&context_kv_weights.iter().collect::<Vec<_>>(), 0)
+                    })?
+                    .into(),
             };
             let fc_cols = target_layer_ids.len() * hidden;
             let fc = match modelopt_nvfp4(&vb_host.pp("fc"), hidden, fc_cols)? {
                 Some(weight) => gguf_nvfp4_linear(&[weight], device)?.0,
-                None => match stacked(&["fc.weight".to_string()])? {
+                None => match stored("fc.weight".to_string())? {
                     Some(linear) => linear,
                     None => linears
                         .linear("fc", || vb_host.pp("fc").get((hidden, fc_cols), "weight"))?,
@@ -3686,7 +3695,7 @@ impl DFlashDraftModel {
             .transpose()?;
         let own_head = reduced_vocab
             .map(|draft_vocab| -> Result<OwnHead> {
-                let linear = match stacked(&["output.weight".to_string()])? {
+                let linear = match stored("output.weight".to_string())? {
                     Some(linear) => linear,
                     None => linears.linear("lm_head", || {
                         vb_host.pp("lm_head").get((draft_vocab, hidden), "weight")
@@ -3787,7 +3796,7 @@ impl DFlashDraftModel {
                 let draft_vocab = reduced_vocab.unwrap_or(cfg.vocab_size);
                 let w2 = match modelopt_nvfp4(&vb.pp("markov_w2"), draft_vocab, rank)? {
                     Some(weight) => gguf_nvfp4_linear(&[weight], device)?.0,
-                    None => match stacked(&["markov_w2.weight".to_string()])? {
+                    None => match stored("markov_w2.weight".to_string())? {
                         Some(linear) => linear,
                         None => linear_from_weight(
                             vb.pp("markov_w2").get((draft_vocab, rank), "weight")?,
