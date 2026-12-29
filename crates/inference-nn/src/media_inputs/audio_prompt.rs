@@ -4,6 +4,7 @@ use crate::prompt_text::encode_prompt;
 use std::{any::Any, sync::Arc};
 
 use inference_audio::AudioInput;
+use inference_tensor::Tensor;
 use tokenizers::Tokenizer;
 
 use super::media::build_mm_features_from_ranges;
@@ -61,15 +62,42 @@ pub fn plan_audio_prompts(
     Ok(())
 }
 
-/// A step's audio: on a prompt step, each sequence's placeholders expanded and the clips the step encodes, in order.
+/// A clip a prompt step holds the placeholders of.
+pub struct StepClip {
+    pub samples: Vec<f32>,
+    /// its embeddings, where the model heard it as it was recorded (`CausalAudio`)
+    pub heard: Option<Tensor>,
+}
+
+/// The samples of [`step_clips`], for a model that encodes every clip whole.
 pub fn step_audio_clips(
     prompt: &dyn AudioPrompt,
     tokenizer: Option<Arc<Tokenizer>>,
     input_seqs: &mut [&mut dyn MediaSequence],
     is_prompt: bool,
     no_kv_cache: bool,
-    mut paged_attn_metadata: Option<&mut PagedAttentionMeta>,
+    paged_attn_metadata: Option<&mut PagedAttentionMeta>,
 ) -> anyhow::Result<Vec<Vec<f32>>> {
+    let clips = step_clips(
+        prompt,
+        tokenizer,
+        input_seqs,
+        is_prompt,
+        no_kv_cache,
+        paged_attn_metadata,
+    )?;
+    Ok(clips.into_iter().map(|clip| clip.samples).collect())
+}
+
+/// A step's audio: on a prompt step, each sequence's placeholders expanded and the clips the step encodes, in order.
+pub fn step_clips(
+    prompt: &dyn AudioPrompt,
+    tokenizer: Option<Arc<Tokenizer>>,
+    input_seqs: &mut [&mut dyn MediaSequence],
+    is_prompt: bool,
+    no_kv_cache: bool,
+    mut paged_attn_metadata: Option<&mut PagedAttentionMeta>,
+) -> anyhow::Result<Vec<StepClip>> {
     if no_kv_cache {
         anyhow::bail!("{} must have a kv cache.", prompt.model());
     }
@@ -85,7 +113,20 @@ pub fn step_audio_clips(
                 paged_attn_metadata.as_deref_mut(),
             )?;
             let range = active_clip_range(&**seq, clips.len(), prompt.model())?;
-            active.extend(clips.drain(range));
+            let multimodal = seq.multimodal();
+            let hashes = multimodal.audio_hashes().unwrap_or_default();
+            // a prefix-cache hit drops the leading clips but keeps every hash
+            let dropped = hashes.len().saturating_sub(clips.len());
+            let hashes = hashes.iter().skip(dropped + range.start);
+            active.extend(
+                clips
+                    .drain(range)
+                    .zip(hashes)
+                    .map(|(samples, hash)| StepClip {
+                        samples,
+                        heard: multimodal.heard_audio.get(hash).cloned(),
+                    }),
+            );
         }
     }
     Ok(active)

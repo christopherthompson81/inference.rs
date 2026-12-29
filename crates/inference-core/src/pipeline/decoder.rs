@@ -1736,6 +1736,10 @@ impl Pipeline for DecoderPipeline {
         }
     }
 
+    fn causal_audio(&self) -> Option<&dyn inference_nn::model::CausalAudio> {
+        self.model.multimodal()?.causal_audio()
+    }
+
     fn speech_needs(&self) -> Option<&'static str> {
         self.model.multimodal()?.speech_needs()
     }

@@ -491,6 +491,15 @@ impl Engine {
                 );
                 let _ = req.response.send(words).await;
             }
+            Request::HearAudio(req) => {
+                let heard = {
+                    let pipeline = get_mut_arcmutex!(self.pipeline);
+                    contain_panic("hearing audio", || {
+                        self.heard_clips().step(&*pipeline, req.clip, &req.op)
+                    })
+                };
+                let _ = req.response.send(heard).await;
+            }
             Request::Terminate => (),
             Request::TerminateAllSeqsNextStep => {
                 TERMINATE_ALL_NEXT_STEP.store(true, Ordering::SeqCst)
@@ -846,6 +855,12 @@ impl Engine {
                 seq.let_reply_open_reasoning(open, close);
             }
             seq.multimodal.keep_prompt_tokens = extras.keep_prompt_tokens;
+            if let Some(hashes) = seq.multimodal.audio_hashes() {
+                let heard = self.heard_clips().of(hashes);
+                metrics::counter!(super::heard_audio::HEARD_CLIPS_METRIC)
+                    .increment(heard.len() as u64);
+                seq.multimodal.heard_audio = heard;
+            }
             self.prepare_multimodal_prompt(&mut seq)?;
             seq.set_checkpoint_hints(self.checkpoint_hints(&seq, is_chat));
             if request.response.is_closed() {
@@ -1666,6 +1681,13 @@ impl Engine {
         seq.enable_reasoning(ReasoningMode::TagBased, Box::new(ctx));
         seq.defer_recognizer_through_open_block();
         set_reasoning_budget(seq, pipeline.tokenizer(), (&open, &close), thinking_budget);
+    }
+
+    fn heard_clips(&self) -> std::sync::MutexGuard<'_, super::heard_audio::HeardClips> {
+        // a panic while hearing drops the clip it was on, and leaves the others whole
+        self.heard_clips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn start_audio_reply(

@@ -13,6 +13,16 @@ use crate::paged_attention::block_hash::{
     MultiModalFeature, MultimodalAttentionPolicy, MultimodalKind,
 };
 
+/// What identifies a clip to the prefix cache.
+pub fn audio_hash(samples: &[f32], sample_rate: u32) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for sample in samples {
+        sample.to_bits().hash(&mut hasher);
+    }
+    sample_rate.hash(&mut hasher);
+    hasher.finish()
+}
+
 pub struct SequenceImages {
     images: Vec<image::DynamicImage>,
     hashes: Vec<u64>,
@@ -26,14 +36,9 @@ pub struct SequenceAudios {
 
 impl SequenceAudios {
     pub fn new(input_audios: Vec<AudioInput>) -> Self {
-        let hashes = input_audios.iter().map(|a| {
-            let mut hasher = DefaultHasher::new();
-            for s in &a.samples {
-                s.to_bits().hash(&mut hasher);
-            }
-            a.sample_rate.hash(&mut hasher);
-            hasher.finish()
-        });
+        let hashes = input_audios
+            .iter()
+            .map(|audio| audio_hash(&audio.samples, audio.sample_rate));
         Self {
             hashes: hashes.collect(),
             audios: input_audios,
@@ -205,6 +210,8 @@ pub struct MultimodalData {
     /// What the model's tower made of the sequence's media before its prompt was expanded
     /// (`MultimodalModel::encode_prompt_media`), in the model's own form.
     pub encoded_media: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// The embeddings of clips the model heard before the request came, by `audio_hash`.
+    pub heard_audio: std::collections::HashMap<u64, Tensor>,
     /// The audio of a reply its model speaks (`MultimodalModel::start_audio_reply`).
     pub audio_reply: Option<super::audio_reply::AudioReplyHandle>,
     /// Complete image grid metadata, including prefix-cached images.
@@ -244,6 +251,7 @@ impl MultimodalData {
             cached_vid_thw: None,
             cached_media: None,
             encoded_media: None,
+            heard_audio: Default::default(),
             audio_reply: None,
             rope_img_grid_thw: None,
             rope_vid_grid_thw: None,

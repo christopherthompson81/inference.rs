@@ -11,15 +11,24 @@ use inference_tensor::{Device, Result, Tensor};
 
 use crate::{
     amoe::AnyMoeBaseModelMixin,
+    audio::whisper::WhisperCausalState,
     kv_cache::EitherCache,
     media_inputs::media::place_token_features,
-    model::{IsqModel, ModelForwardContext, MultimodalModel, NormalLoadingMetadata, NormalModel},
+    model::{
+        CausalAudio, HearingState, IsqModel, ModelForwardContext, MultimodalModel,
+        NormalLoadingMetadata, NormalModel,
+    },
     paged_attention::{AttentionImplementation, ModelConfigLike, ModelConfigMetadata},
     qwen3_5::Qwen3_5TextModel,
-    qwen3_asr::{AudioClip, audio::AudioEncoder, config::TowerNames},
+    qwen3_asr::{
+        AudioClip,
+        audio::AudioEncoder,
+        config::{AudioConfig, TowerNames},
+    },
 };
 
 pub use config::FishRealtimeConfig;
+use inputs_processor::{AudioBlocks, SAMPLE_RATE, clip_start};
 
 const MODEL: &str = "Fish Realtime";
 pub const TOWER: TowerNames = TowerNames {
@@ -29,14 +38,28 @@ pub const TOWER: TowerNames = TowerNames {
 /// The seconds of a clip encoded at once, which bounds a long clip's activations.
 pub const PIECE_BLOCKS: usize = 30;
 
+/// A clip as a step takes it.
+pub enum ClipInput {
+    Features(AudioClip),
+    /// what [`CausalAudio::hear`] made of it before the request came
+    Heard(Tensor),
+}
+
 pub struct FishRealtimeSpecificArgs {
     /// The clips of the batch whose placeholders this step holds, in prompt order.
-    pub audio: Vec<AudioClip>,
+    pub audio: Vec<ClipInput>,
+}
+
+struct Hearing {
+    blocks: AudioBlocks,
+    encoder: WhisperCausalState,
+    begun: bool,
 }
 
 pub struct FishRealtimeModel {
     audio: AudioEncoder,
     text: Qwen3_5TextModel,
+    audio_config: AudioConfig,
     audio_token: u32,
     piece_frames: usize,
 }
@@ -66,13 +89,13 @@ impl FishRealtimeModel {
         Ok(Self {
             audio,
             text,
+            audio_config: cfg.audio_config.clone(),
             audio_token: cfg.audio_token_id,
             piece_frames: PIECE_BLOCKS * 2 * cfg.audio_config.n_window,
         })
     }
 
-    fn embed_audio(&self, clip: &AudioClip) -> Result<Tensor> {
-        let mut state = self.audio.causal_state()?;
+    fn embed_audio(&self, clip: &AudioClip, state: &mut WhisperCausalState) -> Result<Tensor> {
         let frames = clip.mel.dim(1)?;
         let pieces = (0..frames)
             .step_by(self.piece_frames)
@@ -80,10 +103,45 @@ impl FishRealtimeModel {
                 let length = self.piece_frames.min(frames - start);
                 let valid = length.min(clip.valid_frames - start);
                 let mel = clip.mel.narrow(1, start, length)?;
-                self.audio.forward_causal(&mel, valid, &mut state)
+                self.audio.forward_causal(&mel, valid, state)
             })
             .collect::<Result<Vec<_>>>()?;
         Tensor::cat(&pieces, 0)
+    }
+}
+
+impl CausalAudio for FishRealtimeModel {
+    fn sample_rate(&self) -> u32 {
+        SAMPLE_RATE
+    }
+
+    fn start_hearing(&self) -> Result<HearingState> {
+        Ok(Box::new(Hearing {
+            blocks: AudioBlocks::new(&self.audio_config),
+            encoder: self.audio.causal_state()?,
+            begun: false,
+        }))
+    }
+
+    fn hear(&self, state: &mut HearingState, samples: &[f32], end: bool) -> Result<Option<Tensor>> {
+        let hearing = state
+            .downcast_mut::<Hearing>()
+            .expect("`start_hearing` made this state");
+        let mut frames = hearing.blocks.push(samples);
+        if end {
+            frames.extend(hearing.blocks.finish());
+        }
+        if frames.is_empty() {
+            return Ok(None);
+        }
+        let device = self.text.device();
+        let clip = if hearing.begun {
+            AudioClip::new(&frames, &self.audio_config, device)?
+        } else {
+            clip_start(&frames, &self.audio_config, device)?
+        };
+        hearing.begun = true;
+        self.embed_audio(&clip, &mut hearing.encoder).map(Some)
     }
 }
 
@@ -118,13 +176,22 @@ impl MultimodalModel for FishRealtimeModel {
         let mut embeds = self.text.embed_tokens(input_ids)?;
         if !audio.is_empty() {
             let features = audio
-                .iter()
-                .map(|clip| self.embed_audio(clip))
+                .into_iter()
+                .map(|clip| match clip {
+                    ClipInput::Features(clip) => {
+                        self.embed_audio(&clip, &mut self.audio.causal_state()?)
+                    }
+                    ClipInput::Heard(embeddings) => Ok(embeddings),
+                })
                 .collect::<Result<Vec<_>>>()?;
             let features = Tensor::cat(&features, 0)?;
             embeds = place_token_features(&embeds, input_ids, self.audio_token, &features, MODEL)?;
         }
         self.text.forward_prompt(input_ids, embeds, None, ctx)
+    }
+
+    fn causal_audio(&self) -> Option<&dyn CausalAudio> {
+        Some(self)
     }
 
     fn supports_packed_prefill(&self) -> bool {

@@ -520,6 +520,41 @@ pub struct WordTimestampsRequest {
     pub response: Sender<anyhow::Result<Option<Vec<inference_nn::loaders::AlignedWord>>>>,
 }
 
+/// A step in a causal model's hearing of `clip`, a number the caller chose, whose audio it encodes as it comes. The
+/// prompt of a request that brings the ended clip takes its embeddings from here.
+#[derive(Clone)]
+pub struct HearAudioRequest {
+    pub clip: u64,
+    pub op: HearAudioOp,
+    pub response: Sender<anyhow::Result<HeardAudio>>,
+}
+
+#[derive(Clone)]
+pub enum HearAudioOp {
+    /// Mono samples at the model's rate, `start` of the clip's before them; the first begin the clip.
+    Hear {
+        start: usize,
+        samples: Vec<f32>,
+        /// The clip ends with these: the `audio_hash` of all of it.
+        end: Option<u64>,
+    },
+    Forget,
+}
+
+/// What a [`HearAudioRequest`] came to.
+#[derive(Clone, Debug)]
+pub enum HeardAudio {
+    /// `samples` of the clip are encoded; where that is not the caller's count, it goes on from there.
+    Heard {
+        sample_rate: u32,
+        samples: usize,
+        ended: bool,
+    },
+    Forgotten,
+    /// Why this model hears no clip before it is whole.
+    Refused(String),
+}
+
 /// Sets (`Some`) or reads (`None`) the control vectors a model is steered by, between engine steps; answered with
 /// the set in effect after.
 #[derive(Clone)]
@@ -606,6 +641,8 @@ pub enum Request {
     PagedCacheLayers(Box<PagedCacheLayersRequest>),
     #[serde(skip)]
     WordTimestamps(WordTimestampsRequest),
+    #[serde(skip)]
+    HearAudio(HearAudioRequest),
     // Sending a terminate request causes the `run` function to return to the thread created in `InferenceRs::new`,
     // and then Engine will be dropped.
     Terminate,
@@ -652,6 +689,7 @@ impl Debug for Request {
             Request::WordTimestamps(req) => {
                 write!(f, "Word Timestamps Request {:?}", req.transcript)
             }
+            Request::HearAudio(req) => write!(f, "Hear Audio Request {}", req.clip),
             Request::Terminate => write!(f, "Termination Request"),
             Request::TerminateAllSeqsNextStep => write!(f, "Terminate All Seqs Next Step"),
         }

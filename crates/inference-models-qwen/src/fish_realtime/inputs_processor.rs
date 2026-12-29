@@ -7,8 +7,8 @@ use tokenizers::Tokenizer;
 use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
     audio_prompt::{
-        AudioPlaceholder, AudioPrompt, audio_step_output, expand_audio_blocks, plan_audio_prompts,
-        step_audio_clips,
+        AudioPlaceholder, AudioPrompt, StepClip, audio_step_output, expand_audio_blocks,
+        plan_audio_prompts, step_clips,
     },
     processor::{
         InputProcessorOutput, InputsHost, MediaSequence, MultimodalInputsProcessor, TextInputs,
@@ -19,7 +19,7 @@ use crate::qwen3_asr::{AudioClip, audio::audio_token_count, config::AudioConfig}
 
 pub use crate::qwen3_asr::inputs_processor::{AUDIO_END, AUDIO_START, AUDIO_TOKEN, SAMPLE_RATE};
 
-use super::{FishRealtimeConfig, FishRealtimeSpecificArgs, MODEL};
+use super::{ClipInput, FishRealtimeConfig, FishRealtimeSpecificArgs, MODEL};
 
 const N_FFT: usize = 400;
 const HOP_LENGTH: usize = 160;
@@ -64,12 +64,12 @@ impl AudioBlocks {
     }
 
     /// The rest of the clip, its last block shorter than a second.
-    pub fn finish(mut self) -> Vec<Vec<f32>> {
-        let padded = self.pending.len().next_multiple_of(PAD_MULTIPLE);
-        self.pending.resize(padded, 0.0);
+    pub fn finish(&mut self) -> Vec<Vec<f32>> {
+        let mut rest = std::mem::take(&mut self.pending);
+        let padded = rest.len().next_multiple_of(PAD_MULTIPLE);
+        rest.resize(padded, 0.0);
         let count = self.log_mel.uncentered_frame_count(padded);
-        self.log_mel
-            .uncentered_frames(&self.pending, count, LOG_MEL_MAX)
+        self.log_mel.uncentered_frames(&rest, count, LOG_MEL_MAX)
     }
 }
 
@@ -113,11 +113,18 @@ impl FishRealtimeInputsProcessor {
         }
     }
 
-    fn clip_features(&self, clip: &[f32], device: &Device) -> anyhow::Result<AudioClip> {
+    fn clip_input(&self, clip: StepClip, device: &Device) -> anyhow::Result<ClipInput> {
+        if let Some(embeddings) = clip.heard {
+            return Ok(ClipInput::Heard(embeddings));
+        }
         let mut blocks = AudioBlocks::new(&self.audio);
-        let mut frames = blocks.push(clip);
+        let mut frames = blocks.push(&clip.samples);
         frames.extend(blocks.finish());
-        Ok(clip_start(&frames, &self.audio, device)?)
+        Ok(ClipInput::Features(clip_start(
+            &frames,
+            &self.audio,
+            device,
+        )?))
     }
 }
 
@@ -187,7 +194,7 @@ impl MultimodalInputsProcessor for FishRealtimeInputsProcessor {
         mut paged_attn_metadata: Option<PagedAttentionMeta>,
         mapper: Option<&dyn DeviceMapper>,
     ) -> anyhow::Result<InputProcessorOutput> {
-        let clips = step_audio_clips(
+        let clips = step_clips(
             self,
             tokenizer,
             input_seqs,
@@ -196,8 +203,8 @@ impl MultimodalInputsProcessor for FishRealtimeInputsProcessor {
             paged_attn_metadata.as_mut(),
         )?;
         let audio = clips
-            .iter()
-            .map(|clip| self.clip_features(clip, device))
+            .into_iter()
+            .map(|clip| self.clip_input(clip, device))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let text = TextInputs {
             device,

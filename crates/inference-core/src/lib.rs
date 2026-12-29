@@ -243,6 +243,7 @@ pub use inference_models_speech::{
         MAX_SECONDS as LANGUAGE_ID_MAX_SECONDS,
     },
 };
+pub use inference_nn::media_inputs::media::audio_hash;
 pub use inference_quant::parse_isq_value;
 pub use inference_quant::{IsqBits, IsqType};
 pub use inference_sandbox::{NetworkMode, SandboxMode, SandboxPolicy, SandboxProfile};
@@ -296,14 +297,14 @@ pub use pipeline::{Phi2Loader, Phi3Loader, Phi3VLoader};
 pub use request::{
     ApproximateUserLocation, AudioReplyFormat, CalibrationAction, CalibrationRequest, Constraint,
     ControlVectorRequest, DetokenizationRequest, DiarizationProgressHook, EmbeddingPart,
-    FINISH_REASON_CANCELED, FINISH_REASON_LENGTH, ImageGenerationResponseFormat,
-    JointDecisionRequest, LlguidanceGrammar, MessageContent, NormalRequest,
-    PagedCacheLayersRequest, PagedCacheLayersState, ReasoningEffort, RequantizeRequest, Request,
-    RequestCancellation, RequestMessage, SearchContextSize, TeacherForcing, TokenizationRequest,
-    TranscriptionProgressHook, TranscriptionStreamOp, TranscriptionStreamRequest,
-    TranscriptionStreamUpdate, WebSearchContentType, WebSearchFilters, WebSearchImageSettings,
-    WebSearchOptions, WebSearchReturnTokenBudget, WebSearchUserLocation, WordTimestampsRequest,
-    resolve_reasoning_controls,
+    FINISH_REASON_CANCELED, FINISH_REASON_LENGTH, HearAudioOp, HearAudioRequest, HeardAudio,
+    ImageGenerationResponseFormat, JointDecisionRequest, LlguidanceGrammar, MessageContent,
+    NormalRequest, PagedCacheLayersRequest, PagedCacheLayersState, ReasoningEffort,
+    RequantizeRequest, Request, RequestCancellation, RequestMessage, SearchContextSize,
+    TeacherForcing, TokenizationRequest, TranscriptionProgressHook, TranscriptionStreamOp,
+    TranscriptionStreamRequest, TranscriptionStreamUpdate, WebSearchContentType, WebSearchFilters,
+    WebSearchImageSettings, WebSearchOptions, WebSearchReturnTokenBudget, WebSearchUserLocation,
+    WordTimestampsRequest, resolve_reasoning_controls,
 };
 pub use response::*;
 pub use sampler::{
