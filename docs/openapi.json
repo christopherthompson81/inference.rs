@@ -6118,6 +6118,35 @@
           },
           {
             "type": "object",
+            "title": "Choices",
+            "description": "To a `choice` with `multiple`.",
+            "required": [
+              "choices",
+              "probabilities",
+              "type"
+            ],
+            "properties": {
+              "choices": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The options that hold, those with a probability of at least 0.5; it can be empty."
+              },
+              "probabilities": {
+                "type": "object",
+                "description": "Each option's probability of holding, independent of the others'."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "choice"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "required": [
               "score",
               "legend",
@@ -6241,6 +6270,10 @@
           "instructions": {
             "type": "object",
             "description": "The question: text, or any JSON value, which the model reads as JSON text. Required, except by vllm-d3 and\nh2o-lightning, whose prompts have a default question, and Nemotron 3.5 Decision, which reads null."
+          },
+          "multiple": {
+            "type": "boolean",
+            "description": "For a `choice`: any number of the options may hold, each with a probability of its own. Only lfm3-d1 and\nlfm3-d1-omni answer it."
           },
           "type": {
             "oneOf": [

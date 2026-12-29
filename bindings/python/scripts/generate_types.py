@@ -118,8 +118,10 @@ class Generator:
                 self.object_class(name, member["properties"][key], external=key)
                 types.append(name)
                 continue
-            # A variant is named by its tag, else its schema title, else its position.
+            # A variant is named by its tag, else its schema title, else its position; of those sharing a tag, the later by title.
             tag = self.tag(member) or member.get("title")
+            if tag in (self.tag(earlier) for earlier in members[:index]):
+                tag = member.get("title", tag)
             member_prop = class_name(tag) if tag else f"{prop}{index}"
             types.append(self.type_of(member, owner, member_prop))
         unique = list(dict.fromkeys(types))

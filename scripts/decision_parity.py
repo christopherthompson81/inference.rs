@@ -6,7 +6,7 @@ A confidence is derived from the probabilities and jumps where two options tie, 
 Not part of local_ci.sh: it needs an `inference` and a llama.cpp build and the files in a local directory.
 
 usage: decision_parity.py MODEL.gguf MMPROJ.gguf --llama-server BINARY [--inference BINARY] [--port 18494]
-         [--image FILE]... [--audio FILE.wav]... [--dtype auto] [--tolerance 0.06] [--mixed] [--alone]
+         [--image FILE]... [--audio FILE.wav]... [--dtype auto] [--tolerance 0.06] [--mixed] [--alone] [--multiple]
          [--tok-model-id REPO --ocr PAGE.png RENDER.png TEXT.txt...]   (MiniCPM-OCR-Jev, which answers nothing else)
 """
 
@@ -34,6 +34,8 @@ QUESTIONS = {
         "no problem at all", "a small annoyance", "a serious problem"]},
     "complaint": {"type": "noul", "instructions": "Is someone unhappy?"},
 }
+MULTIPLE = {"type": "choice", "multiple": True, "instructions": "Which of these does it show?", "criteria": {
+    "damage": "something is broken", "refund": "money is given back", "a \"late\" delivery": None, "music": ""}}
 MEDIA_QUESTIONS = {
     "kind": {"type": "choice", "instructions": "What does the file hold?", "criteria": {
         "speech": "a person speaking", "text": "a page of text", "photo": "a photograph", "music": "music"}},
@@ -81,6 +83,7 @@ def main():
     parser.add_argument("--mixed", action="store_true", help="also ask about the first image and clip together")
     parser.add_argument("--alone", action="store_true",
                         help="one question a request: llama.cpp reads those of a request in one prompt for lfm3-d1")
+    parser.add_argument("--multiple", action="store_true", help="also ask a choice of any number of options (lfm3-d1)")
     parser.add_argument("--ocr", action="append", nargs=3, metavar=("PAGE", "RENDER", "TEXT"), default=[])
     parser.add_argument("--tok-model-id")
     parser.add_argument("--dtype", default="auto")
@@ -98,6 +101,9 @@ def main():
         requests = {f"ocr {i}": {"state": Path(text).read_text(), "files": [data_url(page, "image"), data_url(render, "image")],
                                  "questions": {"match": {"type": "noul"}}}
                     for i, (page, render, text) in enumerate(args.ocr)}
+    if args.multiple:
+        for body in requests.values():
+            body["questions"] = body["questions"] | {"several": MULTIPLE}
     if args.alone:
         requests = {f"{name}, {key}": body | {"questions": {key: question}}
                     for name, body in requests.items() for key, question in body["questions"].items()}
@@ -115,7 +121,8 @@ def main():
         apart = {k: abs(expected[k] - answer[k]) for k in shared if isinstance(expected[k], float)}
         other = [k for k in shared - apart.keys() if expected[k] != answer[k]]
         worst = max(apart, key=apart.get)
-        failed |= bool(other) or apart[worst] > args.tolerance
+        chosen = {k for k in expected.keys() ^ answer.keys() if "/choices/" in k}
+        failed |= bool(other) or bool(chosen) or apart[worst] > args.tolerance
         print(f"{name}: {len(apart)} probabilities, off by {apart[worst]:.4f} ({worst}); "
               f"other fields {'agree' if not other else {k: (answer[k], expected[k]) for k in other}}")
         if not apart or expected.keys() != answer.keys():

@@ -90,6 +90,7 @@ fn margins(answer: &DecisionAnswer) -> Vec<f64> {
     let probabilities = match answer {
         DecisionAnswer::Noul { noul } => vec![1.0 - noul, *noul],
         DecisionAnswer::Choice { probabilities, .. }
+        | DecisionAnswer::Choices { probabilities, .. }
         | DecisionAnswer::Score { probabilities, .. } => probabilities.values().copied().collect(),
     };
     let first = probabilities[0].ln();

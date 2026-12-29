@@ -2149,6 +2149,10 @@ pub struct DecisionRequestQuestion {
     #[serde(default)]
     #[schema(value_type = Option<Object>, example = json!({"billing": null, "shipping": null}))]
     pub criteria: Option<Value>,
+    /// For a `choice`: any number of the options may hold, each with a probability of its own. Only lfm3-d1 and
+    /// lfm3-d1-omni answer it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multiple: bool,
 }
 
 /// Decision request: typed questions about a state, each answered by a decision model in one pass. It takes the shape
@@ -2178,7 +2182,7 @@ pub struct DecisionRequest {
 }
 
 /// A question's answer, shaped by its type.
-#[derive(Debug, Clone, Serialize, inference_json::FromJson, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum DecisionAnswer {
     Choice {
@@ -2189,6 +2193,16 @@ pub enum DecisionAnswer {
         probabilities: IndexMap<String, f64>,
         /// From 0 (all options equally likely) to 1 (certain).
         confidence: f64,
+    },
+    /// To a `choice` with `multiple`.
+    #[serde(rename = "choice")]
+    #[schema(title = "Choices")]
+    Choices {
+        /// The options that hold, those with a probability of at least 0.5; it can be empty.
+        choices: Vec<String>,
+        /// Each option's probability of holding, independent of the others'.
+        #[schema(value_type = Object)]
+        probabilities: IndexMap<String, f64>,
     },
     Score {
         /// The expected level index, weighted by probability; it can fall between two levels.
@@ -2205,6 +2219,76 @@ pub enum DecisionAnswer {
         /// The probability that the statement holds.
         noul: f64,
     },
+}
+
+impl<'de> serde::Deserialize<'de> for DecisionAnswer {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::from_json(&Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+// by hand, since two shapes share the tag `choice`
+impl FromJson for DecisionAnswer {
+    fn from_json(answer: &Value) -> Result<Self, JsonError> {
+        #[derive(inference_json::FromJson)]
+        struct Choices {
+            choices: Vec<String>,
+            probabilities: IndexMap<String, f64>,
+        }
+        #[derive(inference_json::FromJson)]
+        #[serde(tag = "type", rename_all = "lowercase")]
+        enum Single {
+            Choice {
+                choice: String,
+                probabilities: IndexMap<String, f64>,
+                confidence: f64,
+            },
+            Score {
+                score: f64,
+                legend: IndexMap<String, Value>,
+                probabilities: IndexMap<String, f64>,
+                confidence: f64,
+            },
+            Noul {
+                noul: f64,
+            },
+        }
+        if answer.get("type").and_then(Value::as_str) == Some("choice")
+            && answer.get("choices").is_some()
+        {
+            let Choices {
+                choices,
+                probabilities,
+            } = from_value(answer)?;
+            return Ok(Self::Choices {
+                choices,
+                probabilities,
+            });
+        }
+        Ok(match from_value(answer)? {
+            Single::Choice {
+                choice,
+                probabilities,
+                confidence,
+            } => Self::Choice {
+                choice,
+                probabilities,
+                confidence,
+            },
+            Single::Score {
+                score,
+                legend,
+                probabilities,
+                confidence,
+            } => Self::Score {
+                score,
+                legend,
+                probabilities,
+                confidence,
+            },
+            Single::Noul { noul } => Self::Noul { noul },
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, inference_json::FromJson, ToSchema)]
@@ -3909,5 +3993,22 @@ mod tests {
             super::transcript_vtt(&segments),
             "WEBVTT\n\n00:00:00.320 --> 01:02:05.500\nWell, I don't.\n\n01:02:06.000 --> 01:02:07.040\nIt is.\n"
         );
+    }
+
+    #[test]
+    fn decision_answers_read_back_as_written() {
+        for answer in [
+            json!({"type": "choice", "choices": [], "probabilities": {"a": 0.25}}),
+            json!({"type": "choice", "choice": "a", "probabilities": {"a": 1.0}, "confidence": 1.0}),
+            json!({"type": "noul", "noul": 0.5}),
+        ] {
+            let read: DecisionAnswer = serde_json::from_value(answer.clone()).unwrap();
+            assert_eq!(serde_json::to_value(read).unwrap(), answer);
+        }
+        let bare: DecisionRequestQuestion = serde_json::from_value(
+            json!({"type": "choice", "instructions": "", "criteria": ["a"]}),
+        )
+        .unwrap();
+        assert!(!bare.multiple);
     }
 }

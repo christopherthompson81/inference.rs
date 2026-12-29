@@ -508,6 +508,11 @@ impl LabelFamily {
         matches!(self, Self::Lfm2D1 | Self::Lfm3D1)
     }
 
+    /// A choice may ask about each option on its own (`multiple`), read at a line per option after the prompt.
+    pub fn takes_multiple(self) -> bool {
+        self == Self::Lfm3D1
+    }
+
     /// A score question answers with its median level rather than the expected one.
     pub fn median_score(self) -> bool {
         self == Self::Lfm3D1
@@ -645,6 +650,8 @@ pub struct LabelDecision {
     pub temperatures: HashMap<String, f32>,
     /// by level count, added to a score's logits
     pub score_bias: HashMap<usize, Vec<f32>>,
+    /// by name, the (raw, calibrated) knots of a map over an answer's probability
+    pub calibration: HashMap<String, Vec<(f64, f64)>>,
     /// the token (or class row) read for each option, in order, and the text the template shows for it
     pub labels: Vec<u32>,
     pub label_texts: Vec<String>,
@@ -703,6 +710,7 @@ impl LabelDecision {
             template,
             temperatures,
             score_bias,
+            calibration: HashMap::new(),
             labels,
             label_texts,
             option_end: None,
@@ -815,6 +823,22 @@ impl LabelDecision {
         self.labels = labels;
         self.label_texts = texts;
         Ok(())
+    }
+
+    /// `value` through the knots of the map `name`: linear between them, flat past the ends, unchanged without one.
+    pub fn calibrated(&self, name: &str, value: f64) -> f64 {
+        let knots = self.calibration.get(name).map_or(&[][..], Vec::as_slice);
+        let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
+            return value;
+        };
+        match knots.partition_point(|&(raw, _)| raw < value) {
+            0 => first.1,
+            i if i == knots.len() => last.1,
+            i => {
+                let ((a, pa), (b, pb)) = (knots[i - 1], knots[i]);
+                pa + (value - a) * (pb - pa) / (b - a)
+            }
+        }
     }
 
     /// The most options a question can have: one per label, or llama.cpp's request limit for a pointer head.
@@ -1328,5 +1352,30 @@ mod tests {
         let lev = decision(LabelFamily::Lev, &[("choice.mid", 5.0)]);
         assert_eq!(lev.temperature(QuestionKind::Choice, 9), 5.0);
         assert_eq!(lev.temperature(QuestionKind::Choice, 8), 1.0);
+    }
+
+    #[test]
+    fn calibration_is_linear_between_its_knots_and_flat_past_them() {
+        let mut spec = LabelDecision::new(
+            LabelFamily::Lfm3D1,
+            String::new(),
+            HashMap::new(),
+            HashMap::new(),
+            |_: &str| Ok::<_, String>(vec![1]),
+        )
+        .unwrap();
+        assert_eq!(spec.calibrated("multiple", 0.3), 0.3);
+        let knots = vec![(0.25, 0.0), (0.5, 0.5), (0.75, 0.625)];
+        spec.calibration.insert("multiple".into(), knots);
+        for (raw, want) in [
+            (0.1, 0.0),
+            (0.25, 0.0),
+            (0.375, 0.25),
+            (0.5, 0.5),
+            (0.625, 0.5625),
+            (0.9, 0.625),
+        ] {
+            assert_eq!(spec.calibrated("multiple", raw), want, "{raw}");
+        }
     }
 }

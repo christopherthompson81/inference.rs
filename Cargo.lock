@@ -3037,6 +3037,7 @@ dependencies = [
 name = "inference-models-decision"
 version = "0.0.27"
 dependencies = [
+ "indexmap",
  "inference-nn",
  "inference-protocol",
  "minijinja",

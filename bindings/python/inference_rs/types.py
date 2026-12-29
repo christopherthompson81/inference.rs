@@ -1303,6 +1303,15 @@ class DecisionAnswerChoice:
 
 
 @dataclass(kw_only=True)
+class DecisionAnswerChoices:
+    """To a `choice` with `multiple`."""
+
+    choices: list[str]
+    probabilities: dict[str, Any]
+    type: Literal["choice"] = "choice"
+
+
+@dataclass(kw_only=True)
 class DecisionAnswerScore:
     confidence: float
     legend: dict[str, Any]
@@ -1335,6 +1344,7 @@ class DecisionRequestQuestion:
 
     criteria: dict[str, Any] | None = None
     instructions: dict[str, Any] | None = None
+    multiple: bool | None = None
     type: DecisionQuestionType | None = None
 
 
@@ -4082,7 +4092,7 @@ AnthropicMessageContent = Union[str, list[AnthropicContentBlock]]
 AnthropicSystem = Union[str, list[AnthropicContentBlock]]
 AnyMoeExpertType = Union[Literal["fine_tuned"], AnyMoeExpertTypeLoraAdapter]
 CompletionPrompt = Union[str, list[int]]
-DecisionAnswer = Union[DecisionAnswerChoice, DecisionAnswerScore, DecisionAnswerNoul]
+DecisionAnswer = Union[DecisionAnswerChoice, DecisionAnswerChoices, DecisionAnswerScore, DecisionAnswerNoul]
 MessageInnerContent = Union[str, dict[str, str]]
 EmbeddingInput = Union[str, list[str], list[int], list[list[int]], list[Union[str, list[dict[str, MessageInnerContent]]]]]
 EmbeddingVector = Union[list[float], str]

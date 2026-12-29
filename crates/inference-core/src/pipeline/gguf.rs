@@ -927,6 +927,8 @@ fn label_decision(
     let mut score_bias: HashMap<usize, Vec<f32>> = HashMap::new();
     let temperature_prefix = format!("{prefix}temperature.");
     let bias_prefix = format!("{prefix}score_bias.");
+    let mut calibration = HashMap::new();
+    let calibration_prefix = format!("{prefix}calibration.");
     for (key, value) in metadata {
         if let Some(name) = key.strip_prefix(&temperature_prefix) {
             let temperature = value.to_f32()?;
@@ -943,6 +945,23 @@ fn label_decision(
                 bail!("invalid decision score bias `{key}`");
             };
             score_bias.entry(n).or_insert_with(|| vec![0.0; n])[level] = value.to_f32()?;
+        } else if let Some(name) = key.strip_prefix(&calibration_prefix) {
+            let flat = value
+                .to_vec()?
+                .iter()
+                .map(|value| value.to_f32().map(f64::from))
+                .collect::<inference_tensor::Result<Vec<_>>>()?;
+            let knots = flat
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[raw, calibrated]| (raw, calibrated))
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                flat.len().is_multiple_of(2) && knots.is_sorted_by(|a, b| a.0 <= b.0),
+                "invalid decision calibration `{key}`"
+            );
+            calibration.insert(name.to_string(), knots);
         }
     }
     let encode = |text: &str| {
@@ -952,6 +971,7 @@ fn label_decision(
     };
     let mut decision = LabelDecision::new(family, template, temperatures, score_bias, encode)
         .map_err(anyhow::Error::msg)?;
+    decision.calibration = calibration;
     if family.labels_from_metadata() {
         let key = format!("{prefix}labels");
         let texts = metadata

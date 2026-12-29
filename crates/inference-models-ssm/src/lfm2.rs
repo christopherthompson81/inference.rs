@@ -1615,7 +1615,7 @@ impl Model {
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let hidden = self.hidden_embeds(input_ids, input_embeds, ctx)?;
-        ctx.lm_head(&*self.lm_head, &hidden)
+        ctx.lm_head_scoring(&*self.lm_head, &hidden, None)
     }
 
     /// The normed hidden states the head reads: the positions of `ctx` that need logits.

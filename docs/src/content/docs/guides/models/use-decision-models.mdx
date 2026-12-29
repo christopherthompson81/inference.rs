@@ -42,7 +42,7 @@ inference serve --format gguf -m <repo or folder> -f <file>.gguf
 
 `lfm2-d1` chooses each question's labels from its type and keys (a choice's single-letter keys, else `A`, `B`, ...; a score's level digits; `yes` / `no` for a noul) and scores each by its best spelling. It and `vllm-d3` accept a null `state`.
 
-`lfm3-d1` (LiquidAI's d1-2B, e.g. `LiquidAI/d1-2B-GGUF`) asks as `lfm2-d1` does; a `score` is its median level, not the expected one. Its full-attention layers read the prompt both ways, so the whole prompt runs in one pass and the server keeps no prefix cache for it. The `multiple`, `number`, `text`, `date` and `box` questions that LiquidAI's own code also asks are not part of the API here. `lfm3-d1-omni` (d1-Omni-2B) is the same over LFM3-Omni and also hears audio clips (below). The [LFM Open License](/guides/models/model-family-notes/#lfm3) limits the commercial use of both.
+`lfm3-d1` (LiquidAI's d1-2B, e.g. `LiquidAI/d1-2B-GGUF`) asks as `lfm2-d1` does; a `score` is its median level, not the expected one. Its full-attention layers read the prompt both ways, so the whole prompt runs in one pass and the server keeps no prefix cache for it. It also answers a `choice` with `multiple`, where any number of the options may hold (below). The `number`, `text`, `date` and `box` questions that LiquidAI's own code also asks are not part of the API here. `lfm3-d1-omni` (d1-Omni-2B) is the same over LFM3-Omni and also hears audio clips (below). The [LFM Open License](/guides/models/model-family-notes/#lfm3) limits the commercial use of both.
 
 `clef` (its own `clef` architecture over Qwen3.5) decides every question of a request together: one prompt lists them all, and a joint head scores each option from the question and option spans of that prompt. Like `kev`, it answers decisions only.
 
@@ -116,7 +116,7 @@ curl http://localhost:1234/v1/decisions \
 
 Each question has a `type`, its `instructions` (text, or any JSON value), and `criteria` whose shape the type sets:
 
-- `choice`: an object mapping each option (2 to 255) to its description, or `null`. An array of option names works too.
+- `choice`: an object mapping each option (2 to 255) to its description, or `null`. An array of option names works too. With `"multiple": true` (`lfm3-d1` and `lfm3-d1-omni` only) any number of the options may hold, and one option is enough.
 - `score`: an array of 2 to 10 level descriptions, lowest level first (Nemotron 3.5 Decision takes up to 256).
 - `noul`: optional; an object with descriptions of `true` and `false`.
 
@@ -127,6 +127,7 @@ A `state` that is not a string reaches the model as JSON text. Questions are ans
 `answers` maps each question id to its answer, in the request's order:
 
 - `choice`: `choice` (the most probable option), `probabilities` (one per option, summing to 1) and `confidence` (from 0, every option equally likely, to 1). laya and Julia-1 report one minus the normalized entropy; the chat models TypeSafe's formulas, `(p_max - 1/k) / (1 - 1/k)` for a choice and, for a score, one minus the mean distance to the most probable level relative to a uniform distribution's.
+- `choice` with `multiple`: `choices` (the options that hold, those with a probability of at least 0.5; it can be empty) and `probabilities` (one per option, each on its own, so they need not sum to 1). There is no `confidence`.
 - `score`: `score` (the expected level index, which can fall between two levels), `legend` (each level's description), `probabilities` and `confidence`.
 - `noul`: `noul`, the probability that the statement holds.
 

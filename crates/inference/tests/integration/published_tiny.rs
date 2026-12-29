@@ -2,19 +2,23 @@
 //! converter writes them, against the logits of the model's own Python code (llama.cpp's where none is published) for a
 //! prompt and cached decode steps. scripts/published_tiny_reference.py regenerates the fixtures.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use inference::{
-    GgufModelBuilder, IsqType, LogitsOutput, MemoryGpuConfig, Model, ModelDType,
+    DecisionAnswer, GgufModelBuilder, IsqType, LogitsOutput, MemoryGpuConfig, Model, ModelDType,
     PagedAttentionMetaBuilder, PagedCacheType, PromptInput, PromptLogitsRequest, TextModelBuilder,
 };
+use inference_api::operations::TokenizeRequest;
 use inference_nn::{kv_cache::CPU_KV_F32_ENV, loaders::QK_ROPE_LAYOUT_CONFIG_KEY};
 use inference_quant::requantize::{
     DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_gguf, tensor_rules,
 };
 use inference_tensor::{
     Device, Tensor,
-    quantized::{GgmlDType, QTensor, gguf_file},
+    quantized::{
+        GgmlDType, QTensor,
+        gguf_file::{self, Value as GgufValue},
+    },
 };
 use serde_json::{Value, json};
 
@@ -877,6 +881,146 @@ struct BothWays {
     logits: Vec<Vec<f32>>,
 }
 
+/// The tiny LFM3 GGUF with its metadata edited.
+fn lfm3_gguf(
+    edit: impl FnOnce(&mut HashMap<String, GgufValue>),
+) -> anyhow::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    let mut file = std::fs::File::open(Path::new(FIXTURES).join("lfm3").join(GGUF))?;
+    let content = gguf_file::Content::read(&mut file)?;
+    let mut metadata: HashMap<_, _> = content.metadata.clone().into_iter().collect();
+    edit(&mut metadata);
+    let metadata: Vec<_> = metadata.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let tensors = content
+        .tensor_infos
+        .keys()
+        .map(|name| {
+            let tensor = content.tensor(&mut file, name, &Device::Cpu)?;
+            Ok((name.as_str(), tensor))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let tensors: Vec<_> = tensors.iter().map(|(name, t)| (*name, t)).collect();
+    gguf_file::write(
+        &mut std::fs::File::create(dir.path().join(GGUF))?,
+        &metadata,
+        &tensors,
+    )?;
+    Ok(dir)
+}
+
+/// A `multiple` choice asks about each option in one prompt, and its probability is read where the option's line of
+/// the answer ends, also where the colon and the line break are one token.
+#[tokio::test]
+async fn lfm3_d1_reads_each_option_of_a_multiple_choice() -> anyhow::Result<()> {
+    const TOLERANCE: f64 = 1e-3;
+    const OPTIONS: [&str; 3] = ["late", "torn", "wet"];
+    const MAP: [f32; 4] = [0.0, 0.2, 1.0, 0.7];
+    // ids the fixture's vocabulary leaves for these
+    const TOKENS: [(usize, &str); 7] = [
+        (3, "<|im_start|>"),
+        (4, "<|im_end|>"),
+        (266, "ye"),
+        (267, "yes"),
+        (268, "no"),
+        (269, ":\u{10a}"),
+        (270, "[PAD270]"),
+    ];
+    const YES: usize = 267;
+    const NO: usize = 268;
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let template = "<|im_start|>user\n{% if state is not none %}{{ state }}\n{% endif %}{{ instructions }}\
+                    \n\nyes or no?<|im_end|>\n<|im_start|>assistant\n!";
+    let text = |s: &str| GgufValue::String(s.into());
+    let gguf = lfm3_gguf(|metadata| {
+        metadata.insert("lfm3.attention.causal".into(), GgufValue::Bool(false));
+        metadata.insert("lfm3.decision.type".into(), text("lfm3-d1"));
+        metadata.insert("tokenizer.chat_template.systemone".into(), text(template));
+        metadata.insert(
+            "lfm3.decision.calibration.multiple".into(),
+            GgufValue::Array(MAP.map(GgufValue::F32).into()),
+        );
+        let mut set = |key: &str, edit: &dyn Fn(&mut Vec<GgufValue>)| {
+            let Some(GgufValue::Array(values)) = metadata.get_mut(key) else {
+                panic!("{key} is a list");
+            };
+            edit(values);
+        };
+        set("tokenizer.ggml.tokens", &|tokens| {
+            for (id, token) in TOKENS {
+                tokens[id] = text(token);
+            }
+        });
+        set("tokenizer.ggml.token_type", &|types| {
+            let plain = types[7].clone();
+            types[266..270].fill(plain);
+        });
+        set("tokenizer.ggml.merges", &|merges| {
+            *merges = ["y e", "ye s", "n o", ": \u{10a}"].map(text).into();
+        });
+    })?;
+    let request = json!({"state": "a box", "questions": {"marks": {
+        "type": "choice", "multiple": true, "instructions": "which?",
+        "criteria": {"late": "came late", "torn": null, "wet": ""},
+    }}});
+    let prompt = "<|im_start|>user\na box\nwhich?\n\nOptions:\n\"late\": came late\n\"torn\": torn\n\"wet\": wet\
+                  \n\nReply with yes or no for each option.<|im_end|>\n<|im_start|>assistant\n!\
+                  \"late\":\n\"torn\":\n\"wet\":";
+    for device in devices() {
+        for paged in [false, true] {
+            let model = load_gguf(gguf.path(), device, paged).await?;
+            let tokenized = model
+                .tokenize(TokenizeRequest {
+                    model: None,
+                    text: prompt.into(),
+                    add_special_tokens: false,
+                })
+                .await?;
+            let ids = tokenized.tokens;
+            let logits = prompt_logits(&model, &ids).await?;
+            let vocab = logits.len() / ids.len();
+            let quote = ids[ids.len() - 2];
+            let joined = ids.iter().filter(|&&id| id == 269).count();
+            assert_eq!(joined, 3, "`:` and a line break are one token: {ids:?}");
+            // the answer's lines are its last three closing quotes, each with its colon after it
+            let mut ends: Vec<_> = (1..ids.len())
+                .rev()
+                .filter(|&i| ids[i - 1] == quote && (ids[i] == 269 || i + 1 == ids.len()))
+                .take(OPTIONS.len())
+                .collect();
+            ends.reverse();
+            let want = ends.iter().map(|end| {
+                let row = &logits[end * vocab..][..vocab];
+                let holds = 1.0 / (1.0 + f64::from(row[NO] - row[YES]).exp());
+                f64::from(MAP[1]) + holds * f64::from(MAP[3] - MAP[1])
+            });
+            let want: Vec<_> = want.collect();
+            let response = model
+                .decide(serde_json::from_value(request.clone())?)
+                .await?;
+            assert_eq!(response.usage.input_tokens as usize, ids.len());
+            let DecisionAnswer::Choices {
+                choices,
+                probabilities,
+            } = &response.answers["marks"]
+            else {
+                panic!("{:?}", response.answers["marks"]);
+            };
+            assert!(probabilities.keys().eq(OPTIONS), "{probabilities:?}");
+            for (got, want) in probabilities.values().zip(&want) {
+                assert!(
+                    (got - want).abs() < TOLERANCE,
+                    "{device:?} paged={paged}: {probabilities:?} vs {want:?}"
+                );
+            }
+            let spread = want.iter().any(|p| (p - want[0]).abs() > 10.0 * TOLERANCE);
+            assert!(spread, "the options' rows read alike: {want:?}");
+            let held = probabilities.iter().filter(|(_, p)| **p >= 0.5);
+            assert!(held.map(|(key, _)| key).eq(choices), "{choices:?}");
+        }
+    }
+    Ok(())
+}
+
 /// The d1 decision models' reading: every row of the full attention sees the whole prompt, from either format, and a
 /// causal reading is far off (scripts/lfm3_d1_tiny_reference.py).
 #[tokio::test]
@@ -888,33 +1032,9 @@ async fn lfm3_reads_a_prompt_both_ways() -> anyhow::Result<()> {
     let prompt = golden("lfm3")?.prompt;
     let expected = std::fs::read_to_string(format!("{FIXTURES}/lfm3/both_ways.json"))?;
     let expected: BothWays = serde_json::from_str(&expected)?;
-    let gguf = tempfile::tempdir()?;
-    let mut file = std::fs::File::open(Path::new(FIXTURES).join("lfm3").join(GGUF))?;
-    let content = gguf_file::Content::read(&mut file)?;
-    let one_way = gguf_file::Value::Bool(false);
-    let metadata = content.metadata.iter();
-    let metadata: Vec<_> = metadata
-        .map(|(key, value)| (key.as_str(), value))
-        .chain([("lfm3.attention.causal", &one_way)])
-        .collect();
-    let tensors = content.tensor_infos.keys();
-    let tensors = tensors
-        .map(|name| {
-            Ok((
-                name.as_str(),
-                content.tensor(&mut file, name, &Device::Cpu)?,
-            ))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let tensors: Vec<_> = tensors
-        .iter()
-        .map(|(name, tensor)| (*name, tensor))
-        .collect();
-    gguf_file::write(
-        &mut std::fs::File::create(gguf.path().join(GGUF))?,
-        &metadata,
-        &tensors,
-    )?;
+    let gguf = lfm3_gguf(|metadata| {
+        metadata.insert("lfm3.attention.causal".into(), GgufValue::Bool(false));
+    })?;
     let off = async |model: Model| -> anyhow::Result<f32> {
         let logits = prompt_logits(&model, &prompt).await?;
         let vocab = expected.logits[0].len();
