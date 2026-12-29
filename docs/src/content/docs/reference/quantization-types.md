@@ -76,8 +76,8 @@ Affine quantization, optimized for Apple Silicon. Runs on Metal (native kernels)
 
 ### Q*K family
 
-GGML K-quant formats. Q2K through Q6K are supported on all backends; Q8K is available where the
-backend supports it.
+GGML K-quant formats, supported on all backends. Metal runs Q8K with its scales rounded to 16 bits,
+as Q8_0 stores them; a saved UQFF file keeps the full ones.
 
 | Type | Bits |
 |---|---|

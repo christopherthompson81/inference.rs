@@ -1,10 +1,12 @@
-use super::{GgmlDType, QStorage};
+use super::k_quants::{BlockQ8_0, BlockQ8_1, BlockQ8K, QK_K, QK8_0};
+use super::{GgmlDType, QStorage, as_t_slice};
 use crate::MetalError;
 use crate::backend::BackendStorage;
 use crate::{D, DType, Layout, MetalDevice, MetalStorage, Result, Shape};
 use candle_metal_kernels::metal::{Buffer, ComputeCommandEncoder};
 use candle_metal_kernels::source::Source;
 use candle_metal_kernels::{Output, set_params};
+use half::f16;
 use objc2_metal::MTLSize;
 use std::sync::Arc;
 
@@ -45,15 +47,30 @@ impl MatVecKernel {
     }
 }
 
+// the blocks a type's buffer holds: no kernel reads Q8_1 or Q8K, whose values are Q8_0's under another block layout
+fn kernel_dtype(dtype: GgmlDType) -> GgmlDType {
+    match dtype {
+        GgmlDType::Q8_1 | GgmlDType::Q8K => GgmlDType::Q8_0,
+        dtype => dtype,
+    }
+}
+
 pub struct QMetalStorage {
     dtype: GgmlDType,
     device: MetalDevice,
     buffer: Arc<Buffer>,
+    // a Q8K weight's f32 scales, one a block, which its Q8_0 blocks round to f16
+    q8k_scales: Vec<f32>,
 }
 
 impl QMetalStorage {
     pub fn zeros(device: &MetalDevice, elem_count: usize, dtype: GgmlDType) -> Result<Self> {
-        let size = elem_count * dtype.type_size() / dtype.block_size();
+        let held = kernel_dtype(dtype);
+        let size = elem_count * held.type_size() / held.block_size();
+        let q8k_scales = match dtype {
+            GgmlDType::Q8K => vec![0.; elem_count / QK_K],
+            _ => vec![],
+        };
         let buffer = device
             .new_buffer_builder()
             .with_zeros(size)
@@ -63,6 +80,7 @@ impl QMetalStorage {
             buffer,
             device: device.clone(),
             dtype,
+            q8k_scales,
         })
     }
 
@@ -74,18 +92,21 @@ impl QMetalStorage {
         &self.device
     }
 
+    /// The type of the blocks in [`Self::buffer`], which differs from [`Self::dtype`] for Q8_1 and Q8K.
+    pub fn kernel_dtype(&self) -> GgmlDType {
+        kernel_dtype(self.dtype)
+    }
+
     pub fn buffer(&self) -> &Buffer {
         &self.buffer
     }
 
-    pub fn dequantize(&self, elem_count: usize) -> Result<MetalStorage> {
-        use crate::quantized::k_quants::GgmlType;
-
+    fn host_copy(&self) -> Result<Arc<Buffer>> {
         let buffer = self
             .device
             .new_buffer_builder()
             .with_size(self.buffer.length())
-            .with_label("qstorage_dequantize_blit")
+            .with_label("qstorage_host_copy")
             .build()?;
         {
             let mut blit = self.device.blit_command_encoder()?;
@@ -93,6 +114,23 @@ impl QMetalStorage {
             blit.copy_from_buffer(&self.buffer, 0, &buffer, 0, self.buffer.length());
         }
         self.device.flush_and_wait_current()?;
+        Ok(buffer)
+    }
+
+    fn store(&mut self, blocks: &QStorage) -> Result<()> {
+        let device = crate::Device::Metal(self.device.clone());
+        let QStorage::Metal(stored) = QStorage::from_data(blocks.data()?, &device, self.dtype)?
+        else {
+            unreachable!("loaded onto Metal")
+        };
+        *self = stored;
+        Ok(())
+    }
+
+    pub fn dequantize(&self, elem_count: usize) -> Result<MetalStorage> {
+        use crate::quantized::k_quants::GgmlType;
+
+        let buffer = self.host_copy()?;
         let mut out = vec![0.0; elem_count];
         let block_len = elem_count / self.dtype.block_size();
         match self.dtype {
@@ -124,13 +162,9 @@ impl QMetalStorage {
                 let vec: Vec<crate::quantized::BlockQ5_1> = read_to_vec(&buffer, block_len);
                 crate::quantized::BlockQ5_1::to_float(&vec, &mut out);
             }
-            GgmlDType::Q8_0 => {
+            GgmlDType::Q8_0 | GgmlDType::Q8_1 => {
                 let vec: Vec<crate::quantized::BlockQ8_0> = read_to_vec(&buffer, block_len);
                 crate::quantized::BlockQ8_0::to_float(&vec, &mut out);
-            }
-            GgmlDType::Q8_1 => {
-                let vec: Vec<crate::quantized::BlockQ8_1> = read_to_vec(&buffer, block_len);
-                crate::quantized::BlockQ8_1::to_float(&vec, &mut out);
             }
             GgmlDType::Q2K => {
                 let vec: Vec<crate::quantized::BlockQ2K> = read_to_vec(&buffer, block_len);
@@ -153,8 +187,8 @@ impl QMetalStorage {
                 crate::quantized::BlockQ6K::to_float(&vec, &mut out);
             }
             GgmlDType::Q8K => {
-                let vec: Vec<crate::quantized::BlockQ8K> = read_to_vec(&buffer, block_len);
-                crate::quantized::BlockQ8K::to_float(&vec, &mut out);
+                let vec: Vec<BlockQ8_0> = read_to_vec(&buffer, elem_count / QK8_0);
+                BlockQ8K::to_float(&q8k_from_q8_0(&vec, &self.q8k_scales), &mut out);
             }
         }
 
@@ -179,14 +213,7 @@ impl QMetalStorage {
         let src = crate::Storage::Cpu(crate::CpuStorage::F32(src));
         let mut qcpu_storage = crate::Device::Cpu.qzeros(elem_count, self.dtype)?;
         qcpu_storage.quantize(&src)?;
-        let buffer = self
-            .device
-            .new_buffer_builder()
-            .with_data(&qcpu_storage.data()?)
-            .with_label("qstorage_quantized")
-            .build()?;
-        self.buffer = buffer;
-        Ok(())
+        self.store(&qcpu_storage)
     }
 
     pub fn quantize_imatrix(
@@ -201,14 +228,7 @@ impl QMetalStorage {
         let src = crate::Storage::Cpu(crate::CpuStorage::F32(src));
         let mut qcpu_storage = crate::Device::Cpu.qzeros(elem_count, self.dtype)?;
         qcpu_storage.quantize_imatrix(&src, imatrix_weights, n_per_row)?;
-        let buffer = self
-            .device
-            .new_buffer_builder()
-            .with_data(&qcpu_storage.data()?)
-            .with_label("qstorage_quantize_imatrix")
-            .build()?;
-        self.buffer = buffer;
-        Ok(())
+        self.store(&qcpu_storage)
     }
 
     pub fn quantize_onto(&mut self, src: &crate::CpuStorage) -> Result<()> {
@@ -222,18 +242,14 @@ impl QMetalStorage {
             unreachable!()
         }
 
-        let buffer = self
-            .device
-            .new_buffer_builder()
-            .with_data(&qcpu_storage.data()?)
-            .with_label("qstorage_quantize_onto")
-            .build()?;
-        self.buffer = buffer;
-        Ok(())
+        self.store(&qcpu_storage)
     }
 
+    /// The bytes of its blocks as `dtype` stores them, which a file holds.
     pub fn storage_size_in_bytes(&self) -> usize {
-        self.buffer.length()
+        let held = self.kernel_dtype();
+        let elem_count = self.buffer.length() / held.type_size() * held.block_size();
+        elem_count / self.dtype.block_size() * self.dtype.type_size()
     }
 
     pub fn embedding(
@@ -262,6 +278,7 @@ impl QMetalStorage {
                 self.storage_size_in_bytes()
             )
         }
+        let held = self.kernel_dtype();
         let ids_len = ids_l.shape().elem_count();
         let device = self.device.clone();
         let dst = device
@@ -274,9 +291,9 @@ impl QMetalStorage {
             device.device(),
             &encoder,
             device.kernels(),
-            self.dtype.into(),
+            held.into(),
             hidden,
-            hidden * self.dtype.type_size() / self.dtype.block_size(),
+            hidden * held.type_size() / held.block_size(),
             ids_len,
             &self.buffer,
             ids.buffer(),
@@ -390,7 +407,7 @@ impl QMetalStorage {
             layout.start_offset() * DType::F32.size_in_bytes(),
         );
         if let (Some(kernel), Ok((n, k)), 1) = (
-            MatVecKernel::new(self.dtype),
+            MatVecKernel::new(self.kernel_dtype()),
             self_shape.dims2(),
             layout.shape().dim(D::Minus2)?,
         ) && n >= kernel.rows
@@ -414,7 +431,8 @@ impl QMetalStorage {
             .kernels()
             .load_pipeline(device.device(), Source::Quantized, kernel.name)
             .map_err(MetalError::from)?;
-        let row_bytes = k / self.dtype.block_size() * self.dtype.type_size();
+        let held = self.kernel_dtype();
+        let row_bytes = k / held.block_size() * held.type_size();
         let guard = device.command_encoder()?;
         let encoder: &ComputeCommandEncoder = guard.as_ref();
         let dispatch = |first_row: usize, groups: usize| {
@@ -482,13 +500,11 @@ impl QMetalStorage {
         let src0_l = crate::Layout::contiguous(
             [vec![1; 4 - self_shape.rank()], self_shape.dims().to_vec()].concat(),
         );
+        let held = self.kernel_dtype();
         let src0_stride = src0_l
             .stride()
             .iter()
-            .map(|x| {
-                (*x as f32 * (self.dtype.type_size() as f32 / self.dtype.block_size() as f32))
-                    as usize
-            })
+            .map(|x| (*x as f32 * (held.type_size() as f32 / held.block_size() as f32)) as usize)
             .collect::<Vec<_>>();
 
         if src_shape.rank() > 4 {
@@ -504,7 +520,7 @@ impl QMetalStorage {
             device.device(),
             &encoder,
             device.kernels(),
-            self.dtype.into(),
+            held.into(),
             src0_l.dims(),
             &src0_stride,
             &self.buffer,
@@ -525,19 +541,15 @@ impl QMetalStorage {
     }
 
     pub fn data(&self) -> Result<Vec<u8>> {
-        let buffer = self
-            .device
-            .new_buffer_builder()
-            .with_size(self.buffer.length())
-            .with_label("qstorage_data_blit")
-            .build()?;
-        {
-            let mut blit = self.device.blit_command_encoder()?;
-            blit.set_label("blit_to_cpu");
-            blit.copy_from_buffer(&self.buffer, 0, &buffer, 0, self.buffer.length());
-        }
-        self.device.flush_and_wait_current()?;
-        Ok(read_to_vec::<u8>(&buffer, self.storage_size_in_bytes()))
+        let buffer = self.host_copy()?;
+        // the copy's buffer can be longer than the weight's
+        let blocks = self.buffer.length() / size_of::<BlockQ8_0>();
+        let q8_0 = || read_to_vec::<BlockQ8_0>(&buffer, blocks);
+        Ok(match self.dtype {
+            GgmlDType::Q8_1 => block_bytes(&q8_1_from_q8_0(&q8_0())).to_vec(),
+            GgmlDType::Q8K => block_bytes(&q8k_from_q8_0(&q8_0(), &self.q8k_scales)).to_vec(),
+            _ => read_to_vec::<u8>(&buffer, self.storage_size_in_bytes()),
+        })
     }
 }
 
@@ -545,17 +557,90 @@ pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
     device: &MetalDevice,
     data: &[T],
 ) -> Result<QStorage> {
+    load_blocks(device, block_bytes(data), T::DTYPE)
+}
+
+fn load_blocks(device: &MetalDevice, data: &[u8], dtype: GgmlDType) -> Result<QStorage> {
+    let q8k_scales = match dtype {
+        GgmlDType::Q8K => as_t_slice::<BlockQ8K>(data).iter().map(|b| b.d).collect(),
+        _ => vec![],
+    };
+    let converted = match dtype {
+        GgmlDType::Q8_1 => Some(q8_0_from_q8_1(as_t_slice(data))),
+        GgmlDType::Q8K => Some(q8_0_from_q8k(as_t_slice(data))),
+        _ => None,
+    };
+    let held = converted.as_deref().map_or(data, block_bytes);
     let buffer = device
         .new_buffer_builder()
-        .with_data(data)
+        .with_data(held)
         .with_label("qstorage_load_quantized")
         .build()?;
-    let device = device.clone();
     Ok(QStorage::Metal(QMetalStorage {
-        dtype: T::DTYPE,
-        device,
+        dtype,
+        device: device.clone(),
         buffer,
+        q8k_scales,
     }))
+}
+
+fn q8_0_from_q8_1(blocks: &[BlockQ8_1]) -> Vec<BlockQ8_0> {
+    blocks
+        .iter()
+        .map(|block| BlockQ8_0 {
+            d: block.d,
+            qs: block.qs,
+        })
+        .collect()
+}
+
+// the scaled sum as `BlockQ8_1::from_float` rounds it
+fn q8_1_from_q8_0(blocks: &[BlockQ8_0]) -> Vec<BlockQ8_1> {
+    blocks
+        .iter()
+        .map(|block| {
+            let sum: i32 = block.qs.iter().map(|&q| i32::from(q)).sum();
+            BlockQ8_1 {
+                d: block.d,
+                s: f16::from_f32(sum as f32) * block.d,
+                qs: block.qs,
+            }
+        })
+        .collect()
+}
+
+fn q8_0_from_q8k(blocks: &[BlockQ8K]) -> Vec<BlockQ8_0> {
+    blocks
+        .iter()
+        .flat_map(|block| {
+            let d = f16::from_f32(block.d);
+            let (runs, _) = block.qs.as_chunks::<QK8_0>();
+            runs.iter().map(move |&qs| BlockQ8_0 { d, qs })
+        })
+        .collect()
+}
+
+fn q8k_from_q8_0(blocks: &[BlockQ8_0], scales: &[f32]) -> Vec<BlockQ8K> {
+    let (runs, _) = blocks.as_chunks::<{ QK_K / QK8_0 }>();
+    runs.iter()
+        .zip(scales)
+        .map(|(run, &d)| {
+            let mut qs = [0; QK_K];
+            for (to, from) in qs.as_chunks_mut::<QK8_0>().0.iter_mut().zip(run) {
+                *to = from.qs;
+            }
+            let mut bsums = [0; QK_K / 16];
+            for (sum, qs) in bsums.iter_mut().zip(qs.as_chunks::<16>().0) {
+                *sum = qs.iter().map(|&q| i16::from(q)).sum();
+            }
+            BlockQ8K { d, qs, bsums }
+        })
+        .collect()
+}
+
+fn block_bytes<T: super::GgmlType>(blocks: &[T]) -> &[u8] {
+    // SAFETY: a block is repr(C) with no padding
+    unsafe { std::slice::from_raw_parts(blocks.as_ptr().cast(), size_of_val(blocks)) }
 }
 
 fn read_to_vec<T: Clone>(buffer: &Buffer, n: usize) -> Vec<T> {
@@ -590,6 +675,7 @@ impl From<GgmlDType> for candle_metal_kernels::GgmlDType {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quantized::ggml_file::qtensor_from_ggml;
     use crate::quantized::{QMatMul, QTensor};
     use crate::{Device, IndexOp, Module, Storage, Tensor};
 
@@ -598,7 +684,7 @@ mod tests {
         if dtype.block_size() == 32 { 96 } else { 512 }
     }
 
-    const TYPES: [GgmlDType; 10] = [
+    const TYPES: [GgmlDType; 12] = [
         GgmlDType::Q2K,
         GgmlDType::Q3K,
         GgmlDType::Q4K,
@@ -609,7 +695,41 @@ mod tests {
         GgmlDType::Q4_1,
         GgmlDType::Q5_0,
         GgmlDType::Q5_1,
+        GgmlDType::Q8_1,
+        GgmlDType::Q8K,
     ];
+
+    #[test]
+    fn blocks_held_as_q8_0_read_back_as_stored() -> Result<()> {
+        const DIMS: (usize, usize) = (9, 512);
+        let metal = Device::new_metal(0)?;
+        // rows from ordinary scales down to ones an f16 holds as subnormals or zero
+        let decay = Tensor::arange(0f32, DIMS.0 as f32, &Device::Cpu)?;
+        let decay = (decay * -2.0)?.exp()?.reshape((DIMS.0, 1))?;
+        let w = Tensor::randn(0f32, 1., DIMS, &Device::Cpu)?.broadcast_mul(&decay)?;
+        for dtype in [GgmlDType::Q8_1, GgmlDType::Q8K] {
+            let host = QTensor::quantize(&w, dtype)?;
+            let data = host.data()?;
+            let floats = host.dequantize(&Device::Cpu)?.to_vec2::<f32>()?;
+            let loaded = QStorage::from_data(data.clone(), &metal, dtype)?;
+            for q in [
+                QTensor::new(loaded, DIMS)?,
+                qtensor_from_ggml(dtype, &data, vec![DIMS.0, DIMS.1], &metal)?,
+                QTensor::quantize(&w.to_device(&metal)?, dtype)?,
+                QTensor::quantize_onto(&w, dtype, &metal)?,
+            ] {
+                assert_eq!(q.dtype(), dtype);
+                assert_eq!(q.storage_size_in_bytes(), data.len(), "{dtype:?}");
+                assert!(q.data()? == data, "{dtype:?}: other blocks read back");
+                let got = q.dequantize(&metal)?.to_vec2::<f32>()?;
+                assert!(got == floats, "{dtype:?}: other floats read back");
+            }
+            let zeros = metal.qzeros(DIMS.0 * DIMS.1, dtype)?;
+            assert_eq!(zeros.data()?.len(), data.len());
+            assert!(zeros.data()?.iter().all(|&byte| byte == 0), "{dtype:?}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn products_write_only_their_rows() -> Result<()> {
@@ -617,6 +737,8 @@ mod tests {
         const TOLERANCE: f32 = 1e-5;
         // the matrix kernel, which also takes a weight of less than a group, has f16 weights
         const F16_TOLERANCE: f32 = 5e-4;
+        // Q8K's scale is f16 for the kernels and f32 in `dense`
+        const Q8K_TOLERANCE: f32 = 1e-4;
         const MOST_GROUP_ROWS: usize = 8;
         let metal = Device::new_metal(0)?;
         let device = metal.as_metal_device()?.clone();
@@ -628,10 +750,10 @@ mod tests {
                 let dense = q.dequantize(&metal)?.to_device(&Device::Cpu)?;
                 for x_dims in [vec![1, cols], vec![5, 1, cols], vec![2, 3, cols]] {
                     let one_row = x_dims[x_dims.len() - 2] == 1;
-                    let tolerance = if one_row && rows >= MOST_GROUP_ROWS {
-                        TOLERANCE
-                    } else {
-                        F16_TOLERANCE
+                    let tolerance = match dtype {
+                        _ if !one_row || rows < MOST_GROUP_ROWS => F16_TOLERANCE,
+                        GgmlDType::Q8K => Q8K_TOLERANCE,
+                        _ => TOLERANCE,
                     };
                     // the vectors start off their buffer's start
                     let mut wide = x_dims.clone();
