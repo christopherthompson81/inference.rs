@@ -88,6 +88,20 @@ impl LayerNorm {
         }
     }
 
+    fn has_kernel_for(&self, x: &Tensor) -> bool {
+        let dtype = x.dtype();
+        if !self.remove_mean {
+            false
+        } else if x.device().is_cpu() || x.device().is_metal() {
+            matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
+                && self.weight.dtype() == dtype
+                && self.bias.as_ref().is_none_or(|b| b.dtype() == dtype)
+        } else {
+            // CUDA's and Vulkan's kernels always take a bias
+            self.bias.is_some() && x.is_contiguous()
+        }
+    }
+
     pub fn weight(&self) -> &Tensor {
         &self.weight
     }
@@ -103,11 +117,12 @@ impl LayerNorm {
 
 impl Module for LayerNorm {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        if x.is_contiguous()
-            && self.remove_mean
-            && let Some(bias) = self.bias.as_ref()
-        {
-            return crate::nn::ops::layer_norm(x, &self.weight, bias, self.eps as f32);
+        if self.has_kernel_for(x) {
+            let (x, eps) = (x.contiguous()?, self.eps as f32);
+            return match &self.bias {
+                Some(bias) => crate::nn::ops::layer_norm(&x, &self.weight, bias, eps),
+                None => crate::nn::ops::layer_norm_no_bias(&x, &self.weight, eps),
+            };
         }
         let x_dtype = x.dtype();
         let internal_dtype = match x_dtype {

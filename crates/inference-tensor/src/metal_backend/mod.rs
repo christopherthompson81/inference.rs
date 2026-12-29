@@ -2004,33 +2004,32 @@ const ROW_NORM_READS: usize = 8;
 const SIMD_WIDTH: usize = 32;
 
 impl MetalStorage {
-    // contiguous rows of the scales' length; `names` are the kernel's in f32, f16 and bf16
+    // contiguous rows of the weight's length; `names` are the kernel's in f32, f16 and bf16
     pub(crate) fn row_norm(
         &self,
         names: [&'static str; 3],
         layout: &Layout,
-        scales: &[(&Self, &Layout)],
+        weight: (&Self, &Layout),
+        bias: Option<(&Self, &Layout)>,
         eps: f32,
     ) -> Result<Self> {
+        let scales = || std::iter::once(weight).chain(bias);
         let name = match self.dtype {
-            _ if scales.iter().any(|(scale, _)| scale.dtype != self.dtype) => None,
+            _ if scales().any(|(scale, _)| scale.dtype != self.dtype) => None,
             DType::F32 => Some(names[0]),
             DType::F16 => Some(names[1]),
             DType::BF16 => Some(names[2]),
             _ => None,
         };
         let Some(name) = name else {
-            let dtypes: Vec<_> = scales.iter().map(|(scale, _)| scale.dtype).collect();
+            let dtypes: Vec<_> = scales().map(|(scale, _)| scale.dtype).collect();
             crate::bail!(
                 "{} is not implemented for {:?} {dtypes:?}",
                 names[0],
                 self.dtype
             )
         };
-        let (count, dim) = (
-            layout.shape().elem_count(),
-            scales[0].1.shape().elem_count(),
-        );
+        let (count, dim) = (layout.shape().elem_count(), weight.1.shape().elem_count());
         let dst = self
             .device
             .new_buffer_builder()
@@ -2046,15 +2045,17 @@ impl MetalStorage {
         guard.set_label(name);
         let encoder: &ComputeCommandEncoder = guard.as_ref();
         encoder.set_compute_pipeline_state(&pipeline);
-        let inputs = std::iter::once((self, layout)).chain(scales.iter().copied());
-        for (i, (storage, layout)) in inputs.enumerate() {
-            let input = buffer_o(&storage.buffer, layout, self.dtype);
-            encoder.set_input_buffer(i, Some(input.buffer), input.offset_in_bytes);
+        // the kernels' buffer numbers: the bias comes last, so both number the rest alike
+        let inputs = [(0, Some((self, layout))), (1, Some(weight)), (4, bias)];
+        for (index, input) in inputs {
+            if let Some((storage, layout)) = input {
+                let input = buffer_o(&storage.buffer, layout, self.dtype);
+                encoder.set_input_buffer(index, Some(input.buffer), input.offset_in_bytes);
+            }
         }
-        let outputs = scales.len() + 1;
-        encoder.set_output_buffer(outputs, Some(&dst), 0);
+        encoder.set_output_buffer(2, Some(&dst), 0);
         encoder.set_bytes(
-            outputs + 1,
+            3,
             &RowNormParams {
                 dim: dim as u32,
                 eps,

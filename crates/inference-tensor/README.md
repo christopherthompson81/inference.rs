@@ -51,7 +51,8 @@ Derived from [candle](https://github.com/huggingface/candle) 0.11.0 at rev `e65e
 Paths are candle-nn's, now under `src/nn/`.
 
 - `ops.rs`, `layer_norm.rs`: the CPU's `layer_norm` sums a row in f64 (a row of equal values could be NaN), and a
-  `LayerNorm` with no bias rounds f16 and bf16 once, after its weight.
+  `LayerNorm` with no bias rounds f16 and bf16 once, after its weight. On the CPU and Metal one with no bias, or over
+  non-contiguous rows, runs the kernel too (upstream composed both from about ten ops).
 - `Cargo.toml`: merged into inference-tensor's (the bench target was dropped before that).
 - `src/moe.rs` and `src/moe/` are removed with `pub mod moe`, the `cutile` feature and the `candle-kernels`
   dependency they needed. The MoE kernels they called are gone from candle-kernels; inference.rs runs MoE through
