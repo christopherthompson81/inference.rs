@@ -1129,6 +1129,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `SpeechLoaderType.CHATTERBOX` | `'chatterbox'` |
 | `SpeechLoaderType.OUTETTS` | `'outetts'` |
 | `SpeechLoaderType.VOXCPM2` | `'voxcpm2'` |
+| `SpeechLoaderType.ZONOS3` | `'zonos3'` |
 | `SpeechLoaderType.LFM2_AUDIO` | `'lfm2_audio'` |
 
 

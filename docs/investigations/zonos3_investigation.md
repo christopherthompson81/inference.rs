@@ -54,3 +54,55 @@ a sentence. Cosine similarity to the clip under WeSpeaker's ResNet34:
 
 Five of the clips are of voices the publisher ships, which the model may have been tuned on; the sixth is not one of
 them. The embedding is level or ahead and a hundredth of the size, so it is the default. The codes stay as an option.
+
+## Run 4 - 2026-12-29 09:58
+
+Question: does the port match the reference, and does its test notice a mistake?
+
+Not at first. The tiny model's logits were 1.26 off, while the dense and DeltaNet layers agreed: the first attention layer
+did not. The published query and key weights rotate neighbouring numbers, and Transformers reorders them to rotate halves
+as it loads. Rotating neighbours fixed it.
+
+```
+INFERENCE_TEST_ZONOS3=... <integration test binary> zonos3_speaks --nocapture     # f32 on both sides
+tiny model        logits within 6e-6, samples within 1.1e-4, codes and greedy frames equal, CPU and 3090
+published model   logits within 2.5e-6, samples within 5.2e-6, 0 of 1370 clip codes differ, CPU and 3090
+                  embedding of a clip within 1.0e-4; semantic latents within 2.1e-3 (the reference's features are f64)
+```
+
+Each of these, broken once on the CPU, fails the tiny test: the router's biases, the unconditional prompt, the repetition
+penalty, the frames after the end code, the overlap of the encoder's chunks, a GELU of the speaker encoder, the limiter.
+One does not: silencing the few samples the resampler lets out past a clip's end is too small for it to see.
+
+## Run 5 - 2026-12-29 10:14
+
+Question: does it speak and clone through the server, and how fast?
+
+A dev build (`scripts/build_cli.sh cuda`), f32, seed 7, other builds running at times. Whisper large-v3-turbo hears ten
+languages, two voices, a clone, a clone into Chinese, 90 s of text and one word as written, but for what follows.
+
+```
+3090   0.13 to 0.24 of real time, 90 s of speech in 18.4 s; 2.7 GB of VRAM, 3.4 GB after the long text
+CPU    0.49 (ru), 0.51 (en, a voice), 4.4 GB resident, 6.7 GB at most; a clone 9.0 s for 4.8 s, the clip's embedding included
+clone  similarity to the clip 0.595 (0.463 into Chinese), the reference's 0.627 and 0.636; another voice 0.208
+speed  0.7 / 1.4 in one voice: en 7.9 / 4.7 s, zh 7.6 / 4.6 s, ru 7.9 / 6.9 s
+```
+
+At speed 0.7 the English clip ends in a stray syllable, and at 1.4 Whisper mishears two Russian words and one Chinese.
+Digits were read well once ("3:45", "$12.50"), though the model expects words.
+
+The English sentence without a voice came out next to silent, which Run 6 follows.
+
+## Run 6 - 2026-12-29 10:17
+
+Question: is speech without a voice sometimes silent because of the port?
+
+The same sentence, 144 draws each, a clip under 0.02 RMS counted as quiet:
+
+| | quiet | mean length |
+|---|---|---|
+| reference, no voice | 6 of 144 | 7.10 s |
+| ours, no voice | 3 of 144 | 7.06 s |
+| ours, a published voice | 0 of 72 | 5.88 s |
+
+It is the model. The docs say to name a voice.

@@ -16810,7 +16810,7 @@
               "string",
               "null"
             ],
-            "description": "A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base,\nOmniVoice, Chatterbox, VoxCPM2)."
+            "description": "A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base,\nOmniVoice, Chatterbox, VoxCPM2, ZONOS3)."
           },
           "reference_text": {
             "type": [
@@ -16933,6 +16933,7 @@
           "chatterbox",
           "outetts",
           "voxcpm2",
+          "zonos3",
           "lfm2_audio"
         ]
       },

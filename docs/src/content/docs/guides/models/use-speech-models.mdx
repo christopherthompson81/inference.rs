@@ -1556,7 +1556,8 @@ Turkish, Ukrainian, Urdu and Vietnamese, and tells the language from the text.
 Request fields ZONOS3-Mini reads:
 
 - `voice`: one of the release's voices, such as `savannah`, `rupert`, `gaspard` or `meilin`; an unknown name is answered
-  with the list. Without one, and without a clip, each seed speaks in a voice of its own.
+  with the list. Without one, and without a clip, each seed speaks in a voice of its own, and about one in thirty says
+  next to nothing: name a voice where that matters.
 - `reference_audio`: a clip of the voice to clone, of half a second to a minute. It needs no transcript.
 - `speed`: 0.5 to 2, by asking the model for more or fewer bytes of text a second. It suits languages in Latin letters:
   others take two or three bytes a letter.
@@ -1581,9 +1582,11 @@ curl http://localhost:1234/v1/audio/speech \
 
 The spec's `generation` sets `temperature` (0.75), `top_k` (80), `top_p` (0.69), `cfg_scale` (1.0; above it the voice is
 followed more closely, at twice the work) and `max_tokens` (9000 frames, ten minutes).
-PERF_TODO
 
-The weights and code are licensed Apache 2.0. The audio is not watermarked.
+On an RTX 3090 it speaks in 0.13 to 0.24 of real time, in 2.7 GB of VRAM for a sentence and 3.4 GB after a minute and a
+half of speech. An i7-10700K takes about half of real time and 4.4 GB of memory.
+
+The weights are licensed Apache 2.0. The audio is not watermarked.
 
 ## OuteTTS: text to speech
 
