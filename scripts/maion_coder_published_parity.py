@@ -63,7 +63,7 @@ TOOL = {
     },
 }
 SYSTEM = {"role": "system", "content": "You edit code."}
-ASKED = {"role": "user", "content": "What is in src?\n\tAnd in caf\u00e9/?"}
+ASKED = {"role": "user", "content": "What is in src?\n\tAnd in \u00fcber/?"}
 CALL = {
     "role": "assistant",
     "content": None,
