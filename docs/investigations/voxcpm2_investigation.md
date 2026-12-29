@@ -126,3 +126,54 @@ RTF 1.6 to 2.0 and 5.7 to 6.2 GB allocated, the machine being busy with builds i
 Voices, by cosine similarity to the clip under WeSpeaker's ResNet34 (unrelated speakers: -0.06 to 0.07): with the clip
 0.61, with its text too 0.66, the clip in Chinese 0.39, without a clip 0.04 to 0.28. The package at two seeds: 0.54 and
 0.55, with the text 0.58 and 0.65. Cloning works, as well as the package's.
+
+## Run 6 - 2026-12-29 08:29
+
+Question: with the package's own patches fed back, does every patch match?
+
+```
+INFERENCE_TEST_VOXCPM2=<checkpoint> <test binary> voxcpm2_speaks --nocapture       # 7 min, both devices, f32
+```
+
+Largest difference over all patches of an utterance, as a part of its largest value:
+
+| utterance | patches | CPU states | CPU patches | CPU stops | CUDA states | CUDA patches | CUDA stops |
+|---|---|---|---|---|---|---|---|
+| English | 20 | 1.1e-6 | 5.8e-5 | 1.9e-6 | 2.7e-4 | 0.58 | 4.7e-3 |
+| Chinese | 20 | 1.3e-6 | 6.7e-6 | 2.0e-6 | 3.0e-4 | 2.7e-2 | 2.8e-3 |
+| described voice | 17 | 1.6e-6 | 2.0e-5 | 1.0e-6 | 1.7e-4 | 7.7e-3 | 1.3e-3 |
+| clip | 19 | 2.8e-6 | 1.3e-5 | 7.2e-7 | 1.2e-3 | 1.7e-2 | 1.1e-3 |
+| clip and its text | 15 | 2.0e-6 | 1.3e-5 | 4.6e-7 | 5.9e-3 | 1.2e-2 | 7.9e-4 |
+
+On the CPU all 91 match. On CUDA the attention rounds f32 operands to f16 (1e-3), known and shared by every model
+here. Is 0.58 explained by that? The package was run with its own patches fed back and noise of 3e-4 of the largest
+value added to the states before the grid: its patches move by 7e-4 to 5e-2, and the seventh by 0.4. The tiny
+checkpoint the same way: at 2e-3 a number crosses an edge now and then and moves the next patch by 3e-2, which is what
+CUDA shows there. So on CUDA both tests hold the first patch, before anything has been fed back.
+
+The described voice's extra patch in Run 4 was the test's mistake: it put the description before the text twice. The
+tiny checkpoint had not shown that, because its codec said nearly the same whatever it was given (0.02 of the largest
+sample between two noises). The codec's weights are now drawn larger and its biases smaller, and that difference is
+0.72; the script fails when it falls under 0.05.
+
+## Run 7 - 2026-12-29 08:45
+
+Question: do the tests see mistakes in the port, and which published utterances match when it speaks on its own?
+
+Breaks, one at a time in a scratch build, each failing the tiny test on the CPU: states not rounded (patches off by
+0.043), the caches not cut before a second drawing (another length), no clip before the decoder's speech (speech off by
+0.31), the clip's silence on the other side (latents off by 1.5).
+
+Published, CPU, no patches fed back: Chinese 1.0e-5, described voice 1.7e-5, clip 2.1e-4, clip with its text 0.11 (the
+same length); English was 0.04 in Run 4. The last two part somewhere on a rounding edge, as the package does from
+itself; the clip with its text was not traced to its patch.
+
+## Run 8 - 2026-12-29 08:56
+
+Question: how does it do on the CPU?
+
+The dev-build server with `--cpu` (f32 as picked, f16 K/V), i7-10700K, other builds running: 6.6 s of English in 70 s
+(RTF 10.7), 4.6 s from the clip in 72 s (15.5), peak resident memory 14.5 GB. Whisper large-v3-turbo hears both texts as
+written. Not a clean timing: the dev build's checks and the other builds both slow it.
+
+bf16 was not tried: `scripts/bf16_check.sh` needs AVX-512 BF16, which this CPU lacks, so the model stays f32.
