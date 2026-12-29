@@ -759,13 +759,18 @@ struct VulkanPrefill<'a> {
     softcap: Option<f32>,
 }
 
+fn takes_vulkan_prefill(cache: DType) -> bool {
+    matches!(cache, DType::F32 | DType::F16)
+        || inference_paged_attn::kv_quant::is_quant_cache(cache)
+}
+
 // a causal prompt chunk over a Vulkan f32, f16 or quantized cache, read in place a sequence at a time (rather than gathered to the host
 // and scored whole): `(batch, heads, seq, head)` as Sdpa returns, or `None` where the kernel does not apply
 fn vulkan_paged_prefill(call: VulkanPrefill<'_>) -> Result<Option<Tensor>> {
     if !call.query.device().is_vulkan()
         || !call.causal
         || !call.plain
-        || !matches!(call.key_cache.dtype(), DType::F32 | DType::F16 | DType::U8)
+        || !takes_vulkan_prefill(call.key_cache.dtype())
     {
         return Ok(None);
     }
@@ -2096,7 +2101,7 @@ impl PagedAttention {
             || !write_cache
             || !causal
             || !plain
-            || !matches!(kc.dtype(), DType::F32 | DType::F16 | DType::U8)
+            || !takes_vulkan_prefill(kc.dtype())
             || ctx.has_noncausal_mm_context()
             || ctx.flash_params.is_some_and(|params| params.packed)
             || !query_layout_is_dense(&query_lens, ctx.dims.batch_size, ctx.dims.seq_len)

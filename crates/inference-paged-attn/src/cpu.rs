@@ -685,6 +685,17 @@ pub fn gather_kv_cache_quant(
     head_dim: usize,
     out_dtype: DType,
 ) -> Result<(Tensor, Tensor)> {
+    if key_cache.device().is_vulkan() {
+        let (k, v) = inference_tensor::vulkan::paged_gather_quant(
+            key_cache,
+            value_cache,
+            block_table,
+            cu_seq_lens,
+            num_tokens,
+            head_dim,
+        )?;
+        return Ok((k.to_dtype(out_dtype)?, v.to_dtype(out_dtype)?));
+    }
     check_quant_cache("gather_kv_cache", key_cache, None, None)?;
     let geom = crate::kv_quant::QuantGeom::of(key_cache, value_cache, head_dim)?;
     let (_, stride) = block_table.dims2()?;

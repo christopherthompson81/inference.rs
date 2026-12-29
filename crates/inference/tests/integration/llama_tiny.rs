@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "vulkan")]
+use inference::PagedCacheType;
 use inference::{
     IsqType, LogitsOutput, LogitsReference, LoraModelBuilder, Model, ModelDType, PromptInput,
     PromptLogitsRequest, RequestBuilder, TextMessageRole, TextMessages, TextModelBuilder,
@@ -20,6 +22,8 @@ mod decode_graphs;
 mod support;
 #[path = "../support/traces.rs"]
 mod traces;
+#[cfg(feature = "vulkan")]
+use crate::tiny_harness::{assert_decode_close, greedy_decode};
 use support::{tiny_llama_checkpoint, tiny_llama_checkpoint_with};
 use traces::{close, greedy, greedy_streamed, uqff_files};
 
@@ -795,6 +799,8 @@ async fn a_decode_riding_a_prompt_step_decodes_as_alone() -> anyhow::Result<()> 
 
 // the committed config's 16 decodes through the gather, which a graph cannot capture
 const GRAPH_HEAD_DIM: usize = 64;
+#[cfg(feature = "vulkan")]
+const KV_CHUNK: usize = 8;
 
 // Each prompt's trace, per round of concurrent requests, at a head dim the flash decode kernels serve.
 async fn paged_gpu_rounds() -> anyhow::Result<decode_graphs::Rounds> {
@@ -876,6 +882,38 @@ async fn paged_gpu_decode_without_cuda_graphs_matches() -> anyhow::Result<()> {
         return Ok(());
     }
     decode_graphs::assert_rounds_without_graphs(paged_gpu_rounds, &GRAPH_TRACES).await
+}
+
+// A prompt's later chunks read the K/V before them out of a quantized cache as one pass over the whole prompt does.
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn quantized_kv_reads_prompts_in_chunks_on_vulkan() -> anyhow::Result<()> {
+    // the matrix cores' f16 sums depend on the chunk, and NVFP4's few codes widen that
+    unsafe { std::env::set_var(inference_tensor::vulkan::NO_MATRIX_CORES_ENV, "1") };
+    if Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    let checkpoint = tiny_llama_checkpoint_with(serde_json::json!({ "head_dim": GRAPH_HEAD_DIM }))?;
+    let prompt = DECODE_TOKENS.repeat(3);
+    for cache in [PagedCacheType::Quant { k: 8, v: 8 }, PagedCacheType::Nvfp4] {
+        let mut traces = Vec::new();
+        for chunk in [prompt.len(), KV_CHUNK] {
+            let paged =
+                inference::PagedAttentionMetaBuilder::default().with_paged_cache_type(cache);
+            let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+                .with_dtype(ModelDType::F32)
+                .with_device("vulkan:0")
+                .with_paged_attn(paged.build()?)
+                .with_max_prefill_chunk_tokens(chunk)
+                .with_max_num_batched_tokens(chunk)
+                .build()
+                .await?;
+            traces.push(greedy_decode(&model, &prompt, MAX_LEN).await?);
+        }
+        let label = format!("{cache} in chunks of {KV_CHUNK}");
+        assert_decode_close(&label, &traces[0], &traces[1], F32_LOGPROB_TOLERANCE)?;
+    }
+    Ok(())
 }
 
 // Each position's logprob of the next of `tokens`, as one prefill scores them.

@@ -1,0 +1,57 @@
+#version 450
+// The rows several sequences hold in one side (K or V) of a quantized HND cache (kv_quant.glsl), end to end as f32 and
+// rotated back: a thread a (token, kv head, 32 values).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "kv_quant.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer C { uint cache[]; };
+layout(std430, binding = 1) readonly buffer BT { uint block_table[]; };
+// sequence s holds the output's tokens starts[s] to starts[s + 1]
+layout(std430, binding = 2) readonly buffer S { uint starts[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint tokens;
+    uint kv_heads;
+    uint head_size;
+    uint block_size;
+    uint bits;
+    uint sequences;
+    uint table_stride;
+    uint table_off;
+    uint starts_off;
+} pc;
+
+QUANT_READER(value_at, cache)
+
+void main() {
+    uint i = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 64) + gl_GlobalInvocationID.x;
+    uint groups = pc.head_size / QGROUP;
+    if (i >= pc.tokens * pc.kv_heads * groups) {
+        return;
+    }
+    uint group = i % groups;
+    uint kvh = (i / groups) % pc.kv_heads;
+    uint token = i / (groups * pc.kv_heads);
+    uint seq = 0;
+    while (seq + 1 < pc.sequences && starts[pc.starts_off + seq + 1] <= token) {
+        seq++;
+    }
+    uint pos = token - starts[pc.starts_off + seq];
+    uint block = block_table[pc.table_off + seq * pc.table_stride + pos / pc.block_size];
+    uint slot = (block * pc.kv_heads + kvh) * pc.block_size + pos % pc.block_size;
+    uint row = slot * quant_row_words(pc.head_size, pc.bits);
+    float v[32];
+    for (uint e = 0; e < QGROUP; e++) {
+        v[e] = value_at(row, group * QGROUP + e, pc.bits, pc.head_size);
+    }
+    if (pc.bits != NVFP4_BITS) {
+        hadamard32(v);
+    }
+    for (uint e = 0; e < QGROUP; e++) {
+        o[i * QGROUP + e] = v[e];
+    }
+}

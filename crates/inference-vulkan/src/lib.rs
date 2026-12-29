@@ -42,7 +42,7 @@ pub use map::{CMP_WORD, CmpOperands, Half, MAX_DIMS, Map, MapOp, Operand, Where}
 pub use ops::{
     AddRmsNorm, At, BiasedDecode, CacheShape, Conv2d, ConvStep, CopyRows, DepthMix, ExactSecond,
     FlashAttn, FlashPromptCm2, GatedRmsNorm, GdnRecurrence, HYPER_INJECT_NORM_MAX_HIDDEN,
-    HadamardBlocks, HadamardHalves, Hyper, HyperInjectNorm, HyperOp, Kda, KvDequantF16,
+    HadamardBlocks, HadamardHalves, Hyper, HyperInjectNorm, HyperOp, Kda, KvDequantF16, KvGather,
     MOE_SKIP_ROUTE, MOE_TILED_MIN_SLOTS, MaskToBox, MatMul, MatOperand, MatVecExact, MoeCombine,
     MoeHostStack, MoeMatVec, MsDeformAttn, NONZERO_MAX_GROUPS, NVFP4_BITS, NonZeroMode,
     OFFLOAD_MAX_VICTIMS, OffloadRoute, PagedDecode, PagedPrefill, PagedRowsWrite, PagedWrite,

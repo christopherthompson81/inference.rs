@@ -371,6 +371,10 @@ fn devices() -> Vec<&'static str> {
     if Device::new_metal(0).is_ok() {
         return vec!["cpu", "metal:0"];
     }
+    #[cfg(feature = "vulkan")]
+    if Device::new_vulkan(0).is_ok() {
+        return vec!["cpu", "vulkan:0"];
+    }
     vec!["cpu"]
 }
 
