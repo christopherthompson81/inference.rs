@@ -636,8 +636,8 @@ impl CacheEngine {
             };
             let requested_kv_cache_layout = model_config.kv_cache_layout_for_layer(layer_idx);
             // every backend reads quantized caches as the HND rows CUDA's kernels do; all but CUDA read float ones in
-            // vLLM's layout, but for the CPU's vector kernels, which read rows too; Vulkan's unattended auxiliary layers
-            // (QSA's indexer) keep a row a cell, as their owner reads them
+            // vLLM's layout, but for the CPU's vector kernels, which read rows too; unattended auxiliary layers (QSA's
+            // indexer) keep a row a cell, as their owner reads them
             let unattended_auxiliary = layer_idx
                 >= model_config.num_layers() - model_config.auxiliary_paged_layers()
                 && !model_config.layer_is_attended(layer_idx);
@@ -651,9 +651,7 @@ impl CacheEngine {
                     <= model_config.k_head_dim_for_layer(layer_idx)
                 && inference_tensor::cpu::attention::has_row_kernels(dtype)
                 && !inference_tensor::quantized::cpu_exact();
-            let hnd = cpu_rows
-                || (device.is_vulkan() || device.is_cuda()) && unattended_auxiliary
-                || !device.is_cuda() && quantized;
+            let hnd = cpu_rows || unattended_auxiliary || !device.is_cuda() && quantized;
             let kv_cache_layout = if hnd {
                 KvCacheLayout::FlashInferHnd
             } else if matches!(requested_kv_cache_layout, KvCacheLayout::FlashInferHnd)

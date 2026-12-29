@@ -737,8 +737,7 @@ pub struct DecodePlanInput {
 }
 
 // Whether the Standard layout's paged decode kernel is built for this head size
-#[cfg(not(all(feature = "cuda", target_family = "unix")))]
-fn paged_kernel_takes(head_dim: usize, on_metal: bool) -> bool {
+pub(super) fn paged_kernel_takes(head_dim: usize, on_metal: bool) -> bool {
     !on_metal || inference_paged_attn::METAL_PAGED_HEAD_SIZES.contains(&head_dim)
 }
 

@@ -42,6 +42,8 @@ const PREFIX_CACHE_SEQS: usize = 4;
 // a few paged blocks, so the prefix snapshot lands inside the prompt
 const LONG_PROMPT_LEN: usize = 100;
 const LONG_PROMPT_STRIDE: usize = 7;
+// four of the paged cache's blocks
+const METAL_CACHED_PROMPT_LEN: usize = 128;
 const CACHED_LOGPROB_TOLERANCE: f32 = 1e-3;
 // how much more BF16 error a split model may show than the model all on the GPU
 const SPLIT_ERROR_RATIO: f32 = 1.25;
@@ -66,6 +68,11 @@ const VULKAN_DECODED_LOGPROB_TOLERANCE: f32 = 0.1;
 const VULKAN_BF16_LOGPROB_ERROR: f32 = 0.66;
 // long enough past SPARSE_BUDGET that a prompt chunk gathers its rows' kept cells rather than masking the context
 const GATHERED_PREFILL_PROMPT_LEN: usize = 300;
+// Metal's F32 against the exact CPU's: 9.4e-5 the most measured, and 0.038 where a rounded K/V breaks a near tie
+const METAL_LOGPROB_TOLERANCE: f32 = 1e-3;
+const METAL_QUANT_KV_LOGPROB_TOLERANCE: f32 = 0.1;
+// how far some token's score moves when the budget keeps every cell (5.1 measured)
+const METAL_SELECTION_LOGPROB_CHANGE: f32 = 1.0;
 const DFLASH_TAPS: [usize; 2] = [1, 3];
 const DFLASH_BLOCK: usize = 4;
 // incoai's Flash-Next capture and SGLang's Qwen4 one
@@ -280,6 +287,14 @@ async fn paged_prefix_model(checkpoint: &tempfile::TempDir) -> anyhow::Result<Mo
         .await?)
 }
 
+fn on_cuda() -> bool {
+    cfg!(feature = "cuda") && inference_tensor::Device::new_cuda(0).is_ok()
+}
+
+fn on_metal() -> bool {
+    cfg!(feature = "metal") && inference_tensor::Device::new_metal(0).is_ok()
+}
+
 fn gathered_prefill_prompt() -> Vec<u32> {
     (0..GATHERED_PREFILL_PROMPT_LEN)
         .map(|i| (3 + i * LONG_PROMPT_STRIDE % (VOCAB - 3)) as u32)
@@ -363,15 +378,15 @@ async fn flash_next_decode_matches_prefill_scoring() -> anyhow::Result<()> {
 // Past many budgets a prompt chunk gathers each row's kept cells, planned on the host, where decode plans its one row on
 // the device: both score the generated tokens alike.
 async fn flash_next_gathered_prefill_scores_as_decode() -> anyhow::Result<()> {
-    if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
-        return Ok(());
-    }
     let checkpoint = tiny_flash_next_shaped(SPARSE_BUDGET, false, &QWEN4_SHAPE)?;
-    let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
-        .with_dtype(ModelDType::BF16)
-        .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
-        .build()
-        .await?;
+    let builder = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?);
+    let builder = if on_cuda() || on_metal() {
+        builder.with_dtype(ModelDType::BF16)
+    } else {
+        builder.with_dtype(ModelDType::F32).with_force_cpu()
+    };
+    let model = builder.build().await?;
     let prompt = gathered_prefill_prompt();
     let (decoded, _) = complete(&model, &prompt, GENERATED).await?;
     let mut tokens = prompt.clone();
@@ -488,6 +503,105 @@ async fn vulkan_prefill_scores_as_decode(shape: &TinyShape) -> anyhow::Result<()
             tolerance,
         )?;
     }
+    Ok(())
+}
+
+// Past the budget Metal scores a prompt and decodes, alone and beside prompts of other lengths, over the cells the CPU
+// keeps, and not as the dense budget does. The second shape has two QSA layers and Qwen4's heads.
+#[tokio::test]
+async fn flash_next_metal_selects_cells_as_the_cpu() -> anyhow::Result<()> {
+    if !on_metal() {
+        return Ok(());
+    }
+    crate::deepseek_v4_published_tiny::exact_cpu();
+    let q8 = PagedCacheType::Quant { k: 8, v: 8 };
+    for (shape, cache, tolerance) in [
+        (
+            &TINY_SHAPE,
+            PagedCacheType::Unquantized,
+            METAL_LOGPROB_TOLERANCE,
+        ),
+        (
+            &QWEN4_SHAPE,
+            PagedCacheType::Unquantized,
+            METAL_LOGPROB_TOLERANCE,
+        ),
+        (&QWEN4_SHAPE, q8, METAL_QUANT_KV_LOGPROB_TOLERANCE),
+        (
+            &QWEN4_SHAPE,
+            PagedCacheType::Nvfp4,
+            METAL_QUANT_KV_LOGPROB_TOLERANCE,
+        ),
+    ] {
+        metal_scores_as_the_cpu(shape, cache, tolerance).await?;
+    }
+    Ok(())
+}
+
+async fn metal_scores_as_the_cpu(
+    shape: &TinyShape,
+    cache: PagedCacheType,
+    tolerance: f32,
+) -> anyhow::Result<()> {
+    let load = async |checkpoint: &tempfile::TempDir, device: &str| {
+        TextModelBuilder::new(checkpoint.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_device(device)
+            .with_paged_attn(
+                inference::PagedAttentionMetaBuilder::default()
+                    .with_paged_cache_type(cache)
+                    .build()?,
+            )
+            .build()
+            .await
+    };
+    // a NaN on either side counts as the worst
+    let worst = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, |worst, gap| if gap <= worst { worst } else { gap })
+    };
+    let sparse = tiny_flash_next_shaped(SPARSE_BUDGET, false, shape)?;
+    let metal = load(&sparse, "metal:0").await?;
+    let cpu = load(&sparse, "cpu").await?;
+    let mut prompts = graph_prompts();
+    prompts.push(gathered_prefill_prompt());
+    let decoded = futures::future::try_join_all(
+        prompts
+            .iter()
+            .map(|prompt| complete(&metal, prompt, GENERATED)),
+    )
+    .await?;
+    for (prompt, (on_metal, _)) in prompts.iter().zip(&decoded) {
+        let label = format!(
+            "{} heads of {}, {cache:?}, {} tokens",
+            shape.heads,
+            shape.head_dim,
+            prompt.len()
+        );
+        let (on_cpu, _) = complete(&cpu, prompt, GENERATED).await?;
+        anyhow::ensure!(
+            traces::close(on_metal, &on_cpu, tolerance),
+            "{label}: Metal decodes {on_metal:?}, the CPU {on_cpu:?}"
+        );
+        let mut tokens = prompt.clone();
+        tokens.extend(on_metal.iter().map(|(token, _)| *token));
+        let gap = worst(&score(&metal, &tokens).await?, &score(&cpu, &tokens).await?);
+        anyhow::ensure!(
+            gap <= tolerance,
+            "{label}: Metal scores a token {gap} off the CPU"
+        );
+    }
+
+    let prompt = gathered_prefill_prompt();
+    let dense = tiny_flash_next_shaped(DENSE_BUDGET, false, shape)?;
+    let unselected = score(&load(&dense, "metal:0").await?, &prompt).await?;
+    let gap = worst(&score(&metal, &prompt).await?, &unselected);
+    anyhow::ensure!(
+        gap > METAL_SELECTION_LOGPROB_CHANGE,
+        "QSA's selection left Metal's scores as the dense budget's: {gap} apart"
+    );
     Ok(())
 }
 
@@ -1331,6 +1445,42 @@ async fn qwen4_modelopt_checkpoint_scores_as_its_values() -> anyhow::Result<()> 
     Ok(())
 }
 
+// Past the budget a prompt that extends a cached one reads the cached blocks' indexer keys and decodes as a cold run.
+// Metal checkpoints the recurrent state where a prompt ends, so the cached one ends on a block.
+#[tokio::test]
+async fn flash_next_metal_extends_a_cached_prompt_as_a_cold_run() -> anyhow::Result<()> {
+    if !on_metal() {
+        return Ok(());
+    }
+    let prompt = gathered_prefill_prompt();
+    let checkpoint = tiny_flash_next(SPARSE_BUDGET)?;
+    let mut traces = Vec::new();
+    for warm in [false, true] {
+        let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_prefix_cache_n(Some(PREFIX_CACHE_SEQS))
+            .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+            .build()
+            .await?;
+        if warm {
+            complete(&model, &prompt[..METAL_CACHED_PROMPT_LEN], GENERATED).await?;
+        }
+        let (trace, cached) = complete(&model, &prompt, GENERATED).await?;
+        anyhow::ensure!(
+            cached == if warm { METAL_CACHED_PROMPT_LEN } else { 0 },
+            "{cached} cached prompt tokens"
+        );
+        traces.push(trace);
+    }
+    anyhow::ensure!(
+        traces::close(&traces[0], &traces[1], CACHED_LOGPROB_TOLERANCE),
+        "a prefix hit changed decoding: {:?} vs {:?}",
+        traces[0],
+        traces[1]
+    );
+    Ok(())
+}
+
 // Layers on the CPU beside the GPU run in F32 and hand BF16 back: a split model scores the F32 reference no worse
 // than the model all on the GPU in BF16 does (this random checkpoint amplifies BF16 error at a few positions, so
 // the comparison is of the mean).
@@ -1500,10 +1650,10 @@ fn same_up_to_ties(
 }
 
 // Flash-Next's built-in MTP head drafts from the target's pre-mixer streams through its own QSA + MoE block and
-// mixer, and greedy output holds up to BF16 near ties; verify steps replay graphs as decode steps do.
+// mixer, and greedy output holds up to BF16 near ties; on CUDA verify steps replay graphs as decode steps do.
 #[tokio::test]
 async fn flash_next_builtin_mtp_drafts_and_keeps_greedy_output() -> anyhow::Result<()> {
-    if !cfg!(feature = "cuda") || inference_tensor::Device::new_cuda(0).is_err() {
+    if !on_cuda() && !on_metal() {
         return Ok(());
     }
     let snapshotter = decode_graphs::recorder();
@@ -1527,6 +1677,9 @@ async fn flash_next_builtin_mtp_drafts_and_keeps_greedy_output() -> anyhow::Resu
             .sum();
         anyhow::ensure!(drafts > 0, "MTP never drafted at budget {budget}");
         same_up_to_ties(&actual, &expected, &format!("MTP, budget {budget}"))?;
+    }
+    if !on_cuda() {
+        return Ok(());
     }
     let counters = decode_graphs::Counters::take(&snapshotter);
     decode_graphs::assert_replayed(&counters);

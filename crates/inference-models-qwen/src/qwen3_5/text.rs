@@ -1528,7 +1528,7 @@ pub struct Qwen3_5TextModel {
     pub(super) device: Device,
     pub(super) dtype: DType,
     pub(super) max_seq_len: usize,
-    // QSA's sparse selection, where it runs (paged attention on CUDA); past its budget the context is capped without
+    // QSA's sparse selection, where it runs (paged attention); past its budget the context is capped without
     qsa: Option<QsaConfig>,
     // the indexer's auxiliary paged layers, declared whenever the model has QSA
     qsa_layers: Option<AuxiliaryPagedLayers>,
@@ -2110,14 +2110,13 @@ impl Qwen3_5TextModel {
         });
         let ple = ple.as_ref();
         let device = &normal_loading_metadata.real_device;
-        let qsa = cfg.qsa().filter(|_| {
-            matches!(attention_mechanism, AttentionImplementation::PagedAttention)
-                && (device.is_cuda() || device.is_vulkan())
-        });
+        let qsa = cfg
+            .qsa()
+            .filter(|_| matches!(attention_mechanism, AttentionImplementation::PagedAttention));
         if cfg.supported_context_len(qsa.is_some()) < cfg.max_position_embeddings {
             tracing::warn!(
-                "QSA's sparse attention needs paged attention on a CUDA or Vulkan device; on {:?} the context is \
-                 capped at {} tokens, where it equals dense attention (the model's window is {})",
+                "QSA's sparse attention needs paged attention; without it on {:?} the context is capped at {} \
+                 tokens, where it equals dense attention (the model's window is {})",
                 device.location(),
                 cfg.supported_context_len(false),
                 cfg.max_position_embeddings
