@@ -145,6 +145,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `PLMForCausalLM` | PLM | <details><summary><code>PLM-Team/PLM-1.8B-Instruct</code></summary><code>inference run -m PLM-Team/PLM-1.8B-Instruct</code></details> |
 | `HrmTextForCausalLM` | HRM-Text | <details><summary><code>danish-foundation-models/DFM-Mimir</code></summary><code>inference run -m danish-foundation-models/DFM-Mimir</code></details> |
 | `MaincoderForCausalLM` | Maincoder | <details><summary><code>Maincode/Maincoder-1B</code></summary><code>inference run -m Maincode/Maincoder-1B</code></details> |
+| `MaionCoderForCausalLM` | MAI-Code-1.1-Flash | No published example |
 | `ChatGLMModel` | ChatGLM 2 and 3, GLM-4 9B (`THUDM/glm-4-9b-chat`) | <details><summary><code>THUDM/chatglm3-6b</code>, <code>THUDM/glm-4-9b-chat</code></summary><code>inference run -m THUDM/chatglm3-6b</code><br><code>inference run -m THUDM/glm-4-9b-chat</code></details> |
 | `BaichuanForCausalLM` | Baichuan 1, Baichuan 2 | <details><summary><code>baichuan-inc/Baichuan2-7B-Chat</code></summary><code>inference run -m baichuan-inc/Baichuan2-7B-Chat</code></details> |
 | `GPTNeoXForCausalLM` | GPT-NeoX, Pythia | <details><summary><code>EleutherAI/pythia-160m</code></summary><code>inference run -m EleutherAI/pythia-160m</code></details> |

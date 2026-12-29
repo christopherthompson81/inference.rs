@@ -200,6 +200,10 @@ JetBrains' Mellum 2 (`MellumForCausalLM`, e.g. `JetBrains/Mellum2-12B-A2.5B-Inst
 
 Microsoft's Aion 1.0 Instruct (`AionInstructForCausalLM`, `microsoft/Aion-1.0-Instruct-2.3B`) and General Reasoning's Relic-Y2K (`Y2kSwaForCausalLM`, `GeneralReasoning/Relic-Y2K-20B-Chat`) load from safetensors or llama.cpp's `aion` GGUFs. Both are Qwen3 decoders whose sliding-window layers have a RoPE of their own: Aion scales its full-attention layers with YaRN and leaves the sliding ones unscaled, and Relic-Y2K gives the two a different base. Relic-Y2K's `config.json` names Qwen3 as its `model_type`; it is detected by its architecture, and choosing `qwen3` for it would give every layer the same RoPE.
 
+## MAI-Code
+
+Microsoft's MAI-Code-1.1-Flash is published as a GGUF alone (llama.cpp's `maion-coder`). Its chat template is OpenAI's Harmony format, as gpt-oss has, so its reasoning, tool calls and `reasoning_effort` work as they do there. The published 2-bit file is 52.4 GiB: on a smaller GPU, keep its experts in host memory with `--moe-expert-cache`. Its DFlash 2 drafter (`dflash-v3-lc1.gguf`) loads with `--mtp-model`.
+
 ## GPT-2
 
 GPT-2 (`GPT2LMHeadModel`, e.g. `openai-community/gpt2`) and ruGPT-3 XL (`RuGPT3XLForCausalLM`) load from safetensors or llama.cpp's `gpt2` GGUFs. They are base models with no chat template: use `/v1/completions`. Their positions are a table, so a sequence stops at its context length (1024 tokens for the original). ruGPT-3 XL's sparse attention layers attend in full, as in llama.cpp, so past 128 tokens its scores differ from the published code's.

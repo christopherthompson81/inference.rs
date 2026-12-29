@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 143;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 144;
 
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 141;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 142;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -116,6 +116,7 @@ pub enum CanonicalGgufArchitecture {
     Refact,
     ChatGlm,
     Maincoder,
+    MaionCoder,
     Grok,
     Nemotron,
     Dbrx,
@@ -264,6 +265,7 @@ impl CanonicalGgufArchitecture {
             Self::Refact => "refact",
             Self::ChatGlm => "chatglm",
             Self::Maincoder => "maincoder",
+            Self::MaionCoder => "maion-coder",
             Self::Grok => "grok",
             Self::Nemotron => "nemotron",
             Self::Dbrx => "dbrx",
@@ -420,6 +422,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "refact" => Ok(Self::Refact),
             "chatglm" => Ok(Self::ChatGlm),
             "maincoder" => Ok(Self::Maincoder),
+            "maion-coder" => Ok(Self::MaionCoder),
             "grok" => Ok(Self::Grok),
             "nemotron" => Ok(Self::Nemotron),
             "dbrx" => Ok(Self::Dbrx),
@@ -702,6 +705,20 @@ pub const COMMON_TENSOR_REQUIREMENTS: &[&str] = &["token_embd.weight"];
 
 const NO_REQUIREMENTS: &[&str] = &[];
 const MOE_METADATA: &[&str] = &["{arch}.expert_count", "{arch}.expert_used_count"];
+const MAION_CODER_METADATA: &[&str] = &[
+    "{arch}.expert_count",
+    "{arch}.expert_used_count",
+    "{arch}.moe_latent_size",
+    "{arch}.interleave_moe_layer_step",
+];
+const MAION_CODER_TENSORS: &[&str] = &[
+    ".ffn_gate_inp.",
+    ".ffn_gate_exps.",
+    ".ffn_up_exps.",
+    ".ffn_down_exps.",
+    ".ffn_latent_down.",
+    ".ffn_latent_up.",
+];
 const T5_METADATA: &[&str] = &["{arch}.attention.relative_buckets_count"];
 const T5_TENSORS: &[&str] = &["enc.blk.", "dec.blk."];
 const MLA_METADATA: &[&str] = &[
@@ -954,6 +971,7 @@ const DECI_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Deci];
 const PLM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Plm];
 const HRM_TEXT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::HrmText];
 const MAINCODER_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Maincoder];
+const MAION_CODER_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MaionCoder];
 const CHAT_GLM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::ChatGlm];
 const REFACT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Refact];
 const BAICHUAN_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Baichuan];
@@ -1762,6 +1780,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::Adjacent,
         required_metadata: NO_REQUIREMENTS,
         required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::MaionCoder,
+        compatible_loaders: MAION_CODER_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MAION_CODER_METADATA,
+        required_tensors: MAION_CODER_TENSORS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -2837,6 +2863,11 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
     NativeModelAdapter {
         loader: NormalLoaderType::Maincoder,
         architectures: &[CanonicalGgufArchitecture::Maincoder],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::MaionCoder,
+        architectures: &[CanonicalGgufArchitecture::MaionCoder],
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {

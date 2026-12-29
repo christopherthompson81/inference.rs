@@ -939,6 +939,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.PLM` | `'plm'` |
 | `NormalLoaderType.HRM_TEXT` | `'hrm-text'` |
 | `NormalLoaderType.MAINCODER` | `'maincoder'` |
+| `NormalLoaderType.MAION_CODER` | `'maion_coder'` |
 | `NormalLoaderType.CHATGLM` | `'chatglm'` |
 | `NormalLoaderType.BAICHUAN` | `'baichuan'` |
 | `NormalLoaderType.GPT_NEOX` | `'gpt_neox'` |

@@ -798,6 +798,11 @@ impl SupportedArch for NormalLoaderType {
                     ex!("GeneralReasoning/Relic-Y2K-20B-Chat"),
                 ],
             },
+            Self::MaionCoder => ArchMetadata {
+                families: &["MAI-Code-1.1-Flash"],
+                modalities: m,
+                examples: &[],
+            },
             Self::Ricursive => ArchMetadata {
                 families: &["Ripple"],
                 modalities: m,

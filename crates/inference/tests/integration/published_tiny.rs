@@ -665,6 +665,7 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "smallthinker",
         "grove_moe",
         "spark2_5",
+        "maion_coder",
         "hy3",
         "hy4",
         "hy4_flash",
@@ -2890,6 +2891,24 @@ async fn spark2_5() -> anyhow::Result<()> {
     .await
 }
 
+#[tokio::test]
+async fn maion_coder() -> anyhow::Result<()> {
+    let sliding = "sliding_attention";
+    check_published(Published {
+        name: "maion_coder",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_theta": 20_000.0}),
+            json!({"sliding_window": 9}),
+            json!({"layer_types": vec![sliding; 6]}),
+            json!({"num_experts_per_tok": 1}),
+        ],
+    })
+    .await
+}
+
 /// Zero units added to an expert until Q8_0's blocks fit its rows, which changes nothing it computes.
 fn padded_units(name: &str, wide: Tensor) -> anyhow::Result<Tensor> {
     let units = match name.contains("ffn_down") {
@@ -3027,8 +3046,17 @@ async fn windowed_layers_hold_the_prompt_chunks_of_offloaded_experts() -> anyhow
     if !devices().contains(&Some("cuda:0")) {
         return Ok(());
     }
+    for name in ["kolibri", "maion_coder"] {
+        offloaded_experts_answer_as_resident(name)
+            .await
+            .map_err(|error| error.context(name))?;
+    }
+    Ok(())
+}
+
+async fn offloaded_experts_answer_as_resident(name: &str) -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    quantized_experts("kolibri", dir.path())?;
+    quantized_experts(name, dir.path())?;
     let load = async |device: Option<&str>, cached: Option<usize>| -> anyhow::Result<Model> {
         let mut builder =
             GgufModelBuilder::new(dir.path().to_string_lossy(), vec![GGUF.to_string()])
@@ -3047,7 +3075,7 @@ async fn windowed_layers_hold_the_prompt_chunks_of_offloaded_experts() -> anyhow
         }
         Ok(builder.build().await?)
     };
-    let prompt = golden("kolibri")?.prompt;
+    let prompt = golden(name)?.prompt;
     let resident = greedy_decode(&load(None, None).await?, &prompt, OFFLOADED_TOKENS).await?;
     let offloaded = load(Some("cuda:0"), Some(2)).await?;
     let offloaded = greedy_decode(&offloaded, &prompt, OFFLOADED_TOKENS).await?;

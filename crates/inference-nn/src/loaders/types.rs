@@ -656,6 +656,13 @@ macro_rules! normal_loader_table {
                 loader: MaincoderLoader,
                 feature: "models-other",
             },
+            MaionCoder {
+                cli: "maion_coder",
+                hf: "MaionCoderForCausalLM",
+                model_type: "maion_coder",
+                loader: MaionCoderLoader,
+                feature: "models-other",
+            },
             ChatGlm {
                 cli: "chatglm",
                 hf: "ChatGLMModel" | "ChatGLMForConditionalGeneration",

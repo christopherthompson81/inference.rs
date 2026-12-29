@@ -49,6 +49,7 @@ pub mod jina_v3;
 pub mod k2_horizon;
 pub mod loaders;
 pub mod maincoder;
+pub mod maion_coder;
 pub mod maple;
 pub mod mellum;
 pub mod mimo_v2;
@@ -110,6 +111,7 @@ inference_nn::json_config!(
     refact::RefactConfig,
     chatglm::ChatGlmConfig,
     maincoder::MaincoderConfig,
+    maion_coder::MaionCoderConfig,
     grok::GrokConfig,
     nemotron::NemotronConfig,
     dbrx::DbrxConfig,

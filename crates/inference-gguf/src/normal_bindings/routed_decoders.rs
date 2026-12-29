@@ -1,5 +1,5 @@
-//! Tensor names of AFMoE, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE, Spark 2.5 and Ling, whose GGUF roles map
-//! to names of each one's own.
+//! Tensor names of AFMoE, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE, Spark 2.5, MAI-Code and Ling, whose GGUF
+//! roles map to names of each one's own.
 
 use anyhow::{Result, bail};
 use inference_nn::loaders::NormalLoaderType;
@@ -71,6 +71,13 @@ const SPARK2_5: Roles = &[
     ("attn_gate", "self_attn.g_proj"),
 ];
 
+const MAION_CODER: Roles = &[
+    ("post_attention_norm", "post_attention_layernorm"),
+    ("ffn_norm", "pre_feedforward_layernorm"),
+    ("post_ffw_norm", "post_feedforward_layernorm"),
+    ("ffn_latent_down", "mlp.latent_down_proj"),
+    ("ffn_latent_up", "mlp.latent_up_proj"),
+];
 const LING: Roles = &[
     ("attn_q", "attention.q_proj"),
     ("attn_k", "attention.k_proj"),
@@ -130,6 +137,7 @@ fn names(loader: &NormalLoaderType, architecture: CanonicalGgufArchitecture) -> 
         NormalLoaderType::SmallThinker => (SMALLTHINKER, None),
         NormalLoaderType::GroveMoe => (GROVEMOE, None),
         NormalLoaderType::Spark2_5 => (SPARK2_5, None),
+        NormalLoaderType::MaionCoder => (MAION_CODER, None),
         NormalLoaderType::BailingMoe
         | NormalLoaderType::BailingMoeV2
         | NormalLoaderType::SarvamMoe => (LING, Some(LING_BIAS)),
