@@ -39,9 +39,10 @@ STD = 0.3
 PRE_TOKENIZER = "gpt-4o"
 # llama.cpp's F32 against PyTorch's
 REFERENCE_TOLERANCE = 5e-5
-# the CPU runs its exact path, all in f32; CUDA's attention is in half precision
-TOLERANCE = {"cpu": 5e-5, "cuda:0": 2e-2}
-# another expert is another answer: f32 moves a router's score by 3e-6 at most, CUDA by 2e-3 at worst and 1e-3 at the median
+# the CPU's exact path is all f32 (1.8e-5 measured); CUDA's attention is in half precision (2.0e-2)
+TOLERANCE = {"cpu": 5e-5, "cuda:0": 3e-2}
+# f32 moves a router's score by 3e-6 at most; CUDA by 1.2e-3 at the median and 1.9e-3 at worst, so a seed that fails
+# there may have taken another expert, and is run on the CPU as well
 ROUTER_MARGIN = {"cpu": 2e-5, "cuda:0": 1e-3}
 MAX_SEEDS = 100
 TORCH_THREADS = 4
@@ -367,7 +368,7 @@ def reference(program, config, prompt_len, steps, work, clear):
             f"router margin {margin:.2g}",
             flush=True,
         )
-        return seed, weights, prompt, tokens, first_row, logits
+        return seed, margin, weights, prompt, tokens, first_row, logits
     sys.exit(
         f"no clear routes in {MAX_SEEDS} seeds: the best margin is {best:.2g} of {clear}"
     )
@@ -437,7 +438,7 @@ def compare(label, answer, expected):
 
 def write_fixture(program, work):
     config = with_layer_types(*SHAPES["small"][:2]) | {"seed": SEED}
-    _, weights, prompt, tokens, _, logits = reference(
+    _, _, weights, prompt, tokens, _, logits = reference(
         program, config, 24, llama_cpp.DECODE_STEPS, work, max(ROUTER_MARGIN.values())
     )
     config.pop("seed")
@@ -489,7 +490,7 @@ def main():
         ):
             for prompt_len, steps in lengths:
                 config = with_layer_types(base, full_every) | {"seed": seed}
-                seed, weights, *expected = reference(
+                seed, margin, weights, *expected = reference(
                     program, config, prompt_len, steps, work, ROUTER_MARGIN[args.device]
                 )
                 seed += 1
@@ -502,7 +503,17 @@ def main():
                         f"{shape}, {prompt_len} tokens and {steps} more, paged={paged}"
                     )
                     prefill, decode, same = compare(label, answer, expected)
-                    failed |= not same or max(prefill, decode) > TOLERANCE[args.device]
+                    if same and max(prefill, decode) <= TOLERANCE[args.device]:
+                        continue
+                    failed = True
+                    print(f"FAILED: seed {seed - 1}, router margin {margin:.2g}")
+                    if args.device != "cpu":
+                        # right here and thin there is likely a flipped route, wrong here is the model
+                        compare(
+                            "  the same model on the CPU",
+                            ours(file, "cpu", paged, expected[0], steps),
+                            expected,
+                        )
     sys.exit(failed)
 
 

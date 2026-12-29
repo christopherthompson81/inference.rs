@@ -115,5 +115,7 @@ precision; the committed fixture keeps the wider margin, as CUDA's tests read it
   reverse, 6.8; the wrong number of experts a row stops the offloaded run. Router weights that are not renormalized
   change nothing: the norm after the feed-forward takes out a token's scale.
 
-**Implication:** a CUDA run could still pick another expert than llama.cpp at a margin of 1e-3, though none did. Such a
-failure would be the margin's, to tell by the CPU's run of the same seed.
+**Implication:** a CUDA run could still pick another expert than llama.cpp at a margin of 1e-3, though none did. The margin
+stays, as few seeds clear a wider one; a failing run prints its seed and margin and scores the same model on
+the CPU's exact path: right there with a thin margin, it is likely a flipped route; wrong there, the model. CUDA's logit tolerance goes from 2e-2 to 3e-2, over the 2.0e-2 measured and far under
+what the breaks do. The renormalization stays uncaught: the norm behind it leaves almost nothing of it in the output.
