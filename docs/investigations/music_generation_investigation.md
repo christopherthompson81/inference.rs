@@ -1,0 +1,216 @@
+# Music generation: YuE2-3B and MiniMax-Music3
+
+Songs from lyrics and a description (#1713). Neither model is here yet, nor a route for them. Runs 1 to 5 are stage 1:
+licenses, architecture, fit, API and order. No weights were downloaded and no model was run; sizes come from configs, file
+lists and safetensors headers read by range request.
+
+## Run 1 - 2026-12-29 15:27
+
+Question: what do the publishers' own licenses allow, for the weights and for the code?
+
+Read: `LICENSE` and the card of `MiniMaxAI/MiniMax-Music3` (sha 1b525ccb), `LICENSE`, the card and the notices of
+`m-a-p/YuE2-3B` (sha 8f24312f), and `LICENSE`, `MODEL_LICENSE`, `THIRD_PARTY_NOTICES.md` and the README of
+github.com/multimodal-art-projection/YuE (1116bea7).
+
+### MiniMax-Music3: "MiniMax-Music3 Community License", weights and code together
+
+It is not Apache-2.0 and not CC BY-NC: conversions that say so are wrong (`chainlabs`, `Abiray`: apache-2.0; `molbal`:
+creativeml-openrail-m). The official repo's metadata names no license, which is probably where the disagreement starts.
+
+- Scope: "including the model weights, parameters, configuration files, inference code and associated documentation".
+- Grant: "to use, copy, modify, merge, publish, distribute, sublicense, and/or provide copies", with the notice kept.
+- Naming: "You shall prominently display "MiniMax-Music3" on the user interface of commercial product or service that
+  uses the Software."
+- Revenue: "separate, prior written authorization" once "the aggregate yearly revenue generated from such products and
+  services [...] exceeds 20 million US dollars".
+- Hosting (clause 4): whoever offers a service to third parties must "implement, maintain, test, and periodically review
+  reasonable and proportionate technical and organizational safeguards" against infringing and other violating outputs.
+- Use limits (Exhibit A, which MiniMax may update): among others no military use, no impersonation, and no publishing
+  "without clearly and prominently disclosing that such information and/or content is machine-generated".
+- Outputs: no claim of ownership and no grant either; the user carries the risk and indemnifies MiniMax.
+
+Code: the GitHub repo (`MiniMax-AI/MiniMax-Music3`) holds a README, figures and a caption-rewriting skill, with no
+license file, so nothing is taken from it. The model code is in diffusers (merged 2026-08-13, "Copyright 2026 The
+MiniMax Team and The HuggingFace Team", Apache-2.0). SGLang-Omni (Apache-2.0) has another, and llama.cpp (MIT) a third.
+
+### YuE2-3B and YuE2-Vae: weights CC BY-NC 4.0 plus a permission for individuals, code Apache-2.0
+
+- Weights: CC BY-NC 4.0, attribution naming YuE2, the model and its repo.
+- `MODEL_LICENSE` on GitHub (2026-09-16) adds what the Hugging Face copy lacks: "personal users, content creators and
+  musicians acting in an individual capacity" may "generate outputs, and [...] publish, distribute, sell, license or
+  otherwise monetize those outputs", and "the model licensors waive the NonCommercial restriction to the extent
+  necessary".
+- Companies: "does not authorize commercial use of the model weights by companies", who must ask for a license.
+- Outputs: "not subject to the model weights' NonCommercial restriction solely because they were generated with YuE2".
+  Credit is "optional". No "illegal, harmful, deceptive or otherwise unethical purposes" under the added permission.
+- Code: Apache-2.0 (GitHub `LICENSE`). Its VAE derives from stable-audio-tools (MIT) and BigVGAN's SnakeBeta (MIT).
+
+Implication: both can be ported from permissively licensed code, and we ship neither's weights. The docs must state both
+licenses, as they do for Fish Audio and OmniVoice. MiniMax is the one a company can use; YuE2 is not. This is a reading of
+the texts, not legal advice.
+
+## Run 2 - 2026-12-29 15:29
+
+Question: what are the stages, and which do we have?
+
+Read: llama.cpp at 525dba565 (`tools/mtmd/models/{music3-gen,yue2-gen,snake-vae}.cpp`,
+`conversion/{minimax_music3,yue2}.py`, `docs/multimodal/tts.md`), diffusers' `minimax_music3` modules, and YuE's
+`nar.py`, `protocol.py`, `sampling.py`. Shapes are from the safetensors headers.
+
+Both run at 25 frames a second, at most 9000 frames (6 minutes), and end the song themselves. Neither takes a target
+length, only a cap.
+
+### YuE2-3B (3.63 B parameters, bf16; VAE decoder 66 M, f32)
+
+| stage | what it is | here already | new |
+|---|---|---|---|
+| prompt | an instruction, `[Tags]`, the style, `[Lyrics]`, the lyrics | tiktoken vocabulary reading in core and `inference-gguf` | the protocol, `qwen.tiktoken` for this crate |
+| score | Qwen3 (28 layers of 2048, 16/8 heads) writes ABC notation, up to 4096 tokens; optional or supplied | `stack.rs` `Qwen3Stack`, `DecoderStack::forward_cached` | - |
+| codes | the same stack, one of 32,768 codes a frame; temperature 1, top-p 0.95, top-k 100 | as above, `utils.rs` `sample_token` | penalty by count over the last 50 tokens |
+| guidance | 1.0 with a score, 1.01 without; a second row only when not 1 | batched `forward_cached` | the loop |
+| flow | a second set of 28 layers over noise, each reading the first set's keys and values and its own; 32 midpoint steps, two passes each, no guidance | `DecoderStack::forward_block` over the filled `StackCache`, cut back each pass as VoxCPM2 does | time embedding, solver, weight names |
+| waveform | Oobleck decoder, 64 latents to 48 kHz stereo, strides 6 5 4 4 2 2, SnakeBeta | `dac.rs` `Decoder`, `weight_norm.rs`, the SnakeBeta in `qwen3_tts/codec.rs` | a layout, a SnakeBeta option, two output channels, tiles |
+
+The flow's fixed table `latent_pos_embed.pe` is in the checkpoint. Context is 24,576 positions; a song that does not fit
+is cut into chunks that do not see each other.
+
+### MiniMax-Music3 (8.6 B + 0.65 B + 2.43 B + 79 M)
+
+| stage | what it is | here already | new |
+|---|---|---|---|
+| prompt | cleaned caption and lyrics between special tokens, at most 5000 tokens | `tokenizer.json` | the cleaning rules |
+| semantic code | Qwen3-8B (36 layers of 4096), 16,384 codes; guidance 1.5 over two rows, top-k 50 of the conditioned row | `Qwen3Stack`, batched `forward_cached` | the loop |
+| 7 residual codes | 4 layers of 4096, learned positions, no rotation, 7 passes a frame, guidance 1.5 | `DecoderStack` with `learned_positions`; `qwen3_tts/talker.rs` `CodePredictor` is the same idea | weight names, the frame loop |
+| condition | the 8 hidden states of a frame mixed by learned weights, a convolution, nearest resampling 25 to 86.13 Hz | plain layers | small |
+| flow | 36 bidirectional layers of 2048, LayerNorm, gated SiLU, half of each head rotated; 30 Euler steps, guidance 1.7 | `RopeKind::Partial`, `forward_bidirectional`, or the pieces in `bidirectional.rs` | windows of 200 frames every 100, blended over 172 latents |
+| waveform | DAC decoder over 2 x 64 latents, strides 8 8 4 2, 44.1 kHz stereo | `dac.rs` `Decoder` (same widths as Dia's) | a third naming layout, the 64 to 1024 projection |
+
+The card says 32 kHz. The decoder makes 44.1 kHz (`vocoder/config.json`); the publisher's recommended server resamples
+to 32, while diffusers and llama.cpp return 44.1. We should return 44.1.
+
+Not checked: that `DecoderSpec` can express the MiniMax flow's biased MLP beside unbiased attention with its fused
+`ff_in`, and that YuE2's second layer set loads by renaming alone. Both are the first thing to try in stage 2.
+
+## Run 3 - 2026-12-29 15:30
+
+Question: what is the smallest published form that proves each port, and does it fit?
+
+K/V in bf16: YuE2 114,688 bytes a position, 2.63 GiB at 24,576. MiniMax 147,456, 2.81 GiB for two rows of 10,240.
+"Total" adds K/V at the longest song to the weights, without activations or the CUDA context.
+
+| form | download | weights | total | 16 GB (15.9 GiB) | 24 GB less 2 |
+|---|---|---|---|---|---|
+| YuE2, publisher's bf16 + VAE | 7.79 GB | 7.0 GiB | 9.6 GiB | yes | yes |
+| YuE2, audio.cpp q8_0 + VAE f32 | 4.79 GB | 4.5 GiB | 7.1 GiB | yes | yes |
+| MiniMax, publisher's (diffusers layout) | 28.51 GB | 22.0 GiB at bf16 | 24.8 GiB | no | no, all loaded at once |
+| MiniMax, audio.cpp q8_0 parts | 13.5 GB | 12.6 GiB | 15.4 GiB | no at full length, too tight | yes |
+| MiniMax, audio.cpp q4_k parts | 9.3 GB | 8.7 GiB | 11.5 GiB | yes, by estimate | yes |
+
+The publisher measures YuE2 at 11.0 to 11.2 GiB peak on a 24 GB card and 14.08 GiB at the maximum context, so bf16 should
+fit the 16 GB card, closely at the maximum. MiniMax's bf16 could run on 24 GB by loading the language model and the flow
+in turn, which we do not do for speech models today.
+
+We read audio.cpp's container already (#747), but these MiniMax files are one per part and their headers were not opened.
+/mnt/data has 192 GB free. MiniMax's reference needs the 28.5 GB form, just under the 30 GB limit.
+
+Implication: YuE2 is proven at full precision against its own code on either card. MiniMax needs quantized parts from the
+start, or a CPU run for parity.
+
+## Run 4 - 2026-12-29 15:30
+
+Question: how should a request carry lyrics, a style and a length?
+
+### What exists
+
+`/v1/audio/speech` takes `SpeechGenerationRequest` (`inference-protocol/src/openai.rs`): `input`, `voice`,
+`instructions`, `language`, `reference_audio`, `reference_text`, `speed`, `phonemes`, `seed`, `response_format` (WAV or
+16-bit PCM), `timestamps`. The server, C ABI (`inference_speech_generation`) and SDKs all call
+`Engine::speech_generation`, and the pipeline makes the whole clip in one engine step.
+
+| server | route | lyrics | style | length |
+|---|---|---|---|---|
+| SGLang-Omni (both models; MiniMax's card recommends it) | `/v1/audio/speech` | `input` | `instructions` | `max_new_tokens`, in frames |
+| llama.cpp | `/tts`, `/v1/audio/speech` | `[Lyrics]` inside `input` | `[Tags]` inside `input` | `n_predict` |
+| LocalAI | `/v1/sound-generation` | `lyrics` | `caption` | `duration_seconds` |
+| ElevenLabs | `/v1/music` | in `prompt` or a plan | `prompt` | `music_length_ms` |
+| MiniMax hosted | `/v1/music_generation` | `lyrics` | `prompt` | none |
+| ACE-Step | `/release_task`, polled | `lyrics` | `prompt` | `audio_duration` |
+| vLLM-Omni (no lyrics) | `/v1/audio/generate` | - | `input` | `audio_length` |
+
+There is no common standard and OpenAI has no music route. `prompt` for the style beside `lyrics` is the commonest pair
+(MiniMax's own API, ACE-Step, diffusers).
+
+### Recommendation: a new route, `POST /v1/audio/music`
+
+```
+curl http://localhost:1234/v1/audio/music -H 'Content-Type: application/json' -o song.wav -d '{
+  "model": "m-a-p/YuE2-3B",
+  "prompt": "Gentle acoustic pop, warm female vocals, piano and guitar",
+  "lyrics": "[Verse]\nMorning light is shining through\n[Chorus]\nEvery road leads back to you",
+  "max_duration": 120,
+  "seed": 7
+}'
+```
+
+```
+HTTP/1.1 200 OK
+Content-Type: audio/wav; rate=48000; channels=2
+X-Finish-Reason: stop
+
+<WAV bytes>
+```
+
+| field | meaning |
+|---|---|
+| `prompt` | the style: genre, mood, voice, instruments; required |
+| `lyrics` | the words, with `[Verse]`-style tags on lines of their own; MiniMax refuses a request without them |
+| `max_duration` | a cap in seconds, up to 360; unset, the model's own limit. The song may end sooner, and one that hits the cap is cut off there (`X-Finish-Reason: length`) |
+| `seed`, `response_format` | as for speech: `wav` or `pcm` |
+| `guidance_scale`, `steps` | the names the image routes use; unset, the model's own |
+| `score_mode`, `score` | YuE2 only: `full`, `melody` or `off`, and an ABC score to follow in place of the model's own |
+| `details` | answers with JSON instead: `{"audio": "<base64>", "content_type", "duration", "finish_reason", "score"}`, as `timestamps` does for speech |
+
+A field the loaded model has no use for is an error, not ignored: a wait of a minute is too long to learn it was dropped.
+A speech model on this route, or a music model on the speech route, is an error naming the right route.
+
+The other surfaces take the same body: `Engine::music_generation(MusicGenerationRequest)`; C ABI
+`inference_music_generation(engine, request, request_len, &blob)`, as for speech; Python
+`engine.music_generation({...})`; C# and Rust likewise. Models would report the category `music`.
+
+### Rejected
+
+- Fields on `/v1/audio/speech` (SGLang-Omni's way). It works with no new route, but `input` would mean lyrics for two
+  models and text for the rest, seven speech fields would mean nothing, and the length needs a new field anyway. Its
+  merit is that MiniMax's published example would nearly work; accepting that form as well is an open decision.
+- `[Tags]` and `[Lyrics]` inside `input` (llama.cpp's way): a format to learn, and text that must be escaped.
+- `/v1/music` with ElevenLabs' names: their request has no lyrics field, so it would look compatible and not be.
+- `/v1/jobs`: made for work that takes the GPU to itself with its own models. It fits batches of songs and progress
+  later, over the same engine call, but it is not in the C ABI.
+
+## Run 5 - 2026-12-29 15:30
+
+Question: which first, in what steps, and what can go wrong?
+
+YuE2 first: a quarter of the download, full precision fits both cards, its reference is Apache-2.0 and its flow is a call
+the shared stack already has. The API is the same for both, so MiniMax then adds a model and no surface. The argument for
+the other order is the license: MiniMax is the one a company may use.
+
+1. YuE2 on a tiny checkpoint against the publisher's code: prompt, both decoding loops, flow, VAE; then the real weights.
+2. The route, engine call, C ABI, SDKs, CLI, docs with both licenses, and stopping when the client leaves.
+3. YuE2 speed and the audio.cpp GGUFs.
+4. MiniMax on a tiny checkpoint against diffusers, then its q4_k parts on the GPU.
+5. Later: progress, streaming by window, a web UI form.
+
+Size, from VoxCPM2's 1170 lines of model code: about as much for YuE2, somewhat more for MiniMax. A guess.
+
+Risks:
+
+- One request holds its engine for the whole song. The publisher's 71 s for a 215 s song on a 4090 is with CUDA graphs,
+  and nothing in our speech crate or pipeline uses them, so expect ours to be slower at first. The speech pipeline has no
+  cancellation, so a dropped client would leave the GPU busy; step 2 needs one.
+- YuE2's samplers differ from ours in small ways (a penalty raised to the count, guidance subtracted in bf16 before the
+  softmax). They change the song, not only its last bits.
+- Whole-song equality with a reference is not testable beyond the first differing draw. Parity has to be by stage with the
+  codes and the noise given, and quality by ear.
+- A 6-minute WAV is 63 to 69 MB, a third more as base64. We encode neither MP3 nor FLAC.
+- MiniMax makes up to 8 language model passes a frame and 60 flow passes a window; its speed here is unknown.
