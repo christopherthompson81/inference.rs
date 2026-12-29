@@ -14,6 +14,7 @@ use inference_models_speech::outetts::OuteTts;
 use inference_models_speech::pocket_tts::{
     LANGUAGES_DIR, PHONON_VOICE_FILE, PocketTts, PocketTtsSampling, VOICES_DIR,
 };
+use inference_models_speech::voxcpm2::VoxCpm2;
 use inference_models_speech::wavtokenizer::WavTokenizer;
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_tensor::{DType, Device};
@@ -27,6 +28,7 @@ use crate::{
     phonon_tiny,
     pocket_tts_tiny::{KEPT_LATENTS, signed},
     speech_drawn::{samples_off_by, uniform},
+    voxcpm2_tiny,
 };
 
 const POCKET_TTS_ENV: &str = "INFERENCE_TEST_POCKET_TTS";
@@ -41,6 +43,7 @@ const CHATTERBOX_FLASH_ENV: &str = "INFERENCE_TEST_CHATTERBOX_FLASH";
 const PERTH_ENV: &str = "INFERENCE_TEST_PERTH";
 // a folder of both published sizes of 500M and `interface`, the codec's repo
 const OUTETTS_ENV: &str = "INFERENCE_TEST_OUTETTS";
+const VOXCPM2_ENV: &str = "INFERENCE_TEST_VOXCPM2";
 const GOLDENS: &str = "speech.json";
 // of the largest sample
 const SAMPLES_TOL: f32 = 1e-2;
@@ -54,6 +57,8 @@ const KEPT: usize = 997;
 // the values of the first 16 frames: CUDA's attention rounds to f16, which feeding each frame back then multiplies, in
 // the authors' code as here
 const OPENING: usize = 16 * 32;
+const VOXCPM2_CPU_TOL: f32 = 1e-3;
+const VOXCPM2_GPU_TOL: f32 = 1e-2;
 // the tokens of each part whose logits are compared one by one; the greedy choice is compared to the end
 const OUTETTS_OPENING: usize = 40;
 // twice what CUDA's rounding moves a logit, as a part of the largest
@@ -621,6 +626,66 @@ fn outetts_speaks_as_its_code() -> anyhow::Result<()> {
                 let off = samples_off_by(&samples, said.stride, &said.samples)?;
                 check(format!("samples of {:.20}", said.text), off, SAMPLES_TOL);
             }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct VoxCpm2Golden {
+    clip: VoxCpm2Clip,
+    said: Vec<voxcpm2_tiny::Said>,
+}
+
+#[derive(serde::Deserialize)]
+struct VoxCpm2Clip {
+    samples: Vec<f32>,
+    rate: u32,
+    text: String,
+    stride: usize,
+    latents: Vec<f32>,
+}
+
+#[test]
+fn voxcpm2_speaks_as_its_code() -> anyhow::Result<()> {
+    // the default f16 cache rounds, and each patch is fed back
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Some((root, golden)) = goldens::<VoxCpm2Golden>(VOXCPM2_ENV)? else {
+        return Ok(());
+    };
+    let clip = SpeechReference {
+        pcm: golden.clip.samples,
+        sample_rate: golden.clip.rate,
+        text: Some(golden.clip.text),
+    };
+    let mut failures = Vec::new();
+    for device in devices() {
+        let model = VoxCpm2::load(&root, DType::F32, &device)?;
+        // as in the tiny one, f16 attention can move a later patch by half its size, and so can as much noise the package
+        let (tol, patches) = if device.is_cpu() {
+            (VOXCPM2_CPU_TOL, usize::MAX)
+        } else {
+            (VOXCPM2_GPU_TOL, 1)
+        };
+        let heard = model
+            .heard(&clip.pcm, true)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let off = samples_off_by(&heard, golden.clip.stride, &golden.clip.latents)?;
+        eprintln!("{device:?}: the clip off by {off}");
+        if off > tol {
+            failures.push(format!("{device:?}: the clip off by {off}"));
+        }
+        let setting = voxcpm2_tiny::Setting {
+            clip: &clip,
+            most: None,
+            patches,
+            alone: false,
+            tol,
+        };
+        for said in &golden.said {
+            failures.extend(voxcpm2_tiny::failures(&model, said, &setting)?);
         }
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));

@@ -14,9 +14,9 @@ use crate::weight_norm::{
 
 // DAC's Snake guards a zero alpha
 const SNAKE_EPS: f64 = 1e-9;
-const DILATIONS: [usize; 3] = [1, 3, 9];
+pub(crate) const DILATIONS: [usize; 3] = [1, 3, 9];
 
-fn snake(channels: usize, vb: VarBuilder) -> Result<Snake1d> {
+pub(crate) fn snake(channels: usize, vb: VarBuilder) -> Result<Snake1d> {
     Snake1d::new(vb.get((1, channels, 1), "alpha")?, SNAKE_EPS)
 }
 

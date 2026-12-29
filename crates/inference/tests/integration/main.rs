@@ -147,6 +147,7 @@ mod ultravox_tiny;
 mod uqff_reload_tiny;
 mod vibevoice_asr_tiny;
 mod vibevoice_streaming_tiny;
+mod voxcpm2_tiny;
 mod voxlingua_tiny;
 mod voxtral_chat_tiny;
 mod voxtral_tiny;

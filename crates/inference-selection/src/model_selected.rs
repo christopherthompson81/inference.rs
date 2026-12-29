@@ -12,7 +12,8 @@ use inference_core::{
 #[derive(Debug, Clone, Default, PartialEq, inference_json::FromJson, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpeechGenerationSpec {
-    /// Dia's audio tokens, OuteTTS's for each part of a text, Chatterbox's 40 ms ones, or Qwen3-TTS's and LFM2-Audio's 80 ms frames.
+    /// Dia's audio tokens, OuteTTS's for each part of a text, Chatterbox's 40 ms ones, Qwen3-TTS's and LFM2-Audio's 80 ms frames, or
+    /// VoxCPM2's 160 ms ones.
     #[serde(default)]
     pub max_tokens: Option<usize>,
     /// Classifier-free guidance strength.
@@ -24,7 +25,7 @@ pub struct SpeechGenerationSpec {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub top_k: Option<usize>,
-    /// OmniVoice's passes over the utterance, Pocket TTS's or Phonon's steps for a frame, or Chatterbox's for the mels.
+    /// OmniVoice's passes over the utterance, Pocket TTS's, Phonon's or VoxCPM2's steps for a frame, or Chatterbox's for the mels.
     #[serde(default)]
     pub steps: Option<usize>,
     /// How expressive Chatterbox is, 0.5 being its own default and 1.0 dramatic.
@@ -50,6 +51,7 @@ impl SpeechGenerationSpec {
             SpeechLoaderType::OmniVoice => SpeechGenerationConfig::omnivoice_default(),
             SpeechLoaderType::Chatterbox => SpeechGenerationConfig::chatterbox_default(),
             SpeechLoaderType::OuteTts => SpeechGenerationConfig::outetts_default(),
+            SpeechLoaderType::VoxCpm2 => SpeechGenerationConfig::voxcpm2_default(),
             SpeechLoaderType::Lfm2Audio => SpeechGenerationConfig::lfm2_audio_default(),
         };
         match &mut config {
@@ -97,6 +99,12 @@ impl SpeechGenerationSpec {
                 set(&mut sampling.temperature, self.temperature);
                 set(&mut sampling.top_k, self.top_k);
                 set(&mut sampling.top_p, self.top_p);
+            }
+            SpeechGenerationConfig::VoxCpm2 { sampling } => {
+                set(&mut sampling.steps, self.steps);
+                set(&mut sampling.guidance_scale, self.cfg_scale);
+                set(&mut sampling.temperature, self.temperature);
+                set(&mut sampling.max_patches, self.max_tokens);
             }
             SpeechGenerationConfig::Lfm2Audio {
                 temperature,

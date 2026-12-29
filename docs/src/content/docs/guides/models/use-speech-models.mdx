@@ -1,6 +1,6 @@
 ---
 title: Speech models
-description: Parakeet, Whisper, Cohere Transcribe 1 and 2, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, Phonon, OuteTTS, Qwen3-TTS, OmniVoice and Chatterbox (the last three with voice cloning) for text-to-speech.
+description: Parakeet, Whisper, Cohere Transcribe 1 and 2, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, Phonon, OuteTTS, Qwen3-TTS, OmniVoice, Chatterbox and VoxCPM2 (the last four with voice cloning) for text-to-speech.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
@@ -60,11 +60,13 @@ inference.rs supports these speech-related model families:
 - **Chatterbox**: Resemble AI's text-to-speech, in English or 22 other languages, in its own voice or one cloned from a clip, its
   output watermarked, also served via `/v1/audio/speech`. Its smaller Turbo and Nano speak English and act out tags such as
   `[laugh]`.
+- **VoxCPM2**: OpenBMB's 48 kHz text-to-speech in 30 languages, in a voice described in words or cloned from a clip,
+  also served via `/v1/audio/speech`.
 - **OuteTTS**: OuteAI's text-to-speech in English, German and French over the WavTokenizer codec, also served via
   `/v1/audio/speech`.
 
 VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime are classified as multimodal models because audio is an input modality. Parakeet,
-Whisper and Cohere Transcribe (1 and 2) are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Phonon, Qwen3-TTS, OmniVoice, Chatterbox and OuteTTS are dedicated speech models.
+Whisper and Cohere Transcribe (1 and 2) are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Phonon, Qwen3-TTS, OmniVoice, Chatterbox, VoxCPM2 and OuteTTS are dedicated speech models.
 
 ## Parakeet: speech recognition
 
@@ -1486,6 +1488,53 @@ Chatterbox's holds the English T3 and two multilingual ones. As with the origina
 in F32. Turbo's holds the built-in voice and nothing that hears a clip, so it refuses `reference_audio`. The watermark's network
 is in neither, and downloads (or loads from beside the GGUF) as above. The GGUF conversions others publish share no layout, and
 are refused.
+
+## VoxCPM2: text to speech with voice cloning
+
+```bash
+inference serve -m openbmb/VoxCPM2
+```
+
+VoxCPM2 loads from its release: `config.json`, `model.safetensors`, `tokenizer.json` and the codec, `audiovae.pth`
+(5 GB in all). It has no speech tokens: two language models over text and audio give a flow the state from which it
+draws each 160 ms of the codec's latents, and the codec turns those into 48 kHz audio.
+
+It speaks Arabic, Burmese, Chinese (and nine of its dialects), Danish, Dutch, English, Finnish, French, German, Greek,
+Hebrew, Hindi, Indonesian, Italian, Japanese, Khmer, Korean, Lao, Malay, Norwegian, Polish, Portuguese, Russian,
+Spanish, Swahili, Swedish, Tagalog, Thai, Turkish and Vietnamese, and tells the language from the text.
+
+Request fields VoxCPM2 reads:
+
+- `instructions`: the voice and how it speaks, in words (`A young woman, gentle and slow`). They also set the manner of a
+  cloned voice.
+- `reference_audio`: a clip of the voice to clone. It needs no transcript.
+- `reference_text`: what the clip says. The model then speaks on from the clip, which keeps closest to it, and takes no
+  `instructions`.
+- `seed`: repeats a request's audio.
+
+With neither a clip nor `instructions` each seed speaks in a voice of its own. `language`, `speed` and `phonemes` are
+refused. Numbers and abbreviations are read as the model finds them; write out those that must be read a certain way.
+Speech that runs on far past its text is drawn again, up to three times in all, as in the authors' code.
+
+```bash
+curl http://localhost:1234/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"model\": \"default\",
+    \"input\": \"The quick brown fox jumps over the lazy dog.\",
+    \"reference_audio\": \"$(base64 -w0 voice.wav)\",
+    \"response_format\": \"wav\"
+  }" \
+  --output out.wav
+```
+
+The spec's `generation` sets `steps` (10), `cfg_scale` (2.0), `temperature` (1.0, the scale of the noise each patch
+starts from) and `max_tokens` (4096 patches of 160 ms; a request's text, clip and speech share 8192 positions).
+On an RTX 3090 it takes 0.16 to 0.3 seconds for each second of audio and 6 GB of memory; on a desktop CPU ten seconds or
+more, and 14 GB.
+
+The weights and code are licensed Apache 2.0. The authors forbid using a cloned voice to impersonate or deceive, and ask
+that generated speech be labelled as such; neither their code nor this one marks the audio.
 
 ## OuteTTS: text to speech
 

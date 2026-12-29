@@ -16784,7 +16784,7 @@
               "string",
               "null"
             ],
-            "description": "How to speak: tone, emotion, pace (Qwen3-TTS 1.7B); a VoiceDesign model reads the voice itself from it, and\nOmniVoice reads it as tags (`female, low pitch, british accent`).\nOther models ignore it."
+            "description": "How to speak: tone, emotion, pace (Qwen3-TTS 1.7B); a VoiceDesign model reads the voice itself from it, and\nOmniVoice reads it as tags (`female, low pitch, british accent`), VoxCPM2 as a description of either.\nOther models ignore it."
           },
           "language": {
             "type": [
@@ -16810,7 +16810,7 @@
               "string",
               "null"
             ],
-            "description": "A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base,\nOmniVoice, Chatterbox)."
+            "description": "A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base,\nOmniVoice, Chatterbox, VoxCPM2)."
           },
           "reference_text": {
             "type": [
@@ -16879,7 +16879,7 @@
               "integer",
               "null"
             ],
-            "description": "Dia's audio tokens, OuteTTS's for each part of a text, Chatterbox's 40 ms ones, or Qwen3-TTS's and LFM2-Audio's 80 ms frames.",
+            "description": "Dia's audio tokens, OuteTTS's for each part of a text, Chatterbox's 40 ms ones, Qwen3-TTS's and LFM2-Audio's 80 ms frames, or\nVoxCPM2's 160 ms ones.",
             "minimum": 0
           },
           "speed": {
@@ -16895,7 +16895,7 @@
               "integer",
               "null"
             ],
-            "description": "OmniVoice's passes over the utterance, Pocket TTS's or Phonon's steps for a frame, or Chatterbox's for the mels.",
+            "description": "OmniVoice's passes over the utterance, Pocket TTS's, Phonon's or VoxCPM2's steps for a frame, or Chatterbox's for the mels.",
             "minimum": 0
           },
           "temperature": {
@@ -16932,6 +16932,7 @@
           "omnivoice",
           "chatterbox",
           "outetts",
+          "voxcpm2",
           "lfm2_audio"
         ]
       },
