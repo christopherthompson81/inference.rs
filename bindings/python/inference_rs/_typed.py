@@ -257,6 +257,20 @@ class Engine:
         """A streamed transcription of 16-bit mono PCM pushed as it arrives, on a cache-aware streaming model."""
         return self.json.transcription_session(to_json(request))
 
+    def open_audio_buffer(self, request: types.AudioBufferRequest | str = "{}") -> types.AudioBufferObject:
+        """A clip to push while it is recorded; a chat request names its url in an audio_url part."""
+        return from_json(types.AudioBufferObject, self.json.open_audio_buffer(to_json(request)))
+
+    def push_audio_buffer(self, buffer_id: str, audio: bytes) -> types.AudioBufferObject:
+        """Little-endian 16-bit mono PCM at the buffer's sample_rate; the buffer, once it is encoded."""
+        return from_json(types.AudioBufferObject, self.json.push_audio_buffer(buffer_id, audio))
+
+    def get_audio_buffer(self, buffer_id: str) -> types.AudioBufferObject:
+        return from_json(types.AudioBufferObject, self.json.get_audio_buffer(buffer_id))
+
+    def delete_audio_buffer(self, buffer_id: str) -> types.AudioBufferDeleted:
+        return from_json(types.AudioBufferDeleted, self.json.delete_audio_buffer(buffer_id))
+
     def diarization(self, audio: bytes, request: types.DiarizationRequest | str = "{}") -> Blob:
         """Who speaks when in encoded audio, in the request's response_format (the blob's MIME type names it)."""
         return self.json.diarization(to_json(request), audio)

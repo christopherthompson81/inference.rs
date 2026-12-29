@@ -8,7 +8,7 @@ const FFI_SOURCES: [&str; 3] = [
 ];
 
 // Methods the ABI covers some other way, or that a binding has no use for.
-const NOT_EXPORTED: [(&str, &str); 13] = [
+const NOT_EXPORTED: [(&str, &str); 14] = [
     (
         "with_media_fetcher",
         "a binding fetches media itself and passes the bytes as attachments",
@@ -16,6 +16,10 @@ const NOT_EXPORTED: [(&str, &str); 13] = [
     (
         "embed_parts",
         "media a Rust caller decoded; an embeddings request's parts name theirs by URL",
+    ),
+    (
+        "push_audio_buffer",
+        "a Rust caller's float samples; a binding pushes 16-bit PCM",
     ),
     (
         "chat_events",

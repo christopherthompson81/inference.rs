@@ -658,6 +658,62 @@ pub unsafe extern "C" fn inference_speech_generation(
     }
 }
 
+entry_points! {
+    /// Safety: as for `inference_chat`.
+    json inference_audio_buffer_open => |engine, request| {
+        engine.open_audio_buffer_json(request).map_err(api_failure)
+    };
+    /// Safety: `engine` is a live handle, `buffer_id` valid for `buffer_id_len` bytes, `out_response` valid for a
+    /// write.
+    audio_buffer_call(buffer_id, buffer_id_len) inference_audio_buffer_get => BlockingEngine::audio_buffer_json;
+    /// Safety: as for `inference_audio_buffer_get`.
+    audio_buffer_call(buffer_id, buffer_id_len) inference_audio_buffer_delete =>
+        BlockingEngine::delete_audio_buffer_json;
+}
+
+unsafe fn audio_buffer_call(
+    engine: *const inference_engine,
+    buffer_id: *const c_char,
+    buffer_id_len: usize,
+    out_response: *mut *mut inference_string,
+    call: impl FnOnce(&BlockingEngine, &str) -> Result<String, ApiError>,
+) -> inference_status {
+    unsafe {
+        id_call(
+            engine,
+            (buffer_id, buffer_id_len, "buffer_id"),
+            (out_response, "out_response"),
+            |engine, id| call(engine, id).map(string_handle).map_err(api_failure),
+        )
+    }
+}
+
+/// Safety: as for `inference_audio_buffer_get`, with `audio` valid for `audio_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn inference_audio_buffer_push(
+    engine: *const inference_engine,
+    buffer_id: *const c_char,
+    buffer_id_len: usize,
+    audio: *const u8,
+    audio_len: usize,
+    out_response: *mut *mut inference_string,
+) -> inference_status {
+    unsafe {
+        id_call(
+            engine,
+            (buffer_id, buffer_id_len, "buffer_id"),
+            (out_response, "out_response"),
+            |engine, id| {
+                let audio = arg_bytes(audio.cast::<c_char>(), audio_len, "audio")?;
+                engine
+                    .push_audio_buffer_pcm16_json(id, audio)
+                    .map(string_handle)
+                    .map_err(api_failure)
+            },
+        )
+    }
+}
+
 /// Safety: as for `inference_chat`; `out_session` receives a handle the caller frees with
 /// `inference_transcription_session_free`.
 #[unsafe(no_mangle)]

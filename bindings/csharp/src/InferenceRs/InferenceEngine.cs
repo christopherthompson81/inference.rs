@@ -541,6 +541,42 @@ public sealed unsafe class InferenceEngine : IDisposable
         return new TranscriptionSession(new TranscriptionSessionHandle(session, _handle));
     }
 
+    /// <summary>Opens a clip to push while it is recorded; a chat request names its <c>url</c> in an <c>audio_url</c> part.</summary>
+    public string OpenAudioBuffer(string requestJson = "{}")
+    {
+        using var engine = Borrow();
+        using var request = new PinnedBytes(requestJson);
+        var status = NativeMethods.inference_audio_buffer_open(engine.Handle, request.Pointer, request.Length, out var response);
+        return Text(status, response, nameof(NativeMethods.inference_audio_buffer_open));
+    }
+
+    /// <summary>Adds little-endian 16-bit mono PCM at the buffer's <c>sample_rate</c>, and returns the buffer once it is encoded.</summary>
+    public string PushAudioBuffer(string bufferId, byte[] audio)
+    {
+        using var engine = Borrow();
+        using var id = new PinnedBytes(bufferId);
+        using var bytes = new PinnedBytes(audio);
+        var status = NativeMethods.inference_audio_buffer_push(
+            engine.Handle, id.Pointer, id.Length, bytes.Pointer, bytes.Length, out var response);
+        return Text(status, response, nameof(NativeMethods.inference_audio_buffer_push));
+    }
+
+    public string GetAudioBuffer(string bufferId)
+    {
+        using var engine = Borrow();
+        using var id = new PinnedBytes(bufferId);
+        var status = NativeMethods.inference_audio_buffer_get(engine.Handle, id.Pointer, id.Length, out var response);
+        return Text(status, response, nameof(NativeMethods.inference_audio_buffer_get));
+    }
+
+    public string DeleteAudioBuffer(string bufferId)
+    {
+        using var engine = Borrow();
+        using var id = new PinnedBytes(bufferId);
+        var status = NativeMethods.inference_audio_buffer_delete(engine.Handle, id.Pointer, id.Length, out var response);
+        return Text(status, response, nameof(NativeMethods.inference_audio_buffer_delete));
+    }
+
     /// <summary>Who speaks when in encoded audio; the blob's MIME type names the response format (JSON or RTTM).</summary>
     public Blob Diarization(string requestJson, byte[] audio)
     {

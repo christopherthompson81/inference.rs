@@ -256,6 +256,7 @@ STREAMING_DIR = "parakeet_streaming"
 SILERO_DIR = "silero"
 LANGUAGE_ID_DIR = "language_id"
 DIARIZATION_DIR = "diarization"
+FISH_REALTIME_DIR = "fish_realtime"
 TONE_RATE = 16000
 TONE_HZ = 440.0
 
@@ -344,6 +345,40 @@ class TranscriptionTest(unittest.TestCase):
             with self.assertRaises(ir.InferenceError) as refused:
                 engine.transcription_session("{}")
             self.assertEqual(refused.exception.status, ir.Status.INVALID_REQUEST)
+
+    def test_a_chat_request_names_an_audio_buffer(self):
+        model = os.environ.get(MODEL_VARIABLE)
+        if not model:
+            self.skipTest(f"{MODEL_VARIABLE} is not set")
+        spec = json.dumps(
+            {
+                "model": {"MultimodalPlain": {"model_id": os.path.join(model, FISH_REALTIME_DIR), "dtype": "f32"}},
+                "runtime": {"device": "cpu"},
+            }
+        )
+
+        def answer(engine, url):
+            content = [{"type": "audio_url", "audio_url": {"url": url}}, {"type": "text", "text": "Hi"}]
+            request = ir.types.ChatCompletionRequest(
+                model="default", messages=[{"role": "user", "content": content}], max_tokens=6, temperature=0.0, top_k=1
+            )
+            return engine.chat(request).choices[0].message
+
+        with ir.Engine(spec) as engine:
+            buffer = engine.open_audio_buffer()
+            pcm = tone_pcm16()
+            for i in range(0, len(pcm), PCM_PIECE):
+                engine.push_audio_buffer(buffer.id, pcm[i : i + PCM_PIECE])
+            self.assertEqual(engine.get_audio_buffer(buffer.id).duration, 1.0)
+            whole = "data:audio/wav;base64," + base64.b64encode(tone_wav()).decode()
+            self.assertEqual(answer(engine, buffer.url), answer(engine, whole))
+            with self.assertRaises(ir.InferenceError) as late:
+                engine.push_audio_buffer(buffer.id, pcm[:2])
+            self.assertEqual(late.exception.status, ir.Status.INVALID_REQUEST)
+            self.assertTrue(engine.delete_audio_buffer(buffer.id).deleted)
+            with self.assertRaises(ir.InferenceError) as gone:
+                engine.get_audio_buffer(buffer.id)
+            self.assertEqual(gone.exception.status, ir.Status.NOT_FOUND)
 
     def test_voice_activity_finds_the_speech(self):
         model = os.environ.get(MODEL_VARIABLE)
