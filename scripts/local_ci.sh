@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Canonical local checks with fixed package/feature sets: scripts/local_ci.sh [--lint] [--tests] [--cuda] [--metal]
-# [--vulkan] [--slim] [--docs|--docs-all] [--bindings] [--size|--size-update] [--filter=EXPR]. Real-checkpoint tests are
-# not run here:
-# scripts/deep_checks.sh runs them on request.
+# [--vulkan] [--gaps] [--slim] [--docs|--docs-all] [--bindings] [--size|--size-update] [--filter=EXPR]. Real-checkpoint
+# tests are not run here: scripts/deep_checks.sh runs them on request.
 # --metal is the macOS counterpart of --cuda: the metal-only code paths are invisible to a CPU or CUDA lint.
 # --vulkan lints vulkan-kernel-kit, inference-vulkan, inference-tensor and the SDK with the `vulkan` feature and runs the
 # Vulkan tests (needs glslc; the GPU tests skip without a device).
+# --gaps checks the CUDA and Vulkan gap lists on every GPU model here, the cards side by side: the other modes test one
+# card, and a list holds for all of a vendor's. Run it after changing a kernel, a gap list or a limit.
 # --slim lints inference-core with no model families and with each family alone, so feature gates stay intact; it is
 # skipped when nothing inference-core builds on differs from origin/master.
 # With --cuda, the GPU-bound CUDA suite runs in the background while the CPU lint and tests run; the binding tests run
@@ -30,6 +31,7 @@ tests=0
 cuda=0
 metal=0
 vulkan=0
+gaps=0
 slim=0
 docs=0
 docs_all=0
@@ -45,6 +47,7 @@ for arg in "$@"; do
         --cuda) cuda=1 ;;
         --metal) metal=1 ;;
         --vulkan) vulkan=1 ;;
+        --gaps) gaps=1 ;;
         --slim) slim=1 ;;
         --docs) docs=1 ;;
         --docs-all) docs=1 docs_all=1 ;;
@@ -56,7 +59,7 @@ for arg in "$@"; do
         *) echo "unknown option $arg" >&2; exit 2 ;;
     esac
 done
-[[ $((lint + tests + cuda + metal + vulkan + slim + docs + bindings + size)) -eq 0 ]] && lint=1 && tests=1
+[[ $((lint + tests + cuda + metal + vulkan + gaps + slim + docs + bindings + size)) -eq 0 ]] && lint=1 && tests=1
 
 # --examples compile-checks the examples (tests only link the smoke set below); --bins checks bins without dev-deps, like CI.
 CLIPPY=(clippy --workspace --bins --tests --examples)
@@ -80,7 +83,7 @@ if [[ $lint -eq 1 ]]; then
     # CI's typos job; skipped with a note where the binary is missing so lint still runs everywhere.
     if command -v typos > /dev/null; then typos --config .typos.toml; else echo "typos not installed: cargo install typos-cli" >&2; fi
 fi
-if [[ $tests -eq 1 || $cuda -eq 1 || $metal -eq 1 ]] && ! cargo nextest --version > /dev/null 2>&1; then
+if [[ $tests -eq 1 || $cuda -eq 1 || $metal -eq 1 || $gaps -eq 1 ]] && ! cargo nextest --version > /dev/null 2>&1; then
     # nextest runs each test in its own process (CUDA tests stop sharing a context) and schedules nextest.toml groups
     platform=linux; [[ $OSTYPE == darwin* ]] && platform=mac
     echo "cargo-nextest is required: curl -LsSf https://get.nexte.st/latest/$platform | tar zxf - -C ~/.cargo/bin" >&2
@@ -115,7 +118,7 @@ CPU_ONLY="$SAME_BINARY"'
 # a suite's own expression narrowed by --filter; a filter matching none of a suite's tests passes it
 narrowed() { if [[ -n $filter ]]; then echo "($1) & ($filter)"; else echo "$1"; fi; }
 NO_TESTS=(--no-tests=pass)
-cuda_pid= bindings_pid= size_pid= cuda_log= bindings_log= size_log= tiny=
+cuda_pid= bindings_pid= size_pid= gaps_pids= cuda_log= bindings_log= size_log= tiny=
 # each nextest run's failed tests, from the JUnit report nextest.toml has it write, named again at the end
 failures=$(mktemp)
 # a test binary that dies on a signal leaves a core with systemd-coredump; its threads' stacks are kept from these
@@ -134,6 +137,8 @@ cleanup() {
     if [[ -n $cuda_pid ]]; then kill "$cuda_pid" 2> /dev/null || true; fi
     if [[ -n $bindings_pid ]]; then kill "$bindings_pid" 2> /dev/null || true; fi
     if [[ -n $size_pid ]]; then kill "$size_pid" 2> /dev/null || true; fi
+    # shellcheck disable=SC2086
+    if [[ -n $gaps_pids ]]; then kill $gaps_pids 2> /dev/null || true; fi
     rm -rf "$cuda_log" "$bindings_log" "$size_log" "$tiny" "$failures"
 }
 # What the wheels bundle: the default model set, fat LTO, stripped, no host-specific codegen (build_wheels.py). Its
@@ -147,7 +152,7 @@ start_size_build() {
     fi
 }
 trap cleanup EXIT
-builds=$((lint + tests + cuda + metal + vulkan + slim + docs + bindings))
+builds=$((lint + tests + cuda + metal + vulkan + gaps + slim + docs + bindings))
 if [[ $builds -gt 0 ]]; then start_size_build; fi
 if [[ $cuda -eq 1 ]]; then
     cargo "${CLIPPY[@]}" --features cuda -- -D warnings
@@ -306,6 +311,67 @@ if [[ -n $cuda_pid ]]; then
         -E "$(narrowed "$ALONE")" || failed=1
 fi
 cuda_pid= bindings_pid=
+GAPS_DIR=target/nextest/gaps
+GAPS_THREADS=3
+# one card's gap lists on one backend; a log of its own, since concurrent runs of a profile share its JUnit report
+gap_run() {
+    local label=$1 log="$GAPS_DIR/$1.log" status=0
+    shift
+    RAYON_NUM_THREADS=$test_rayon_threads cargo nextest run --no-fail-fast "${NO_TESTS[@]}" \
+        --success-output immediate --test-threads "$GAPS_THREADS" "$@" > "$log" 2>&1 || status=$?
+    # the lists' tables are on every line of the log; print the outcome and the differences
+    grep -E '^ +Summary|^error' "$log" | sed "s/^ */$label: /" || true
+    [[ $status -eq 0 ]] && return 0
+    awk '/the gaps differ from/ { show = 1 } /note: run with|^ *$/ { show = 0 } show' "$log"
+    grep -E '^ +(FAIL|TIMEOUT|SIG[A-Z]+) ' "$log" | sed -E "s/^ +([A-Z]+) \\[[^]]*\\] *(\\([^)]*\\) *)?/$label: \\1 /" \
+        | sort -u >> "$failures" || true
+    echo "$label: the tables are in $log"
+    return 1
+}
+if [[ $gaps -eq 1 ]]; then
+    mkdir -p "$GAPS_DIR"
+    # vendor:device ids, one a GPU model: two of the same card answer alike
+    cuda_cards=$(nvidia-smi --query-gpu=index,pci.device_id --format=csv,noheader 2> /dev/null \
+        | awk -F', ' '!seen[$2]++ { print $1, tolower(substr($2, 7, 4) ":" substr($2, 3, 4)) }' || true)
+    vulkan_cards=$(vulkaninfo --summary 2> /dev/null \
+        | awk '/vendorID/ { v = substr($3, 3) } /deviceID/ { d = substr($3, 3) }
+            /deviceType/ && /DISCRETE|INTEGRATED/ && !seen[v d]++ { print v ":" d, (/DISCRETE/ ? "default" : "igpu") }' || true)
+    if [[ -z $cuda_cards && -z $vulkan_cards ]]; then
+        echo "--gaps: neither nvidia-smi nor vulkaninfo lists a GPU" >&2
+        exit 2
+    fi
+    if [[ -n $cuda_cards ]]; then cargo nextest run --no-run --features cuda "${TEST_TARGETS[@]}"; fi
+    if [[ -n $vulkan_cards ]]; then cargo nextest run --no-run "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES"; fi
+    gap_card() {
+        local card=$1 index profile status=0
+        index=$(awk -v card="$card" '$2 == card { print $1 }' <<< "$cuda_cards")
+        profile=$(awk -v card="$card" '$1 == card { print $2 }' <<< "$vulkan_cards")
+        if [[ -n $profile ]]; then
+            (
+                # "!" hides the other devices, which our own order could put first
+                export MESA_VK_DEVICE_SELECT="$card!" VULKAN_KIT_BUILD_THREADS=2
+                if [[ $(vulkaninfo --summary 2> /dev/null | awk '/deviceID/ { print substr($3, 3); exit }') != "${card#*:}" ]]; then
+                    echo "vulkan-${card/:/-}: cannot select the card (Mesa's device-select layer is missing?)" | tee -a "$failures"
+                    exit 1
+                fi
+                gap_run "vulkan-${card/:/-}" --profile "$profile" "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" \
+                    -E "$(narrowed 'test(/vulkan_.*matrix_matches_its_gap_list$/)')"
+            ) || status=1
+        fi
+        if [[ -n $index ]]; then
+            CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$index gap_run "cuda-${card/:/-}" --profile cuda --features cuda \
+                "${TEST_TARGETS[@]}" -E "$(narrowed 'test(/cuda_.*matrix_matches_its_gap_list$/)')" || status=1
+        fi
+        return $status
+    }
+    echo "---- gap lists ----"
+    for card in $({ awk '{ print $2 }' <<< "$cuda_cards"; awk '{ print $1 }' <<< "$vulkan_cards"; } | sort -u); do
+        gap_card "$card" &
+        gaps_pids="$gaps_pids $!"
+    done
+    for pid in $gaps_pids; do wait "$pid" || failed=1; done
+    gaps_pids=
+fi
 if [[ -s $failures ]]; then
     echo "---- failed tests ----"
     sort -u "$failures"
@@ -384,6 +450,12 @@ if [[ $builds -gt 0 ]]; then
     if [[ $metal -eq 1 ]]; then
         record metal-lint lint_replay "${CLIPPY[@]}" --features metal
         record metal-tests replay test --no-run --features metal "${TEST_TARGETS[@]}"
+    fi
+    if [[ $gaps -eq 1 ]]; then
+        if [[ -n $cuda_cards ]]; then record cuda-tests replay test --no-run --features cuda "${TEST_TARGETS[@]}"; fi
+        if [[ -n $vulkan_cards ]]; then
+            record vulkan-tests replay test --no-run "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES"
+        fi
     fi
     if [[ $vulkan -eq 1 ]]; then
         record vulkan-lint lint_replay clippy "${VULKAN_PACKAGES[@]}" --features "$VULKAN_FEATURES" --tests

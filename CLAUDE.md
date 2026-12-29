@@ -51,7 +51,9 @@ cargo clippy --workspace --tests --examples -- -D warnings
 # --size-update rewrites the baseline, committed with the change that moved it.
 # --metal is the macOS counterpart of --cuda; the metal-only paths are invisible to a CPU or CUDA lint.
 # --vulkan lints and tests inference-vulkan with its `vulkan` feature (needs glslc; GPU tests skip without a device).
-scripts/local_ci.sh [--lint] [--tests] [--cuda] [--metal] [--vulkan] [--slim] [--docs|--docs-all] [--bindings] [--size|--size-update]
+# --gaps checks the CUDA and Vulkan gap lists on every GPU model in the machine; run it after changing a kernel, a gap
+# list or a limit.
+scripts/local_ci.sh [--lint] [--tests] [--cuda] [--metal] [--vulkan] [--gaps] [--slim] [--docs|--docs-all] [--bindings] [--size|--size-update]
 
 # Deep checks on real checkpoints (reference parity, end-to-end real weights), on request; not part of local_ci.sh
 scripts/deep_checks.sh
