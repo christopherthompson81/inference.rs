@@ -1535,6 +1535,10 @@ pub trait Pipeline:
         Default::default()
     }
 
+    /// The scorer the next forwards without paged metadata hand their rows to; `None` ends that.
+    fn set_row_scorer(&mut self, _scorer: Option<inference_nn::logits_reference::RowScorerHandle>) {
+    }
+
     /// Records each layer's output over the next forwards, unsteered; false for a model that takes no control vectors.
     fn begin_layer_capture(&self) -> bool {
         false

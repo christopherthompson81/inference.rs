@@ -2,11 +2,12 @@
 //! head's logits over the options.
 
 use inference_nn::decision::{DecisionOption, DecisionQuestion, QuestionKind};
-use inference_protocol::openai::{DecisionAnswer, DecisionQuestionType, DecisionRequestQuestion};
+use inference_protocol::openai::{DecisionAnswer, DecisionRequestQuestion};
 use serde_json::Value;
 
 use crate::{
-    FormatError, as_text, first_max, kind_of, no_multiple, required_instructions, required_kind,
+    FormatError, as_text, check_fields, first_max, kind_of, no_multiple, required_instructions,
+    required_kind,
 };
 
 // the option counts llama.cpp serves these models with
@@ -33,13 +34,15 @@ pub fn question(
     question: &DecisionRequestQuestion,
 ) -> Result<DecisionQuestion, FormatError> {
     let param = format!("questions.{id}.criteria");
-    let question_kind = required_kind(id, question.kind)?;
+    let asked = required_kind(id, question.kind)?;
+    let kind = kind_of(id, asked)?;
+    check_fields(id, asked, question)?;
     required_instructions(id, &question.instructions)?;
     if question.multiple {
         return Err(no_multiple(id));
     }
-    let options = match (question_kind, &question.criteria) {
-        (DecisionQuestionType::Choice, Some(Value::Object(criteria))) => criteria
+    let options = match (kind, &question.criteria) {
+        (QuestionKind::Choice, Some(Value::Object(criteria))) => criteria
             .iter()
             .map(|(key, value)| {
                 Ok(DecisionOption {
@@ -48,7 +51,7 @@ pub fn question(
                 })
             })
             .collect::<Result<Vec<_>, _>>()?,
-        (DecisionQuestionType::Choice, Some(Value::Array(keys))) => keys
+        (QuestionKind::Choice, Some(Value::Array(keys))) => keys
             .iter()
             .map(|key| match key {
                 Value::String(key) => Ok(DecisionOption {
@@ -61,13 +64,13 @@ pub fn question(
                 )),
             })
             .collect::<Result<Vec<_>, _>>()?,
-        (DecisionQuestionType::Choice, _) => {
+        (QuestionKind::Choice, _) => {
             return Err(FormatError::invalid(
                 "a choice question's criteria map each option to its description",
                 param,
             ));
         }
-        (DecisionQuestionType::Score, Some(Value::Array(levels))) => levels
+        (QuestionKind::Score, Some(Value::Array(levels))) => levels
             .iter()
             .enumerate()
             .map(|(level, value)| {
@@ -77,14 +80,14 @@ pub fn question(
                 })
             })
             .collect::<Result<Vec<_>, _>>()?,
-        (DecisionQuestionType::Score, _) => {
+        (QuestionKind::Score, _) => {
             return Err(FormatError::invalid(
                 "a score question's criteria list its levels, lowest first",
                 param,
             ));
         }
-        (DecisionQuestionType::Noul, None) => Vec::new(),
-        (DecisionQuestionType::Noul, Some(Value::Object(criteria))) => {
+        (QuestionKind::Noul, None) => Vec::new(),
+        (QuestionKind::Noul, Some(Value::Object(criteria))) => {
             if let Some(key) = criteria
                 .keys()
                 .find(|key| !NOUL_KEYS.contains(&key.as_str()))
@@ -105,14 +108,13 @@ pub fn question(
                 })
                 .collect::<Result<Vec<_>, _>>()?
         }
-        (DecisionQuestionType::Noul, Some(_)) => {
+        (QuestionKind::Noul, Some(_)) => {
             return Err(FormatError::invalid(
                 "a noul question's criteria describe `true` and `false`",
                 param,
             ));
         }
     };
-    let kind = kind_of(question_kind);
     match kind {
         QuestionKind::Choice if !(2..=MAX_CHOICE_OPTIONS).contains(&options.len()) => {
             return Err(FormatError::invalid(

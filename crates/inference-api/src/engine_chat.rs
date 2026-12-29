@@ -787,13 +787,14 @@ pub(crate) async fn tokenize_chat(
         add_special_tokens: true,
         enable_thinking,
         reasoning_effort,
+        with_offsets: false,
         response,
     });
     send_request_with_model(state, tokenize, model_id.as_deref())
         .await
         .map_err(|error| internal(&error))?;
     match rx.recv().await {
-        Some(Ok(tokens)) => Ok(tokens),
+        Some(Ok(text)) => Ok(text.tokens),
         Some(Err(error)) if is_chat_template_request_error(&error) => Err(invalid(error.as_ref())),
         Some(Err(error)) => Err(internal(error.as_ref())),
         None => Err(ApiError::internal()),

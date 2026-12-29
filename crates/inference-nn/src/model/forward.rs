@@ -302,6 +302,8 @@ pub struct ModelForwardContext<'a> {
     sequence_rows: &'a [SequenceRow],
     // a captured decode step's window, `[rows, TokenWindow::decode_width]` u32 on the device
     decode_token_window: Option<&'a Tensor>,
+    // a scoring request's scorer where no paged metadata carries it
+    row_scorer: Option<&'a crate::logits_reference::RowScorerHandle>,
 }
 
 impl<'a> ModelForwardContext<'a> {
@@ -328,6 +330,7 @@ impl<'a> ModelForwardContext<'a> {
             token_window: None,
             sequence_rows: &[],
             decode_token_window: None,
+            row_scorer: None,
         }
     }
 
@@ -354,6 +357,7 @@ impl<'a> ModelForwardContext<'a> {
             token_window: None,
             sequence_rows: &[],
             decode_token_window: None,
+            row_scorer: None,
         }
     }
 
@@ -510,6 +514,14 @@ impl<'a> ModelForwardContext<'a> {
         self.sequence_rows
     }
 
+    pub fn with_row_scorer(
+        mut self,
+        scorer: Option<&'a crate::logits_reference::RowScorerHandle>,
+    ) -> Self {
+        self.row_scorer = scorer;
+        self
+    }
+
     pub fn with_decode_token_window(mut self, window: Option<&'a Tensor>) -> Self {
         self.decode_token_window = window;
         self
@@ -609,11 +621,17 @@ impl<'a> ModelForwardContext<'a> {
             Some(cap) => inference_quant::softcap(&logits, cap),
             None => Ok(logits),
         };
-        let Some(scorer) = self.cache.row_scorer().filter(|_| self.needs_logits()) else {
+        let scorer = self.cache.row_scorer().or(self.row_scorer);
+        let Some(scorer) = scorer.filter(|_| self.needs_logits()) else {
             return capped(self.lm_head(head, xs)?);
         };
         if xs.rank() != 3 || xs.dim(0)? != 1 {
             return capped(self.lm_head(head, xs)?);
+        }
+        let rows = xs.dim(1)?;
+        if scorer.0.reads_hidden() {
+            scorer.0.score(&xs.squeeze(0)?)?;
+            return Tensor::zeros((1, rows, 1), DType::F32, xs.device());
         }
         #[cfg(feature = "cuda")]
         let exl3 = head.exl3_layer().is_some();
@@ -624,7 +642,6 @@ impl<'a> ModelForwardContext<'a> {
         } else {
             xs
         };
-        let rows = xs.dim(1)?;
         for first in (0..rows).step_by(LM_HEAD_DEVICE_ROWS) {
             let n = LM_HEAD_DEVICE_ROWS.min(rows - first);
             let logits = capped(head.forward(&xs.narrow(1, first, n)?.contiguous()?)?)?;

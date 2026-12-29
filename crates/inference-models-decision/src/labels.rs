@@ -11,7 +11,12 @@ use inference_protocol::openai::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    FormatError, PythonJson, first_max, kind_of, no_multiple, required_instructions, required_kind,
+    FormatError, MAX_BOXES, PythonJson,
+    boxes::{self, Boxes, check_picture},
+    check_fields,
+    estimate::{Estimate, quantiles},
+    first_max, kind_of, no_multiple, required_instructions, required_kind,
+    value::{SLOTS, StateText, ValueKind, ValueQuestion},
 };
 
 const TEMPLATE: &str = "systemone";
@@ -82,10 +87,20 @@ const NEMOTRON_FEWEST_OPTIONS: usize = 2;
 const D1_HEAD: &str = "<|im_start|>user\n";
 const D1_ASSISTANT: &str = "<|im_end|>\n<|im_start|>assistant\n";
 const D1_MULTIPLE_CALIBRATION: &str = "multiple";
+const D1_ESTIMATE_CALIBRATION: &str = "estimate";
+const ESTIMATE_PERCENTILES: [f64; 3] = [0.1, 0.5, 0.9];
 const CHOSEN: f64 = 0.5;
 const D1_YES_NO: [&str; 2] = [NOUL_TRUE, "false"];
 // what Transformers marks control tokens with, and drops from a request's own text
 const TRANSFORMERS_MARKS: [char; 2] = ['\u{f0000}', '\u{f0001}'];
+// the template's `tojson(indent=2)`
+const D1_STATE: PythonJson = PythonJson {
+    indent: Some(2),
+    item_sep: ",",
+    key_sep: ": ",
+    ensure_ascii: false,
+    python_floats: true,
+};
 // Python's `json.dumps(value, ensure_ascii=False)`
 const PYTHON_DUMPS: PythonJson = PythonJson {
     indent: None,
@@ -104,8 +119,42 @@ pub struct LabelQuestion {
     /// the text the template shows for each option's label, and the tokens whose best logit scores each output
     pub label_texts: Vec<String>,
     pub label_groups: Vec<Vec<u32>>,
+    pub reading: Reading,
+}
+
+/// How a question's answer is read.
+pub enum Reading {
+    /// one of its options, as the template asks for it
+    One,
     /// a choice whose options each hold or not: the label groups are yes and no, read once per option
-    pub multiple: bool,
+    Multiple,
+    /// a number whose values are the label groups; `kind` and `options` are of no use to it
+    Estimate(Estimate),
+    /// one box or several in the picture: the label groups are yes and no, read before each box's edges
+    Boxes(Boxes),
+    /// a value read from the state, which two slots point at the ends of; it has no labels
+    Value(ValueQuestion),
+}
+
+impl LabelQuestion {
+    /// The tokens whose best logit scores each output of the answer's `slot`.
+    pub fn slot_groups(&self, slot: usize) -> &[Vec<u32>] {
+        match &self.reading {
+            Reading::Boxes(boxes) if !slot.is_multiple_of(boxes::SLOTS) => &boxes.groups,
+            _ => &self.label_groups,
+        }
+    }
+}
+
+/// A prompt the template has no form of: its text up to the answer, the answer that stands open, and the end of each
+/// line of it that a slot is read at. The model was trained with `more` lines after the last where the answer is cut.
+pub struct TypedPrompt {
+    pub text: String,
+    pub answer: String,
+    pub ends: Vec<usize>,
+    pub more: bool,
+    /// the state in `text`, for a value read from it
+    pub state: Option<StateText>,
 }
 
 /// Each group's best logit among `logits`, the score of the output it labels.
@@ -136,13 +185,33 @@ pub fn parse(
     if profile.family.scores_classes() {
         fixed_question(id, question)?;
     }
-    let kind = kind_of(match question.kind {
+    let asked = match question.kind {
         None if relaxed => DecisionQuestionType::Choice,
         kind => required_kind(id, kind)?,
-    });
-    if question.multiple && !(kind == QuestionKind::Choice && profile.family.takes_multiple()) {
+    };
+    check_fields(id, asked, question)?;
+    if question.multiple && !(asked == DecisionQuestionType::Choice && profile.family.takes_typed())
+    {
         return Err(no_multiple(id));
     }
+    if profile.family.takes_typed() {
+        use DecisionQuestionType::{Box, Boxes, Choice, Date, Noul, Number, Score, Text};
+        match asked {
+            Text => return value_question(id, question, ValueKind::Text),
+            Date => return value_question(id, question, ValueKind::Date),
+            Number if question.range.is_none() => {
+                return value_question(id, question, ValueKind::Number);
+            }
+            Number => return number_question(profile, id, question),
+            Box => return boxes_question(profile, id, question, None),
+            Boxes => {
+                let most = question.max.unwrap_or(MAX_BOXES);
+                return boxes_question(profile, id, question, Some(most));
+            }
+            Choice | Score | Noul => {}
+        }
+    }
+    let kind = kind_of(id, asked)?;
     let instructions = match &question.instructions {
         Value::Null if relaxed => json!(""),
         instructions if profile.family.default_question() || profile.family.closed_requests() => {
@@ -289,8 +358,113 @@ pub fn parse(
         options,
         label_texts,
         label_groups,
-        multiple: question.multiple,
+        reading: match question.multiple {
+            true => Reading::Multiple,
+            false => Reading::One,
+        },
     })
+}
+
+/// A `number` of lfm3-d1: its values are read as the tokenizer's numbers, or as a score's or a choice's codes.
+fn number_question(
+    profile: &LabelDecision,
+    id: &str,
+    question: &DecisionRequestQuestion,
+) -> Result<LabelQuestion, FormatError> {
+    check_value_question(id, question)?;
+    let estimate = Estimate::new(id, question)?;
+    let (label_texts, label_groups) = match profile.number_labels(&estimate.values) {
+        Some(groups) => (Vec::new(), groups),
+        None => {
+            let kind = match SCORE_LEVELS.contains(&estimate.values.len()) {
+                true => QuestionKind::Score,
+                false => QuestionKind::Choice,
+            };
+            let keys = (0..estimate.values.len()).map(|i| i.to_string());
+            let keys = keys.collect::<Vec<_>>();
+            let keys = keys.iter().map(String::as_str).collect::<Vec<_>>();
+            profile
+                .question_labels(kind, &keys)
+                .map_err(|message| FormatError::invalid(message, format!("questions.{id}.range")))?
+        }
+    };
+    Ok(LabelQuestion {
+        id: id.to_string(),
+        kind: QuestionKind::Noul,
+        instructions: question.instructions.clone(),
+        options: Vec::new(),
+        label_texts,
+        label_groups,
+        reading: Reading::Estimate(estimate),
+    })
+}
+
+/// A `text`, a `date` or a `number` without a range, which lfm3-d1 reads from the state.
+fn value_question(
+    id: &str,
+    question: &DecisionRequestQuestion,
+    kind: ValueKind,
+) -> Result<LabelQuestion, FormatError> {
+    check_value_question(id, question)?;
+    if question.step.is_some() {
+        return Err(FormatError::invalid(
+            "`step` needs a `range`",
+            format!("questions.{id}.range"),
+        ));
+    }
+    Ok(LabelQuestion {
+        id: id.to_string(),
+        kind: QuestionKind::Noul,
+        instructions: question.instructions.clone(),
+        options: Vec::new(),
+        label_texts: Vec::new(),
+        label_groups: Vec::new(),
+        reading: Reading::Value(ValueQuestion {
+            kind,
+            unit: question.unit.clone(),
+        }),
+    })
+}
+
+/// A `box` of lfm3-d1, or its `boxes` with the `most` that are read.
+fn boxes_question(
+    profile: &LabelDecision,
+    id: &str,
+    question: &DecisionRequestQuestion,
+    most: Option<usize>,
+) -> Result<LabelQuestion, FormatError> {
+    check_value_question(id, question)?;
+    if most.is_some_and(|most| !(1..=MAX_BOXES).contains(&most)) {
+        return Err(FormatError::invalid(
+            format!("`max` must be from 1 to {MAX_BOXES}"),
+            format!("questions.{id}.max"),
+        ));
+    }
+    let unlabelled = |message| FormatError::invalid(message, format!("questions.{id}.type"));
+    let (label_texts, label_groups) = profile
+        .question_labels(QuestionKind::Noul, &D1_YES_NO)
+        .map_err(unlabelled)?;
+    Ok(LabelQuestion {
+        id: id.to_string(),
+        kind: QuestionKind::Noul,
+        instructions: question.instructions.clone(),
+        options: Vec::new(),
+        label_texts,
+        label_groups,
+        reading: Reading::Boxes(Boxes::new(profile, most).map_err(unlabelled)?),
+    })
+}
+
+/// A question whose answer is a value needs its instructions, and has no options to describe.
+fn check_value_question(id: &str, question: &DecisionRequestQuestion) -> Result<(), FormatError> {
+    required_instructions(id, &question.instructions)?;
+    match question.criteria.as_ref().is_some_and(|c| !c.is_null()) {
+        true => Err(FormatError::invalid(
+            "a question for a value takes no criteria",
+            format!("questions.{id}.criteria"),
+        )),
+        false => Ok(()),
+    }
 }
 
 /// MiniCPM-OCR-Jev's one question, whose task is in the prompt: a noul, or a choice between its classes.
@@ -721,14 +895,13 @@ pub fn render(
     render_template(profile, &input).map_err(render_failed)
 }
 
-/// A `multiple` choice's prompt: its text up to the answer, then the answer's lines, each `"<option>":`, with the end
-/// of each line's colon in them. The template has no such question, so these take the place of a noul's ending, as in
-/// llama.cpp's server (d1's `prompt.py`).
-pub fn render_multiple(
+/// The prompt of a question read in a way of its own (a `multiple` choice, a number, a box). The template has no such question,
+/// so its text takes the place of a noul's ending, as in llama.cpp's server.
+pub fn render_typed(
     profile: &LabelDecision,
     prompt: &Prompt<'_>,
     question: &LabelQuestion,
-) -> Result<(String, String, Vec<usize>), FormatError> {
+) -> Result<TypedPrompt, FormatError> {
     let noul = |instructions: Value, prompt: &Prompt<'_>| {
         let noul = LabelQuestion {
             id: question.id.clone(),
@@ -737,7 +910,7 @@ pub fn render_multiple(
             options: D1_YES_NO.map(|key| (key.to_string(), Value::Null)).into(),
             label_texts: question.label_texts.clone(),
             label_groups: Vec::new(),
-            multiple: false,
+            reading: Reading::One,
         };
         render(profile, prompt, &noul, 0)
     };
@@ -760,7 +933,48 @@ pub fn render_multiple(
         .to_string();
     let guard = |text: &str| guard_spellings(text, &profile.control_spellings);
     let mut answer = format!("{D1_ASSISTANT}{lead}");
-    let mut ends = Vec::with_capacity(question.options.len());
+    let mut ends = Vec::new();
+    if let Reading::Estimate(estimate) = &question.reading {
+        text.push_str(&estimate.ask(&question.label_texts, guard));
+        return Ok(TypedPrompt {
+            text,
+            answer,
+            ends,
+            more: false,
+            state: None,
+        });
+    }
+    let mut slot = |name: &str| {
+        let line_end = if ends.is_empty() { "" } else { "\n" };
+        answer.push_str(&format!("{line_end}{name}:"));
+        ends.push(answer.len());
+    };
+    if let Reading::Boxes(boxes) = &question.reading {
+        text.push_str(&boxes.ask());
+        boxes.slots().iter().for_each(|name| slot(name));
+        return Ok(TypedPrompt {
+            text,
+            answer,
+            ends,
+            more: boxes.most.is_some_and(|most| most < MAX_BOXES),
+            state: None,
+        });
+    }
+    if let Reading::Value(value) = &question.reading {
+        let state = match prompt.state {
+            Value::Null => None,
+            _ => Some(state_text(profile, prompt, &text)?),
+        };
+        text.push_str(&value.ask(guard));
+        SLOTS.iter().for_each(|name| slot(name));
+        return Ok(TypedPrompt {
+            text,
+            answer,
+            ends,
+            more: false,
+            state,
+        });
+    }
     text.push_str("\n\nOptions:\n");
     for (i, (key, description)) in question.options.iter().enumerate() {
         let name = guard(&PYTHON_DUMPS.dumps(&json!(key)));
@@ -772,11 +986,35 @@ pub fn render_multiple(
         };
         let line_end = if i > 0 { "\n" } else { "" };
         text.push_str(&format!("{line_end}{name}: {}", guard(&meaning)));
-        answer.push_str(&format!("{line_end}{name}:"));
-        ends.push(answer.len());
+        slot(&name);
     }
     text.push_str("\n\nReply with yes or no for each option.");
-    Ok((text, answer, ends))
+    Ok(TypedPrompt {
+        text,
+        answer,
+        ends,
+        more: false,
+        state: None,
+    })
+}
+
+/// The state in the prompt's `text`, where it comes after the media.
+fn state_text(
+    profile: &LabelDecision,
+    prompt: &Prompt<'_>,
+    text: &str,
+) -> Result<StateText, FormatError> {
+    let media = prompt.images.as_array().into_iter().flatten();
+    let media = media.filter_map(Value::as_str).map(str::len).sum::<usize>();
+    let start = text.find(D1_HEAD).ok_or(FormatError::Layout)? + D1_HEAD.len() + media;
+    let state = StateText::new(&guarded(profile, prompt.state), &D1_STATE, start);
+    match text
+        .get(start..)
+        .is_some_and(|text| text.starts_with(state.text()))
+    {
+        true => Ok(state),
+        false => Err(FormatError::Layout),
+    }
 }
 
 /// The profile's `systemone` template rendered over `input`, with llama.cpp's filters.
@@ -953,7 +1191,7 @@ pub fn nemotron_ids(
     }
 }
 
-/// `value` with special token spellings broken in every string and object key (d1-omni's `prompt.py` `escape`).
+/// `value` with special token spellings broken in every string and object key, as in llama.cpp's server.
 fn escape_values(value: &Value) -> Value {
     map_text(value, &escape_special_tokens)
 }
@@ -1154,8 +1392,14 @@ pub fn answer(
     scores: &[Vec<f32>],
     with_media: bool,
 ) -> DecisionAnswer {
-    if question.multiple {
-        return multiple_answer(profile, question, scores.first().map_or(&[], Vec::as_slice));
+    let own = scores.first().map_or(&[][..], Vec::as_slice);
+    match &question.reading {
+        Reading::One => {}
+        Reading::Multiple => return multiple_answer(profile, question, own),
+        Reading::Estimate(estimate) => return estimate_answer(profile, estimate, own),
+        Reading::Boxes(boxes) => return boxes.answer(profile, own),
+        // no scores are no answer
+        Reading::Value(value) => return value.answer(profile, None, &[], &Default::default()),
     }
     let n = profile
         .family
@@ -1264,6 +1508,20 @@ fn multiple_answer(
             .map(|(key, _)| key.clone())
             .collect(),
         probabilities,
+    }
+}
+
+/// A number's answer from the score of each of its values, which have no temperature: the calibration says which quantile
+/// of the model's the 10th, the 50th and the 90th percentile are.
+fn estimate_answer(profile: &LabelDecision, estimate: &Estimate, scores: &[f32]) -> DecisionAnswer {
+    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mass = scores.iter().map(|z| f64::from(z - max).exp());
+    let levels = ESTIMATE_PERCENTILES.map(|p| profile.uncalibrated(D1_ESTIMATE_CALIBRATION, p));
+    let [low, number, high] = quantiles(&mass.collect::<Vec<_>>(), &estimate.values, levels);
+    DecisionAnswer::Estimate {
+        number,
+        interval: [low, high],
+        unit: estimate.unit.clone(),
     }
 }
 
@@ -1395,6 +1653,15 @@ pub fn check_media(
     }
 }
 
+/// The picture a box is in, which a request with such a question has one of.
+pub fn check_pictures(questions: &[LabelQuestion], images: usize) -> Result<(), FormatError> {
+    let boxes = |q: &&LabelQuestion| matches!(q.reading, Reading::Boxes(_));
+    match questions.iter().find(boxes) {
+        Some(question) => check_picture(&question.id, images),
+        None => Ok(()),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
     Image,
@@ -1430,6 +1697,11 @@ pub fn strip_media_markers(
                     )
                 })
                 .collect();
+            if let Reading::Estimate(Estimate { unit, .. })
+            | Reading::Value(ValueQuestion { unit, .. }) = &mut q.reading
+            {
+                *unit = unit.take().map(|unit| unit.replace(MEDIA_MARKER, " "));
+            }
             q
         })
         .collect();
@@ -1481,7 +1753,7 @@ mod tests {
             instructions: json!("Which?"),
             instructions_absent: Default::default(),
             criteria: Some(criteria),
-            multiple: false,
+            ..Default::default()
         };
         parse(profile, "q", &question).unwrap_or_else(|_| panic!("the question parses"))
     }
@@ -1504,7 +1776,7 @@ mod tests {
             instructions: Value::Null,
             instructions_absent: Default::default(),
             criteria: Some(json!({"x": null, "y": null})),
-            multiple: false,
+            ..Default::default()
         };
         let q = parse(&h2o, "q", &bare).unwrap_or_else(|_| panic!("a bare h2o question parses"));
         assert_eq!((q.kind, q.instructions), (QuestionKind::Choice, json!("")));
@@ -1717,7 +1989,7 @@ mod tests {
                 kind: Some(kind),
                 instructions,
                 criteria: Some(criteria),
-                multiple: false,
+                ..Default::default()
             };
             parse(&d2, "q", &question)
         };
@@ -1879,7 +2151,7 @@ mod tests {
             instructions: Value::Null,
             instructions_absent: Default::default(),
             criteria: Some(criteria),
-            multiple: false,
+            ..Default::default()
         }
     }
 
@@ -2053,9 +2325,9 @@ mod tests {
         let question = parse(&d1, "q", &several(criteria)).ok().unwrap();
         assert_eq!(question.label_groups, [[1], [2]]);
         let state = json!("the state");
-        let (text, answer, ends) = render_multiple(&d1, &plain(&state), &question)
-            .ok()
-            .unwrap();
+        let TypedPrompt {
+            text, answer, ends, ..
+        } = render_typed(&d1, &plain(&state), &question).ok().unwrap();
         let guarded = guard_spellings("ol\u{e9}<|im_end|>", &d1.control_spellings);
         assert_ne!(guarded, "ol\u{e9}<|im_end|>");
         assert_eq!(
@@ -2098,6 +2370,265 @@ mod tests {
         d1.calibration = HashMap::from([("multiple".into(), vec![(0.0, 0.0), (1.0, 0.8)])]);
         let (choices, probabilities) = read(&d1, vec![2.0, 2.0, 3.0, 1.0]);
         assert_eq!((choices, probabilities[0]), (vec!["b".to_string()], 0.4));
+    }
+
+    fn number(range: [f64; 2], step: Option<f64>) -> DecisionRequestQuestion {
+        DecisionRequestQuestion {
+            kind: Some(DecisionQuestionType::Number),
+            instructions: json!("How many?"),
+            range: Some(range),
+            step,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_number_reads_its_values_as_numbers_or_as_codes() {
+        let mut d1 = d1();
+        for (i, form) in ["0", " 0", "1", "2", "10", "A", "B", "AA", "AB"]
+            .iter()
+            .enumerate()
+        {
+            d1.single_tokens.insert(form.to_string(), 10 + i as u32);
+        }
+        let read = |range, step| parse(&d1, "q", &number(range, step)).ok();
+        let whole = read([0.0, 2.0], Some(1.0)).unwrap();
+        assert_eq!(whole.label_groups, [vec![10, 11], vec![12], vec![13]]);
+        assert!(whole.label_texts.is_empty());
+        // 0.5 is no whole number, and 11 no token here
+        let halves = read([0.0, 1.0], Some(0.5)).unwrap();
+        assert_eq!(halves.label_texts, ["0", "1", "2"]);
+        assert!(read([1.0, 11.0], Some(10.0)).unwrap().label_texts == ["0", "1"]);
+        let asked = render_typed(&d1, &plain(&json!("s")), &whole).ok().unwrap();
+        assert!(asked.ends.is_empty());
+        assert_eq!(
+            asked.text + &asked.answer,
+            "<|im_start|>user\ns\nQ: How many?\n\nEstimate from 0 to 2, in steps of 1. Reply with the number only.\
+             <|im_end|>\n<|im_start|>assistant\n!"
+        );
+    }
+
+    #[test]
+    fn a_number_is_the_median_under_its_calibration() {
+        let mut d1 = d1();
+        for i in 0..=4 {
+            d1.single_tokens.insert(i.to_string(), 10 + i);
+        }
+        let question = parse(&d1, "q", &number([0.0, 4.0], Some(1.0)))
+            .ok()
+            .unwrap();
+        let scores = [0.05f32, 0.2, 0.4, 0.2, 0.15].map(f32::ln).to_vec();
+        let read = |d1: &LabelDecision| match answer(
+            d1,
+            &question,
+            std::slice::from_ref(&scores),
+            false,
+        ) {
+            DecisionAnswer::Estimate {
+                number, interval, ..
+            } => (number, interval),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(read(&d1), (2.0, [1.0, 4.0]));
+        // half of the answers are under the model's 0.2 quantile here, and none under its 0.02
+        let knots = vec![(0.02, 0.0), (0.2, 0.5), (0.7, 1.0)];
+        d1.calibration = HashMap::from([("estimate".into(), knots)]);
+        assert_eq!(read(&d1), (1.0, [1.0, 2.0]));
+    }
+
+    #[test]
+    fn a_number_and_its_fields_are_refused_elsewhere() {
+        let refused = |profile: &LabelDecision, question| {
+            let error = parse(profile, "q", &question).err();
+            let Some(FormatError::Invalid { param, .. }) = error else {
+                panic!("the question is refused");
+            };
+            param
+        };
+        let nimble = profile(LabelFamily::Nimble, "");
+        let whole = || number([0.0, 1.0], Some(1.0));
+        assert_eq!(refused(&nimble, whole()), "questions.q.type");
+        let bare = DecisionRequestQuestion {
+            range: None,
+            ..whole()
+        };
+        assert_eq!(refused(&d1(), bare), "questions.q.range");
+        let options = DecisionRequestQuestion {
+            criteria: Some(json!({"a": null})),
+            ..whole()
+        };
+        assert_eq!(refused(&d1(), options), "questions.q.criteria");
+        let choice = DecisionRequestQuestion {
+            multiple: false,
+            unit: Some("min".into()),
+            ..several(json!({"a": null, "b": null}))
+        };
+        assert_eq!(refused(&d1(), choice), "questions.q.unit");
+    }
+
+    fn boxed(kind: DecisionQuestionType, max: Option<usize>) -> DecisionRequestQuestion {
+        DecisionRequestQuestion {
+            kind: Some(kind),
+            instructions: json!("Where?"),
+            max,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_box_asks_for_its_edges_as_numbers_or_as_codes() {
+        use DecisionQuestionType::{Box, Boxes};
+        let numbers = |d1: &mut LabelDecision| {
+            let forms = (0..1000).map(|i| (i.to_string(), 100 + i));
+            d1.single_tokens.extend(forms);
+        };
+        let codes = |d1: &mut LabelDecision| {
+            let column = |i: u32| match i.checked_sub(26) {
+                None => char::from(b'A' + i as u8).to_string(),
+                Some(i) => {
+                    ["A", "B", "C", "D"][i as usize / 26].to_string()
+                        + &char::from(b'A' + (i % 26) as u8).to_string()
+                }
+            };
+            d1.single_tokens
+                .extend((0..128).map(|i| (column(i), 100 + i)));
+        };
+        let ask = |label: &dyn Fn(&mut LabelDecision), question| {
+            let mut d1 = d1();
+            label(&mut d1);
+            let question = parse(&d1, "q", &question).ok().unwrap();
+            let asked = render_typed(&d1, &plain(&json!("s")), &question)
+                .ok()
+                .unwrap();
+            assert_eq!(asked.ends.len() % 5, 0);
+            assert_eq!(question.slot_groups(5), [[1], [2]]);
+            let edges = [question.slot_groups(1), question.slot_groups(4)];
+            (asked, edges.map(|groups| (groups.len(), groups[0][0])))
+        };
+        let (asked, edges) = ask(&numbers, boxed(Box, None));
+        assert_eq!(edges, [(1000, 100); 2]);
+        assert_eq!(
+            asked.text,
+            "<|im_start|>user\ns\nQ: Where?\n\nPresence is yes or no. Each edge is a number from 0 to 999, in thousandths \
+             of the picture: top and bottom from its top edge, left and right from its left edge. Reply with yes or no at \
+             present, then one number at top, bottom, left and right."
+        );
+        let head = "<|im_end|>\n<|im_start|>assistant\n!";
+        assert_eq!(
+            asked.answer,
+            format!("{head}present:\ntop:\nbottom:\nleft:\nright:")
+        );
+        assert!(!asked.more);
+        let (asked, edges) = ask(&codes, boxed(Boxes, Some(2)));
+        assert_eq!(edges, [(128, 100); 2]);
+        assert_eq!(
+            asked.text,
+            "<|im_start|>user\ns\nQ: Where?\n\nEvery one of them, 16 at most, in reading order (left edge, then top). \
+             Present k is yes when there are at least k. Each edge is a code on a 128-value scale: A is 0 (top or left), DX \
+             is 1 (bottom or right). Values are equally spaced. Reply with yes or no at each present, then its top, bottom, \
+             left and right."
+        );
+        assert_eq!(
+            asked.answer,
+            format!(
+                "{head}present 1:\ntop 1:\nbottom 1:\nleft 1:\nright 1:\npresent 2:\ntop 2:\nbottom 2:\nleft 2:\nright 2:"
+            )
+        );
+        assert!(asked.more);
+        let (asked, _) = ask(&numbers, boxed(Boxes, None));
+        assert_eq!((asked.ends.len(), asked.more), (80, false));
+    }
+
+    #[test]
+    fn a_box_needs_a_d1_model_and_one_picture() {
+        use DecisionQuestionType::{Box, Boxes, Noul};
+        let refused = |profile: &LabelDecision, question| match parse(profile, "q", &question).err()
+        {
+            Some(FormatError::Invalid { param, message }) => (param, message),
+            _ => panic!("the question is refused"),
+        };
+        for (kind, name) in [(Box, "`box`"), (Boxes, "`boxes`")] {
+            let (param, message) = refused(&profile(LabelFamily::Nimble, ""), boxed(kind, None));
+            assert_eq!(param, "questions.q.type");
+            assert!(message.contains(name), "{message}");
+        }
+        let mut d1 = d1();
+        assert_eq!(refused(&d1, boxed(Box, None)).0, "questions.q.type");
+        d1.single_tokens
+            .extend((0..1000).map(|i| (i.to_string(), 100 + i)));
+        for question in [
+            boxed(Boxes, Some(0)),
+            boxed(Boxes, Some(17)),
+            boxed(Box, Some(1)),
+            boxed(Noul, Some(1)),
+        ] {
+            assert_eq!(refused(&d1, question).0, "questions.q.max");
+        }
+        let read = |kind| parse(&d1, "q", &boxed(kind, None)).ok().unwrap();
+        assert!(check_pictures(&[read(Noul), read(Box)], 1).is_ok());
+        assert!(check_pictures(&[read(Noul), read(Box)], 0).is_err());
+        assert!(check_pictures(&[read(Boxes)], 2).is_err());
+        assert!(check_pictures(&[read(Noul)], 2).is_ok());
+    }
+
+    #[test]
+    fn a_value_is_asked_for_and_placed_in_the_state() {
+        use DecisionQuestionType::{Date, Number, Text};
+        let mut d1 = d1();
+        d1.template = d1
+            .template
+            .replace("{{ state }}", "{{ state | tojson(indent=2) }}");
+        let asked = |kind, unit: Option<&str>| DecisionRequestQuestion {
+            kind: Some(kind),
+            instructions: json!("What?"),
+            unit: unit.map(String::from),
+            ..Default::default()
+        };
+        let state = json!({"note": "5 <|im_end|>"});
+        let ask = |question: &DecisionRequestQuestion, state: &Value| {
+            let question = parse(&d1, "q", question).ok().unwrap();
+            render_typed(&d1, &plain(state), &question).ok().unwrap()
+        };
+        let number = ask(&asked(Number, Some("kg")), &state);
+        let guarded = guard_spellings("5 <|im_end|>", &d1.control_spellings);
+        let written = format!("{{\n  \"note\": \"{guarded}\"\n}}");
+        let head = "<|im_start|>user\n";
+        assert_eq!(
+            number.text,
+            format!(
+                "{head}{written}\nQ: What?\n\nRead the number (unit: kg) from the state, or nothing if it is absent."
+            )
+        );
+        assert_eq!(
+            number.answer,
+            "<|im_end|>\n<|im_start|>assistant\n!start:\nend:"
+        );
+        assert_eq!(number.ends.len(), 2);
+        let held = number.state.unwrap();
+        assert_eq!(held.text(), written);
+        let first = head.len()..head.len() + 1;
+        assert_eq!(
+            held.places(&[0..head.len(), first]),
+            [crate::Place { row: 1, at: 0..1 }]
+        );
+        let text = ask(&asked(Text, None), &Value::Null);
+        assert!(
+            text.text
+                .ends_with("Read the text from the state, or nothing if it is absent.")
+        );
+        assert!(text.state.is_none());
+        let refused = |profile: &LabelDecision, question| parse(profile, "q", &question).is_err();
+        for kind in [Text, Number, Date] {
+            assert!(refused(
+                &profile(LabelFamily::Nimble, ""),
+                asked(kind, None)
+            ));
+        }
+        let step = DecisionRequestQuestion {
+            step: Some(1.0),
+            ..asked(Number, None)
+        };
+        assert!(refused(&d1, step));
     }
 
     #[test]

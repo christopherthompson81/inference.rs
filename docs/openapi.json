@@ -6457,9 +6457,331 @@
                 ]
               }
             }
+          },
+          {
+            "type": "object",
+            "title": "Estimate",
+            "description": "To a `number` with a `range`.",
+            "required": [
+              "number",
+              "interval",
+              "type"
+            ],
+            "properties": {
+              "interval": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "format": "double"
+                },
+                "description": "The values that hold the middle 80% of the probability, from the 10th to the 90th percentile."
+              },
+              "number": {
+                "type": "number",
+                "format": "double",
+                "description": "The median estimate, one of the values the range and the step give."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "number"
+                ]
+              },
+              "unit": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The question's `unit`."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "To a `number` without a `range`.",
+            "required": [
+              "found",
+              "type"
+            ],
+            "properties": {
+              "found": {
+                "type": "number",
+                "format": "double",
+                "description": "The probability that the state has an answer."
+              },
+              "number": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "format": "double",
+                "description": "The number written there; null when there is none, or when the state leaves open which one it is."
+              },
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The JSON pointer of the string that holds it, if one string of a JSON state does."
+              },
+              "span": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Where `text` starts and ends in the state, in characters; a state that is not text is JSON indented by two\nspaces."
+              },
+              "text": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The passage it is read from; null when the model finds no answer."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "number"
+                ]
+              },
+              "unit": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The question's `unit`, else the percent sign or the currency written beside the number."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "found",
+              "type"
+            ],
+            "properties": {
+              "found": {
+                "type": "number",
+                "format": "double"
+              },
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "span": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "As a `number`'s."
+              },
+              "text": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The passage of the state; null when the model finds no answer."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "text"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "found",
+              "type"
+            ],
+            "properties": {
+              "date": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The date written there, as ISO 8601 has it (`2026-04-30`); null when there is none, or when the state leaves\nopen which one it is."
+              },
+              "found": {
+                "type": "number",
+                "format": "double"
+              },
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "span": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "text": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "As a `number`'s."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "date"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "found",
+              "confidence",
+              "type"
+            ],
+            "properties": {
+              "box": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/DecisionBox",
+                    "description": "Where it is; null when `found` is below 0.5."
+                  }
+                ]
+              },
+              "confidence": {
+                "type": "number",
+                "format": "double",
+                "description": "The probability that the box is right; 0 without one."
+              },
+              "found": {
+                "type": "number",
+                "format": "double",
+                "description": "The probability that it is in the picture."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "box"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "boxes",
+              "count",
+              "at_least",
+              "presence",
+              "type"
+            ],
+            "properties": {
+              "at_least": {
+                "type": "boolean",
+                "description": "Whether as many were found as the question reads, so there may be more."
+              },
+              "boxes": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/DecisionFoundBox"
+                },
+                "description": "The instances found, by their left edge, then their top."
+              },
+              "count": {
+                "type": "integer",
+                "description": "How many they are.",
+                "minimum": 0
+              },
+              "presence": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "format": "double"
+                },
+                "description": "For each k up to the question's `max`, the probability that there are at least k."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "boxes"
+                ]
+              }
+            }
           }
         ],
         "description": "A question's answer, shaped by its type."
+      },
+      "DecisionBox": {
+        "type": "object",
+        "description": "The edges of a box, as fractions of the picture's height and width from its top left corner.",
+        "required": [
+          "top",
+          "bottom",
+          "left",
+          "right"
+        ],
+        "properties": {
+          "bottom": {
+            "type": "number",
+            "format": "double"
+          },
+          "left": {
+            "type": "number",
+            "format": "double"
+          },
+          "right": {
+            "type": "number",
+            "format": "double"
+          },
+          "top": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "DecisionFoundBox": {
+        "type": "object",
+        "description": "One of the instances a `boxes` question found.",
+        "required": [
+          "box",
+          "found",
+          "confidence"
+        ],
+        "properties": {
+          "box": {
+            "$ref": "#/components/schemas/DecisionBox"
+          },
+          "confidence": {
+            "type": "number",
+            "format": "double",
+            "description": "The probability that the box is right."
+          },
+          "found": {
+            "type": "number",
+            "format": "double",
+            "description": "The probability that the picture has at least this many instances, in the order the model found them."
+          }
+        }
       },
       "DecisionQuestionType": {
         "type": "string",
@@ -6467,7 +6789,12 @@
         "enum": [
           "choice",
           "score",
-          "noul"
+          "noul",
+          "number",
+          "text",
+          "date",
+          "box",
+          "boxes"
         ]
       },
       "DecisionRequest": {
@@ -6529,9 +6856,40 @@
             "type": "object",
             "description": "The question: text, or any JSON value, which the model reads as JSON text. Required, except by vllm-d3 and\nh2o-lightning, whose prompts have a default question, and Nemotron 3.5 Decision, which reads null."
           },
+          "max": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "For `boxes`: the most instances to read, 1 to 16; 16 by default. Fewer take a shorter prompt.",
+            "minimum": 0
+          },
           "multiple": {
             "type": "boolean",
             "description": "For a `choice`: any number of the options may hold, each with a probability of its own. Only lfm3-d1 and\nlfm3-d1-omni answer it."
+          },
+          "range": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "number",
+              "format": "double"
+            },
+            "description": "For a `number`: the lowest and the highest value it can be, among which the model estimates it. Without it, the\nnumber is read from the state.",
+            "example": [
+              0,
+              10
+            ]
+          },
+          "step": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "For a `number` with a `range`: how far apart the values are, which has to divide the range. The model reads at\nmost 128 values, so a finer step, or none, spreads that many over the range."
           },
           "type": {
             "oneOf": [
@@ -6543,6 +6901,13 @@
                 "description": "Required, except by h2o-lightning, which then asks a `choice`."
               }
             ]
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a `number`: what it counts or is measured in, such as `minutes`, which the model reads and the answer repeats."
           }
         }
       },

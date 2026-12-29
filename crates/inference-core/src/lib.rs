@@ -301,10 +301,11 @@ pub use request::{
     ImageGenerationResponseFormat, JointDecisionRequest, LlguidanceGrammar, MessageContent,
     NormalRequest, PagedCacheLayersRequest, PagedCacheLayersState, ReasoningEffort,
     RequantizeRequest, Request, RequestCancellation, RequestMessage, SearchContextSize,
-    TeacherForcing, TokenizationRequest, TranscriptionProgressHook, TranscriptionStreamOp,
-    TranscriptionStreamRequest, TranscriptionStreamUpdate, WebSearchContentType, WebSearchFilters,
-    WebSearchImageSettings, WebSearchOptions, WebSearchReturnTokenBudget, WebSearchUserLocation,
-    WordTimestampsRequest, resolve_reasoning_controls,
+    TeacherForcing, TokenizationRequest, TokenizedText, TranscriptionProgressHook,
+    TranscriptionStreamOp, TranscriptionStreamRequest, TranscriptionStreamUpdate,
+    WebSearchContentType, WebSearchFilters, WebSearchImageSettings, WebSearchOptions,
+    WebSearchReturnTokenBudget, WebSearchUserLocation, WordTimestampsRequest,
+    resolve_reasoning_controls,
 };
 pub use response::*;
 pub use sampler::{

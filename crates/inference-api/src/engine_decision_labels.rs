@@ -11,7 +11,10 @@ use inference_core::{
     CustomLogitsProcessor, InferenceRs, JointDecisionRequest, NormalRequest, Request,
     RequestMessage, Response, SamplingParams,
 };
-use inference_models_decision::labels::{self, LabelQuestion, Prompt};
+use inference_models_decision::{
+    ValueQuestion,
+    labels::{self, LabelQuestion, Prompt, Reading},
+};
 use inference_tensor::{DType, Tensor};
 use serde_json::{Value, json};
 
@@ -34,6 +37,8 @@ const DEFAULT_AUDIO_FORMAT: &str = "wav";
 // MiniCPM-OCR's `infer_vllm.py` pads a longer image to this ratio, short of the 200 its image processor refuses
 const MAX_ASPECT_RATIO: f64 = 199.0;
 const PAD_ROUND_UP: f64 = 0.999_999;
+// rows scored at once in f32, which bounds the copy
+const POINTER_ROWS: usize = 4096;
 const POINTER_FAILED: &str = "the decision pass returned no hidden states";
 
 /// The logits of the labels at the prompt's last position, kept as the engine samples its one token.
@@ -53,16 +58,21 @@ impl CustomLogitsProcessor for LabelCapture {
     }
 }
 
-/// Every prompt row's logits at a few tokens, taken where the head computes them.
+/// The logits of the prompt's `last` rows at a few tokens, taken where the head computes them.
 struct LabelRows {
     tokens: Vec<u32>,
+    last: usize,
     rows: Mutex<Vec<Vec<f32>>>,
 }
 
 impl RowScorer for LabelRows {
     fn score(&self, logits: &Tensor) -> inference_tensor::Result<()> {
         let tokens = Tensor::new(self.tokens.as_slice(), logits.device())?;
+        // the head hands its rows over in slices: a row this far from a slice's end is as far from the prompt's
+        let n = logits.dim(0)?;
+        let kept = n.min(self.last);
         let rows = logits
+            .narrow(0, n - kept, kept)?
             .index_select(&tokens, 1)?
             .to_dtype(DType::F32)?
             .to_vec2::<f32>()?;
@@ -72,6 +82,54 @@ impl RowScorer for LabelRows {
             .extend(rows);
         Ok(())
     }
+}
+
+/// Scores every row of a prompt against a few slots near its end, on their hidden states: the dot product over the
+/// square root of the width.
+struct PointerRows {
+    // how far each slot is from the prompt's last row
+    from_end: Vec<usize>,
+    scores: Mutex<Vec<Vec<f32>>>,
+}
+
+impl RowScorer for PointerRows {
+    fn reads_hidden(&self) -> bool {
+        true
+    }
+
+    fn score(&self, hidden: &Tensor) -> inference_tensor::Result<()> {
+        let (rows, width) = hidden.dims2()?;
+        let slots = self
+            .from_end
+            .iter()
+            .map(|back| match rows.checked_sub(back + 1) {
+                Some(row) => hidden.narrow(0, row, 1),
+                None => inference_tensor::bail!("{rows} rows do not reach a slot"),
+            });
+        let slots = slots.collect::<inference_tensor::Result<Vec<_>>>()?;
+        let slots = Tensor::cat(&slots, 0)?.to_dtype(DType::F32)?.t()?;
+        let mut scores = vec![Vec::with_capacity(rows); self.from_end.len()];
+        for first in (0..rows).step_by(POINTER_ROWS) {
+            let keys = hidden.narrow(0, first, POINTER_ROWS.min(rows - first))?;
+            let part = keys.to_dtype(DType::F32)?.matmul(&slots)?;
+            for row in part.to_vec2::<f32>()? {
+                for (slot, z) in scores.iter_mut().zip(row) {
+                    slot.push(z / (width as f32).sqrt());
+                }
+            }
+        }
+        *self
+            .scores
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = scores;
+        Ok(())
+    }
+}
+
+/// What a question's pass gives.
+enum Pass {
+    Scores(Vec<f32>),
+    Answer(DecisionAnswer),
 }
 
 /// The state as h2o-lightning reads it, once per request: compact JSON, cut to its token budget, quoted.
@@ -317,19 +375,23 @@ async fn score(
     Ok((scores, n_tokens))
 }
 
-/// A `multiple` choice's yes and no scores for each option, read where its line of the answer ends.
-async fn score_multiple(
+/// The tokens of an answer that stands open, and how far from the last of them each of its slots is.
+async fn answer_lines(
     state: &SharedInferenceRsState,
-    profile: &LabelDecision,
-    prompt: &Prompt<'_>,
-    question: &LabelQuestion,
-    media: &Media,
     model: Option<&str>,
-) -> Result<(Vec<f32>, usize), EmbeddingError> {
-    let failed = || EmbeddingError::Internal(anyhow::anyhow!(SCORING_FAILED));
-    let (text, answer, ends) = labels::render_multiple(profile, prompt, question)?;
+    labels::TypedPrompt {
+        answer, ends, more, ..
+    }: &labels::TypedPrompt,
+) -> Result<(Vec<u32>, Vec<usize>), EmbeddingError> {
     // the answer opens with a control token, so it tokenizes apart from the text as it does after it
-    let lines = tokenize(state, model, answer.clone()).await?;
+    let mut lines = tokenize(state, model, answer.clone()).await?;
+    if *more {
+        // the last colon is the token it is before another line, which may hold the line break
+        let broken = tokenize(state, model, format!("{answer}\n")).await?;
+        if labels::line_end(&broken, &lines)? == 0 {
+            lines = broken;
+        }
+    }
     let mut from_end = Vec::with_capacity(ends.len());
     for line in join_all(ends.iter().map(|&end| {
         let line = answer[..end].to_string();
@@ -339,14 +401,17 @@ async fn score_multiple(
     {
         from_end.push(labels::line_end(&lines, &line?)?);
     }
-    let mut tokens = tokenize(state, model, text).await?;
-    tokens.extend(lines);
+    Ok((lines, from_end))
+}
 
-    let groups = &question.label_groups;
-    let scorer = Arc::new(LabelRows {
-        tokens: groups.concat(),
-        rows: Mutex::default(),
-    });
+/// A pass over the prompt whose rows `scorer` takes; the rows it was not handed, and the prompt as the model read it.
+async fn score_rows(
+    state: &SharedInferenceRsState,
+    model: Option<&str>,
+    tokens: Vec<u32>,
+    media: &Media,
+    scorer: Arc<dyn RowScorer>,
+) -> Result<(Vec<Tensor>, Vec<u32>), EmbeddingError> {
     let message = match media.is_empty() {
         true => RequestMessage::CompletionTokens(tokens),
         false => RequestMessage::MultimodalTokens {
@@ -355,18 +420,50 @@ async fn score_multiple(
             audios: media.audios.clone(),
         },
     };
-    let Response::Raw {
-        logits_chunks,
-        tokens,
-    } = run(state, model, message, |request| {
+    let response = run(state, model, message, |request| {
         request.return_raw_logits = true;
         request.raw_logits_on_device = true;
-        request.row_scorer = Some(RowScorerHandle(scorer.clone()));
-    })
-    .await?
-    else {
-        return Err(failed());
-    };
+        request.row_scorer = Some(RowScorerHandle(scorer));
+    });
+    match response.await? {
+        Response::Raw {
+            logits_chunks,
+            tokens,
+        } => Ok((logits_chunks, tokens)),
+        _ => Err(EmbeddingError::Internal(anyhow::anyhow!(SCORING_FAILED))),
+    }
+}
+
+/// The scores of each slot of an answer, read where its line ends: yes and no for an option of a `multiple` choice and for
+/// the presence of a box, a score per value for its edges.
+async fn score_slots(
+    state: &SharedInferenceRsState,
+    profile: &LabelDecision,
+    prompt: &Prompt<'_>,
+    question: &LabelQuestion,
+    media: &Media,
+    model: Option<&str>,
+) -> Result<(Vec<f32>, usize), EmbeddingError> {
+    let failed = || EmbeddingError::Internal(anyhow::anyhow!(SCORING_FAILED));
+    let asked = labels::render_typed(profile, prompt, question)?;
+    let (lines, from_end) = answer_lines(state, model, &asked).await?;
+    let mut tokens = tokenize(state, model, asked.text).await?;
+    tokens.extend(lines);
+
+    // slots of one kind share their columns of the scored rows
+    let mut kinds: Vec<&[Vec<u32>]> = Vec::new();
+    for slot in 0..from_end.len() {
+        let groups = question.slot_groups(slot);
+        if !kinds.contains(&groups) {
+            kinds.push(groups);
+        }
+    }
+    let scorer = Arc::new(LabelRows {
+        tokens: kinds.concat().concat(),
+        last: from_end.iter().max().map_or(0, |back| back + 1),
+        rows: Mutex::default(),
+    });
+    let (logits_chunks, tokens) = score_rows(state, model, tokens, media, scorer.clone()).await?;
     let taken = |scorer: &LabelRows| {
         std::mem::take(
             &mut *scorer
@@ -385,10 +482,13 @@ async fn score_multiple(
         }
         rows = taken(&scorer);
     }
-    let mut scores = Vec::with_capacity(from_end.len() * groups.len());
-    for back in from_end {
+    let mut scores = Vec::new();
+    for (slot, back) in from_end.into_iter().enumerate() {
         let row = rows.iter().rev().nth(back).ok_or_else(failed)?;
-        let mut rest = row.as_slice();
+        let groups = question.slot_groups(slot);
+        let before = kinds.iter().take_while(|kind| **kind != groups);
+        let skipped = before.copied().flatten().map(Vec::len).sum::<usize>();
+        let mut rest = &row[skipped..];
         for group in groups {
             let (own, tail) = rest.split_at(group.len());
             scores.push(own.iter().copied().fold(f32::NEG_INFINITY, f32::max));
@@ -396,6 +496,74 @@ async fn score_multiple(
         }
     }
     Ok((scores, tokens.len()))
+}
+
+/// The answer of a question for a value of the state, which its two slots point at the ends of.
+async fn read_value(
+    state: &SharedInferenceRsState,
+    profile: &LabelDecision,
+    prompt: &Prompt<'_>,
+    question: &LabelQuestion,
+    value: &ValueQuestion,
+    media: &Media,
+    model: Option<&str>,
+) -> Result<(DecisionAnswer, usize), EmbeddingError> {
+    let failed = || EmbeddingError::Internal(anyhow::anyhow!(POINTER_FAILED));
+    let asked = labels::render_typed(profile, prompt, question)?;
+    let (lines, from_end) = answer_lines(state, model, &asked).await?;
+    let text = TokenizeRequest {
+        text: asked.text,
+        add_special_tokens: false,
+        model: model.map(str::to_string),
+    };
+    let text = operations::tokenize_as(state, text, true)
+        .await
+        .map_err(|e| EmbeddingError::Validation(e.into()))?;
+    let state_text = asked.state.as_ref();
+    let places = state_text.map_or(Vec::new(), |state| state.places(&text.offsets));
+    let mut tokens = text.tokens;
+    tokens.extend(lines);
+    let asked_tokens = tokens.len();
+    let scorer = Arc::new(PointerRows {
+        from_end,
+        scores: Mutex::default(),
+    });
+    let (_, tokens) = score_rows(state, model, tokens, media, scorer.clone()).await?;
+    let scores = std::mem::take(
+        &mut *scorer
+            .scores
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    // media take rows of their own, all before the state's
+    let media_rows = tokens.len().checked_sub(asked_tokens).ok_or_else(failed)?;
+    let pointed = |scores: &Vec<f32>| {
+        let rows = places.iter().map(|place| place.row + media_rows);
+        let scores = std::iter::once(0).chain(rows).map(|row| scores.get(row));
+        scores
+            .map(|z| z.copied().map(f64::from))
+            .collect::<Option<Vec<_>>>()
+    };
+    let scores = scores.iter().map(pointed).collect::<Option<Vec<_>>>();
+    let scores = scores
+        .and_then(|scores| scores.try_into().ok())
+        .ok_or_else(failed)?;
+    let answer = value.answer(profile, state_text, &places, &scores);
+    Ok((answer, tokens.len()))
+}
+
+/// The score of each value a number can take, at the prompt's end.
+async fn score_estimate(
+    state: &SharedInferenceRsState,
+    profile: &LabelDecision,
+    prompt: &Prompt<'_>,
+    question: &LabelQuestion,
+    media: &Media,
+    model: Option<&str>,
+) -> Result<(Vec<f32>, usize), EmbeddingError> {
+    let asked = labels::render_typed(profile, prompt, question)?;
+    let tokens = tokenize(state, model, asked.text + &asked.answer).await?;
+    score(state, model, tokens, question.label_groups.clone(), media).await
 }
 
 /// The scores of a prompt's classes, the model's output row at its last token.
@@ -693,6 +861,7 @@ pub(crate) async fn decide(
     if !media.is_empty() || profile.family.images_required().is_some() {
         labels::check_media(profile, media.images.len(), media.audios.len())?;
     }
+    labels::check_pictures(&questions, media.images.len())?;
     if profile.family.scores_classes() {
         media.images = media.images.into_iter().map(pad_long_image).collect();
     }
@@ -766,7 +935,7 @@ pub(crate) async fn decide(
     }
     let mut prompts = Vec::new();
     for (index, question) in questions.iter().enumerate() {
-        if question.multiple {
+        if !matches!(question.reading, Reading::One) {
             prompts.push((index, String::new()));
             continue;
         }
@@ -782,10 +951,25 @@ pub(crate) async fn decide(
     let (media, shared) = (&media, &shared);
     let results = join_all(prompts.into_iter().map(|(index, prompt)| async move {
         let question = &all[index];
-        let result = match profile.option_end {
-            _ if question.multiple => {
-                score_multiple(state, profile, shared, question, media, model).await
+        let scored = |run: Result<(Vec<f32>, usize), EmbeddingError>| {
+            (index, run.map(|(scores, n)| (Pass::Scores(scores), n)))
+        };
+        match &question.reading {
+            Reading::One => {}
+            Reading::Multiple | Reading::Boxes(_) => {
+                return scored(score_slots(state, profile, shared, question, media, model).await);
             }
+            Reading::Estimate(_) => {
+                return scored(
+                    score_estimate(state, profile, shared, question, media, model).await,
+                );
+            }
+            Reading::Value(value) => {
+                let run = read_value(state, profile, shared, question, value, media, model).await;
+                return (index, run.map(|(answer, n)| (Pass::Answer(answer), n)));
+            }
+        }
+        scored(match profile.option_end {
             Some(option_end) => {
                 score_pointer(state, model, prompt, option_end, question.options.len()).await
             }
@@ -798,29 +982,29 @@ pub(crate) async fn decide(
                 }
                 Err(error) => Err(error),
             },
-        };
-        (index, result)
+        })
     }))
     .await;
 
     let mut scores = vec![Vec::new(); questions.len()];
+    let mut read = IndexMap::new();
     let mut input_tokens = 0usize;
     for (index, result) in results {
-        let (logits, n_tokens) = result?;
-        scores[index].push(logits);
+        let (pass, n_tokens) = result?;
+        match pass {
+            Pass::Scores(logits) => scores[index].push(logits),
+            Pass::Answer(answer) => drop(read.insert(index, answer)),
+        }
         input_tokens = input_tokens.saturating_add(n_tokens);
     }
-    let answers = questions
-        .iter()
-        .zip(&scores)
-        .map(|(question, scores)| {
-            (
-                question.id.clone(),
-                labels::answer(profile, question, scores, with_media),
-            )
-        })
-        .collect();
-    Ok((answers, input_tokens))
+    let answers = questions.iter().enumerate().map(|(index, question)| {
+        let answer = read.swap_remove(&index);
+        let scores = &scores[index];
+        let answer =
+            answer.unwrap_or_else(|| labels::answer(profile, question, scores, with_media));
+        (question.id.clone(), answer)
+    });
+    Ok((answers.collect(), input_tokens))
 }
 
 #[cfg(test)]

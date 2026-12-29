@@ -7,7 +7,7 @@ pub use inference_core::{CalibrationAction, CalibrationStatus, SerializedSession
 use inference_core::{
     CalibrationRequest, ControlVectorRequest, DetokenizationRequest, InferenceRsError,
     PagedCacheLayers, PagedCacheLayersRequest, PagedCacheLayersState, RequantizeRequest, Request,
-    TokenizationRequest, parse_isq_value,
+    TokenizationRequest, TokenizedText, parse_isq_value,
 };
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -454,6 +454,17 @@ pub(crate) async fn tokenize(
     state: &SharedInferenceRsState,
     request: TokenizeRequest,
 ) -> Result<TokenizeResponse, ApiError> {
+    Ok(TokenizeResponse {
+        tokens: tokenize_as(state, request, false).await?.tokens,
+    })
+}
+
+/// As [`tokenize`], with the bytes of the text each token stands for when asked for.
+pub(crate) async fn tokenize_as(
+    state: &SharedInferenceRsState,
+    request: TokenizeRequest,
+    with_offsets: bool,
+) -> Result<TokenizedText, ApiError> {
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     let tokenize = Request::Tokenize(TokenizationRequest {
         text: Either::Right(request.text),
@@ -462,12 +473,11 @@ pub(crate) async fn tokenize(
         add_special_tokens: request.add_special_tokens,
         enable_thinking: None,
         reasoning_effort: None,
+        with_offsets,
         response: tx,
     });
     send(state, request.model.as_deref(), tokenize).await?;
-    Ok(TokenizeResponse {
-        tokens: answer(rx, TOKENIZATION_FAILED).await?,
-    })
+    answer(rx, TOKENIZATION_FAILED).await
 }
 
 pub(crate) async fn detokenize(
