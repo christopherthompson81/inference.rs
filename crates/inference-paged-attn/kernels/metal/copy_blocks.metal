@@ -56,3 +56,4 @@ instantiate_copy_blocks(float);
 instantiate_copy_blocks(bfloat16_t);
 instantiate_copy_blocks(half);
 instantiate_copy_blocks(uchar);
+instantiate_copy_blocks(ushort);

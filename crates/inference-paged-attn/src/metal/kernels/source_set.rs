@@ -8,6 +8,7 @@ inference_metal_compile::metal_source_set! {
         "reshape_and_cache",
         "kv_scale_update",
         "gather_kv_cache",
+        "quant_cache",
     ],
     header_sources: ["utils", "float8"],
     include_only_sources: ["function_constants"],

@@ -213,7 +213,7 @@ fn validate_quant(
             .and_then(Option::as_ref)
             .unwrap_or(device);
         let head_dim = model_config.k_head_dim_for_layer(layer_idx);
-        if layer_device.is_vulkan() || layer_device.is_cpu() {
+        if layer_device.is_vulkan() || layer_device.is_cpu() || layer_device.is_metal() {
             if head_dim < model_config.v_head_dim_for_layer(layer_idx) {
                 return Err(format!(
                     "a quantized KV cache needs V head dims no wider than K's; layer {layer_idx} differs"
@@ -271,7 +271,7 @@ fn validate_cuda_quant_layer(
     layer_idx: usize,
 ) -> std::result::Result<(), String> {
     Err(format!(
-        "a quantized KV cache requires the CPU, CUDA or Vulkan paged-attention backend, got {layer_device:?} for layer {layer_idx}"
+        "a quantized KV cache requires the CPU, CUDA, Metal or Vulkan paged-attention backend, got {layer_device:?} for layer {layer_idx}"
     ))
 }
 
@@ -283,7 +283,7 @@ fn validate_cuda_quant_layer(
 ) -> std::result::Result<(), String> {
     if !layer_device.is_cuda() {
         return Err(format!(
-            "a quantized KV cache is only supported on the CPU, CUDA or Vulkan, got {layer_device:?} for layer {layer_idx}"
+            "a quantized KV cache is only supported on the CPU, CUDA, Metal or Vulkan, got {layer_device:?} for layer {layer_idx}"
         ));
     }
     if !inference_fattn::mma_available() {
@@ -635,9 +635,9 @@ impl CacheEngine {
                 _ => cache_config.num_gpu_blocks,
             };
             let requested_kv_cache_layout = model_config.kv_cache_layout_for_layer(layer_idx);
-            // Vulkan's and the CPU's kernels read quantized caches as the HND rows CUDA's do, and float ones in vLLM's
-            // layout, but for the CPU's vector kernels, which read rows too; Vulkan's unattended auxiliary layers (QSA's
-            // indexer) keep a row a cell, as their owner reads them
+            // every backend reads quantized caches as the HND rows CUDA's kernels do; all but CUDA read float ones in
+            // vLLM's layout, but for the CPU's vector kernels, which read rows too; Vulkan's unattended auxiliary layers
+            // (QSA's indexer) keep a row a cell, as their owner reads them
             let unattended_auxiliary = layer_idx
                 >= model_config.num_layers() - model_config.auxiliary_paged_layers()
                 && !model_config.layer_is_attended(layer_idx);
@@ -653,8 +653,7 @@ impl CacheEngine {
                 && !inference_tensor::quantized::cpu_exact();
             let hnd = cpu_rows
                 || (device.is_vulkan() || device.is_cuda()) && unattended_auxiliary
-                || device.is_vulkan() && quantized
-                || device.is_cpu() && quantized;
+                || !device.is_cuda() && quantized;
             let kv_cache_layout = if hnd {
                 KvCacheLayout::FlashInferHnd
             } else if matches!(requested_kv_cache_layout, KvCacheLayout::FlashInferHnd)
@@ -670,6 +669,16 @@ impl CacheEngine {
             )]
             let on_host = super::layer_kv_is_on_host(model_config, device, kv_on_host, layer_idx);
             let empty = |shape: inference_tensor::Shape, dtype: DType| -> Result<Tensor> {
+                // the pool would round a cache up to a power of two
+                #[cfg(feature = "metal")]
+                if let Device::Metal(metal) = device {
+                    use inference_tensor::{MetalStorage, Storage};
+
+                    let count = shape.elem_count();
+                    let buffer = metal.new_private_buffer(count, dtype, "kv_cache")?;
+                    let storage = MetalStorage::new(buffer, metal.clone(), count, dtype);
+                    return Ok(Tensor::from((Storage::Metal(storage), shape)));
+                }
                 #[cfg(any(feature = "cuda", feature = "vulkan"))]
                 if on_host
                     && let Some(tensor) =
@@ -692,95 +701,25 @@ impl CacheEngine {
                         cache_config.block_size,
                         layer_idx,
                     );
-                    #[cfg_attr(not(feature = "metal"), allow(unused_variables))]
-                    let key_blocks = if let Device::Metal(dev) = &device {
-                        #[cfg(feature = "metal")]
-                        {
-                            use inference_tensor::{MetalStorage, Shape, Storage};
-
-                            let elem_count = num_gpu_blocks
-                                * key_block_shape.0
-                                * key_block_shape.1
-                                * key_block_shape.2
-                                * key_block_shape.3;
-                            let buffer = dev.new_private_buffer(elem_count, dtype, "k_cache")?;
-                            let storage = Storage::Metal(MetalStorage::new(
-                                buffer,
-                                dev.clone(),
-                                elem_count,
-                                dtype,
-                            ));
-                            Tensor::from((
-                                storage,
-                                Shape::from_dims(&[
-                                    num_gpu_blocks,
-                                    key_block_shape.0,
-                                    key_block_shape.1,
-                                    key_block_shape.2,
-                                    key_block_shape.3,
-                                ]),
-                            ))
-                        }
-
-                        #[cfg(not(feature = "metal"))]
-                        {
-                            unreachable!()
-                        }
-                    } else {
-                        empty(
-                            inference_tensor::Shape::from((
-                                num_gpu_blocks,
-                                key_block_shape.0,
-                                key_block_shape.1,
-                                key_block_shape.2,
-                                key_block_shape.3,
-                            )),
-                            dtype,
-                        )?
-                    };
-                    #[cfg_attr(not(feature = "metal"), allow(unused_variables))]
-                    let value_blocks = if let Device::Metal(dev) = &device {
-                        #[cfg(feature = "metal")]
-                        {
-                            use inference_tensor::{MetalStorage, Shape, Storage};
-
-                            let elem_count = num_gpu_blocks
-                                * value_block_shape.0
-                                * value_block_shape.1
-                                * value_block_shape.2;
-                            let buffer = dev.new_private_buffer(elem_count, dtype, "v_cache")?;
-                            let storage = Storage::Metal(MetalStorage::new(
-                                buffer,
-                                dev.clone(),
-                                elem_count,
-                                dtype,
-                            ));
-                            Tensor::from((
-                                storage,
-                                Shape::from_dims(&[
-                                    num_gpu_blocks,
-                                    value_block_shape.0,
-                                    value_block_shape.1,
-                                    value_block_shape.2,
-                                ]),
-                            ))
-                        }
-
-                        #[cfg(not(feature = "metal"))]
-                        {
-                            unreachable!()
-                        }
-                    } else {
-                        empty(
-                            inference_tensor::Shape::from((
-                                num_gpu_blocks,
-                                value_block_shape.0,
-                                value_block_shape.1,
-                                value_block_shape.2,
-                            )),
-                            dtype,
-                        )?
-                    };
+                    let key_blocks = empty(
+                        inference_tensor::Shape::from((
+                            num_gpu_blocks,
+                            key_block_shape.0,
+                            key_block_shape.1,
+                            key_block_shape.2,
+                            key_block_shape.3,
+                        )),
+                        dtype,
+                    )?;
+                    let value_blocks = empty(
+                        inference_tensor::Shape::from((
+                            num_gpu_blocks,
+                            value_block_shape.0,
+                            value_block_shape.1,
+                            value_block_shape.2,
+                        )),
+                        dtype,
+                    )?;
                     (key_blocks, value_blocks)
                 }
                 KvCacheLayout::FlashInferHnd
@@ -840,49 +779,15 @@ impl CacheEngine {
                         cache_config.block_size,
                         layer_idx,
                     );
-                    #[cfg_attr(not(feature = "metal"), allow(unused_variables))]
-                    let key_blocks = if let Device::Metal(dev) = &device {
-                        #[cfg(feature = "metal")]
-                        {
-                            use inference_tensor::{MetalStorage, Shape, Storage};
-
-                            let elem_count = num_gpu_blocks
-                                * key_block_shape.0
-                                * key_block_shape.1
-                                * key_block_shape.2;
-                            let buffer = dev.new_private_buffer(elem_count, dtype, "k_cache")?;
-                            let storage = Storage::Metal(MetalStorage::new(
-                                buffer,
-                                dev.clone(),
-                                elem_count,
-                                dtype,
-                            ));
-                            Tensor::from((
-                                storage,
-                                Shape::from_dims(&[
-                                    num_gpu_blocks,
-                                    key_block_shape.0,
-                                    key_block_shape.1,
-                                    key_block_shape.2,
-                                ]),
-                            ))
-                        }
-
-                        #[cfg(not(feature = "metal"))]
-                        {
-                            unreachable!()
-                        }
-                    } else {
-                        empty(
-                            inference_tensor::Shape::from((
-                                num_gpu_blocks,
-                                key_block_shape.0,
-                                key_block_shape.1,
-                                key_block_shape.2,
-                            )),
-                            dtype,
-                        )?
-                    };
+                    let key_blocks = empty(
+                        inference_tensor::Shape::from((
+                            num_gpu_blocks,
+                            key_block_shape.0,
+                            key_block_shape.1,
+                            key_block_shape.2,
+                        )),
+                        dtype,
+                    )?;
                     let value_blocks = empty(
                         inference_tensor::Shape::from((
                             num_gpu_blocks,
@@ -898,76 +803,14 @@ impl CacheEngine {
                     kv_lora_rank,
                     kpe_head_dim,
                 } => {
-                    #[cfg_attr(not(feature = "metal"), allow(unused_variables))]
-                    let key_blocks = if let Device::Metal(dev) = &device {
-                        #[cfg(feature = "metal")]
-                        {
-                            use inference_tensor::{MetalStorage, Shape, Storage};
-
-                            let elem_count =
-                                num_gpu_blocks * cache_config.block_size * kv_lora_rank;
-                            let buffer = dev.new_private_buffer(elem_count, dtype, "k_cache")?;
-                            let storage = Storage::Metal(MetalStorage::new(
-                                buffer,
-                                dev.clone(),
-                                elem_count,
-                                dtype,
-                            ));
-                            Tensor::from((
-                                storage,
-                                Shape::from_dims(&[
-                                    num_gpu_blocks,
-                                    cache_config.block_size,
-                                    kv_lora_rank,
-                                ]),
-                            ))
-                        }
-
-                        #[cfg(not(feature = "metal"))]
-                        {
-                            unreachable!()
-                        }
-                    } else {
-                        empty(
-                            (num_gpu_blocks, cache_config.block_size, kv_lora_rank).into(),
-                            dtype,
-                        )?
-                    };
-                    #[cfg_attr(not(feature = "metal"), allow(unused_variables))]
-                    let value_blocks = if let Device::Metal(dev) = &device {
-                        #[cfg(feature = "metal")]
-                        {
-                            use inference_tensor::{MetalStorage, Shape, Storage};
-
-                            let elem_count =
-                                num_gpu_blocks * cache_config.block_size * kpe_head_dim;
-                            let buffer = dev.new_private_buffer(elem_count, dtype, "v_cache")?;
-                            let storage = Storage::Metal(MetalStorage::new(
-                                buffer,
-                                dev.clone(),
-                                elem_count,
-                                dtype,
-                            ));
-                            Tensor::from((
-                                storage,
-                                Shape::from_dims(&[
-                                    num_gpu_blocks,
-                                    cache_config.block_size,
-                                    kpe_head_dim,
-                                ]),
-                            ))
-                        }
-
-                        #[cfg(not(feature = "metal"))]
-                        {
-                            unreachable!()
-                        }
-                    } else {
-                        empty(
-                            (num_gpu_blocks, cache_config.block_size, kpe_head_dim).into(),
-                            dtype,
-                        )?
-                    };
+                    let key_blocks = empty(
+                        (num_gpu_blocks, cache_config.block_size, kv_lora_rank).into(),
+                        dtype,
+                    )?;
+                    let value_blocks = empty(
+                        (num_gpu_blocks, cache_config.block_size, kpe_head_dim).into(),
+                        dtype,
+                    )?;
                     (key_blocks, value_blocks)
                 }
             };

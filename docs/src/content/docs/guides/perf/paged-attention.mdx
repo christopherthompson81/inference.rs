@@ -111,7 +111,7 @@ On a 24 GB card (recipe C, with the drafter) that's ~87K tokens at bf16 and ~156
 and ~174K with `--max-seqs 1`, against ~26K and ~46K before. The snapshots a ring makes are large (~260 MB a slot at
 bf16), so the pool keeps as many as 256 MB holds, at least one.
 
-MLA (Multi-head Latent Attention)'s latent cache is supported through a dedicated kernel path. On CUDA, other layers (with equal K and V head dims) use the HND cache layout (named for FlashInfer, NVIDIA's attention-kernel library; see [Flash attention vs FlashInfer](#flash-attention-vs-flashinfer) below); Metal and CPU use the Standard layout.
+MLA (Multi-head Latent Attention)'s latent cache is supported through a dedicated kernel path. On CUDA, other layers (with equal K and V head dims) use the HND cache layout (named for FlashInfer, NVIDIA's attention-kernel library; see [Flash attention vs FlashInfer](#flash-attention-vs-flashinfer) below); Metal and CPU use the Standard layout for float caches.
 
 ## CUDA fast paths
 
@@ -139,7 +139,7 @@ vLLM and SGLang serving configuration. FP8 cache is not currently supported for 
 `q2` through `q8` store K and V at that many bits a value, and `qK/qV` gives K and V their own (`q8/q4` is 8-bit K
 with 4-bit V). Each head's row is rotated by a 32-point Hadamard transform, which evens out channels with outsized
 values, then each group of 32 values is scaled by its largest and rounded to the grid; a group's scale adds half a
-bit a value. fattn reads the cache in place, dequantizing as it loads, with the query and output rotated to match.
+bit a value. Decode reads the cache in place, dequantizing as it loads, with the query and output rotated to match.
 
 | Cache | Bytes a value | vs BF16 |
 |---|---|---|
@@ -189,9 +189,10 @@ can differ by layer; `auto` and `f8e4m3` cannot be mixed with them. `inference q
 --kld-base <base>` measures a model's layers, loading it once, and prints its profile entry; `quantize kld --text`
 writes the base it scores.
 
-Quantized caches run on CUDA with fattn's kernels (Turing or newer) and the HND layout, for models whose K and V
-heads have equal sizes that are a multiple of 64; other models fail to load with the reason. MLA models (DeepSeek)
-are not supported.
+Quantized caches run on the CPU, CUDA, Metal and Vulkan, for models whose heads' sizes are a multiple of 64; other
+models fail to load with the reason. On CUDA they use fattn's kernels (Turing or newer) and the HND layout, which also
+need K and V heads of equal sizes, and MLA models (DeepSeek) are not supported. On Metal and the CPU paged attention is
+off by default, so a cache type takes `--paged-attn on` too.
 
 ## Flash attention vs FlashInfer
 

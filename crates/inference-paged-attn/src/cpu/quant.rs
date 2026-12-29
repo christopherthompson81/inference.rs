@@ -5,65 +5,10 @@ use inference_tensor::{CpuStorage, InplaceOp1, Layout, Result, Storage, Tensor};
 use rayon::prelude::*;
 
 use super::{Scoring, contiguous_offset, f32_rows, host_vec};
-use crate::kv_quant;
-
-pub(super) struct QuantGeom {
-    pub(super) kv_heads: usize,
-    head_size: usize,
-    block_size: usize,
-    k_bits: u32,
-    v_bits: u32,
-    k_row: usize,
-    v_row: usize,
-}
-
-impl QuantGeom {
-    pub(super) fn of(key_cache: &Tensor, value_cache: &Tensor, head_size: usize) -> Result<Self> {
-        let (blocks, kv_heads, block_size, k_len) = key_cache.dims4()?;
-        let (v_blocks, v_heads, v_block_size, v_len) = value_cache.dims4()?;
-        if (blocks, kv_heads, block_size) != (v_blocks, v_heads, v_block_size)
-            || key_cache.dtype() != value_cache.dtype()
-        {
-            inference_tensor::bail!(
-                "shape mismatch key_cache {:?} and value_cache {:?}",
-                key_cache.shape(),
-                value_cache.shape()
-            );
-        }
-        let bits = |cache: &Tensor, len| {
-            kv_quant::cache_bits(cache.dtype(), len, head_size).ok_or_else(|| {
-                inference_tensor::Error::msg(format!(
-                    "a {:?} cache's rows {:?} hold no {head_size}-value quantized row",
-                    cache.dtype(),
-                    cache.shape()
-                ))
-            })
-        };
-        let unit = key_cache.dtype().size_in_bytes();
-        Ok(Self {
-            kv_heads,
-            head_size,
-            block_size,
-            k_bits: bits(key_cache, k_len)?,
-            v_bits: bits(value_cache, v_len)?,
-            k_row: k_len * unit,
-            v_row: v_len * unit,
-        })
-    }
-
-    // the cache row (in rows) of `head`'s position `t` in `block`
-    fn row(&self, block: usize, head: usize, t: usize) -> usize {
-        (block * self.kv_heads + head) * self.block_size + t
-    }
-}
-
-// NVFP4 rows hold K and V as they are; every other width holds them rotated
-fn rotated(bits: u32) -> bool {
-    bits != kv_quant::NVFP4_BITS
-}
+use crate::kv_quant::{self, QuantGeom};
 
 fn read_row(row: &[u8], bits: u32, out: &mut [f32]) {
-    if rotated(bits) {
+    if kv_quant::rotated(bits) {
         kv_quant::dequantize_row(row, bits, out);
     } else {
         kv_quant::nvfp4_dequantize_into(row, out);
@@ -71,7 +16,7 @@ fn read_row(row: &[u8], bits: u32, out: &mut [f32]) {
 }
 
 fn write_row(values: &[f32], bits: u32, row: &mut [u8]) {
-    if rotated(bits) {
+    if kv_quant::rotated(bits) {
         kv_quant::quantize_row(values, bits, row);
     } else {
         row.copy_from_slice(&kv_quant::nvfp4_quantize(values));
@@ -219,7 +164,7 @@ impl QuantDecode {
                 let ctx = self.context_lens[seq] as usize;
                 let table = &self.block_tables[seq * self.max_blocks..(seq + 1) * self.max_blocks];
                 let mut qs = self.q[at * group * hs..(at + 1) * group * hs].to_vec();
-                if rotated(g.k_bits) {
+                if kv_quant::rotated(g.k_bits) {
                     kv_quant::hadamard_groups(&mut qs);
                 }
                 let row_at =
@@ -249,7 +194,7 @@ impl QuantDecode {
                 for (o, inv) in out.chunks_exact_mut(hs).zip(inv) {
                     o.iter_mut().for_each(|o| *o *= inv);
                 }
-                if rotated(g.v_bits) {
+                if kv_quant::rotated(g.v_bits) {
                     kv_quant::hadamard_groups(out);
                 }
             });
@@ -309,10 +254,10 @@ pub(super) fn gather(
                 );
                 read_row(&kc[r * g.k_row..(r + 1) * g.k_row], g.k_bits, k);
                 read_row(&vc[r * g.v_row..(r + 1) * g.v_row], g.v_bits, v);
-                if rotated(g.k_bits) {
+                if kv_quant::rotated(g.k_bits) {
                     kv_quant::hadamard_groups(k);
                 }
-                if rotated(g.v_bits) {
+                if kv_quant::rotated(g.v_bits) {
                     kv_quant::hadamard_groups(v);
                 }
             }

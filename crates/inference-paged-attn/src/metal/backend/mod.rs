@@ -1,6 +1,7 @@
 mod cache;
 mod gather_kv;
 mod paged_attention;
+mod quant_cache;
 mod scale_update;
 
 use inference_tensor::{DType, Result, Tensor};
@@ -33,6 +34,7 @@ fn validate_kv_cache_scales(
 pub use cache::copy_blocks;
 pub use gather_kv::gather_kv_cache;
 pub use paged_attention::{paged_attention, reshape_and_cache};
+pub use quant_cache::gather_kv_cache_quant;
 pub use scale_update::kv_scale_update;
 
 #[cfg(test)]

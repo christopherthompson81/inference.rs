@@ -1090,12 +1090,16 @@ fn fake_quantize(rows: &[f32], bits: u32) -> Vec<f32> {
     out
 }
 
-// Vulkan's NVFP4 cache write against kv_quant's CPU reference, byte for byte: scattered slots, a skipped one, K and V,
-// and groups that are zero, tiny (subnormal scales), wide and NaN
 fn vulkan_nvfp4_cache_rows_match_the_reference() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
     };
+    nvfp4_cache_rows_match_the_reference(&vk)
+}
+
+// A device's NVFP4 cache write against kv_quant's CPU reference, byte for byte: scattered slots, a skipped one, K and V,
+// and groups that are zero, tiny (subnormal scales), wide and NaN
+fn nvfp4_cache_rows_match_the_reference(device: &Device) -> Result<()> {
     const BLOCK: usize = 16;
     const KV_HEADS: usize = 2;
     const HEAD: usize = 256;
@@ -1114,19 +1118,19 @@ fn vulkan_nvfp4_cache_rows_match_the_reference() -> Result<()> {
         .for_each(|v| *v *= 900.0);
     values[at + 48] = f32::NAN;
     let half = TOKENS * KV_HEADS * HEAD;
-    let k = Tensor::from_vec(values[..half].to_vec(), (TOKENS, KV_HEADS, HEAD), &vk)?;
-    let v = Tensor::from_vec(values[half..].to_vec(), (TOKENS, KV_HEADS, HEAD), &vk)?;
+    let k = Tensor::from_vec(values[..half].to_vec(), (TOKENS, KV_HEADS, HEAD), device)?;
+    let v = Tensor::from_vec(values[half..].to_vec(), (TOKENS, KV_HEADS, HEAD), device)?;
     let units = crate::kv_quant::nvfp4_row_bytes(HEAD) / 2;
     let cache = || {
         Tensor::zeros(
             (blocks, KV_HEADS, BLOCK, units),
             crate::kv_quant::NVFP4_CACHE_DTYPE,
-            &vk,
+            device,
         )
     };
     let (kc, vc) = (cache()?, cache()?);
-    let slot_t = Tensor::new(slots.as_slice(), &vk)?;
-    reshape_and_cache(&k, &v, None, None, &kc, &vc, &slot_t)?;
+    let slot_t = Tensor::new(slots.as_slice(), device)?;
+    crate::reshape_and_cache(&k, &v, None, None, &kc, &vc, &slot_t)?;
     for (rows, cache) in [(&values[..half], &kc), (&values[half..], &vc)] {
         let got: Vec<u8> = cache
             .flatten_all()?
@@ -1596,117 +1600,162 @@ fn dequantized(t: &Tensor, bits: u32, head: usize) -> Result<Tensor> {
     Tensor::from_vec(faked, t.shape(), &Device::Cpu)
 }
 
-// The CPU's quantized caches against dense attention over their dequantized rows: decode (softcap, ALiBi and sinks
-// included), the gather a prompt reads, and a block copy; scattered slots, a skipped one, K and V at other widths
 #[test]
 fn quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
+    for head in [64, 128] {
+        quantized_cache_scores_case(&Device::Cpu, (HEADS, KV_HEADS, head), 300)?;
+    }
+    Ok(())
+}
+
+// A device's quantized caches against dense attention on the CPU over their dequantized rows: decode (softcap, ALiBi
+// and sinks included), the gather a prompt reads, and a block copy; scattered slots, a skipped one, K and V at other
+// widths
+fn quantized_cache_scores_case(
+    device: &Device,
+    (heads, kv_heads, head): (usize, usize, usize),
+    context: usize,
+) -> Result<()> {
     const BLOCK: usize = 16;
-    const CONTEXT: usize = 300;
     const ROWS: usize = 3;
     // the host reference sums the rotations in another order
     const GATHER_TOLERANCE: f32 = 1e-5;
     let cpu = &Device::Cpu;
     let nvfp4 = crate::kv_quant::NVFP4_BITS;
-    for head in [64, 128] {
-        let max_blocks = CONTEXT.div_ceil(BLOCK);
-        let blocks = max_blocks + 3;
-        let table: Vec<u32> = (0..max_blocks as u32)
-            .map(|b| (b * 7 + 3) % blocks as u32)
-            .collect();
-        let mut slots: Vec<i64> = (0..CONTEXT)
-            .map(|t| (table[t / BLOCK] as usize * BLOCK + t % BLOCK) as i64)
-            .collect();
-        slots.push(-1);
-        let k = rand(&[CONTEXT + 1, KV_HEADS, head], 21)?;
-        let v = rand(&[CONTEXT + 1, KV_HEADS, head], 22)?;
-        let q = rand(&[ROWS, HEADS, head], 23)?;
-        let scale = 1.0 / (head as f32).sqrt();
-        let tables = Tensor::from_vec(table.repeat(ROWS), (ROWS, max_blocks), cpu)?;
-        let lens: Vec<u32> = (0..ROWS).map(|r| (CONTEXT - 2 * r) as u32).collect();
-        let lens = Tensor::new(lens.as_slice(), cpu)?;
-        let slot_t = Tensor::new(slots.as_slice(), cpu)?;
-        let slopes = Tensor::new(&[0.01f32, -0.02, 0.0, 0.03], cpu)?;
-        let sinks = Tensor::new(&[0.5f32, -1.0, 2.0, 0.0], cpu)?;
-        for (k_bits, v_bits) in [(8u32, 8u32), (4, 4), (3, 5), (2, 7), (nvfp4, nvfp4)] {
-            let what = format!("head {head} q{k_bits}/q{v_bits}");
-            let (kd, vd) = (
-                dequantized(&k, k_bits, head)?,
-                dequantized(&v, v_bits, head)?,
-            );
-            let x = 16 / DType::F32.size_in_bytes();
-            let (kc, vc) = (
-                Tensor::zeros((blocks, KV_HEADS, head / x, BLOCK, x), DType::F32, cpu)?,
-                Tensor::zeros((blocks, KV_HEADS, head, BLOCK), DType::F32, cpu)?,
-            );
-            reshape_and_cache(&kd, &vd, None, None, &kc, &vc, &slot_t)?;
-            let (qk, qv) = (
-                quant_cache(cpu, blocks, KV_HEADS, BLOCK, head, k_bits)?,
-                quant_cache(cpu, blocks, KV_HEADS, BLOCK, head, v_bits)?,
-            );
-            reshape_and_cache(&k, &v, None, None, &qk, &qv, &slot_t)?;
-            for (softcap, alibi, sinks) in [
-                (NO_SOFTCAP, None, None),
-                (30.0, Some(&slopes), Some(&sinks)),
-            ] {
-                let attend = |kc: &Tensor, vc: &Tensor| {
-                    paged_attention(
-                        &q, None, None, kc, vc, &tables, &lens, alibi, CONTEXT, scale, softcap,
-                        sinks, None,
-                    )
-                };
-                let diff = max_diff(&attend(&qk, &qv)?, &attend(&kc, &vc)?)?;
-                assert!(
-                    diff <= QUANT_DECODE_TOLERANCE,
-                    "{what} decode: max diff {diff}"
-                );
-            }
-            let table_t = Tensor::from_vec(table.clone(), (1, max_blocks), cpu)?;
-            let cu = Tensor::new(&[0u32, CONTEXT as u32], cpu)?;
-            let (gk, gv) =
-                super::gather_kv_cache_quant(&qk, &qv, &table_t, &cu, CONTEXT, head, DType::F32)?;
-            for (got, want, side) in [(gk, &kd, "K"), (gv, &vd, "V")] {
-                let diff = max_diff(&got, &want.narrow(0, 0, CONTEXT)?)?;
-                assert!(
-                    diff <= GATHER_TOLERANCE,
-                    "{what} gathered {side}: max diff {diff}"
-                );
-            }
-            // the first table block copied over a block no sequence holds
-            let (src, dst) = (
-                table[0] as usize,
-                (0..blocks).find(|b| !table.contains(&(*b as u32))).unwrap(),
-            );
-            let (mut ck, mut cv) = (qk.copy()?, qv.copy()?);
-            copy_blocks(
-                vec![&mut ck],
-                vec![&mut cv],
-                &HashMap::from([(src, vec![dst])]),
+    let max_blocks = context.div_ceil(BLOCK);
+    let blocks = max_blocks + 3;
+    let table: Vec<u32> = (0..max_blocks as u32)
+        .map(|b| (b * 7 + 3) % blocks as u32)
+        .collect();
+    let mut slots: Vec<i64> = (0..context)
+        .map(|t| (table[t / BLOCK] as usize * BLOCK + t % BLOCK) as i64)
+        .collect();
+    slots.push(-1);
+    let k = rand(&[context + 1, kv_heads, head], 21)?;
+    let v = rand(&[context + 1, kv_heads, head], 22)?;
+    let q = rand(&[ROWS, heads, head], 23)?;
+    let scale = 1.0 / (head as f32).sqrt();
+    let tables = Tensor::from_vec(table.repeat(ROWS), (ROWS, max_blocks), cpu)?;
+    let lens: Vec<u32> = (0..ROWS).map(|r| (context - 2 * r) as u32).collect();
+    let lens = Tensor::new(lens.as_slice(), cpu)?;
+    let slot_t = Tensor::new(slots.as_slice(), cpu)?;
+    let per_head = |values: [f32; 4]| {
+        let values: Vec<f32> = values.into_iter().cycle().take(heads).collect();
+        Tensor::new(values.as_slice(), cpu)
+    };
+    let slopes = per_head([0.01, -0.02, 0.0, 0.03])?;
+    let sinks = per_head([0.5, -1.0, 2.0, 0.0])?;
+    let on = |t: &Tensor| t.to_device(device);
+    let back = |t: Tensor| t.to_device(cpu);
+    for (k_bits, v_bits) in [(8u32, 8u32), (4, 4), (3, 5), (2, 7), (nvfp4, nvfp4)] {
+        let what = format!("head {head} q{k_bits}/q{v_bits}");
+        let (kd, vd) = (
+            dequantized(&k, k_bits, head)?,
+            dequantized(&v, v_bits, head)?,
+        );
+        let x = 16 / DType::F32.size_in_bytes();
+        let (kc, vc) = (
+            Tensor::zeros((blocks, kv_heads, head / x, BLOCK, x), DType::F32, cpu)?,
+            Tensor::zeros((blocks, kv_heads, head, BLOCK), DType::F32, cpu)?,
+        );
+        reshape_and_cache(&kd, &vd, None, None, &kc, &vc, &slot_t)?;
+        let (qk, qv) = (
+            quant_cache(device, blocks, kv_heads, BLOCK, head, k_bits)?,
+            quant_cache(device, blocks, kv_heads, BLOCK, head, v_bits)?,
+        );
+        crate::reshape_and_cache(&on(&k)?, &on(&v)?, None, None, &qk, &qv, &on(&slot_t)?)?;
+        for (softcap, alibi, sinks) in [
+            (NO_SOFTCAP, None, None),
+            (30.0, Some(&slopes), Some(&sinks)),
+        ] {
+            let want = paged_attention(
+                &q, None, None, &kc, &vc, &tables, &lens, alibi, context, scale, softcap, sinks,
+                None,
             )?;
-            for c in [&ck, &cv] {
-                let as_f32 = c.to_dtype(DType::F32)?;
-                assert_eq!(
-                    max_diff(&as_f32.i(src)?, &as_f32.i(dst)?)?,
-                    0.0,
-                    "{what} block copy"
-                );
-            }
+            let (alibi, sinks) = (alibi.map(on).transpose()?, sinks.map(on).transpose()?);
+            let attend = |q: &Tensor| {
+                back(crate::paged_attention(
+                    &on(q)?,
+                    None,
+                    None,
+                    &qk,
+                    &qv,
+                    &on(&tables)?,
+                    &on(&lens)?,
+                    alibi.as_ref(),
+                    context,
+                    scale,
+                    softcap,
+                    sinks.as_ref(),
+                    None,
+                )?)
+            };
+            let diff = max_diff(&attend(&q)?, &want)?;
+            assert!(
+                diff <= QUANT_DECODE_TOLERANCE,
+                "{what} decode: max diff {diff}"
+            );
+            let q16 = q.to_dtype(DType::BF16)?;
+            assert_bf16_as_f32(&attend(&q16.to_dtype(DType::F32)?)?, &attend(&q16)?, &what)?;
+        }
+        let table_t = Tensor::from_vec(table.clone(), (1, max_blocks), cpu)?;
+        let cu = Tensor::new(&[0u32, context as u32], cpu)?;
+        let (gk, gv) = crate::gather_kv_cache_quant(
+            &qk,
+            &qv,
+            &on(&table_t)?,
+            &on(&cu)?,
+            context,
+            head,
+            DType::F32,
+        )?;
+        for (got, want, side) in [(gk, &kd, "K"), (gv, &vd, "V")] {
+            let diff = max_diff(&back(got)?, &want.narrow(0, 0, context)?)?;
+            assert!(
+                diff <= GATHER_TOLERANCE,
+                "{what} gathered {side}: max diff {diff}"
+            );
+        }
+        // the first table block copied over a block no sequence holds
+        let (src, dst) = (
+            table[0] as usize,
+            (0..blocks).find(|b| !table.contains(&(*b as u32))).unwrap(),
+        );
+        let (mut ck, mut cv) = (qk.copy()?, qv.copy()?);
+        crate::copy_blocks(
+            vec![&mut ck],
+            vec![&mut cv],
+            &HashMap::from([(src, vec![dst])]),
+        )?;
+        for c in [&ck, &cv] {
+            let as_f32 = back(c.clone())?.to_dtype(DType::F32)?;
+            assert_eq!(
+                max_diff(&as_f32.i(src)?, &as_f32.i(dst)?)?,
+                0.0,
+                "{what} block copy"
+            );
         }
     }
     Ok(())
 }
 
-// The CPU's quantized rows are Vulkan's, byte for byte: every width, K and V apart, scattered slots and a skipped one
 fn vulkan_quantized_cache_rows_match_the_cpu() -> Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
     };
+    let k = (rand(&[QUANT_ROWS, KV_HEADS, QUANT_ROWS_HEAD], 31)? * 3.0)?;
+    let v = rand(&[QUANT_ROWS, KV_HEADS, QUANT_ROWS_HEAD], 32)?;
+    quantized_cache_rows_match_the_cpu(&vk, &k, &v)
+}
+
+const QUANT_ROWS: usize = 9;
+const QUANT_ROWS_HEAD: usize = 128;
+
+// A device's quantized rows are the CPU's, byte for byte: every width, K and V apart, scattered slots and a skipped one
+fn quantized_cache_rows_match_the_cpu(device: &Device, k: &Tensor, v: &Tensor) -> Result<()> {
     const BLOCK: usize = 16;
-    const HEAD: usize = 128;
-    const TOKENS: usize = 9;
     let blocks = 4;
     let slots: Vec<i64> = vec![5, 17, 33, -1, 0, 63, 40, 18, 2];
-    let k = (rand(&[TOKENS, KV_HEADS, HEAD], 31)? * 3.0)?;
-    let v = rand(&[TOKENS, KV_HEADS, HEAD], 32)?;
     let slot_t = Tensor::new(slots.as_slice(), &Device::Cpu)?;
     let bytes = |t: &Tensor| -> Result<Vec<f32>> {
         t.to_device(&Device::Cpu)?
@@ -1723,17 +1772,107 @@ fn vulkan_quantized_cache_rows_match_the_cpu() -> Result<()> {
     ] {
         let caches = |device: &Device| -> Result<(Tensor, Tensor)> {
             Ok((
-                quant_cache(device, blocks, KV_HEADS, BLOCK, HEAD, k_bits)?,
-                quant_cache(device, blocks, KV_HEADS, BLOCK, HEAD, v_bits)?,
+                quant_cache(device, blocks, KV_HEADS, BLOCK, QUANT_ROWS_HEAD, k_bits)?,
+                quant_cache(device, blocks, KV_HEADS, BLOCK, QUANT_ROWS_HEAD, v_bits)?,
             ))
         };
         let (ck, cv) = caches(&Device::Cpu)?;
-        reshape_and_cache(&k, &v, None, None, &ck, &cv, &slot_t)?;
-        let (gk, gv) = caches(&vk)?;
-        let on = |t: &Tensor| t.to_device(&vk);
-        reshape_and_cache(&on(&k)?, &on(&v)?, None, None, &gk, &gv, &on(&slot_t)?)?;
+        reshape_and_cache(k, v, None, None, &ck, &cv, &slot_t)?;
+        let (gk, gv) = caches(device)?;
+        let on = |t: &Tensor| t.to_device(device);
+        crate::reshape_and_cache(&on(k)?, &on(v)?, None, None, &gk, &gv, &on(&slot_t)?)?;
         assert!(bytes(&ck)? == bytes(&gk)?, "q{k_bits} K rows");
         assert!(bytes(&cv)? == bytes(&gv)?, "q{v_bits} V rows");
     }
+    Ok(())
+}
+
+#[cfg(feature = "metal")]
+inference_tensor::gpu_cases!(
+    metal_quant_cases,
+    [
+        metal_quantized_cache_scores_as_its_dequantized_rows,
+        metal_quantized_cache_rows_match_the_cpu,
+        metal_nvfp4_cache_rows_match_the_reference,
+        metal_attends_nan_rows_as_nan,
+    ]
+);
+
+// a query head a kv head, groups split over workgroups evenly and not, every head width's threadgroup, and contexts
+// within a partition of the kernel and over several
+#[cfg(feature = "metal")]
+fn metal_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
+    let metal = Device::new_metal(0)?;
+    for (shape, context) in [
+        ((2, 2, 64), 300),
+        ((6, 2, 128), 1500),
+        ((10, 2, 192), 520),
+        ((8, 1, 256), 1300),
+        ((4, 2, 512), 700),
+    ] {
+        quantized_cache_scores_case(&metal, shape, context)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "metal")]
+fn metal_quantized_cache_rows_match_the_cpu() -> Result<()> {
+    const SEEDS: u64 = 24;
+    const GROUP: usize = crate::kv_quant::GROUP;
+    let metal = Device::new_metal(0)?;
+    let shape = [QUANT_ROWS, KV_HEADS, QUANT_ROWS_HEAD];
+    for seed in 0..SEEDS {
+        let scale = (seed as f64 - 12.0).exp2();
+        let (k, v) = (
+            (rand(&shape, 2 * seed)? * scale)?,
+            rand(&shape, 2 * seed + 1)?,
+        );
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            quantized_cache_rows_match_the_cpu(&metal, &k.to_dtype(dtype)?, &v.to_dtype(dtype)?)?;
+        }
+    }
+    // groups of zeros, of subnormals, past f16's range, with an infinity and with a NaN
+    let mut values = rand(&shape, 33)?.flatten_all()?.to_vec1::<f32>()?;
+    values[..GROUP].fill(0.0);
+    let groups = values[GROUP..4 * GROUP].as_chunks_mut::<GROUP>().0;
+    for (group, scale) in groups.iter_mut().zip([1e-39, 1e5, 1.0]) {
+        group.iter_mut().for_each(|v| *v *= scale);
+    }
+    values[3 * GROUP] = f32::INFINITY;
+    values[4 * GROUP + 5] = f32::NAN;
+    let odd = Tensor::from_vec(values, &shape[..], &Device::Cpu)?;
+    quantized_cache_rows_match_the_cpu(&metal, &odd, &odd.neg()?)
+}
+
+#[cfg(feature = "metal")]
+fn metal_nvfp4_cache_rows_match_the_reference() -> Result<()> {
+    nvfp4_cache_rows_match_the_reference(&Device::new_metal(0)?)
+}
+
+// an NVFP4 group holding a NaN or an infinity reads back as NaN, which attention and the gather must not hide
+#[cfg(feature = "metal")]
+fn metal_attends_nan_rows_as_nan() -> Result<()> {
+    const HEAD: usize = 64;
+    let metal = Device::new_metal(0)?;
+    let mut rows = vec![6f32; HEAD];
+    rows[3] = f32::INFINITY;
+    let rows = Tensor::from_vec(rows, (1, 1, HEAD), &metal)?;
+    let cache = || quant_cache(&metal, 1, 1, 8, HEAD, crate::kv_quant::NVFP4_BITS);
+    let (k, v) = (cache()?, cache()?);
+    let slot = Tensor::new(&[0i64], &metal)?;
+    crate::reshape_and_cache(&rows, &rows, None, None, &k, &v, &slot)?;
+    let table = Tensor::new(&[[0u32]], &metal)?;
+    let q = rows.ones_like()?;
+    let len = Tensor::new(&[1u32], &metal)?;
+    let out = crate::paged_attention(
+        &q, None, None, &k, &v, &table, &len, None, 1, 1.0, NO_SOFTCAP, None, None,
+    )?;
+    let out = out.flatten_all()?.to_vec1::<f32>()?;
+    assert!(out.iter().all(|v| v.is_nan()), "{out:?}");
+    let ends = Tensor::new(&[0u32, 1], &metal)?;
+    let (gathered, _) = crate::gather_kv_cache_quant(&k, &v, &table, &ends, 1, HEAD, DType::F32)?;
+    let gathered = gathered.flatten_all()?.to_vec1::<f32>()?;
+    assert!(gathered[..16].iter().all(|v| v.is_nan()), "{gathered:?}");
+    assert_eq!(gathered[16..], [6.0; HEAD - 16]);
     Ok(())
 }
