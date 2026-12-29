@@ -410,9 +410,10 @@ impl SparseMoe {
                 LatentExperts::new(latent, decoder, load, &vb).map(Box::new)
             })
             .transpose()?;
+        let k = spec.routing.experts_per_token();
         let (experts_width, experts_per_row) = match decoder.latent_experts {
-            Some(latent) => (latent.width, 1),
-            None => (hidden_size, spec.routing.experts_per_token()),
+            Some(latent) => (latent.width, latent.experts_per_row(k)),
+            None => (hidden_size, k),
         };
         let experts = MoEExperts::new_in(
             &MoEExpertsConfig {

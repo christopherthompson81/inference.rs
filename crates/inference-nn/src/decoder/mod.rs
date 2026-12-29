@@ -58,7 +58,7 @@ pub use crate::attention::{Alibi, AlibiScaling};
 pub use crate::ops::ExpertGroups;
 pub use eagle3::{EAGLE3_TAPS, Eagle3Config, Eagle3Drafter, Eagle3Target};
 pub use gated_residual::{BranchNames, GatedResidual, GatedResiduals};
-pub use latent_experts::LatentExpertsSpec;
+pub use latent_experts::{LatentExpertsSpec, LatentNormsSpec};
 pub(crate) use moe::EXPERTS;
 pub use moe::{
     BLOCK_SPARSE_MOE, GroupExpertsSpec, MoeRouting, MoeSpec, RouterScore, RouterSpec,
