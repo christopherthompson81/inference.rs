@@ -27,6 +27,7 @@ use crate::tiny_harness::{
     patchify_rgb_frames, rand_tensor, run_transformers_reference, trace, transformers_golden,
     write_extended_tokenizer,
 };
+use crate::tiny_models::one_device;
 
 const BASE_TOKENIZER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -1124,11 +1125,13 @@ async fn glm4v_cpu_eager_paged_cache_sensitivity_and_gguf() -> anyhow::Result<()
     let eager_ocr = MultimodalModelBuilder::new(dir_ocr.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
         .with_force_cpu()
+        .with_device_layers(one_device())
         .build()
         .await?;
     let paged_ocr = MultimodalModelBuilder::new(dir_ocr.path().to_string_lossy())
         .with_dtype(ModelDType::F32)
         .with_force_cpu()
+        .with_device_layers(one_device())
         .with_paged_attn(PagedAttentionMetaBuilder::default().build()?)
         .build()
         .await?;
@@ -1150,6 +1153,7 @@ async fn glm4v_cpu_eager_paged_cache_sensitivity_and_gguf() -> anyhow::Result<()
         .with_tokenizer_json(dir_ocr.path().join("tokenizer.json").to_string_lossy())
         .with_dtype(ModelDType::F32)
         .with_force_cpu()
+        .with_device_layers(one_device())
         .build()
         .await?;
     let go = trace(

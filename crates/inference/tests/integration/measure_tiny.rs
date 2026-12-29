@@ -24,7 +24,7 @@ use crate::tiny_harness::{convert_hf_to_gguf, float_plan};
 #[cfg(feature = "cuda")]
 use crate::tiny_models::{AT_ONCE_ON_CUDA, CUDA, Tolerances, tolerance};
 use crate::tiny_models::{
-    Fault, TinyModel, assert_no_new_faults, prompt, prompt_scores, tiny_models,
+    Fault, TinyModel, assert_no_new_faults, one_device, prompt, prompt_scores, tiny_models,
 };
 #[cfg(feature = "vulkan")]
 use crate::tiny_models::{VULKAN, vulkan_at_once};
@@ -110,7 +110,7 @@ fn builder(dir: &Path) -> ModelBuilder {
 fn on(builder: ModelBuilder, device: Option<&str>) -> ModelBuilder {
     match device {
         Some(device) => builder.with_device(device),
-        None => builder.with_force_cpu(),
+        None => builder.with_force_cpu().with_device_layers(one_device()),
     }
 }
 

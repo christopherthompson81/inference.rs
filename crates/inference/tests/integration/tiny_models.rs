@@ -368,6 +368,14 @@ const MASKED_LOGIT: f32 = 1e30;
 
 const TOPOLOGY_FILE: &str = "topology.yml";
 
+// past any tiny model's, so placement plans no memory for full-size pictures, gigabytes a busy machine may lack
+const ALL_LAYERS: usize = 64;
+
+/// Every layer on the first device, placed without sizing the model.
+pub(crate) fn one_device() -> Vec<String> {
+    vec![format!("0:{ALL_LAYERS}")]
+}
+
 pub(crate) async fn load(dir: &Path, medium: Medium, how: Load) -> anyhow::Result<Model> {
     // one body for the two builders, which share no trait
     macro_rules! load {
@@ -408,6 +416,9 @@ pub(crate) async fn load(dir: &Path, medium: Medium, how: Load) -> anyhow::Resul
                     let topology = dir.join(TOPOLOGY_FILE);
                     std::fs::write(&topology, format!("0-{layers}:\n  device: cpu\n"))?;
                     builder = builder.with_topology_from_path(topology);
+                }
+                None if how.device.is_none() => {
+                    builder = builder.with_device_layers(one_device());
                 }
                 None => {}
             }
