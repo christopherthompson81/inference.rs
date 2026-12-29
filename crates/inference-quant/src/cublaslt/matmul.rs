@@ -647,11 +647,7 @@ impl<T: CublasLTDType> Matmul<T> for CudaBlasLT {
     }
 
     fn compute_type() -> sys::cublasComputeType_t {
-        match T::T {
-            CublasLTInternalDType::F32 => sys::cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32,
-            CublasLTInternalDType::BF16
-            | CublasLTInternalDType::F16
-            | CublasLTInternalDType::F8E4M3 => sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-        }
+        // not FAST_TF32: it rounds F32 operands to 10-bit mantissas
+        sys::cublasComputeType_t::CUBLAS_COMPUTE_32F
     }
 }
