@@ -40,6 +40,12 @@ const LOGPROB_TOLERANCE: f32 = 1e-3;
 // GPU and CPU BF16 runs round differently at each layer; on the tiny Qwen3.5-MoE they agree on every id within
 // 0.17, where BF16 against F32 on CPU already moves ids and logprobs by over 1.
 const BF16_LOGPROB_TOLERANCE: f32 = 0.25;
+// Flash-Next's worst step moves further on Metal: a median of 0.25 over 80 checkpoints, 0.26 on this one's image
+const FLASH_NEXT_BF16_TOLERANCE: f32 = if cfg!(feature = "metal") {
+    0.3
+} else {
+    BF16_LOGPROB_TOLERANCE
+};
 const TOP_IDS: usize = 4;
 // a decode that parts from its pin sooner checks too little
 const PIN_MIN_AGREED: usize = 4;
@@ -426,9 +432,23 @@ async fn qwen3_5_moe_text_and_image() -> anyhow::Result<()> {
     assert_follows_pin(&image, &expected_image, tolerance)
 }
 
+fn assert_decodes_as(
+    decode: &[(u32, f32)],
+    pinned: &[(u32, f32)],
+    tolerance: f32,
+) -> anyhow::Result<()> {
+    let close = decode.len() == pinned.len()
+        && decode
+            .iter()
+            .zip(pinned)
+            .all(|(d, p)| d.0 == p.0 && (d.1 - p.1).abs() < tolerance);
+    anyhow::ensure!(close, "decode moved: {decode:?}, pinned {pinned:?}");
+    Ok(())
+}
+
 // Flash-Next reads each row's token window (PLE n-grams, QSA spans) beside the image inputs. The F32 CPU decode is
-// pinned; on the GPU only the image decode is, within BF16 rounding, since the random text decode has a near tie at
-// its second step that BF16 breaks the other way.
+// pinned, and Metal's must match it; in BF16 on the GPU only the image decode is, within its rounding, since the random
+// text decode has a near tie at its second step that BF16 breaks the other way.
 async fn flash_next_text_and_image() -> anyhow::Result<()> {
     let checkpoint = tiny_flash_next_vl()?;
     let expected_text = [
@@ -447,28 +467,22 @@ async fn flash_next_text_and_image() -> anyhow::Result<()> {
         (241, -1.7585764),
         (261, -1.5969937),
     ];
-    let (model, tolerance) = if ON_GPU {
-        let model = builder(checkpoint.path())
-            .with_dtype(ModelDType::BF16)
-            .build()
-            .await?;
-        (model, BF16_LOGPROB_TOLERANCE)
-    } else {
-        (build(checkpoint.path()).await?, LOGPROB_TOLERANCE)
-    };
-    let [text, image] = qwen3_5_moe_traces(&model).await?;
-    let mut pinned = vec![(&image, &expected_image)];
+    // F32 where the GDN kernels take it, which on CUDA they do not
+    if !cfg!(feature = "cuda") {
+        let model = build(checkpoint.path()).await?;
+        let [text, image] = qwen3_5_moe_traces(&model).await?;
+        assert_decodes_as(&text, &expected_text, LOGPROB_TOLERANCE)?;
+        assert_decodes_as(&image, &expected_image, LOGPROB_TOLERANCE)?;
+    }
     if !ON_GPU {
-        pinned.push((&text, &expected_text));
+        return Ok(());
     }
-    for (decode, expected) in pinned {
-        let close = decode.len() == expected.len()
-            && decode
-                .iter()
-                .zip(expected)
-                .all(|(d, e)| d.0 == e.0 && (d.1 - e.1).abs() < tolerance);
-        anyhow::ensure!(close, "decode moved: {decode:?}, pinned {expected:?}");
-    }
+    let model = builder(checkpoint.path())
+        .with_dtype(ModelDType::BF16)
+        .build()
+        .await?;
+    let [text, image] = qwen3_5_moe_traces(&model).await?;
+    assert_decodes_as(&image, &expected_image, FLASH_NEXT_BF16_TOLERANCE)?;
     anyhow::ensure!(
         text.len() == expected_text.len(),
         "the text decode stopped early: {text:?}"

@@ -1852,6 +1852,97 @@ mod tests {
         Ok(())
     }
 
+    // the largest distance of a bf16 attention from `softmax(q k^T scale + mask) v` in f64, over one rounding of it
+    #[cfg(feature = "metal")]
+    fn roundings_off_exact(
+        shape: (usize, usize, usize, usize, usize),
+        hidden: impl Fn(usize, usize, usize) -> bool,
+        metal: &Device,
+    ) -> CandleResult<f64> {
+        const HEADS: usize = 4;
+        const HALF_STEP: f64 = 1.0 / 256.0;
+        // f32's own error, mostly in the scores' exponents
+        const FLOOR: f64 = 2e-5;
+        let (batch, kv_heads, queries, keys, dim) = shape;
+        let states = |heads, rows| {
+            Tensor::randn(0f32, 1.5, (batch, heads, rows, dim), &Device::Cpu)?.to_dtype(DType::BF16)
+        };
+        let (q, k, v) = (
+            states(HEADS, queries)?,
+            states(kv_heads, keys)?,
+            states(kv_heads, keys)?,
+        );
+        let mut bias = Vec::with_capacity(batch * queries * keys);
+        for b in 0..batch {
+            for query in 0..queries {
+                for key in 0..keys {
+                    let hides = hidden(b, query, key);
+                    bias.push(if hides { f32::NEG_INFINITY } else { 0.0 });
+                }
+            }
+        }
+        let bias = Tensor::from_vec(bias, (batch, 1, queries, keys), &Device::Cpu)?;
+        let scale = 1.0 / (dim as f32).sqrt();
+        let params = SdpaParams {
+            n_kv_groups: HEADS / kv_heads,
+            softcap: None,
+            softmax_scale: scale,
+            sliding_window: None,
+            sinks: None,
+            chunk: None,
+        };
+        let wide = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F64);
+        let repeated = |t: &Tensor| wide(&repeat_kv(t.clone(), HEADS / kv_heads)?);
+        let scores = (wide(&q)?.matmul(&repeated(&k)?.t()?)? * f64::from(scale))?;
+        let probs =
+            inference_tensor::nn::ops::softmax_last_dim(&scores.broadcast_add(&wide(&bias)?)?)?;
+        let want = probs.matmul(&repeated(&v)?)?;
+        let got = Sdpa.run_attention_noflash(
+            &q.to_device(metal)?,
+            &k.to_device(metal)?,
+            &v.to_device(metal)?,
+            Some(&bias.to_dtype(DType::BF16)?.to_device(metal)?),
+            &params,
+            false,
+        )?;
+        let allowed = ((want.abs()? * HALF_STEP)? + FLOOR)?;
+        (wide(&got)? - want)?
+            .abs()?
+            .div(&allowed)?
+            .max_all()?
+            .to_scalar()
+    }
+
+    // the kernels of flash_attn.metal: prompts, and one query whose mask hides some keys
+    #[cfg(feature = "metal")]
+    fn wide_heads_round_once() -> CandleResult<()> {
+        const DIM: usize = 512;
+        const PAD: usize = 200;
+        // one rounding, and the f32 arithmetic before it
+        const LIMIT: f64 = 1.02;
+        let metal = Device::new_metal(0)?;
+        for (batch, kv_heads, queries, keys) in [
+            (1, 1, 70, 70),
+            (2, 2, 16, 640),
+            (1, 4, 40, 8192),
+            (1, 1, 1, 300),
+            (2, 2, 1, 1030),
+            (1, 4, 1, 8192),
+        ] {
+            let shape = (batch, kv_heads, queries, keys, DIM);
+            // causal, and a batch's second row padded on its left
+            let hidden = |b: usize, query: usize, key: usize| {
+                key + queries > keys + query || (b == 1 && key < PAD)
+            };
+            let off = roundings_off_exact(shape, hidden, &metal)?;
+            assert!(off <= LIMIT, "{shape:?}: {off} roundings");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    inference_tensor::gpu_cases!(metal_cases, [wide_heads_round_once]);
+
     // head 512 in BF16 has kernels of its own: one for a masked query, one for a masked prompt
     #[cfg(feature = "metal")]
     #[test]

@@ -66,9 +66,9 @@ and the run stops if Metal does not report them.
 
 - `INFERENCE_RS_METAL_EXACT_BUFFERS`, which the script sets, gives each buffer only the bytes asked for. Buffers are
   otherwise rounded up to a power of two and reused for smaller tensors, which hides an overrun inside the spare room.
-- Validation changes the results of a few kernels (`softmax_last_dim` in 16 bits, and GGUF products with F16, Q4_0, Q4_1
-  and Q8_0 weights), so a failed comparison does not fail the run. The summary names those tests, as a test stops at its
-  first failed assertion. The matrices compare after their last case, so they always run whole.
+- Validation changes the results of a few kernels (GGUF products with F16, Q4_0, Q4_1 and Q8_0 weights), so a failed
+  comparison does not fail the run. The summary names those tests, as a test stops at its first failed assertion. The
+  matrices compare after their last case, so they always run whole.
 - It cannot see an access that stays inside a buffer but outside the tensor, such as one past a slice of a larger tensor
   or a KV cache block, an uninitialized read, or a kernel no test runs. Metal reports the first bad access of a dispatch.
 

@@ -1,6 +1,6 @@
 use super::MetalError;
 use crate::{Error, Result};
-use candle_metal_kernels::metal::{ComputePipeline, Device, Library};
+use candle_metal_kernels::metal::{ComputePipeline, ConstantValues, Device, Library, Value};
 use objc2_metal::MTLDevice;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -15,7 +15,10 @@ const KERNELS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inference_tenso
 include!("source_set.rs");
 
 static LIBRARY: OnceLock<Library> = OnceLock::new();
-static PIPELINES: OnceLock<Mutex<HashMap<&'static str, ComputePipeline>>> = OnceLock::new();
+// a kernel's function constants 0 and 1, where it has them
+type Constants = Option<[bool; 2]>;
+static PIPELINES: OnceLock<Mutex<HashMap<(&'static str, Constants), ComputePipeline>>> =
+    OnceLock::new();
 
 fn library(device: &Device) -> Result<Library> {
     if let Some(library) = LIBRARY.get() {
@@ -34,19 +37,31 @@ fn library(device: &Device) -> Result<Library> {
 }
 
 pub(super) fn pipeline(device: &Device, name: &'static str) -> Result<ComputePipeline> {
+    specialized_pipeline(device, name, None)
+}
+
+pub(super) fn specialized_pipeline(
+    device: &Device,
+    name: &'static str,
+    constants: Constants,
+) -> Result<ComputePipeline> {
     let mut pipelines = PIPELINES
         .get_or_init(Default::default)
         .lock()
         .map_err(MetalError::from)?;
-    if let Some(pipeline) = pipelines.get(name) {
+    if let Some(pipeline) = pipelines.get(&(name, constants)) {
         return Ok(pipeline.clone());
     }
+    let values = constants.map(|constants| {
+        let values = constants.into_iter().map(Value::Bool).enumerate();
+        ConstantValues::new(values.collect())
+    });
     let function = library(device)?
-        .get_function(name, None)
+        .get_function(name, values.as_ref())
         .map_err(MetalError::from)?;
     let pipeline = device
         .new_compute_pipeline_state_with_function(&function)
         .map_err(MetalError::from)?;
-    pipelines.insert(name, pipeline.clone());
+    pipelines.insert((name, constants), pipeline.clone());
     Ok(pipeline)
 }

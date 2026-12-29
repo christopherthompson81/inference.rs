@@ -19,8 +19,13 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 
+mod attention;
 mod device;
 mod kernels;
+mod reduce;
+#[cfg(test)]
+mod rounding;
+pub(crate) use attention::Attention;
 pub use device::{DeviceId, MetalDevice};
 
 // `None` where the gemm kernels can't read the layout; the stride of a batch dimension of 1 means nothing to them
@@ -350,6 +355,9 @@ impl BackendStorage for MetalStorage {
     }
 
     fn reduce_op(&self, op: ReduceOp, layout: &Layout, sum_dims: &[usize]) -> Result<Self> {
+        if op == ReduceOp::Sum && matches!(self.dtype, DType::F16 | DType::BF16) {
+            return self.sum_half(layout, sum_dims);
+        }
         let device = self.device.clone();
 
         let src_stride = layout.stride();
@@ -2000,8 +2008,8 @@ struct RowNormParams {
     eps: f32,
 }
 
-// `READS` in rms_norm.metal and layer_norm.metal
-const ROW_NORM_READS: usize = 8;
+// `READS` in rows.metal
+const ROW_READS: usize = 8;
 const SIMD_WIDTH: usize = 32;
 
 impl MetalStorage {
@@ -2041,10 +2049,7 @@ impl MetalStorage {
             return Ok(Self::new(dst, self.device.clone(), count, self.dtype));
         }
         let pipeline = kernels::pipeline(&self.device.device, name)?;
-        let threads = dim
-            .div_ceil(ROW_NORM_READS)
-            .next_multiple_of(SIMD_WIDTH)
-            .min(pipeline.max_total_threads_per_threadgroup());
+        let threads = reduce::row_threads(dim, &pipeline);
         let guard = self.device.command_encoder()?;
         guard.set_label(name);
         let encoder: &ComputeCommandEncoder = guard.as_ref();
@@ -2065,19 +2070,7 @@ impl MetalStorage {
                 eps,
             },
         );
-        // the kernels keep up to 16 bytes a simdgroup
-        encoder.set_threadgroup_memory_length(0, threads * size_of::<f32>());
-        let groups = MTLSize {
-            width: count / dim,
-            height: 1,
-            depth: 1,
-        };
-        let group = MTLSize {
-            width: threads,
-            height: 1,
-            depth: 1,
-        };
-        encoder.dispatch_thread_groups(groups, group);
+        reduce::dispatch_rows(encoder, count / dim, threads);
         drop(guard);
         Ok(Self::new(dst, self.device.clone(), count, self.dtype))
     }

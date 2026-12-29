@@ -1,18 +1,4 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-attn_prompt_d64_g4 bf16 off
-attn_verify_d64_g4 bf16 off
-attn_bidirectional_d64_g4 bf16 off
-attn_prompt_d128_g4 bf16 off
-attn_verify_d128_g4 bf16 off
-attn_bidirectional_d128_g4 bf16 off
-attn_prompt_d256_g4 bf16 off
-attn_verify_d256_g4 bf16 off
-attn_bidirectional_d256_g4 bf16 off
-attn_verify_d512_g4 bf16 off
-attn_prompt_d128_g1 bf16 off
-attn_prompt_d128_g8 bf16 off
-attn_window_prompt_d256_g4 bf16 off
-attn_blocks_d64_g1 bf16 off
 attn_qsa_select_cells f32 error
 attn_qsa_select_cells bf16 error
 attn_qsa_select_cells f16 error
