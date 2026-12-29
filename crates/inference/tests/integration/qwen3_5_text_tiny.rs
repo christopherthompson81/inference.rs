@@ -1296,8 +1296,13 @@ async fn prompts_sharing_a_cached_prefix_prefill_together() -> anyhow::Result<()
     Ok(())
 }
 
-// An agent's next turn (prompt, reply, follow-up) caches the reply's blocks past the previous prompt's snapshot; with a
-// DFlash drafter that snapshot still restores, drafter checkpoint included, and decodes as a cold run does.
+// the next turn keeps this much of a longer reply: past a block of it, short of the snapshot its warm-up takes
+const EDITED_REPLY_LEN: usize = 100;
+const EDITED_REPLY_KEPT: usize = 60;
+
+// An agent's next turn that cuts the reply short matches the reply's blocks past the previous prompt's snapshot, not
+// the reply warm-up's own; with a DFlash drafter that snapshot still restores, drafter checkpoint included, and decodes
+// as a cold run does.
 async fn a_dflash_agent_turn_resumes_at_the_previous_prompt_snapshot() -> anyhow::Result<()> {
     if !cfg!(feature = "cuda") {
         return Ok(());
@@ -1306,15 +1311,18 @@ async fn a_dflash_agent_turn_resumes_at_the_previous_prompt_snapshot() -> anyhow
     let checkpoint = tiny_qwen3_5_text(GRAPH_HEAD_DIM, false)?;
     let model = agent_model(checkpoint.path(), drafter.path()).await?;
     let first = agent_tokens(AGENT_PROMPT_LEN, 0);
-    let (reply, _) = agent_turn(&model, &first, AGENT_REPLY_LEN).await?;
+    let (reply, _) = agent_turn(&model, &first, EDITED_REPLY_LEN).await?;
     let mut next = first;
-    next.extend(reply.iter().map(|&(token, _)| token));
+    next.extend(reply[..EDITED_REPLY_KEPT].iter().map(|&(token, _)| token));
     next.extend(agent_tokens(AGENT_FOLLOW_UP_LEN, 1));
     let (warm, cached) = agent_turn(&model, &next, PREFIX_MAX_LEN).await?;
     drop(model);
-    let cold_model = agent_model(checkpoint.path(), drafter.path()).await?;
-    let (cold, _) = agent_turn(&cold_model, &next, PREFIX_MAX_LEN).await?;
-    anyhow::ensure!(cached > 0, "the next turn found no cached prefix");
+    let gpu = RestartPlacement::Gpu;
+    let cold = cold_turn(checkpoint.path(), Some(drafter.path()), gpu, &next).await?;
+    anyhow::ensure!(
+        cached == PROMPT_SNAPSHOT_TOKENS,
+        "the next turn resumed at {cached}, not the prompt's snapshot ({PROMPT_SNAPSHOT_TOKENS})"
+    );
     anyhow::ensure!(
         traces::close(&warm, &cold, CACHED_LOGPROB_TOLERANCE),
         "a prefix hit changed decoding: {warm:?} vs {cold:?}"
@@ -1374,6 +1382,36 @@ async fn stored_model_on(
     store: Option<&std::path::Path>,
     placement: RestartPlacement,
 ) -> anyhow::Result<Model> {
+    let mut builder = placed_builder(checkpoint, drafter, placement)?;
+    if let Some(store) = store {
+        builder = builder.with_prefix_cache_dir(store.to_string_lossy(), None);
+    }
+    Ok(builder.build().await?)
+}
+
+// `prompt` decoded by a fresh engine that prefills it in the chunks a run resumed at the prompt snapshot does: cuBLAS
+// picks a kernel by row count, and on Blackwell even this model's BF16 rows round otherwise in another chunk
+async fn cold_turn(
+    checkpoint: &std::path::Path,
+    drafter: Option<&std::path::Path>,
+    placement: RestartPlacement,
+    prompt: &[u32],
+) -> anyhow::Result<traces::Trace> {
+    let model = placed_builder(checkpoint, drafter, placement)?
+        .with_prefix_cache_ram(TINY_RAM_STORE_GIB)
+        .with_prefix_cache_checkpoint_tokens(PROMPT_SNAPSHOT_TOKENS)
+        .build()
+        .await?;
+    let (cold, cached) = agent_turn(&model, prompt, PREFIX_MAX_LEN).await?;
+    anyhow::ensure!(cached == 0, "a cold run reused {cached} tokens");
+    Ok(cold)
+}
+
+fn placed_builder(
+    checkpoint: &std::path::Path,
+    drafter: Option<&std::path::Path>,
+    placement: RestartPlacement,
+) -> anyhow::Result<TextModelBuilder> {
     let mut builder = TextModelBuilder::new(checkpoint.to_string_lossy())
         .with_prefix_cache_n(Some(PREFIX_CACHE_SEQS))
         .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?);
@@ -1388,10 +1426,7 @@ async fn stored_model_on(
     if let Some(drafter) = drafter {
         builder = builder.with_mtp_model(drafter.to_string_lossy(), Some(DFLASH_N_PREDICT));
     }
-    if let Some(store) = store {
-        builder = builder.with_prefix_cache_dir(store.to_string_lossy(), None);
-    }
-    Ok(builder.build().await?)
+    Ok(builder)
 }
 
 async fn stored_model(
@@ -1451,9 +1486,11 @@ async fn check_restart_restores_on(
         stored_model_on(checkpoint.path(), drafter, Some(store.path()), placement).await?;
     let (warm, cached) = agent_turn(&restarted, &next, PREFIX_MAX_LEN).await?;
     drop(restarted);
-    let cold_model = stored_model_on(checkpoint.path(), drafter, None, placement).await?;
-    let (cold, _) = agent_turn(&cold_model, &next, PREFIX_MAX_LEN).await?;
-    anyhow::ensure!(cached > 0, "the restarted engine found no cached prefix");
+    let cold = cold_turn(checkpoint.path(), drafter, placement, &next).await?;
+    anyhow::ensure!(
+        cached == PROMPT_SNAPSHOT_TOKENS,
+        "the restarted engine resumed at {cached}, not the prompt's snapshot ({PROMPT_SNAPSHOT_TOKENS})"
+    );
     anyhow::ensure!(
         traces::close(&warm, &cold, CACHED_LOGPROB_TOLERANCE),
         "a restored prefix changed decoding: {warm:?} vs {cold:?}"
@@ -1723,9 +1760,12 @@ async fn check_dropped_prefix_restores(host: HostStore) -> anyhow::Result<()> {
     next.extend(agent_tokens(AGENT_FOLLOW_UP_LEN, 0));
     let (warm, cached) = agent_turn(&model, &next, PREFIX_MAX_LEN).await?;
     drop(model);
-    let cold_model = stored_model(checkpoint.path(), Some(drafter.path()), None).await?;
-    let (cold, _) = agent_turn(&cold_model, &next, PREFIX_MAX_LEN).await?;
-    anyhow::ensure!(cached > 0, "the dropped prefix did not restore");
+    let gpu = RestartPlacement::Gpu;
+    let cold = cold_turn(checkpoint.path(), Some(drafter.path()), gpu, &next).await?;
+    anyhow::ensure!(
+        cached == PROMPT_SNAPSHOT_TOKENS,
+        "the dropped prefix resumed at {cached}, not the prompt's snapshot ({PROMPT_SNAPSHOT_TOKENS})"
+    );
     anyhow::ensure!(
         traces::close(&warm, &cold, CACHED_LOGPROB_TOLERANCE),
         "a restored prefix changed decoding: {warm:?} vs {cold:?}"
@@ -1775,9 +1815,11 @@ async fn a_prefix_the_recurrent_pool_reclaimed_restores_from_the_disk_store() ->
     next.extend(agent_tokens(AGENT_FOLLOW_UP_LEN, 0));
     let (warm, cached) = agent_turn(&model, &next, PREFIX_MAX_LEN).await?;
     drop(model);
-    let cold_model = stored_model(checkpoint.path(), None, None).await?;
-    let (cold, _) = agent_turn(&cold_model, &next, PREFIX_MAX_LEN).await?;
-    anyhow::ensure!(cached > 0, "the reclaimed prefix did not restore");
+    let cold = cold_turn(checkpoint.path(), None, RestartPlacement::Gpu, &next).await?;
+    anyhow::ensure!(
+        cached == PROMPT_SNAPSHOT_TOKENS,
+        "the reclaimed prefix resumed at {cached}, not the prompt's snapshot ({PROMPT_SNAPSHOT_TOKENS})"
+    );
     anyhow::ensure!(
         traces::close(&warm, &cold, CACHED_LOGPROB_TOLERANCE),
         "a restored prefix changed decoding: {warm:?} vs {cold:?}"

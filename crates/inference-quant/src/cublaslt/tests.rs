@@ -131,3 +131,32 @@ fn test_fused_batch_matmul_f8e4m3_out_bf16() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn f32_products_keep_f32_precision() -> Result<()> {
+    // TF32 is off by ~1e-3 at the first shape on Blackwell and ~2e-2 at the second on Ampere too
+    const TOLERANCE: f32 = 2e-4;
+    let device = Device::new_cuda(0)?;
+    let cublaslt = CublasLt::new(&device)?;
+    for (batch, rows, inner, cols) in [(2, 3, 5, 8), (16, 256, 256, 64)] {
+        let a = Tensor::randn(0f32, 1., (batch, cols, inner), &Device::Cpu)?;
+        let b = Tensor::randn(0f32, 1., (batch, rows, inner), &Device::Cpu)?;
+        let product = fused_batch_matmul(
+            &a.to_device(&device)?,
+            &b.to_device(&device)?,
+            None,
+            None,
+            None,
+            None,
+            None,
+            cublaslt.clone(),
+        )?;
+        let expected = b.matmul(&a.t()?.contiguous()?)?;
+        let diff = (product.to_device(&Device::Cpu)? - expected)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(diff < TOLERANCE, "{batch}x{rows}x{inner}x{cols}: {diff}");
+    }
+    Ok(())
+}
