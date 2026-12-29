@@ -28,7 +28,6 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import torch
-
 from speech_reference import draw, fan_in_scale, noise, patched, rounded
 
 FIXTURES = Path(__file__).resolve().parent.parent / "crates/inference/tests/fixtures/yue2_tiny"
@@ -85,7 +84,14 @@ PUBLISHED_TEXTS = TEXTS + [
 class Package:
     def __init__(self, directory):
         sys.path.insert(0, str(directory / "src"))
-        from yue2 import modeling_vae, modeling_yue2, nar, protocol, sampling, tokenization_yue2
+        from yue2 import (
+            modeling_vae,
+            modeling_yue2,
+            nar,
+            protocol,
+            sampling,
+            tokenization_yue2,
+        )
 
         self.modeling, self.vae, self.nar = modeling_yue2, modeling_vae, nar
         self.protocol, self.sampling, self.tokenization = protocol, sampling, tokenization_yue2

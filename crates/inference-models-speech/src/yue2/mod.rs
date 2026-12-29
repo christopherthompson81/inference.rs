@@ -278,6 +278,20 @@ impl Yue2 {
         }
     }
 
+    /// The most codes drawn as latents at once after `prompt`: both have to fit beside it, the end and the edges.
+    fn part(&self, prompt: &[u32]) -> anyhow::Result<usize> {
+        let positions = self.cfg.max_position_embeddings;
+        let room = positions.saturating_sub(prompt.len() + 1 + EDGES);
+        let part = (room / 2).min(self.cfg.max_latent_frames.saturating_sub(EDGES));
+        anyhow::ensure!(
+            part > 0,
+            "the style, the lyrics and the score are too long: {} of YuE2's {positions} positions, which leaves no room \
+             for a song",
+            prompt.len()
+        );
+        Ok(part)
+    }
+
     /// The latents `(1, frames, latent)` of `codes` after `prompt`, from one `noise` for them all.
     pub fn latents(
         &self,
@@ -287,11 +301,10 @@ impl Yue2 {
         steps: usize,
         stopped: Stopped,
     ) -> anyhow::Result<Tensor> {
-        // the codes and their latents have to fit beside the prompt, the end and the edges
-        let room = self.cfg.max_position_embeddings - prompt.len() - 1 - EDGES;
+        let most = self.part(prompt)?;
         let mut cache = self.cache();
         let mut parts = Vec::new();
-        for (i, part) in codes.chunks(room / 2).enumerate() {
+        for (i, part) in codes.chunks(most).enumerate() {
             unless(stopped)?;
             cache.reset();
             let read = [prompt, part, &[SONG_END]].concat();
@@ -300,7 +313,7 @@ impl Yue2 {
                 cache: &mut cache,
                 len: read.len(),
             };
-            let noise = noise.narrow(1, i * (room / 2), part.len())?;
+            let noise = noise.narrow(1, i * most, part.len())?;
             parts.push(self.flow.solve(&mut heard, noise, steps, stopped)?);
         }
         Ok(Tensor::cat(&parts, 1)?)
@@ -343,6 +356,7 @@ impl Yue2 {
             }
         };
         let prompt = self.reader.before_codes(song, &score)?;
+        self.part(&prompt)?;
         let guidance = sampling
             .guidance_scale
             .unwrap_or_else(|| default_guidance(song.mode));

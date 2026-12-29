@@ -368,3 +368,16 @@ Question: do the bindings write and cancel a song?
 Finding: the binding tests pass (59, 2 skipped; the C# checks too). In Python a 5 s song came as `audio/wav; rate=48000;
 channels=2`, a stream canceled after 2 s ended with `canceled` at 2.08 s, one left alone ended with `done`, and
 `max_duration` 500 was refused. The 5 s song took 370 s: this model is not for a CPU (a dev build, 8 cores' worth of load).
+
+## Run 17 - 2026-12-29 17:53
+
+Command: `yue2_tiny` with prompts that all but fill the context, with and without the check for them.
+
+Question: what do the longest prompts do, and the shortest song?
+
+Finding: two panics. A prompt that leaves under 5 positions panicked the engine (`chunk size must be non-zero`), and so did
+any song of one code in a dev build: a transposed convolution of one step computed its length through a negative number,
+which a release build wraps around and gets right. With both fixed, the longest prompt that fits sings one code and five,
+each of 1 to 6 tokens more is refused as the request's error, and the engine answers after each.
+
+The places of the latents hold for the published config: a part has at most (24576 - 3) / 2 latents, and there are 24576.

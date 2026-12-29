@@ -13,9 +13,9 @@ use inference::{
     MusicWithDetails, SpeechGenerationRequest, SpeechGenerationSpec, SpeechLoaderType,
     SpeechModelBuilder,
 };
-use inference_api::openai::ModelCategory;
+use inference_api::{api_error::ApiErrorKind, openai::ModelCategory};
 use inference_models_speech::yue2::{
-    CONFIG, Draw, Song, TOKENIZER, VAE_DIR, WEIGHTS, Written, Yue2, Yue2Sampling,
+    CONFIG, Draw, Song, TOKENIZER, TextReader, VAE_DIR, WEIGHTS, Written, Yue2, Yue2Sampling,
 };
 use inference_models_speech::{MUSIC_STOPPED, MusicOptions, ScoreMode};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
@@ -345,7 +345,12 @@ fn parts_off(model: &Yue2, golden: &Golden, checks: &mut Checks) -> anyhow::Resu
     let decoded = &golden.decoded;
     let latents = noise(decoded.seed, decoded.frames * LATENT, 1.0);
     let latents = Tensor::from_vec(latents, (1, LATENT, decoded.frames), model.device())?;
-    let samples = model.vae().decode(&latents.transpose(1, 2)?, &|| false)?;
+    let latents = latents.transpose(1, 2)?;
+    // the shortest song: one latent, less what the odd stride leaves out
+    let shortest = model.vae().decode(&latents.narrow(1, 0, 1)?, &|| false)?;
+    assert_eq!(shortest.len(), 2 * (1920 - 64));
+    assert!(shortest.iter().all(|x| x.is_finite()));
+    let samples = model.vae().decode(&latents, &|| false)?;
     checks.values(
         "audio of latents",
         &samples,
@@ -564,6 +569,59 @@ async fn it_is_detected_and_sings_through_the_engine() -> anyhow::Result<()> {
     let spoken = model.generate_speech(spoken).await.err();
     let spoken = spoken.map(|err| err.to_string()).unwrap_or_default();
     assert!(spoken.contains("/v1/audio/music"), "{spoken}");
+    Ok(())
+}
+
+// the end, the edges and one code with its latent
+const LEAST_ROOM: usize = 5;
+
+#[tokio::test]
+async fn a_prompt_that_leaves_no_room_for_a_song_is_refused() -> anyhow::Result<()> {
+    let golden = Golden::read()?;
+    let dir = tempfile::tempdir()?;
+    let path = checkpoint(&golden, dir.path())?;
+    let reader = TextReader::load(&Path::new(&path).join(TOKENIZER))?;
+    let positions = golden.config["max_position_embeddings"].as_u64();
+    let positions = usize::try_from(positions.expect("a context"))?;
+    let filling = |len: usize| -> anyhow::Result<String> {
+        let mut lyrics = String::new();
+        loop {
+            let song = Song {
+                lyrics: &lyrics,
+                ..golden.song("off")
+            };
+            let read = reader.before_codes(&song, &[])?.len();
+            anyhow::ensure!(read <= len, "no lyrics of {len} tokens");
+            if read == len {
+                return Ok(lyrics);
+            }
+            lyrics.push('7');
+        }
+    };
+    let model = ModelBuilder::new(&path).with_force_cpu().build().await?;
+    let with = |lyrics: String, codes: u32| MusicGenerationRequest {
+        lyrics: Some(lyrics),
+        max_duration: Some(f64::from(codes) / 25.0),
+        ..asked(&golden)
+    };
+    let longest = positions - LEAST_ROOM;
+    // one code, and as many as are left, each a part of its own
+    for codes in [1, 5] {
+        let song = model.generate_music(with(filling(longest)?, codes)).await?;
+        let frames = codes as usize * 1920 - 64;
+        assert_eq!(song.bytes.len(), frames * 2 * 2);
+        assert_eq!(song.duration, frames as f64 / 48_000.0);
+    }
+    for len in longest + 1..=positions + 1 {
+        let refused = model.music_generation(with(filling(len)?, 1)).await;
+        let refused = refused.err().expect("a prompt too long");
+        assert_eq!(refused.kind, ApiErrorKind::InvalidRequest, "{refused}");
+        assert!(
+            refused.to_string().contains("no room for a song"),
+            "{refused}"
+        );
+        assert!(!model.generate_music(asked(&golden)).await?.bytes.is_empty());
+    }
     Ok(())
 }
 
