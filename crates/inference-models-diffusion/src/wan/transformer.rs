@@ -7,8 +7,8 @@ use inference_tensor::{DType, Device, Result, Tensor};
 
 use super::controlnet::{ControlNet, ControlNetConfig};
 use super::ops::{
-    ACT_DTYPE, AttentionKind, LayerNorm, Linear, PatchConv, RmsNorm, RopeTables, attention,
-    gated_residual, gelu_tanh, heads, self_attention,
+    AttentionKind, LayerNorm, Linear, PatchConv, RmsNorm, RopeTables, attention, gated_residual,
+    gelu_tanh, heads, self_attention,
 };
 
 const TIME_FREQ_LN_BASE: f64 = 10_000.0;
@@ -128,7 +128,10 @@ impl ConditionEmbedder {
         let image = self
             .image_2
             .forward(&self.image_1.forward(&image)?.gelu_erf()?)?;
-        let image_context = self.image_norm2.forward(&image)?.to_dtype(ACT_DTYPE)?;
+        let image_context = self
+            .image_norm2
+            .forward(&image)?
+            .to_dtype(text_context.dtype())?;
         Ok(Conditions {
             temb,
             timestep_proj,
