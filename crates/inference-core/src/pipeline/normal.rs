@@ -282,6 +282,7 @@ impl NormalLoader {
             dtype,
             residual: residual_activations,
             f32_by_default: self.inner.f32_by_default(&config),
+            f16_overflows: self.inner.f16_overflows(&config),
         };
         let dtype: &dyn TryIntoDType = &auto_dtype;
         // the caches sized and made below take the model's precision

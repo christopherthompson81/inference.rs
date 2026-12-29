@@ -269,6 +269,9 @@ impl DeviceMappedModelLoader for AutoMultimodalLoader {
     fn f32_by_default(&self, config: &str) -> bool {
         Self::get_loader(config).is_ok_and(|loader| loader.f32_by_default(config))
     }
+    fn f16_overflows(&self, config: &str) -> bool {
+        Self::get_loader(config).is_ok_and(|loader| loader.f16_overflows(config))
+    }
     fn layer_sizes_in_bytes(
         &self,
         config: &str,

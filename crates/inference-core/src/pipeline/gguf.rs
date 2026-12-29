@@ -54,6 +54,8 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use hf_hub::{Repo, RepoType};
 use inference_models_speech::cohere_asr_v2::is_cohere_asr_v2_gguf;
+use inference_nn::loaders::DeviceMappedModelLoader;
+use inference_nn::utils::normal::{ModelAutoDType, TryIntoDType};
 use inference_tensor::{DType, Device};
 use std::collections::HashMap;
 use std::fs;
@@ -1017,6 +1019,22 @@ impl GGUFLoader {
             .map(|config| config.adapters.as_slice())
     }
 
+    /// The source's dtype as the loader will resolve it.
+    fn source_dtype<'a>(
+        &self,
+        dtype: &'a dyn TryIntoDType,
+        loader: &dyn DeviceMappedModelLoader,
+        config: &str,
+    ) -> ModelAutoDType<'a> {
+        ModelAutoDType {
+            dtype,
+            residual: (self.config.residual_activations)
+                .unwrap_or_else(|| loader.residual_activations(config)),
+            f32_by_default: loader.f32_by_default(config),
+            f16_overflows: loader.f16_overflows(config),
+        }
+    }
+
     /// The GGUF weights, tokenizer, generation config and chat template, with no processor configs.
     fn prepare_source(
         &self,
@@ -1407,18 +1425,7 @@ impl GGUFLoader {
                 );
             }
         }
-        // the source's dtype as the loader will resolve it
-        let auto_dtype = inference_nn::utils::normal::ModelAutoDType {
-            dtype: options.dtype,
-            residual: self.config.residual_activations.unwrap_or_else(|| {
-                loader_type
-                    .loader()
-                    .is_ok_and(|loader| loader.residual_activations(&config))
-            }),
-            f32_by_default: loader_type
-                .loader()
-                .is_ok_and(|loader| loader.f32_by_default(&config)),
-        };
+        let auto_dtype = self.source_dtype(options.dtype, &*loader_type.loader()?, &config);
         let options = LoadOptions {
             dtype: &auto_dtype,
             ..options
@@ -1660,6 +1667,12 @@ impl GGUFLoader {
             &tensor_names,
         )?;
         let config = stamp_qk_rope_layout(&config, RopePairing::HalfSplit)?;
+        let loader_type = MultimodalLoaderType::Gemma3;
+        let auto_dtype = self.source_dtype(options.dtype, &*loader_type.loader()?, &config);
+        let options = LoadOptions {
+            dtype: &auto_dtype,
+            ..options
+        };
         let use_language_model_prefix = gemma3_text_uses_language_model_prefix(&config)?;
         let bindings = build_gemma3_text_bindings(&archive, use_language_model_prefix)?;
         let source = self.prepare_source(
@@ -1681,8 +1694,7 @@ impl GGUFLoader {
         if let Some(dynamic_lora) = self.dynamic_lora.as_ref() {
             loader = loader.with_lora(dynamic_lora.adapters.clone(), dynamic_lora.runtime);
         }
-        let loader =
-            loader.build_with_source(MultimodalLoaderType::Gemma3, source, self.kind.clone())?;
+        let loader = loader.build_with_source(loader_type, source, self.kind.clone())?;
         loader.load_model_from_path(paths, options)
     }
 
@@ -1825,18 +1837,7 @@ impl GGUFLoader {
             ensure_gemma3_vision_config(&config)?;
         }
         let template_overrides_gguf = loader_type.loader()?.template_overrides_gguf(&config);
-        // the source's dtype as the loader will resolve it
-        let auto_dtype = inference_nn::utils::normal::ModelAutoDType {
-            dtype: options.dtype,
-            residual: self.config.residual_activations.unwrap_or_else(|| {
-                loader_type
-                    .loader()
-                    .is_ok_and(|l| l.residual_activations(&config))
-            }),
-            f32_by_default: loader_type
-                .loader()
-                .is_ok_and(|loader| loader.f32_by_default(&config)),
-        };
+        let auto_dtype = self.source_dtype(options.dtype, &*loader_type.loader()?, &config);
         let options = LoadOptions {
             dtype: &auto_dtype,
             ..options

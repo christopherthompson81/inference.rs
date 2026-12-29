@@ -597,6 +597,7 @@ pub fn auto_tune(req: AutoTuneRequest) -> Result<AutoTuneResult> {
         dtype: &get_model_dtype(&req.model)?,
         residual: loader.residual_activations(&config),
         f32_by_default: loader.f32_by_default(&config),
+        f16_overflows: loader.f16_overflows(&config),
     }
     .try_into_dtype(&devices.iter().collect::<Vec<_>>())?;
 
@@ -825,6 +826,35 @@ mod tests {
         if let Ok(cuda) = Device::new_cuda(0) {
             let refused = candidates(TuneBackend::Cuda, &cuda, Some(IsqType::F8Q8));
             assert!(refused.unwrap_err().to_string().contains("CPU-only"));
+        }
+    }
+
+    #[test]
+    fn gemma3_is_not_tuned_for_f16() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = serde_json::json!({
+            "architectures": ["Gemma3ForCausalLM"], "model_type": "gemma3_text", "head_dim": 64,
+            "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 2,
+            "num_attention_heads": 2, "num_key_value_heads": 1, "vocab_size": 1000,
+            "max_position_embeddings": 512, "sliding_window": 64, "query_pre_attn_scalar": 64,
+        });
+        std::fs::write(dir.path().join(CONFIG_FILE), config.to_string()).unwrap();
+        let tuned = |kind: &str, dtype: &str| {
+            let id = dir.path().to_str().unwrap();
+            let model = serde_json::json!({kind: {"model_id": id, "dtype": dtype}});
+            auto_tune(AutoTuneRequest {
+                model: serde_json::from_value(model).unwrap(),
+                token_source: TokenSource::None,
+                hf_revision: None,
+                device: Device::Cpu,
+                profile: TuneProfile::Balanced,
+                requested_isq: None,
+            })
+        };
+        for kind in ["Run", "MultimodalPlain"] {
+            let error = tuned(kind, "f16").unwrap_err().to_string();
+            assert!(error.contains("cannot run in F16"), "{kind}: {error}");
+            assert!(tuned(kind, "auto").is_ok(), "{kind}");
         }
     }
 

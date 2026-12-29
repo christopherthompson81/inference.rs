@@ -196,13 +196,17 @@ impl TryIntoDType for ModelDType {
     }
 }
 
+const F16_OVERFLOWS: &str = "this model cannot run in F16: its activations pass F16's largest value (65504) and its \
+     logits would not be finite. Use the dtype `bf16` or `f32`, or `auto` for the one this device runs best";
+
 /// A model's dtype, whose `Auto` resolves to f32 where any device is CUDA: for residual activations (`residual`), whose
 /// quantizers there read f32 (elsewhere auto already picks f32 or the residual has no kernel), or for a model that loses
-/// accuracy in bf16 (`f32_by_default`).
+/// accuracy in bf16 (`f32_by_default`). A model whose activations overflow f16 (`f16_overflows`) never resolves to it.
 pub struct ModelAutoDType<'a> {
     pub dtype: &'a dyn TryIntoDType,
     pub residual: bool,
     pub f32_by_default: bool,
+    pub f16_overflows: bool,
 }
 
 impl TryIntoDType for ModelAutoDType<'_> {
@@ -223,7 +227,15 @@ impl TryIntoDType for ModelAutoDType<'_> {
             once_log_info(format!("DType selected is F32 ({reason})."));
             return Ok(DType::F32);
         }
-        self.dtype.try_into_dtype(devices)
+        let dtype = self.dtype.try_into_dtype(devices)?;
+        if !self.f16_overflows || dtype != DType::F16 {
+            return Ok(dtype);
+        }
+        if !self.dtype.is_auto() {
+            anyhow::bail!(F16_OVERFLOWS);
+        }
+        once_log_info("Using F32 in place of F16: the model's activations overflow F16.");
+        Ok(DType::F32)
     }
 }
 
@@ -259,10 +271,58 @@ pub fn is_integrated_gpu(device: &Device) -> bool {
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// `auto` on a device whose best dtype is the one given: F16 for an NVIDIA GPU older than Ampere.
+    struct AutoOn(DType);
+
+    impl TryIntoDType for AutoOn {
+        fn is_auto(&self) -> bool {
+            true
+        }
+        fn try_into_dtype(&self, _: &[&Device]) -> Result<DType> {
+            Ok(self.0)
+        }
+    }
+
+    fn resolve(dtype: &dyn TryIntoDType, f16_overflows: bool) -> Result<DType> {
+        ModelAutoDType {
+            dtype,
+            residual: false,
+            f32_by_default: false,
+            f16_overflows,
+        }
+        .try_into_dtype(&[&Device::Cpu])
+    }
+
+    #[test]
+    fn auto_never_picks_f16_for_a_model_that_overflows_it() -> Result<()> {
+        assert_eq!(resolve(&AutoOn(DType::F16), true)?, DType::F32);
+        assert_eq!(resolve(&AutoOn(DType::F16), false)?, DType::F16);
+        for overflows in [true, false] {
+            assert_eq!(resolve(&AutoOn(DType::BF16), overflows)?, DType::BF16);
+            assert_eq!(resolve(&AutoOn(DType::F32), overflows)?, DType::F32);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn asking_for_f16_fails_for_a_model_that_overflows_it() -> Result<()> {
+        for dtype in [&ModelDType::F16 as &dyn TryIntoDType, &DType::F16] {
+            assert_eq!(resolve(dtype, false)?, DType::F16);
+            let error = resolve(dtype, true).unwrap_err().to_string();
+            for named in ["F16", "65504", "`bf16`", "`f32`", "`auto`"] {
+                assert!(error.contains(named), "{error}");
+            }
+        }
+        assert_eq!(resolve(&ModelDType::BF16, true)?, DType::BF16);
+        assert_eq!(resolve(&ModelDType::F32, true)?, DType::F32);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
     #[test]
     fn a_models_auto_dtype_is_f32_on_cuda_unless_one_is_asked() -> Result<()> {
         crate::skip_without_cuda!();
@@ -272,6 +332,7 @@ mod tests {
                 dtype: &dtype,
                 residual: false,
                 f32_by_default,
+                f16_overflows: false,
             }
             .try_into_dtype(&[device])
         };

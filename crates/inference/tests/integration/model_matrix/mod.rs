@@ -46,6 +46,9 @@ const F16_SUMS_FACTOR: f32 = 3.0;
 // the exact path's F32 paged and GGUF models are within 1.7e-6 of its reference; a cache rounded to f16 leaves 4e-5 up
 const EXACT_F32_TOLERANCE: f32 = 1e-5;
 
+// Gemma 3 refuses F16
+const GEMMA3_DTYPES: &[DType] = &[DType::F32, DType::BF16];
+
 pub(crate) type Build = fn() -> anyhow::Result<tempfile::TempDir>;
 
 // (name, checkpoint, loads through the multimodal builder)
@@ -376,15 +379,18 @@ fn case_pairs(rt: &Arc<tokio::runtime::Runtime>) -> (Vec<Case>, Vec<Case>) {
     for (name, build, multimodal) in architectures() {
         let dir = Arc::new(build().unwrap_or_else(|e| panic!("building the tiny {name}: {e:#}")));
         let (rt_e, dir_e) = (Arc::clone(rt), Arc::clone(&dir));
-        let eager = Case::new(format!("{name}_eager"), move |i| {
+        let mut eager = Case::new(format!("{name}_eager"), move |i| {
             run(&rt_e, dir_e.path(), multimodal, false, i)
         })
         .fixed_reference();
         let rt_p = Arc::clone(rt);
-        let paged = Case::new(format!("{name}_paged"), move |i| {
+        let mut paged = Case::new(format!("{name}_paged"), move |i| {
             run(&rt_p, dir.path(), multimodal, true, i)
         })
         .share_reference_from(&eager);
+        if name == "gemma3" {
+            (eager.dtypes, paged.dtypes) = (GEMMA3_DTYPES, GEMMA3_DTYPES);
+        }
         eager_cases.push(eager);
         paged_cases.push(paged);
     }

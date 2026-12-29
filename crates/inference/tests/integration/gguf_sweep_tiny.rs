@@ -312,6 +312,48 @@ async fn a_gguf_answers_as_its_checkpoint() -> anyhow::Result<()> {
     assert_no_new_faults(AT_ONCE, GAPS, faults).await
 }
 
+/// Gemma 3's text GGUF and one with its projector load through different paths, and both refuse F16.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gemma3_gguf_refuses_f16() -> anyhow::Result<()> {
+    let checkpoint = crate::gemma3_tiny::tiny_gemma3()?;
+    let written = tempfile::tempdir()?;
+    complete_tokenizer("gemma3", checkpoint.path())?;
+    convert_hf_to_gguf(
+        checkpoint.path(),
+        &written.path().join(TEXT_GGUF),
+        PRE_TOKENIZER,
+    )?;
+    write_mmproj(
+        checkpoint.path(),
+        &written.path().join(MMPROJ_GGUF),
+        Some("f32"),
+    )?;
+    let tokenizer = checkpoint.path().join(TOKENIZER);
+    for projectors in [vec![], vec![MMPROJ_GGUF]] {
+        for (dtype, loads) in [(ModelDType::F16, false), (ModelDType::Auto, true)] {
+            let mut builder =
+                GgufModelBuilder::new(written.path().to_string_lossy(), vec![TEXT_GGUF])
+                    .with_dtype(dtype)
+                    .with_load_recipes(false)
+                    .with_force_cpu()
+                    .with_tokenizer_json(tokenizer.to_string_lossy())
+                    .with_tok_model_id(checkpoint.path().to_string_lossy());
+            if !projectors.is_empty() {
+                builder = builder.with_mmproj_files(projectors.clone());
+            }
+            let error = builder.build().await.err().map(|e| format!("{e:#}"));
+            let refused = error
+                .as_ref()
+                .is_some_and(|e| e.contains(crate::gemma3_tiny::REFUSES_F16));
+            anyhow::ensure!(
+                refused != loads && error.is_none() == loads,
+                "{projectors:?} in {dtype}: {error:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn load_text_half(
     checkpoint: tempfile::TempDir,
     name: &str,

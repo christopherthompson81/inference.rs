@@ -106,6 +106,10 @@ impl IsqModelLoader for Gemma3Loader {
 }
 
 impl DeviceMappedModelLoader for Gemma3Loader {
+    // the 270M reaches 104,000 in its 15th layer; Unsloth's Gemma 3 guide shows the 1B to 27B past 65504 too
+    fn f16_overflows(&self, _config: &str) -> bool {
+        true
+    }
     fn mapped_max_act_size_elems(
         &self,
         config: &str,

@@ -332,6 +332,8 @@ The LFM Open License v1.0 covers every LFM3 checkpoint. It allows use and redist
 
 Gemma repos are gated: accept the license on the Hugging Face model page, then authenticate with `inference login`.
 
+Gemma 3 cannot run in f16: its activations pass f16's largest value (65504), so `--dtype f16` fails when the model loads. Use `bf16` or `f32`. `--dtype auto` picks bf16 where the GPU runs it, and f32 elsewhere, as on NVIDIA GPUs older than Ampere, where the model then takes twice the memory it would in bf16.
+
 Gemma 4 accepts image, audio, and video parts mixed in one message, and enforces its tool-call format through constrained decoding by default; see [tool calling](/guides/agents/tool-calling-basics/).
 
 ## Muse Glimmer
