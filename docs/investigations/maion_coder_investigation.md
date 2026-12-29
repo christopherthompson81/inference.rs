@@ -239,3 +239,16 @@ taken), two 60.4 (487 of 858), the default 39.8 (552 of 2485).
 the cache already. One draft is inside the spread of the undrafted runs, and more are slower: each draft routes to more
 experts that miss. The notes say to leave the drafter off with offloaded experts. Not tried with every expert on the GPU,
 which this file does not fit.
+
+## Run 15 - 2026-12-29 16:03
+
+**Command:** on the branch rebased onto master: the shared sweeps with the drafter, Muse Spark and published tests, on the CPU
+and a 3090; `scripts/maion_coder_parity.py` on both, the CPU's with `INFERENCE_CPU_EXACT=1`.
+
+**Question:** does everything still hold beside master's changes?
+
+**Finding:** 449 tests pass on the CPU, 465 on CUDA. Parity picks llama.cpp's tokens in 16 of 16 runs on each, with logits
+up to 1.8e-5 apart on the CPU and 2.0e-2 on CUDA.
+
+**Implication:** done. Not tried on the published file: a context past 16K, a prompt past the drafter's 8K window, a
+perplexity, and Vulkan or Metal.
