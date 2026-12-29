@@ -16,7 +16,7 @@ metal_bounds() {
     local packages=(-p inference-tensor -p inference-quant -p inference-paged-attn -p inference-nn -p inference)
     # the model tests beside the matrix here run kernels it does not; the other ones run no more
     local tests='(not package(inference) & not test(/cpu_.*matrix_matches_its_gap_list$/))
-        | (package(inference) & test(/^model_matrix::(.*::)?metal_|^qwen3_5_text_tiny::metal_|^engine_recovery_tiny::.*metal/))'
+        | (package(inference) & test(/^model_matrix::(.*::)?metal_|^qwen3_5_text_tiny::metal_|^qwen4exp_text_tiny::.*metal|^engine_recovery_tiny::.*metal/))'
     local run=(cargo nextest run --profile metal --features metal "${packages[@]}") reports status=0
     "${run[@]}" --no-run
     reports=$(mktemp -d)

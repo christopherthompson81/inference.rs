@@ -754,8 +754,8 @@ impl TextConfig {
         linear * (state + conv) + ple
     }
 
-    /// The longest context the model runs exactly: without QSA's sparse selection (paged attention on CUDA), only
-    /// as far as QSA keeps every key.
+    /// The longest context the model runs exactly: without QSA's sparse selection (paged attention), only as far as
+    /// QSA keeps every key.
     pub fn supported_context_len(&self, sparse_attention: bool) -> usize {
         match self.qsa() {
             Some(qsa) if !sparse_attention => {

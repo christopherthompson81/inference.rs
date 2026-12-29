@@ -15,6 +15,7 @@ on:
       - 'crates/inference-paged-attn/build.rs'
       - 'crates/inference-paged-attn/src/metal/kernels/source_set.rs'
       - 'crates/inference-nn/src/metal/gdn.rs'
+      - 'crates/inference-nn/src/metal/mod.rs'
       - 'crates/inference-nn/src/metal/ssm.rs'
       - '.github/workflows/metal_shaders.yml'
   push:
@@ -30,6 +31,7 @@ on:
       - 'crates/inference-paged-attn/build.rs'
       - 'crates/inference-paged-attn/src/metal/kernels/source_set.rs'
       - 'crates/inference-nn/src/metal/gdn.rs'
+      - 'crates/inference-nn/src/metal/mod.rs'
       - 'crates/inference-nn/src/metal/ssm.rs'
       - '.github/workflows/metal_shaders.yml'
   schedule:
@@ -51,7 +53,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       # build.rs precompiles the tensor, quant and paged-attn metallibs for macOS, iOS and tvOS, as release builds do
       - run: cargo check -p inference-tensor -p inference-quant -p inference-paged-attn --features metal
-      # inference-nn compiles these from source at runtime; match its MTLCompileOptions (gdn: Metal 3.1, both: fast math)
+      # inference-nn compiles these from source at runtime; match its MTLCompileOptions (gdn: Metal 3.1, all: fast math)
       - run: |
           xcrun -sdk macosx metal -std=metal3.1 -ffast-math -c crates/inference-nn/kernels/metal/gdn.metal -o "$RUNNER_TEMP/gdn.air"
           xcrun -sdk macosx metal -ffast-math -c crates/inference-nn/kernels/metal/ssm.metal -o "$RUNNER_TEMP/ssm.air"
+          xcrun -sdk macosx metal -ffast-math -c crates/inference-nn/kernels/metal/qsa.metal -o "$RUNNER_TEMP/qsa.air"

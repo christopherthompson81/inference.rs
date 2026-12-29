@@ -899,8 +899,9 @@ impl QsaStep {
                 .collect::<Vec<_>>();
             let (selected_table, n_kv) =
                 PagedAttention::selected_table(input_metadata, longest, device)?;
-            let prefill_kept = ((device.is_cuda() || device.is_vulkan())
-                && n_kv > QSA_GATHERED_PREFILL_BUDGETS * cfg.budget)
+            // only CUDA and Vulkan have a masked attention
+            let masked = device.is_cuda() || device.is_vulkan();
+            let prefill_kept = (!masked || n_kv > QSA_GATHERED_PREFILL_BUDGETS * cfg.budget)
                 .then(|| {
                     Tensor::new(kept_cells(&cfg, &positions).as_slice(), device)?
                         .reshape((rows.len(), query_len))

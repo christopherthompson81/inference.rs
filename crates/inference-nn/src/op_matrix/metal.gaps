@@ -1,4 +1,2 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-attn_qsa_select_cells f32 error
-attn_qsa_select_cells bf16 error
-attn_qsa_select_cells f16 error
+

@@ -32,7 +32,7 @@ use crate::{
         _PAD_SLOT_ID, AttentionBackendKind, Fp8AttentionScales, block_aligned_sliding_window_start,
         plan::{
             DecodePlan, DecodePlanInput, GatherPrefillWorkspaceRequest, PrefixPrefillPlan,
-            PrefixPrefillPlanInput, gather_prefill_workspace_for_lengths,
+            PrefixPrefillPlanInput, gather_prefill_workspace_for_lengths, paged_kernel_takes,
         },
     },
 };
@@ -190,6 +190,12 @@ fn is_hnd_quant_cache(key_cache: &Tensor) -> bool {
 // The CPU's float cache of whole rows, `[blocks, kv heads, block size, head size]`.
 fn is_cpu_row_cache(key_cache: &Tensor) -> bool {
     key_cache.device().is_cpu() && key_cache.rank() == 4 && !is_hnd_quant_cache(key_cache)
+}
+
+// Metal's float cache of whole rows, as the CPU's: an unattended layer's, which no attention kernel reads.
+#[cfg(feature = "metal")]
+fn is_metal_row_cache(key_cache: &Tensor) -> bool {
+    key_cache.device().is_metal() && key_cache.rank() == 4 && !is_hnd_quant_cache(key_cache)
 }
 
 /// A step's fresh rows as `cache` hands them back, for a model that reads them in place of its cache on a first prompt:
@@ -394,6 +400,11 @@ fn write_kv_cache(
             {
                 unreachable!("FlashInfer cache is only available with CUDA")
             }
+        }
+        #[cfg(feature = "metal")]
+        AttentionBackendKind::Standard if is_metal_row_cache(key_cache) => {
+            crate::metal::qsa::write_rows(key, key_cache, slot_mapping)?;
+            crate::metal::qsa::write_rows(value, value_cache, slot_mapping)
         }
         AttentionBackendKind::Standard => reshape_and_cache(
             key,
@@ -3237,10 +3248,13 @@ impl PagedAttention {
     }
 
     /// Attends each query row over only its kept cells: copies them out of the paged caches into a compact cache and
-    /// runs fattn's paged kernel over it unmasked, so the cost follows the cells kept, not the context.
+    /// runs the device's paged kernel over it unmasked, so the cost follows the cells kept, not the context.
     pub fn attend_gathered(&self, call: GatheredAttention<'_>) -> Result<Tensor> {
         if call.key_cache.device().is_vulkan() {
             return Self::attend_gathered_vulkan(&call);
+        }
+        if !call.key_cache.device().is_cuda() {
+            return self.attend_gathered_standard(&call);
         }
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         {
@@ -3327,12 +3341,58 @@ impl PagedAttention {
         #[cfg(not(all(feature = "cuda", target_family = "unix")))]
         {
             let _ = call;
-            inference_tensor::bail!("gathered attention runs on CUDA only")
+            inference_tensor::bail!("gathered attention needs a CUDA build for a CUDA cache")
         }
     }
 
-    // where fattn takes neither the dtype nor the cache (F32): each row's kept cells read out and attended by SDPA
-    #[cfg(all(feature = "cuda", target_family = "unix"))]
+    // Metal's and the CPU's: the kept cells in a compact cache of the same layout, a row a sequence of the paged decode
+    fn attend_gathered_standard(&self, call: &GatheredAttention<'_>) -> Result<Tensor> {
+        let (key_cache, value_cache) = (call.key_cache, call.value_cache);
+        let pages = call.compact_table.dim(1)?;
+        let gather = |cache: &Tensor| {
+            crate::cuda::qsa::qsa_gather_cells(cache, call.block_table, call.cells, pages)
+        };
+        let in_rows = is_hnd_quant_cache(key_cache) || is_cpu_row_cache(key_cache);
+        let (k_cache, v_cache) = (
+            gather(key_cache)?,
+            if in_rows {
+                gather(value_cache)?
+            } else {
+                gather(&value_cache.unsqueeze(D::Minus1)?)?.squeeze(D::Minus1)?
+            },
+        );
+        let params = call.sdpa_params;
+        let (rows, heads, _, d) = call.query.dims4()?;
+        if !in_rows && !paged_kernel_takes(d, key_cache.device().is_metal()) {
+            return self.attend_gathered_sdpa(
+                call.query,
+                &k_cache,
+                &v_cache,
+                call.compact_table,
+                call.kept,
+                params,
+            );
+        }
+        let scales = self.cache_scales(key_cache);
+        paged_attention(
+            &call.query.reshape((rows, heads, d))?,
+            scales.k,
+            scales.v,
+            &k_cache,
+            &v_cache,
+            call.compact_table,
+            call.kept,
+            None,
+            call.cells.dim(1)?,
+            params.softmax_scale,
+            params.softcap.unwrap_or(1.0),
+            params.sinks.as_ref(),
+            None,
+        )?
+        .reshape((rows, heads, 1, d))
+    }
+
+    // where the paged kernel takes neither the dtype nor the heads: each row's kept cells read out and attended by SDPA
     fn attend_gathered_sdpa(
         &self,
         query: &Tensor,
@@ -3344,7 +3404,7 @@ impl PagedAttention {
     ) -> Result<Tensor> {
         if !matches!(key_cache.dtype(), DType::F32 | DType::F16 | DType::BF16) {
             inference_tensor::bail!(
-                "gathered attention over a {:?} cache needs fattn",
+                "gathered attention over a {:?} cache needs a paged kernel",
                 key_cache.dtype()
             );
         }

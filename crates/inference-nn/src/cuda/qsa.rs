@@ -156,6 +156,28 @@ impl CustomOp2 for QsaSelect {
         })
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        scores: &inference_tensor::MetalStorage,
+        scores_l: &Layout,
+        positions: &inference_tensor::MetalStorage,
+        positions_l: &Layout,
+    ) -> Result<(inference_tensor::MetalStorage, Shape)> {
+        let (rows, n_pool) = self.check(scores_l, positions_l)?;
+        let QsaOutput::Cells(width) = self.output else {
+            inference_tensor::bail!("{} has no Metal kernel", self.name());
+        };
+        let cells = crate::metal::qsa::select_cells(
+            (scores, scores_l),
+            (positions, positions_l),
+            [rows, n_pool, width],
+            self.k,
+            self.ratio,
+        )?;
+        Ok((cells, Shape::from((rows, width))))
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -295,29 +317,33 @@ pub fn qsa_select_cells(
     select(scores, positions, QsaSelect { output, k, ratio })
 }
 
-// (pages, heads, block_size, row) of a paged HND cache
-type CacheDims = (usize, usize, usize, usize);
+// a paged cache as (pages, heads, parts, block_size, run): a cell is `parts` runs of `run` values, a page's cells of
+// one part side by side
+type CacheDims = (usize, usize, usize, usize, usize);
 
 struct QsaGather {
     blocks_per_row: usize,
 }
 
 impl QsaGather {
-    // the cache's dims, the table's width, and (rows, width) of the cells
+    // the cache's dims (an HND one's rows are one run), the table's width, and (rows, width) of the cells
     fn check(
         &self,
         cache: &Layout,
         table: &Layout,
         cells: &Layout,
     ) -> Result<(CacheDims, usize, usize, usize)> {
-        let dims = cache.shape().dims4()?;
+        let dims = match *cache.dims() {
+            [pages, heads, block_size, row] => (pages, heads, 1, block_size, row),
+            _ => cache.shape().dims5()?,
+        };
         let (table_rows, table_width) = table.shape().dims2()?;
         let (rows, width) = cells.shape().dims2()?;
         if table_rows != rows
             || !cache.is_contiguous()
             || !table.is_contiguous()
             || !cells.is_contiguous()
-            || self.blocks_per_row * dims.2 < width
+            || self.blocks_per_row * dims.3 < width
         {
             inference_tensor::bail!(
                 "QSA gather takes a contiguous paged cache, a (rows, blocks) table and (rows, cells) cells, got {:?}, \
@@ -330,12 +356,11 @@ impl QsaGather {
         Ok((dims, table_width, rows, width))
     }
 
-    fn out_shape(
-        &self,
-        (_, heads, block_size, row): (usize, usize, usize, usize),
-        rows: usize,
-    ) -> Shape {
-        Shape::from((rows * self.blocks_per_row, heads, block_size, row))
+    // the cache's shape, of the rows' own pages
+    fn out_shape(&self, cache: &Layout, rows: usize) -> Shape {
+        let mut dims = cache.dims().to_vec();
+        dims[0] = rows * self.blocks_per_row;
+        Shape::from(dims)
     }
 }
 
@@ -354,47 +379,85 @@ impl CustomOp3 for QsaGather {
         cells_l: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
         let (dims, table_width, rows, width) = self.check(cache_l, table_l, cells_l)?;
-        let (_, heads, block_size, row) = dims;
+        let (_, heads, parts, block_size, run) = dims;
         let (CpuStorage::U32(table), CpuStorage::U32(cells)) = (table, cells) else {
             inference_tensor::bail!("QSA gather takes u32 block tables and cells");
         };
         let table = &table[table_l.start_offset()..];
         let cells = &cells[cells_l.start_offset()..];
         let slots = self.blocks_per_row * block_size;
-        // (source, destination) element offsets of every copied cache row
-        let copies = (0..rows)
-            .flat_map(|r| (0..slots).flat_map(move |slot| (0..heads).map(move |h| (r, slot, h))))
-            .map(|(r, slot, h)| {
+        // (source, destination) element offsets of every copied run
+        let mut copies = Vec::with_capacity(rows * slots * heads * parts);
+        for r in 0..rows {
+            for slot in 0..slots {
                 let position = cells[r * width + if slot < width { slot } else { 0 }] as usize;
                 let page = table[r * table_width + position / block_size] as usize;
-                let src = ((page * heads + h) * block_size + position % block_size) * row;
                 let out_page = r * self.blocks_per_row + slot / block_size;
-                let dst = ((out_page * heads + h) * block_size + slot % block_size) * row;
-                (src, dst)
-            })
-            .collect::<Vec<_>>();
+                for column in 0..heads * parts {
+                    let at = |page: usize, cell: usize| {
+                        ((page * heads * parts + column) * block_size + cell) * run
+                    };
+                    copies.push((
+                        at(page, position % block_size),
+                        at(out_page, slot % block_size),
+                    ));
+                }
+            }
+        }
         fn gather<T: Copy + Default>(
             src: &[T],
             copies: &[(usize, usize)],
-            row: usize,
+            run: usize,
             len: usize,
         ) -> Vec<T> {
             let mut out = vec![T::default(); len];
             for &(s, d) in copies {
-                out[d..d + row].copy_from_slice(&src[s..s + row]);
+                out[d..d + run].copy_from_slice(&src[s..s + run]);
             }
             out
         }
-        let len = self.out_shape(dims, rows).elem_count();
+        let shape = self.out_shape(cache_l, rows);
+        let len = shape.elem_count();
         let start = cache_l.start_offset();
         let out = match cache {
-            CpuStorage::BF16(c) => CpuStorage::BF16(gather(&c[start..], &copies, row, len)),
-            CpuStorage::F16(c) => CpuStorage::F16(gather(&c[start..], &copies, row, len)),
-            CpuStorage::F32(c) => CpuStorage::F32(gather(&c[start..], &copies, row, len)),
-            CpuStorage::U8(c) => CpuStorage::U8(gather(&c[start..], &copies, row, len)),
+            CpuStorage::BF16(c) => CpuStorage::BF16(gather(&c[start..], &copies, run, len)),
+            CpuStorage::F16(c) => CpuStorage::F16(gather(&c[start..], &copies, run, len)),
+            CpuStorage::F32(c) => CpuStorage::F32(gather(&c[start..], &copies, run, len)),
+            CpuStorage::U8(c) => CpuStorage::U8(gather(&c[start..], &copies, run, len)),
+            CpuStorage::I16(c) => CpuStorage::I16(gather(&c[start..], &copies, run, len)),
             _ => inference_tensor::bail!("QSA gather does not support this cache dtype"),
         };
-        Ok((out, self.out_shape(dims, rows)))
+        Ok((out, shape))
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        cache: &inference_tensor::MetalStorage,
+        cache_l: &Layout,
+        table: &inference_tensor::MetalStorage,
+        table_l: &Layout,
+        cells: &inference_tensor::MetalStorage,
+        cells_l: &Layout,
+    ) -> Result<(inference_tensor::MetalStorage, Shape)> {
+        let (dims, table_width, rows, width) = self.check(cache_l, table_l, cells_l)?;
+        let (_, heads, parts, block_size, run) = dims;
+        let out = crate::metal::qsa::gather_cells(
+            (cache, cache_l),
+            (table, table_l),
+            (cells, cells_l),
+            &crate::metal::qsa::GatherShape {
+                rows,
+                width,
+                table_width,
+                pages: self.blocks_per_row,
+                heads,
+                parts,
+                block_size,
+                run,
+            },
+        )?;
+        Ok((out, self.out_shape(cache_l, rows)))
     }
 
     #[cfg(feature = "cuda")]
@@ -411,8 +474,11 @@ impl CustomOp3 for QsaGather {
         use inference_tensor::cuda_backend::cudarc::driver::{DevicePtr, DevicePtrMut};
 
         let (dims, table_width, rows, width) = self.check(cache_l, table_l, cells_l)?;
-        let (_, heads, block_size, row) = dims;
-        let shape = self.out_shape(dims, rows);
+        let (_, heads, parts, block_size, row) = dims;
+        if parts != 1 {
+            inference_tensor::bail!("QSA gather's CUDA kernel takes an HND cache");
+        }
+        let shape = self.out_shape(cache_l, rows);
         let device = cache.device();
         let stream = device.cuda_stream();
         let table = table
@@ -473,7 +539,8 @@ impl CustomOp3 for QsaGather {
 
 /// Copies each row's `cells` (from [`qsa_select_cells`]) out of a paged HND cache `(pages, heads, block_size, row)`
 /// through its `table` row, into `blocks_per_row` pages per row of a compact cache in the same layout: row `r`'s
-/// cells fill pages `r * blocks_per_row..`, and the slots past the cells repeat the row's first one.
+/// cells fill pages `r * blocks_per_row..`, and the slots past the cells repeat the row's first one. The CPU and Metal
+/// also take vLLM's layout, `(pages, heads, parts, block_size, run)`: its keys as they are, its values with a last 1.
 pub fn qsa_gather_cells(
     cache: &Tensor,
     table: &Tensor,
@@ -580,6 +647,31 @@ impl CustomOp2 for QsaDecodePlan {
             self.row(row_table, context_lens[row], out);
         }
         Ok((CpuStorage::U32(plan), Shape::from((rows, width))))
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        table: &inference_tensor::MetalStorage,
+        table_l: &Layout,
+        context_lens: &inference_tensor::MetalStorage,
+        context_lens_l: &Layout,
+    ) -> Result<(inference_tensor::MetalStorage, Shape)> {
+        let (rows, table_width) = self.check(table_l, context_lens_l)?;
+        let width = self.width();
+        let plan = crate::metal::qsa::decode_plan(
+            (table, table_l),
+            (context_lens, context_lens_l),
+            &crate::metal::qsa::PlanShape {
+                rows,
+                table_width,
+                width,
+                block_size: self.block_size,
+                ratio: self.ratio,
+                k: self.k,
+            },
+        )?;
+        Ok((plan, Shape::from((rows, width))))
     }
 
     #[cfg(feature = "cuda")]
