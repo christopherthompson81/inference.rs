@@ -27,6 +27,8 @@ use crate::tiny_harness::{
     reference_decode_diff,
 };
 
+#[path = "../support/tiny_drafter.rs"]
+mod tiny_drafter;
 #[path = "../support/traces.rs"]
 mod traces;
 
@@ -2880,6 +2882,74 @@ async fn windowed_layers_hold_the_prompt_chunks_of_offloaded_experts() -> anyhow
             "offloaded {offloaded:?}, resident {resident:?}"
         );
     }
+    Ok(())
+}
+
+/// A drafter's sliding layers have nothing for the start of a prompt the target has cached: they draft from what follows
+/// it, and the answer is the one without a drafter.
+#[tokio::test]
+async fn a_windowed_drafter_drafts_behind_a_cached_prefix() -> anyhow::Result<()> {
+    const DRAFTS: usize = 3;
+    const ANSWER: usize = 24;
+    const TARGET: tiny_drafter::DrafterTarget = tiny_drafter::DrafterTarget {
+        hidden: 32,
+        vocab: 272,
+        taps: &[1, 2],
+    };
+    if !devices().contains(&Some("cuda:0")) {
+        return Ok(());
+    }
+    // 40 tokens in common, a whole block of the cache among them
+    let prompts = [100, 150].map(|tail| (10..50).chain(tail..tail + 12).collect::<Vec<u32>>());
+    let dir = checkpoint("spark2_5", None)?;
+    let load = async |drafter: Option<&Path>| -> anyhow::Result<Model> {
+        let mut builder = TextModelBuilder::new(dir.path().to_string_lossy());
+        if let Some(drafter) = drafter {
+            builder = builder.with_mtp_model(drafter.to_string_lossy(), Some(DRAFTS));
+        }
+        load!(
+            builder,
+            Some("cuda:0"),
+            true,
+            None::<usize>,
+            ModelDType::BF16
+        )
+    };
+    let plain = load(None).await?;
+    let mut failures = Vec::new();
+    for layer_types in [
+        vec!["sliding_attention"],
+        vec!["sliding_attention", "full_attention"],
+    ] {
+        let config = json!({
+            "architectures": ["DFlashDraftModel"],
+            "block_size": DRAFTS + 1,
+            "num_hidden_layers": layer_types.len(),
+            "layer_types": layer_types,
+            "sliding_window": 128,
+        });
+        let drafter = tiny_drafter::tiny_drafter(&TARGET, config, None)?;
+        let model = load(Some(drafter.path())).await?;
+        for (request, prompt) in prompts.iter().enumerate() {
+            let label = format!("{layer_types:?}, prompt {request}");
+            let (before, _) = draft_counts(&model)?;
+            let drafted = match greedy_decode(&model, prompt, ANSWER).await {
+                Ok(drafted) => drafted,
+                Err(error) => {
+                    failures.push(format!("{label}: {error}"));
+                    continue;
+                }
+            };
+            if draft_counts(&model)?.0 == before {
+                failures.push(format!("{label}: no drafts"));
+            }
+            let expected = greedy_decode(&plain, prompt, ANSWER).await?;
+            if let Err(error) = same_answer(&label, &drafted, &expected, BF16_CUDA_TOL) {
+                failures.push(error.to_string());
+            }
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
 

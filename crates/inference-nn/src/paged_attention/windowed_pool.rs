@@ -1030,6 +1030,22 @@ impl WindowedKvPool {
         Ok(())
     }
 
+    /// Whether a sequence has rows to attend, its whole window or what followed a cached prefix.
+    pub fn sequence_has_context(&self, seq_id: usize) -> bool {
+        self.sequences
+            .get(&seq_id)
+            .is_some_and(|state| self.readable_origin(state).is_some())
+    }
+
+    // block tables start at a page, so a page written from its middle on is not read
+    fn readable_origin(&self, state: &WindowedKvSequenceState) -> Option<usize> {
+        let written = state
+            .valid_start_pos
+            .next_multiple_of(self.config.page_size);
+        let origin = state.origin_pos.max(written);
+        (origin < state.next_committed_pos || origin == state.origin_pos).then_some(origin)
+    }
+
     pub fn sequence_query_ready(&self, seq_id: usize) -> bool {
         self.sequences
             .get(&seq_id)
@@ -1163,19 +1179,17 @@ impl WindowedKvPool {
                 query.seq_id
             ))
         })?;
-        if state.origin_pos < state.valid_start_pos {
-            inference_tensor::bail!(
-                "windowed KV sequence {} is initialized from position {}, but its query context starts at {}",
-                query.seq_id,
-                state.valid_start_pos,
-                state.origin_pos
-            );
-        }
+        let origin_pos = self.readable_origin(state).ok_or_else(|| {
+            inference_tensor::Error::msg(format!(
+                "windowed KV sequence {} is initialized from position {}, with no whole page up to {}",
+                query.seq_id, state.valid_start_pos, state.next_committed_pos
+            ))
+        })?;
         let end_pos = state
             .next_committed_pos
             .checked_add(query.query_len)
             .ok_or_else(|| inference_tensor::Error::msg("windowed KV scratch position overflow"))?;
-        let first_page = state.origin_pos / self.config.page_size;
+        let first_page = origin_pos / self.config.page_size;
         let last_page = end_pos
             .checked_sub(1)
             .ok_or_else(|| inference_tensor::Error::msg("windowed KV scratch range is empty"))?
@@ -1197,10 +1211,10 @@ impl WindowedKvPool {
         Ok(WindowedKvBatchRow {
             seq_id: query.seq_id,
             pool_slot: state.pool_slot,
-            origin_pos: state.origin_pos,
+            origin_pos,
             next_committed_pos: state.next_committed_pos,
             query_len: query.query_len,
-            kv_len: end_pos - state.origin_pos,
+            kv_len: end_pos - origin_pos,
             block_table,
             slot_mapping,
         })
@@ -1692,6 +1706,26 @@ mod tests {
         }])?;
         assert_eq!(batch.rows()[0].origin_pos, 16);
         assert_eq!(batch.rows()[0].kv_len, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sequence_behind_a_cached_prefix_attends_what_followed_it() -> Result<()> {
+        let mut pool = metadata_pool(1)?;
+        pool.acquire_at(9, 8)?;
+        assert!(!pool.sequence_has_context(9));
+        let suffix = pool.plan_context_write(9, 2)?;
+        pool.commit_context(&suffix)?;
+        assert!(pool.sequence_has_context(9));
+        // not the whole window, so no checkpoint for another sequence to resume from
+        assert!(!pool.sequence_query_ready(9));
+
+        let batch = pool.scratch_batch(&[WindowedKvQuery {
+            seq_id: 9,
+            query_len: 1,
+        }])?;
+        assert_eq!(batch.rows()[0].origin_pos, 8);
+        assert_eq!(batch.rows()[0].kv_len, 3);
         Ok(())
     }
 
