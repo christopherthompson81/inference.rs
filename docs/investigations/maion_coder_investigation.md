@@ -119,3 +119,123 @@ precision; the committed fixture keeps the wider margin, as CUDA's tests read it
 stays, as few seeds clear a wider one; a failing run prints its seed and margin and scores the same model on
 the CPU's exact path: right there with a thin margin, it is likely a flipped route; wrong there, the model. CUDA's logit tolerance goes from 2e-2 to 3e-2, over the 2.0e-2 measured and far under
 what the breaks do. The renormalization stays uncaught: the norm behind it leaves almost nothing of it in the output.
+
+## Run 8 - 2026-12-29 13:58
+
+**Command:** `scripts/maion_coder_published_parity.py` on the published Q2-XS file (52.4 GiB, every range of it checked
+against the store's MD5) with its drafter: a 3090, 128 experts a layer cached there and the rest in host memory, a
+16K context, seven conversations of 77 to 202 tokens and answers of up to 160. llama.cpp runs with `--cpu-moe`.
+
+**Question:** does the published file answer as in llama.cpp, call a tool, and gain from its drafter?
+
+**Finding:**
+
+- All seven prompts tokenize alike. Along llama.cpp's answers the next token is the same at 915 of 933 steps (98.1%).
+- A tool's question returns a valid call (`list_files`, both arguments right) with the reasoning apart from it.
+- Without the drafter ours decodes 70.6 tokens/s, llama.cpp 24.2. Not like for like: llama.cpp keeps every expert in
+  host memory. With the drafter llama.cpp falls to 16.7, taking 526 of 1188 drafts (44%).
+- At most 18,923 MiB of the 3090 is in use, and at least 58 GiB of host memory stays available.
+- Ours with the drafter answers one request (88 of 207 drafts taken) and fails the second: `windowed KV sequence 2 is
+  initialized from position 32, but its query context starts at 0`.
+
+**Implication:** the second conversation shares its start with the first. The target takes that part from its prefix cache,
+so the drafter never sees it, and its sliding layers' pool refuses to draft with less than a whole window behind it.
+Next: does this need MAI-Code, and are the 18 misses near ties?
+
+## Run 9 - 2026-12-29 14:18
+
+**Command:** `a_windowed_drafter_drafts_behind_a_cached_prefix`, a tiny Spark 2.5 target on CUDA with random drafters
+and two prompts that share 40 tokens; once with the drafter and pool sources of master, once with the fix.
+
+**Question:** is the failure the drafter's alone, and are greedy answers after a cache hit those without a drafter?
+
+**Finding:** on master's sources the drafter with a sliding and a full-attention layer fails its second request; the one
+with only sliding layers drafts there too: its pool is checkpointed with the target's prefix, which a mixed one's is not.
+With the fix both draft, and every answer is the undrafted one. A first try of the test proved nothing: its checkpoint
+had no tokenizer.
+
+**Implication:** any drafter that mixes the two fails on a shared prefix, whatever its target. Drafting now starts from the
+context that is there. Replaying the cached part through the target would fill the window, but costs up to 8192 tokens a
+hit. The target checks every draft, so a shorter window can cost drafts and not answers.
+
+## Run 10 - 2026-12-29 14:23
+
+**Command:** the comparison of Run 8, printing at each miss each engine's lead of its first token over the other's.
+
+**Question:** are the 18 misses near ties?
+
+**Finding:** at every one the two engines have the same first two tokens, swapped. llama.cpp's lead is 0.002 to 0.272 nats,
+0.058 at the median; ours is 0.012 to 0.281.
+
+**Implication:** near ties, nothing to chase. The script fails a run on a miss that llama.cpp decides by more than 0.5.
+
+## Run 11 - 2026-12-29 15:00
+
+**Command:** the seven conversations at 0, 1, 2 and the default number of drafts and at 0 again, 128 experts a layer cached,
+log probabilities on, nothing else running.
+
+**Question:** which number of drafts pays off here, and do drafted answers equal undrafted ones?
+
+**Finding:**
+
+| Drafts | tok/s | Taken | Answers that leave the first run's | Its lead there, in nats |
+|---|---|---|---|---|
+| 0 | 55.7 | | | |
+| 1 | 55.4 | 369 of 547 | 6 of 7 | 0.000 to 0.200 |
+| 2 | 52.4 | 491 of 846 | 5 of 7 | 0.000 to 0.130 |
+| default | 37.4 | 558 of 2457 | 5 of 7 | 0.000 to 0.200 |
+| 0 | 56.8 | | 5 of 7 | 0.000 to 0.401 |
+
+A first try at 14:27 read 38.5 undrafted beside another build: discarded.
+
+**Implication:** the drafter is not what moves the answers, since two runs without it part by more. But 0.401 is no near tie
+for one engine on one input. Suspect: which experts miss the cache, and so run on the CPU, depends on when copies land.
+
+## Run 12 - 2026-12-29 15:08
+
+**Command:** the same without a drafter, with temporary switches in the offload code: no copies into the cache, or every
+miss on the GPU. Each decode step's log probabilities against one all-GPU pass over the same tokens, and llama.cpp's
+`--cpu-moe` answers against that pass too.
+
+**Question:** do the misses cause the drift, and is a miss only rounded differently?
+
+**Finding:** with every miss on the GPU two runs are equal bit for bit, all 933 steps. With the cache frozen the first
+conversation repeats bit for bit; the later ones were not comparable, one script having scored between prompts.
+
+| Decoding | Same first token | Chosen token off, mean | Worst |
+|---|---|---|---|
+| ours, every expert on the GPU | 916 of 933 | 0.027 | 0.29 |
+| ours, 128 experts cached | 911 of 933 | 0.028 | 0.47 |
+| ours, 4 cached and the cache frozen | 908 of 933 | 0.029 | 0.50 |
+| llama.cpp, every expert on the CPU | 915 of 933 | 0.027 | 0.46 |
+
+**Implication:** the misses are the whole of the drift, and they put ours no further off than llama.cpp. It also answers
+what Run 6 of the audio buffers log left untested: a run's answers move with the expert cache.
+
+## Run 13 - 2026-12-29 15:53
+
+**Command:** Run 12's misses, 9513 steps recorded inside the engine (input, experts, weights, result); 414 token rows of
+them redone in f32 from the dequantized weights and with llama.cpp's own CPU kernels, called from its built library.
+
+**Question:** is a miss on the CPU the right expert, row and scale, only rounded?
+
+**Finding:** ours is 1.00% from the f32 result at the median and 1.43% at most; llama.cpp's kernels are 1.00% and 1.43% on
+the same misses. The experts are Q2_K (gate, up) and Q4_0 (down), both read with 8-bit activations. The GPU's kernels
+were to take the same inputs in a scratch test, which failed the lint and did not run.
+
+**Implication:** rounding, and llama.cpp's own. The offload guide now says that greedy answers can differ between runs. The
+switches are gone.
+
+## Run 14 - 2026-12-29 15:57
+
+**Command:** Run 11's conversations without log probabilities; undrafted also with them, and once more without.
+
+**Question:** why did Run 8 read 70.6 tokens/s and Run 11 55.7, and which holds for the drafter?
+
+**Finding:** undrafted 63.3, with log probabilities 54.9, the same prompts once more 69.8. One draft 67.6 (367 of 542
+taken), two 60.4 (487 of 858), the default 39.8 (552 of 2485).
+
+**Implication:** log probabilities over 200K tokens cost the 13%, and Run 8 had answered some of its prompts' experts into
+the cache already. One draft is inside the spread of the undrafted runs, and more are slower: each draft routes to more
+experts that miss. The notes say to leave the drafter off with offloaded experts. Not tried with every expert on the GPU,
+which this file does not fit.

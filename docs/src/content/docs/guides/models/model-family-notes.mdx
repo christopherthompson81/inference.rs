@@ -202,7 +202,7 @@ Microsoft's Aion 1.0 Instruct (`AionInstructForCausalLM`, `microsoft/Aion-1.0-In
 
 ## MAI-Code
 
-Microsoft's MAI-Code-1.1-Flash is published as a GGUF alone (llama.cpp's `maion-coder`). Its chat template is OpenAI's Harmony format, as gpt-oss has, so its reasoning, tool calls and `reasoning_effort` work as they do there. The published 2-bit file is 52.4 GiB: on a smaller GPU, keep its experts in host memory with `--moe-expert-cache`. Its DFlash 2 drafter (`dflash-v3-lc1.gguf`) loads with `--mtp-model`.
+Microsoft's MAI-Code-1.1-Flash is published as a GGUF alone (llama.cpp's `maion-coder`). Its chat template is OpenAI's Harmony format, as gpt-oss has, so its reasoning, tool calls and `reasoning_effort` work as they do there. The published 2-bit file is 52.4 GiB: on a smaller GPU, keep its experts in host memory with `--moe-expert-cache`. Its DFlash 2 drafter (`dflash-v3-lc1.gguf`) loads with `--mtp-model`. Leave it off when the experts are in host memory: on an RTX 3090 with 128 of 512 experts a layer cached, decoding ran at 63 to 70 tok/s without it, 68 at one draft a step, 60 at two and 40 at the default.
 
 ## GPT-2
 
