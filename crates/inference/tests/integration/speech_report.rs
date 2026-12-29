@@ -2,7 +2,9 @@
 //! on its tiny checkpoint.
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use inference::{Model, SpeechCapabilities, SpeechGenerationRequest, SpeechOptionUse};
+use inference::{AudioInput, Model, SpeechCapabilities, SpeechGenerationRequest, SpeechOptionUse};
+
+use crate::audio_clips::wav;
 
 const CLIP: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -15,6 +17,13 @@ const NOWHERE: &str = "Klingon";
 const FASTER: f32 = 1.5;
 // a list of names is tried this far
 const TRIED: usize = 3;
+
+/// Short, since a tiny codec makes a frame of a few samples and its talker holds few thousand.
+fn second_of_speech() -> anyhow::Result<AudioInput> {
+    let mut clip = AudioInput::from_bytes(&std::fs::read(CLIP)?)?;
+    clip.samples.truncate(clip.sample_rate as usize);
+    Ok(clip)
+}
 
 struct Asked<'a> {
     model: &'a Model,
@@ -55,7 +64,7 @@ pub async fn keeps_its_word(
     let cards = model.models()?.data;
     let takes = cards.into_iter().find_map(|card| card.speech);
     let takes = takes.ok_or_else(|| anyhow::anyhow!("no card says what the model takes"))?;
-    let clip = BASE64_STANDARD.encode(std::fs::read(CLIP)?);
+    let clip = BASE64_STANDARD.encode(wav(&second_of_speech()?));
     let words = (takes.reference_text == Required).then(|| CLIP_TEXT.to_string());
     let instructions = takes.instruction_tags.first().cloned();
     let instructions = instructions.unwrap_or_else(|| INSTRUCTIONS.to_string());
@@ -69,7 +78,9 @@ pub async fn keeps_its_word(
         speed: None,
         ..plain
     };
-    let spoken = model.generate_speech(least.clone()).await?.bytes;
+    let spoken = model.generate_speech(least.clone()).await;
+    let spoken = spoken.map_err(|err| anyhow::anyhow!("the least: {err}"))?;
+    let spoken = spoken.bytes;
     let asked = Asked {
         model,
         least,
@@ -147,12 +158,21 @@ pub async fn keeps_its_word(
         }
     }
     if takes.reference_audio != Unused {
-        let silent = model.generate_speech(cloned(None)).await;
-        let worded = model.generate_speech(cloned(Some(CLIP_TEXT))).await;
+        let with_words = cloned(Some(CLIP_TEXT));
         match takes.reference_text {
-            Unused => anyhow::ensure!(worded.is_err() || worded?.bytes == silent?.bytes),
-            Optional => anyhow::ensure!(worded?.bytes != silent?.bytes),
-            Required => anyhow::ensure!(worded.is_ok() && silent.is_err()),
+            Unused if takes.reference_audio == Required => {
+                asked.ignores("the clip's words", with_words).await?;
+            }
+            Unused => {}
+            Optional => {
+                asked.speaks("the clip without words", cloned(None)).await?;
+                let changed = asked.speaks("the clip's words", with_words).await?;
+                anyhow::ensure!(changed, "the clip's words were not read");
+            }
+            Required => {
+                asked.speaks("the clip's words", with_words).await?;
+                asked.refuses("a clip without words", cloned(None)).await?;
+            }
         }
     }
 

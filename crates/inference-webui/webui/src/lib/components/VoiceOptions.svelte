@@ -152,7 +152,7 @@
         <input type="file" accept="audio/*,.wav,.mp3,.flac,.ogg" class="hidden" {disabled} onchange={(e) => chooseClip(e.currentTarget)} />
       </label>
       {#if settings.clip}
-        <audio class="h-9 w-full max-w-72" controls preload="metadata" src={settings.clip.url} aria-label="The clip of the voice"></audio>
+        <audio class="h-9 w-full max-w-72 dark:scheme-dark" controls preload="metadata" src={settings.clip.url} aria-label="The clip of the voice"></audio>
         <span class="min-w-0 truncate text-xs text-gray-500">{settings.clip.name}</span>
         <button class={plain} onclick={dropClip} {disabled}>Remove</button>
       {/if}
@@ -160,7 +160,7 @@
     {#if settings.clip && takes.reference_text !== "unused"}
       <label class="flex flex-col gap-1">
         <span class={caption}>
-          What the clip says{takes.reference_text === "required" ? "" : " (optional; with it the copy is closer)"}
+          What the clip says{takes.reference_text === "required" ? "" : " (optional)"}
         </span>
         <textarea class="min-h-10 resize-y {field}" rows="2" bind:value={settings.clipText} onchange={onChange} disabled={disabled || hearing}></textarea>
       </label>

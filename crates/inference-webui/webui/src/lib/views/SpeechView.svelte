@@ -22,6 +22,8 @@
   const SKIPPED_TITLE = "Nothing here to read aloud";
   // about ten seconds of speech, as much of a voice as the cloning models make use of
   const MODEL_TEXT_LENGTH = 150;
+  // a paragraph this short has too little of a voice to clone
+  const MODEL_MIN_SECONDS = 1;
 
   // a skipped block has nothing to read aloud (a rule, a lone symbol), so playback passes over it
   type Status = "pending" | "changed" | "generating" | "ready" | "skipped" | "failed";
@@ -90,6 +92,7 @@
   let model = $derived(managerStore.servedIn("speech"));
   let ready = $derived(model != null);
   let wrong = $derived(takes ? problem(settings, takes) : "");
+  let drifts = $derived(takes?.invents_voice && takes.reference_audio === "unused" && !settings.voice && blocks.length > 1);
   // the store lists the models anew at every poll, so what is served is compared by name
   let serving = $derived(model && `${model.model_id} ${model.source} ${model.status} ${managerStore.changes}`);
   let generated = $derived(blocks.filter((block) => block.status === "ready").length);
@@ -254,7 +257,7 @@
           current.file = null;
           current.status = "ready";
           count++;
-          if (keeps && !made) {
+          if (keeps && !made && spoken.duration >= MODEL_MIN_SECONDS) {
             const clip = await clipOf(new File([spoken.audio], "made-up.wav", { type: "audio/wav" }));
             made = { settings: look, clip, text: block.speech };
           }
@@ -268,7 +271,9 @@
           blocks[index].error = e instanceof Error ? e.message : String(e);
         }
       }
-      status = count > 0 ? `${count} generated in ${((performance.now() - started) / 1000).toFixed(1)} s` : "";
+      const failed = blocks.filter((block) => block.status === "failed").length;
+      const done = count > 0 ? `${count} generated in ${((performance.now() - started) / 1000).toFixed(1)} s` : "";
+      status = [done, failed > 0 ? `${failed} failed` : ""].filter(Boolean).join(", ");
       if (count > 0 || skipped > 0) await keep();
     } catch (e) {
       status = signal.aborted ? "Canceled" : e instanceof Error ? e.message : String(e);
@@ -538,12 +543,13 @@
         <span>{ready ? `${finished} of ${total} paragraphs generated` : "Load a speech synthesis model first"}</span>
         {#if wrong}<span class="text-amber-700 dark:text-amber-300">{wrong}</span>{/if}
         {#if status}<span>{status}</span>{/if}
-        {#if made && !busy}
+        {#if made && !busy && takes && takes.reference_audio !== "unused"}
           <span>
             The model made this voice up.
             <button class="underline hover:text-blue-600" onclick={anotherVoice}>Make up another</button>
           </span>
         {/if}
+        {#if drifts}<span>This model makes its voice up and can't clone one, so the voice may change between paragraphs.</span>{/if}
         <span class="ml-auto flex gap-1.5">
           <button class="{plain} px-2 py-1 text-xs" onclick={() => exportAs("wav")} disabled={generated === 0 || busy}>WAV</button>
           <button class="{plain} px-2 py-1 text-xs" onclick={() => exportAs("json")} disabled={generated === 0}>Timings (JSON)</button>
