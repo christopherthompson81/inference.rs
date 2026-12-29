@@ -162,6 +162,12 @@ def unit_dirs(parent):
         yield from units or [d]
 
 
+def unit_dir(path):
+    """The build unit a directory cargo reports belongs to; Cargo 1.101 keeps a crate's artifacts in the unit's `out`."""
+    path = path.resolve()
+    return path.parent if path.name == "out" else path
+
+
 def lock_target(root):
     # cargo holds this for every build, so nothing can write the dir while it is swept
     lock = open(root / ".cargo-lock", "a")
@@ -215,7 +221,7 @@ def main():
                     # uplifted bins are hardlinks to the hashed original in deps/ or examples/
                     live_inodes.add(Path(f).stat().st_ino)
                 if "/build/" in f:
-                    live_dirs.add(Path(f).parent.resolve())
+                    live_dirs.add(unit_dir(Path(f).parent))
             if msg["package_id"].startswith("path+"):
                 # a unit shared by several replays is reported by each of them
                 live_units.add(
@@ -225,7 +231,7 @@ def main():
                     )
                 )
         elif msg.get("reason") == "build-script-executed":
-            live_dirs.add(Path(msg["out_dir"]).parent.resolve())
+            live_dirs.add(unit_dir(Path(msg["out_dir"])))
             for p in msg["linked_paths"]:
                 live_dirs.add(Path(p.split("=", 1)[-1]).resolve())
     if not live_hashes:
