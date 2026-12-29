@@ -3119,6 +3119,105 @@ mod tests {
         Ok(())
     }
 
+    // Metal's penalties are the host's and its draw is of the exact ranked nucleus, for a row inside a batch of logits
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_samples_a_penalized_row_of_a_batch() -> inference_tensor::Result<()> {
+        use super::Sampler;
+        use rand::{
+            SeedableRng,
+            distr::{Distribution, weighted::WeightedIndex},
+        };
+        use rand_isaac::Isaac64Rng;
+        use std::sync::{Arc, Mutex};
+        const ROWS: usize = 3;
+        const PROMPT_LEN: usize = 4;
+        const SEEDS: u64 = 12;
+        const TEMPERATURE: f64 = 0.7;
+        const TOP_K: usize = 20;
+        const TOP_P: f64 = 0.95;
+        let metal = Device::new_metal(0)?;
+        // a token past the vocab is ignored, and one repeats
+        let context = [3u32, 9, 3, 100_000, 12, 9, 40, 9];
+        // fewer tokens than a block of the top-k kernel, and several blocks with a partial one
+        for vocab in [64usize, 5003] {
+            let host = (0..ROWS * vocab)
+                .map(|i| ((i * 7919 % 10_007) as f32 - 5000.0) / 700.0)
+                .collect::<Vec<_>>();
+            let logits = Tensor::from_slice(&host, (ROWS, vocab), &metal)?;
+            for (frequency, presence, repetition) in [
+                (None, None, None),
+                (Some(0.7), Some(0.5), None),
+                (Some(0.3), None, Some(1.25)),
+            ] {
+                let sampler = Sampler::new(
+                    Some(TEMPERATURE),
+                    0,
+                    None,
+                    frequency,
+                    presence,
+                    repetition,
+                    None,
+                    TOP_K as i64,
+                    TOP_P,
+                    0.0,
+                    HashMap::new(),
+                    vec![],
+                )
+                .unwrap();
+                for row in 0..ROWS {
+                    let penalized = sampler
+                        .apply_device_sparse_penalties_if_needed_metal(
+                            logits.get(row)?,
+                            &context,
+                            PROMPT_LEN,
+                        )?
+                        .to_vec1::<f32>()?;
+                    let mut expected = host[row * vocab..][..vocab].to_vec();
+                    sampler.apply_freq_pres_rep_penalty(&mut expected, &context, PROMPT_LEN)?;
+                    for (token, (a, b)) in penalized.iter().zip(&expected).enumerate() {
+                        assert!((a - b).abs() < 1e-5, "row {row} token {token}: {a} vs {b}");
+                    }
+                    let total = expected.iter().map(|v| (f64::from(*v) / TEMPERATURE).exp());
+                    let total = total.sum::<f64>();
+                    let mut ranked = (0..vocab as u32).collect::<Vec<_>>();
+                    ranked.sort_by(|a, b| expected[*b as usize].total_cmp(&expected[*a as usize]));
+                    let chance = |token: &u32| {
+                        (f64::from(expected[*token as usize]) / TEMPERATURE).exp() / total
+                    };
+                    let cutoff = TOP_P * ranked[..TOP_K].iter().map(chance).sum::<f64>();
+                    let mut mass = 0.0;
+                    let probs = ranked[..TOP_K].iter().map(|token| {
+                        let kept = mass < cutoff;
+                        mass += chance(token);
+                        if kept { chance(token) as f32 } else { 0.0 }
+                    });
+                    let probs = probs.collect::<Vec<_>>();
+                    let nucleus = WeightedIndex::new(&probs).unwrap();
+                    for seed in 0..SEEDS {
+                        let want = nucleus.sample(&mut Isaac64Rng::seed_from_u64(seed));
+                        let got = sampler.sample(
+                            logits.get(row)?,
+                            &context,
+                            PROMPT_LEN,
+                            false,
+                            Arc::new(Mutex::new(Isaac64Rng::seed_from_u64(seed))),
+                            false,
+                            false,
+                        )?;
+                        assert_eq!(got.token, ranked[want], "row {row} seed {seed}");
+                        let (got, want) = (got.logprob, probs[want].ln());
+                        assert!(
+                            (got - want).abs() < 1e-4,
+                            "{vocab} row {row} seed {seed}: {got} for {want}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     // A draw over the nucleus's tokens alone picks the token a draw over the whole vocabulary would, seed for seed
     #[test]
     fn a_draw_over_the_candidates_picks_the_full_vocabularys_token() {

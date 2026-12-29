@@ -427,6 +427,7 @@ impl CustomOp3 for DequantizeOp {
                 &output,
                 self.blocksize,
                 self.n,
+                self.shape.elem_count(),
             )
             .map_err(inference_tensor::Error::wrap)?,
             BnbQuantType::Fp4 => crate::metal_kernels::call_dequant_bnb_fp4(
@@ -440,6 +441,7 @@ impl CustomOp3 for DequantizeOp {
                 &output,
                 self.blocksize,
                 self.n,
+                self.shape.elem_count(),
             )
             .map_err(inference_tensor::Error::wrap)?,
             BnbQuantType::Int8 => crate::metal_kernels::call_dequant_bnb_int8(

@@ -260,10 +260,6 @@ pub fn gguf_affine_budget_bytes(device: &Device, dtype: DType) -> usize {
     }
 }
 
-#[cfg(feature = "metal")]
-pub use afq::ops::{
-    afq_gather_qmm_rhs_sorted, afq_gather_qmm_rhs_sorted_gate_up, metal_moe_weighted_reduce_flat,
-};
 pub use afq::{AfqBits, AfqGroupSize, AfqInner, AfqLayer};
 pub use bitsandbytes::{BnbDType, BnbLinear, BnbQuantParams, BnbQuantType};
 pub use blockwise_fp8::{
@@ -2940,6 +2936,10 @@ pub fn try_fused_gate_up_metal(
     if gate.has_bias() || up.has_bias() {
         return Ok(None);
     }
+    // a fused product would leave the statistics out
+    if gate.stats_snapshot().is_some() || up.stats_snapshot().is_some() {
+        return Ok(None);
+    }
     if !matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32) {
         return Ok(None);
     }
@@ -2956,7 +2956,7 @@ pub fn try_fused_gate_up_metal(
     if gi.bits != ui.bits || gi.group_size != ui.group_size {
         return Ok(None);
     }
-    if gi.scales.dtype() != ui.scales.dtype() {
+    if gi.scales.dtype() != xs.dtype() || ui.scales.dtype() != xs.dtype() {
         return Ok(None);
     }
     if gi.w_q.rank() != 2 || ui.w_q.rank() != 2 {
@@ -3083,6 +3083,10 @@ pub fn try_fused_qkv_metal(
     if q.has_bias() || k.has_bias() || v.has_bias() {
         return Ok(None);
     }
+    if q.stats_snapshot().is_some() || k.stats_snapshot().is_some() || v.stats_snapshot().is_some()
+    {
+        return Ok(None);
+    }
     if !matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32) {
         return Ok(None);
     }
@@ -3105,7 +3109,10 @@ pub fn try_fused_qkv_metal(
     if qi.group_size != ki.group_size || qi.group_size != vi.group_size {
         return Ok(None);
     }
-    if qi.scales.dtype() != ki.scales.dtype() || qi.scales.dtype() != vi.scales.dtype() {
+    if [&qi, &ki, &vi]
+        .iter()
+        .any(|p| p.scales.dtype() != xs.dtype())
+    {
         return Ok(None);
     }
     if qi.w_q.rank() != 2 || ki.w_q.rank() != 2 || vi.w_q.rank() != 2 {

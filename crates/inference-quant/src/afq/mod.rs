@@ -1,6 +1,6 @@
 use std::sync::{Arc, atomic::AtomicUsize};
 
-use inference_tensor::{DType, Device, Result, Shape, Tensor};
+use inference_tensor::{D, DType, Device, Result, Tensor};
 use safetensors::tensor::Dtype;
 
 use crate::uqff::{UqffHeaderMatch, UqffLayerHeaderView};
@@ -10,6 +10,9 @@ use crate::{
 };
 
 pub mod ops;
+
+#[cfg(all(test, feature = "metal"))]
+mod metal_tests;
 
 #[cfg(feature = "cuda")]
 pub(crate) mod ffi;
@@ -222,10 +225,8 @@ impl QuantMethod for AfqLayer {
             &self.scales,
             &self.biases,
             None,
-            None,
             self.group_size,
             self.bits,
-            true,
         )?;
         match &self.bias {
             Some(bias) => output.broadcast_add(bias),
@@ -233,30 +234,37 @@ impl QuantMethod for AfqLayer {
         }
     }
 
+    // `x` keeps a dim for each id's rows, `[..batch, 1 or k, 1, in]`, or leaves it out
     fn gather_forward_raw(&self, x: &Tensor, indices: &Tensor) -> Result<Tensor> {
+        let flat = x.rank() == indices.rank() + 1;
+        let rows = if flat {
+            x.unsqueeze(D::Minus2)?
+        } else {
+            x.clone()
+        };
         let output = ops::afq_mm_op(
-            x,
+            &rows,
             &self.w_q,
             &self.scales,
             &self.biases,
-            None,
             Some(indices),
             self.group_size,
             self.bits,
-            true,
         )?;
-        let Some(bias) = &self.bias else {
-            return Ok(output);
+        let output = match &self.bias {
+            Some(bias) if bias.rank() == 2 => {
+                let mut shape = indices.dims().to_vec();
+                shape.extend([1, bias.dim(1)?]);
+                let bias = bias.index_select(&indices.flatten_all()?, 0)?;
+                output.broadcast_add(&bias.reshape(shape)?)?
+            }
+            Some(bias) => output.broadcast_add(bias)?,
+            None => output,
         };
-        if bias.rank() == 2 {
-            let mut shape = indices.dims().to_vec();
-            shape.push(bias.dim(1)?);
-            let bias = bias
-                .index_select(&indices.flatten_all()?, 0)?
-                .reshape(Shape::from(shape))?;
-            output.broadcast_add(&bias)
+        if flat {
+            output.squeeze(D::Minus2)
         } else {
-            output.broadcast_add(bias)
+            Ok(output)
         }
     }
 

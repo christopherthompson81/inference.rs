@@ -459,13 +459,12 @@ pub fn metal_apply_sparse_penalties(
 ) -> Result<Tensor> {
     use inference_tensor::{MetalStorage, Shape, Storage, backend::BackendStorage};
 
-    if !matches!(input.dtype(), DType::F32 | DType::F16 | DType::BF16) {
-        inference_tensor::bail!("metal_apply_sparse_penalties requires F32/F16/BF16 logits");
+    if input.dtype() != DType::F32 {
+        inference_tensor::bail!("metal_apply_sparse_penalties requires F32 logits");
     }
     if token_ids.dtype() != DType::U32 || counts.dtype() != DType::F32 {
         inference_tensor::bail!("metal_apply_sparse_penalties token_ids must be u32, counts f32");
     }
-    let dtype = input.dtype();
     let n = input.elem_count();
     let n_tokens = token_ids.elem_count();
     if counts.elem_count() != n_tokens {
@@ -485,7 +484,7 @@ pub fn metal_apply_sparse_penalties(
     };
     let device = input_s.device().clone();
 
-    let out_buf = device.new_buffer(n, dtype, "penalties-out")?;
+    let out_buf = device.new_buffer(n, DType::F32, "penalties-out")?;
     let encoder = device.command_encoder()?;
     encoder.set_label("penalties-copy");
     {
@@ -494,7 +493,6 @@ pub fn metal_apply_sparse_penalties(
             device.device(),
             &encoder,
             Kernels::global(),
-            dtype,
             input_s.buffer(),
             input_l.start_offset() * input.dtype().size_in_bytes(),
             &out_buf,
@@ -507,10 +505,15 @@ pub fn metal_apply_sparse_penalties(
         device.device(),
         &encoder,
         inference_quant::metal_kernels::Kernels::global(),
-        dtype,
         &out_buf,
-        tok_s.buffer(),
-        cnt_s.buffer(),
+        (
+            tok_s.buffer(),
+            tok_l.start_offset() * DType::U32.size_in_bytes(),
+        ),
+        (
+            cnt_s.buffer(),
+            cnt_l.start_offset() * DType::F32.size_in_bytes(),
+        ),
         n,
         n_tokens,
         frequency_penalty,
@@ -518,9 +521,8 @@ pub fn metal_apply_sparse_penalties(
         repetition_penalty,
     )
     .map_err(|e| inference_tensor::Error::Msg(format!("metal penalties: {e}")))?;
-    let _ = (tok_l, cnt_l);
     Ok(Tensor::from((
-        Storage::Metal(MetalStorage::new(out_buf, device.clone(), n, dtype)),
+        Storage::Metal(MetalStorage::new(out_buf, device.clone(), n, DType::F32)),
         Shape::from(input.dims()),
     )))
 }

@@ -52,7 +52,6 @@ pub fn call_affine_quantize(
     let packs_per_int = match bits {
         3 => 8,
         6 => 4,
-        40 => 2, // mxfp4: 2 FP4 values per byte
         _ => 8 / bits,
     };
     let per_thread = if dequantize {
@@ -150,7 +149,6 @@ pub fn call_afq_embedding(
     let pack_factor = match bits {
         3 => 8,
         6 => 4,
-        40 => 2,
         _ => 8 / bits,
     };
     let nthreads = num_ids * hidden_size / pack_factor;
@@ -188,349 +186,189 @@ pub fn call_afq_embedding(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// `x @ w^T`, `x` and `w` contiguous but for `w`'s batch strides.
+pub struct AfqProduct<'a> {
+    pub ty: DType,
+    // the buffer and its offset in bytes
+    pub x: (&'a Buffer, usize),
+    pub x_shape: &'a [usize],
+    pub x_stride: &'a [usize],
+    pub w: &'a Buffer,
+    pub w_shape: &'a [usize],
+    pub w_stride: &'a [usize],
+    pub scales: &'a Buffer,
+    pub s_stride: &'a [usize],
+    pub biases: &'a Buffer,
+    pub b_stride: &'a [usize],
+    pub bits: usize,
+    pub group_size: usize,
+}
+
+impl AfqProduct<'_> {
+    fn suffix(&self) -> Result<String, MetalKernelError> {
+        let ty = match self.ty {
+            DType::F32 => "float",
+            DType::BF16 => "bfloat16_t",
+            DType::F16 => "float16_t",
+            other => {
+                return Err(MetalKernelError::DTypeMismatch {
+                    expected: vec![DType::F32, DType::F16, DType::BF16],
+                    got: other,
+                });
+            }
+        };
+        Ok(format!("{ty}_gs_{}_b_{}", self.group_size, self.bits))
+    }
+
+    fn set_buffers(&self, encoder: &ComputeCommandEncoderRef, out: &Buffer) {
+        encoder.set_input_buffer(0, Some(self.w), 0);
+        encoder.set_input_buffer(1, Some(self.scales), 0);
+        encoder.set_input_buffer(2, Some(self.biases), 0);
+        encoder.set_input_buffer(3, Some(self.x.0), self.x.1);
+        encoder.set_output_buffer(4, Some(out), 0);
+    }
+}
+
+/// Which of `x`'s matrices and which expert each product of a gather takes, in the broadcast shape of the two.
+pub struct AfqRoutes<'a> {
+    pub shape: &'a [usize],
+    pub x_rows: &'a Buffer,
+    pub x_rows_stride: &'a [usize],
+    pub experts: (&'a Buffer, usize),
+    pub experts_stride: &'a [usize],
+}
+
+fn set_dims(encoder: &ComputeCommandEncoderRef, at: usize, dims: &[usize]) {
+    let dims = dims.iter().map(|d| *d as i32).collect::<Vec<_>>();
+    <&[i32] as EncoderParam>::set_param(encoder, at, &dims);
+}
+
+fn set_strides(encoder: &ComputeCommandEncoderRef, at: usize, strides: &[usize]) {
+    let strides = strides.iter().map(|s| *s as i64).collect::<Vec<_>>();
+    <&[i64] as EncoderParam>::set_param(encoder, at, &strides);
+}
+
 pub fn call_afq_qmm(
     device: &Device,
     ep: impl EncoderProvider,
     kernels: &Kernels,
-    ty: DType,
-    x: &Buffer,
-    x_offset: usize,
-    x_shape: &[usize],
-    x_stride: &[usize],
-    w: &Buffer,
-    w_shape: &[usize],
-    w_stride: &[usize],
-    scales: &Buffer,
-    s_stride: &[usize],
-    biases: &Buffer,
-    b_stride: &[usize],
+    product: &AfqProduct,
+    routes: Option<&AfqRoutes>,
     out: &Buffer,
     out_shape: &[usize],
-    gather_lhs_rhs_indices: Option<(&Buffer, &Buffer)>,
-    gather_lhs_shape: Option<&[usize]>,
-    gather_lhs_rhs_strides: Option<(&[usize], &[usize])>,
-    transpose: bool,
-    bits: usize,
-    group_size: usize,
 ) -> Result<(), MetalKernelError> {
-    let gather = gather_lhs_rhs_indices.is_some();
-
-    let batched = !gather && w_shape.len() > 2;
-
+    let x_shape = product.x_shape;
     let d = x_shape[x_shape.len() - 1];
     let o = out_shape[out_shape.len() - 1];
-    // For the unbatched W case, avoid `adjust_matrix_offsets`
-    // for a small performance gain.
-    let b = if batched || gather {
-        x_shape[x_shape.len() - 2]
-    } else {
-        x_shape.iter().product::<usize>() / d
+    // a lone weight takes every row of the batch at once, a gather one row a route
+    let (b, n) = match routes {
+        Some(routes) => (1, routes.shape.iter().product()),
+        None => (x_shape.iter().product::<usize>() / d, 1),
     };
-    let n = if batched || gather {
-        out_shape.iter().product::<usize>() / b / o
-    } else {
-        1
-    };
-
-    let mut name = if gather {
-        "bs_".to_string()
-    } else {
-        "".to_string()
-    };
-    let mut matrix = false;
-    let mut aligned = false;
-    let mut quad = false;
 
     // Batch-size cutoff for qmv* vs qmm_t dispatch at small M.
-    let qmv_limit: usize = if transpose {
-        match device.device_type() {
-            MetalDeviceType::Ultra => {
-                if d <= 2048 && o <= 2048 {
-                    32
-                } else if d <= 4096 && o <= 4096 {
-                    18
-                } else {
-                    12
-                }
-            }
-            _ => {
-                if d <= 2048 && o <= 2048 {
-                    18
-                } else if d <= 4096 && o <= 4096 {
-                    12
-                } else {
-                    10
-                }
-            }
-        }
-    } else {
-        4
-    };
-
-    let (group_dims, grid_dims) = if transpose {
-        if b < qmv_limit && (d == 128 || d == 64) && bits.is_power_of_two() {
-            name.push_str("qmv_quad");
-            let quads_per_simd = 8;
-            let results_per_simdgroup = 8;
-            let bo = quads_per_simd * results_per_simdgroup;
-            let simdgroup_size = 32;
-            quad = true;
-            let group_dims = MTLSize {
-                width: simdgroup_size as usize,
-                height: 1,
-                depth: 1,
-            };
-            let grid_dims = MTLSize {
-                width: o.div_ceil(bo),
-                height: b,
-                depth: n,
-            };
-            (group_dims, grid_dims)
-        } else if b < qmv_limit && o.is_multiple_of(8) && d.is_multiple_of(512) && d >= 512 {
-            name.push_str("qmv_fast");
-            let bo = 8;
-            let bd = 32;
-            let group_dims = MTLSize {
-                width: bd,
-                height: 2,
-                depth: 1,
-            };
-            let grid_dims = MTLSize {
-                width: (o / bo),
-                height: b,
-                depth: n,
-            };
-            (group_dims, grid_dims)
-        } else if b < qmv_limit {
-            name.push_str("qmv");
-            let bo = 8;
-            let bd = 32;
-            let group_dims = MTLSize {
-                width: bd,
-                height: 2,
-                depth: 1,
-            };
-            let grid_dims = MTLSize {
-                width: o.div_ceil(bo),
-                height: b,
-                depth: n,
-            };
-            (group_dims, grid_dims)
-        } else {
-            // Prefer the BM=64 BN=32 tile when prefill is large enough.
-            let wn = 2;
-            let wm = 2;
-            let use_tile_64_32 = b >= 64 && o.is_multiple_of(32);
-            let use_tile_64_64 = b >= 64 && o.is_multiple_of(64);
-            let (bm, bn) = if use_tile_64_32 {
-                (64, 32)
-            } else if use_tile_64_64 {
-                (64, 64)
+    let qmv_limit = match device.device_type() {
+        MetalDeviceType::Ultra => {
+            if d <= 2048 && o <= 2048 {
+                32
+            } else if d <= 4096 && o <= 4096 {
+                18
             } else {
-                (32, 32)
-            };
-            name.push_str("qmm_t");
-            let group_dims = MTLSize {
-                width: 32,
-                height: wn as usize,
-                depth: wm as usize,
-            };
-            let grid_dims = MTLSize {
-                width: o.div_ceil(bn),
-                height: b.div_ceil(bm),
-                depth: n,
-            };
-            matrix = true;
-            aligned = true;
-            (group_dims, grid_dims)
-        }
-    } else {
-        /*if b < 4 && d >= 1024 {
-            todo!("qvm_split_k");
-        } else */
-        if b < qmv_limit {
-            name.push_str("qvm");
-            let bo = 64;
-            let bd = 32;
-            let group_dims = MTLSize {
-                width: bd,
-                height: 2,
-                depth: 1,
-            };
-            let grid_dims = MTLSize {
-                width: (o / bo),
-                height: b,
-                depth: n,
-            };
-            (group_dims, grid_dims)
-        } else {
-            name.push_str("qmm_n");
-            let wn = 2;
-            let wm = 2;
-            let bm = 32;
-            let bn = 32;
-            let group_dims = MTLSize {
-                width: 32,
-                height: wn as usize,
-                depth: wm as usize,
-            };
-            let grid_dims = MTLSize {
-                width: (o / bn),
-                height: b.div_ceil(bm),
-                depth: n,
-            };
-            matrix = true;
-            if !o.is_multiple_of(bn) {
-                panic!("output size should be divisible by {bn} but received {o}.");
+                12
             }
-            (group_dims, grid_dims)
+        }
+        _ => {
+            if d <= 2048 && o <= 2048 {
+                18
+            } else if d <= 4096 && o <= 4096 {
+                12
+            } else {
+                10
+            }
         }
     };
 
-    let aligned_n = if o.is_multiple_of(32) {
-        "true"
+    let suffix = product.suffix()?;
+    let gather = if routes.is_some() { "bs_" } else { "" };
+    let matrix = b >= qmv_limit;
+    let (name, group_dims, width, height) = if matrix {
+        let aligned = o.is_multiple_of(32);
+        // Prefer the BM=64 BN=32 tile when prefill is large enough.
+        let tall = b >= 64 && aligned;
+        let (bm, tile) = if tall { (64, "_t_64_32_32") } else { (32, "") };
+        let name = format!("qmm_t_{suffix}_alN_{aligned}{tile}");
+        (name, (32, 2, 2), o.div_ceil(32), b.div_ceil(bm))
+    } else if routes.is_none() && (d == 128 || d == 64) && product.bits.is_power_of_two() {
+        let name = format!("qmv_quad_{suffix}_d_{d}");
+        (name, (32, 1, 1), o.div_ceil(64), b)
+    } else if o.is_multiple_of(8) && d.is_multiple_of(512) {
+        (format!("{gather}qmv_fast_{suffix}"), (32, 2, 1), o / 8, b)
     } else {
-        "false"
+        (
+            format!("{gather}qmv_{suffix}"),
+            (32, 2, 1),
+            o.div_ceil(8),
+            b,
+        )
     };
-
-    let type_string = match ty {
-        DType::F32 => "float",
-        DType::BF16 => "bfloat16_t",
-        DType::F16 => "float16_t",
-        other => {
-            return Err(MetalKernelError::DTypeMismatch {
-                expected: vec![DType::F32, DType::F16, DType::BF16],
-                got: other,
-            });
-        }
-    };
-
-    name = format!("{name}_{type_string}_gs_{group_size}_b_{bits}");
-    if quad {
-        name.push_str(&format!("_d_{d}"));
-    }
-    if aligned {
-        name.push_str(&format!("_alN_{aligned_n}"));
-    }
-    if !gather {
-        name.push_str(&format!("_batch_{}", batched as usize));
-    }
-    if matrix && aligned && !batched && !gather && transpose {
-        if b >= 64 && o.is_multiple_of(32) {
-            name.push_str("_t_64_32_32");
-        } else if b >= 64 && o.is_multiple_of(64) {
-            name.push_str("_t_64_64_32");
-        }
-    }
 
     let pipeline = kernels.load_pipeline(device, &name)?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
 
-    encoder.set_input_buffer(0, Some(w), 0);
-    encoder.set_input_buffer(1, Some(scales), 0);
-    encoder.set_input_buffer(2, Some(biases), 0);
-    encoder.set_input_buffer(3, Some(x), x_offset);
-    encoder.set_output_buffer(4, Some(out), 0);
+    product.set_buffers(encoder, out);
     <i32 as EncoderParam>::set_param(encoder, 5, d as i32);
     <i32 as EncoderParam>::set_param(encoder, 6, o as i32);
 
-    let mut offset = 7;
     if matrix {
         <i32 as EncoderParam>::set_param(encoder, 7, b as i32);
-        offset += 1;
+    }
+    if let Some(routes) = routes {
+        <i32 as EncoderParam>::set_param(encoder, 7, x_shape.len() as i32 - 2);
+        set_dims(encoder, 8, x_shape);
+        set_strides(encoder, 9, product.x_stride);
+        <i32 as EncoderParam>::set_param(encoder, 10, product.w_shape.len() as i32 - 2);
+        set_dims(encoder, 11, product.w_shape);
+        set_strides(encoder, 12, product.w_stride);
+        set_strides(encoder, 13, product.s_stride);
+        set_strides(encoder, 14, product.b_stride);
+        <i32 as EncoderParam>::set_param(encoder, 15, routes.shape.len() as i32);
+        set_dims(encoder, 16, routes.shape);
+        encoder.set_input_buffer(17, Some(routes.x_rows), 0);
+        encoder.set_input_buffer(18, Some(routes.experts.0), routes.experts.1);
+        set_strides(encoder, 19, routes.x_rows_stride);
+        set_strides(encoder, 20, routes.experts_stride);
     }
 
-    let x_batch_ndims = x_shape.len() - 2;
-    let w_batch_ndims = w_shape.len() - 2;
-
-    if batched || gather {
-        <i32 as EncoderParam>::set_param(encoder, offset, x_batch_ndims as i32);
-        <&[i32] as EncoderParam>::set_param(
-            encoder,
-            offset + 1,
-            &x_shape.iter().map(|x| *x as i32).collect::<Vec<_>>(),
-        );
-        <&[i64] as EncoderParam>::set_param(
-            encoder,
-            offset + 2,
-            &x_stride.iter().map(|x| *x as i64).collect::<Vec<_>>(),
-        );
-        <i32 as EncoderParam>::set_param(encoder, offset + 3, w_batch_ndims as i32);
-        <&[i32] as EncoderParam>::set_param(
-            encoder,
-            offset + 4,
-            &w_shape.iter().map(|x| *x as i32).collect::<Vec<_>>(),
-        );
-        <&[i64] as EncoderParam>::set_param(
-            encoder,
-            offset + 5,
-            &w_stride.iter().map(|x| *x as i64).collect::<Vec<_>>(),
-        );
-        <&[i64] as EncoderParam>::set_param(
-            encoder,
-            offset + 6,
-            &s_stride.iter().map(|x| *x as i64).collect::<Vec<_>>(),
-        );
-        <&[i64] as EncoderParam>::set_param(
-            encoder,
-            offset + 7,
-            &b_stride.iter().map(|x| *x as i64).collect::<Vec<_>>(),
-        );
-    }
-    if gather {
-        let (lhs_indices, rhs_indices) = gather_lhs_rhs_indices.unwrap();
-        let batch_shape = gather_lhs_shape.unwrap();
-        let batch_ndims = batch_shape.len();
-        let (lhs_strides, rhs_strides) = gather_lhs_rhs_strides.unwrap();
-
-        <i32 as EncoderParam>::set_param(encoder, offset + 8, batch_ndims as i32);
-        <&[i32] as EncoderParam>::set_param(
-            encoder,
-            offset + 9,
-            &batch_shape.iter().map(|x| *x as i32).collect::<Vec<_>>(),
-        );
-        encoder.set_input_buffer(offset + 10, Some(lhs_indices), 0);
-        encoder.set_input_buffer(offset + 11, Some(rhs_indices), 0);
-        <&[i64] as EncoderParam>::set_param(
-            encoder,
-            offset + 12,
-            &lhs_strides.iter().map(|x| *x as i64).collect::<Vec<_>>(),
-        );
-        <&[i64] as EncoderParam>::set_param(
-            encoder,
-            offset + 13,
-            &rhs_strides.iter().map(|x| *x as i64).collect::<Vec<_>>(),
-        );
-    }
-
-    encoder.dispatch_thread_groups(grid_dims, group_dims);
+    let (w, h, depth) = group_dims;
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width,
+            height,
+            depth: n,
+        },
+        MTLSize {
+            width: w,
+            height: h,
+            depth,
+        },
+    );
     Ok(())
 }
 
-/// Split-K AFQ qmm_t. Writes `[split_k, m, n]` to `out`; caller sums over
+/// Split-K AFQ qmm_t of `(m, n, k)`. Writes `[split_k, m, n]` to `out`; caller sums over
 /// the leading split_k dim to get the final `[m, n]`.
-#[allow(clippy::too_many_arguments)]
 pub fn call_afq_qmm_splitk(
     device: &Device,
     ep: impl EncoderProvider,
     kernels: &Kernels,
-    ty: DType,
-    x: &Buffer,
-    x_offset: usize,
-    w: &Buffer,
-    scales: &Buffer,
-    biases: &Buffer,
+    product: &AfqProduct,
     out: &Buffer,
-    m: usize,
-    n: usize,
-    k: usize,
+    (m, n, k): (usize, usize, usize),
     split_k: usize,
-    bits: usize,
-    group_size: usize,
 ) -> Result<(), MetalKernelError> {
+    let group_size = product.group_size;
     assert!(split_k >= 2, "call_afq_qmm_splitk requires split_k >= 2");
     assert_eq!(
         k % (split_k * group_size),
@@ -538,41 +376,19 @@ pub fn call_afq_qmm_splitk(
         "K ({k}) must be divisible by split_k * group_size ({})",
         split_k * group_size
     );
-    let k_partition_size = k / split_k;
-    let split_k_partition_stride = (m * n) as i32;
-
-    let type_string = match ty {
-        DType::F32 => "float",
-        DType::BF16 => "bfloat16_t",
-        DType::F16 => "float16_t",
-        other => {
-            return Err(MetalKernelError::DTypeMismatch {
-                expected: vec![DType::F32, DType::F16, DType::BF16],
-                got: other,
-            });
-        }
-    };
-    let aligned = if n.is_multiple_of(32) {
-        "true"
-    } else {
-        "false"
-    };
-    let name = format!("qmm_t_splitk_{type_string}_gs_{group_size}_b_{bits}_alN_{aligned}");
+    let aligned = n.is_multiple_of(32);
+    let name = format!("qmm_t_splitk_{}_alN_{aligned}", product.suffix()?);
     let pipeline = kernels.load_pipeline(device, &name)?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
 
-    encoder.set_input_buffer(0, Some(w), 0);
-    encoder.set_input_buffer(1, Some(scales), 0);
-    encoder.set_input_buffer(2, Some(biases), 0);
-    encoder.set_input_buffer(3, Some(x), x_offset);
-    encoder.set_output_buffer(4, Some(out), 0);
+    product.set_buffers(encoder, out);
     <i32 as EncoderParam>::set_param(encoder, 5, k as i32);
     <i32 as EncoderParam>::set_param(encoder, 6, n as i32);
     <i32 as EncoderParam>::set_param(encoder, 7, m as i32);
-    <i32 as EncoderParam>::set_param(encoder, 8, k_partition_size as i32);
-    <i32 as EncoderParam>::set_param(encoder, 9, split_k_partition_stride);
+    <i32 as EncoderParam>::set_param(encoder, 8, (k / split_k) as i32);
+    <i32 as EncoderParam>::set_param(encoder, 9, (m * n) as i32);
 
     let group_dims = MTLSize {
         width: 32,
@@ -583,183 +399,6 @@ pub fn call_afq_qmm_splitk(
         width: n.div_ceil(32),
         height: m.div_ceil(32),
         depth: split_k,
-    };
-    encoder.dispatch_thread_groups(grid_dims, group_dims);
-    Ok(())
-}
-
-// Tile presets for the MLX-ported sorted-MoE gather GEMM. Must match the
-// instantiations in quantized.metal: (BM, BN, BK, WM, WN).
-const AFQ_GATHER_RHS_BN: usize = 32;
-const AFQ_GATHER_RHS_BK: usize = 32;
-
-fn pick_afq_gather_rhs_tile(m: usize) -> (usize, usize, usize, usize, usize) {
-    // BM=32 is a sweet spot on M3-class Apple GPUs: BM=64 regresses on
-    // 26B-A4B-class MoE prefill (register pressure / occupancy), BM=16 leaves
-    // arithmetic intensity on the table for large M.
-    if m >= 128 {
-        (32, AFQ_GATHER_RHS_BN, AFQ_GATHER_RHS_BK, 1, 2)
-    } else {
-        (16, AFQ_GATHER_RHS_BN, AFQ_GATHER_RHS_BK, 1, 2)
-    }
-}
-
-/// Sorted-MoE tiled grouped GEMM (ported from MLX `affine_gather_qmm_rhs`).
-/// Caller must pre-sort `x` and `indices` by expert id; rows for the same
-/// expert must be contiguous. Output `y` has the same row order as `x` and
-/// must be unsorted by the caller using the inverse permutation.
-#[allow(clippy::too_many_arguments)]
-pub fn call_afq_gather_qmm_rhs(
-    device: &Device,
-    ep: impl EncoderProvider,
-    kernels: &Kernels,
-    ty: DType,
-    x: &Buffer,
-    x_offset: usize,
-    w: &Buffer,
-    scales: &Buffer,
-    biases: &Buffer,
-    indices: &Buffer,
-    out: &Buffer,
-    m: usize,
-    n: usize,
-    k: usize,
-    bits: usize,
-    group_size: usize,
-) -> Result<(), MetalKernelError> {
-    let type_string = match ty {
-        DType::F32 => "float",
-        DType::BF16 => "bfloat16_t",
-        DType::F16 => "float16_t",
-        other => {
-            return Err(MetalKernelError::DTypeMismatch {
-                expected: vec![DType::F32, DType::F16, DType::BF16],
-                got: other,
-            });
-        }
-    };
-
-    let (bm, bn, bk, wm, wn) = pick_afq_gather_rhs_tile(m);
-    let align_m = m.is_multiple_of(bm);
-    let align_n = n.is_multiple_of(bn);
-    let align_k = k.is_multiple_of(bk);
-    let am = if align_m { "t" } else { "n" };
-    let an = if align_n { "t" } else { "n" };
-    let ak = if align_k { "t" } else { "n" };
-    let name = format!(
-        "affine_gather_qmm_rhs_{type_string}_gs_{group_size}_b_{bits}_bm_{bm}_bn_{bn}_bk_{bk}_wm_{wm}_wn_{wn}_t_true_alM_{am}_alN_{an}_alK_{ak}",
-    );
-    let pipeline = kernels.load_pipeline(device, &name)?;
-    let encoder = ep.encoder();
-    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
-    encoder.set_compute_pipeline_state(&pipeline);
-
-    encoder.set_input_buffer(0, Some(x), x_offset);
-    encoder.set_input_buffer(1, Some(w), 0);
-    encoder.set_input_buffer(2, Some(scales), 0);
-    encoder.set_input_buffer(3, Some(biases), 0);
-    encoder.set_input_buffer(4, Some(indices), 0);
-    encoder.set_output_buffer(5, Some(out), 0);
-    <i32 as EncoderParam>::set_param(encoder, 6, m as i32);
-    <i32 as EncoderParam>::set_param(encoder, 7, n as i32);
-    <i32 as EncoderParam>::set_param(encoder, 8, k as i32);
-
-    let group_dims = MTLSize {
-        width: 32,
-        height: wn,
-        depth: wm,
-    };
-    let grid_dims = MTLSize {
-        width: n.div_ceil(bn),
-        height: m.div_ceil(bm),
-        depth: 1,
-    };
-    encoder.dispatch_thread_groups(grid_dims, group_dims);
-    Ok(())
-}
-
-/// Fused gate+up variant of `call_afq_gather_qmm_rhs`. Computes
-/// `y = activation(gate_proj(x)) * up_proj(x)` in one launch. `act_idx` maps
-/// to the same `ACT` codes used by `qmm_t_gate_up`:
-/// 0=Silu/Swish, 1=Gelu(tanh approx), 2=Gelu(erf approx), 3=Relu.
-#[allow(clippy::too_many_arguments)]
-pub fn call_afq_gather_qmm_rhs_gate_up(
-    device: &Device,
-    ep: impl EncoderProvider,
-    kernels: &Kernels,
-    ty: DType,
-    x: &Buffer,
-    x_offset: usize,
-    w_gate: &Buffer,
-    scales_gate: &Buffer,
-    biases_gate: &Buffer,
-    w_up: &Buffer,
-    scales_up: &Buffer,
-    biases_up: &Buffer,
-    indices: &Buffer,
-    out: &Buffer,
-    m: usize,
-    n: usize,
-    k: usize,
-    bits: usize,
-    group_size: usize,
-    act_idx: usize,
-) -> Result<(), MetalKernelError> {
-    let type_string = match ty {
-        DType::F32 => "float",
-        DType::BF16 => "bfloat16_t",
-        DType::F16 => "float16_t",
-        other => {
-            return Err(MetalKernelError::DTypeMismatch {
-                expected: vec![DType::F32, DType::F16, DType::BF16],
-                got: other,
-            });
-        }
-    };
-
-    // Reuse the same tile picker but only BM=16/32 are instantiated for the
-    // fused kernel (BM=64 isn't a win and would double instantiations).
-    let (bm, bn, bk, wm, wn) = if m >= 128 {
-        (32, 32, 32, 1, 2)
-    } else {
-        (16, 32, 32, 1, 2)
-    };
-    let align_m = m.is_multiple_of(bm);
-    let align_n = n.is_multiple_of(bn);
-    let align_k = k.is_multiple_of(bk);
-    let am = if align_m { "t" } else { "n" };
-    let an = if align_n { "t" } else { "n" };
-    let ak = if align_k { "t" } else { "n" };
-    let name = format!(
-        "affine_gather_qmm_rhs_gate_up_{type_string}_gs_{group_size}_b_{bits}_act_{act_idx}_bm_{bm}_bn_{bn}_bk_{bk}_wm_{wm}_wn_{wn}_alM_{am}_alN_{an}_alK_{ak}",
-    );
-    let pipeline = kernels.load_pipeline(device, &name)?;
-    let encoder = ep.encoder();
-    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
-    encoder.set_compute_pipeline_state(&pipeline);
-
-    encoder.set_input_buffer(0, Some(x), x_offset);
-    encoder.set_input_buffer(1, Some(w_gate), 0);
-    encoder.set_input_buffer(2, Some(scales_gate), 0);
-    encoder.set_input_buffer(3, Some(biases_gate), 0);
-    encoder.set_input_buffer(4, Some(w_up), 0);
-    encoder.set_input_buffer(5, Some(scales_up), 0);
-    encoder.set_input_buffer(6, Some(biases_up), 0);
-    encoder.set_input_buffer(7, Some(indices), 0);
-    encoder.set_output_buffer(8, Some(out), 0);
-    <i32 as EncoderParam>::set_param(encoder, 9, m as i32);
-    <i32 as EncoderParam>::set_param(encoder, 10, n as i32);
-    <i32 as EncoderParam>::set_param(encoder, 11, k as i32);
-
-    let group_dims = MTLSize {
-        width: 32,
-        height: wn,
-        depth: wm,
-    };
-    let grid_dims = MTLSize {
-        width: n.div_ceil(bn),
-        height: m.div_ceil(bm),
-        depth: 1,
     };
     encoder.dispatch_thread_groups(grid_dims, group_dims);
     Ok(())

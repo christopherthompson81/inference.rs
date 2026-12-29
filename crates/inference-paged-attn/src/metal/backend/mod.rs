@@ -2,7 +2,6 @@ mod cache;
 mod gather_kv;
 mod paged_attention;
 mod quant_cache;
-mod scale_update;
 
 use std::ops::Deref;
 
@@ -83,7 +82,6 @@ pub use cache::copy_blocks;
 pub use gather_kv::gather_kv_cache;
 pub use paged_attention::{paged_attention, reshape_and_cache};
 pub use quant_cache::gather_kv_cache_quant;
-pub use scale_update::kv_scale_update;
 
 #[cfg(test)]
 mod tests {
@@ -114,11 +112,14 @@ mod tests {
         let slots = Tensor::new(&[8i64, 9, 10, 11, 0, 1], &device)?;
         let table = Tensor::new(&[[2u32, 0]], &device)?;
         let lens = Tensor::new(&[0u32, TOKENS as u32], &device)?;
-        for (cache_dtype, scales) in [
-            (DType::F32, None),
-            (DType::BF16, None),
-            (DType::F16, None),
-            (DType::F8E4M3, Some((K_SCALE, V_SCALE))),
+        let fp8_scales = Some((K_SCALE, V_SCALE));
+        for (cache_dtype, kv_dtype, scales) in [
+            (DType::F32, DType::F32, None),
+            (DType::BF16, DType::BF16, None),
+            (DType::F16, DType::F16, None),
+            (DType::F8E4M3, DType::F32, fp8_scales),
+            (DType::F8E4M3, DType::BF16, fp8_scales),
+            (DType::F8E4M3, DType::F16, fp8_scales),
         ] {
             let scales = scales
                 .map(|(k, v)| {
@@ -140,11 +141,6 @@ mod tests {
                 cache_dtype,
                 &device,
             )?;
-            let kv_dtype = if cache_dtype == DType::F8E4M3 {
-                DType::F32
-            } else {
-                cache_dtype
-            };
             reshape_and_cache(
                 &keys.to_dtype(kv_dtype)?,
                 &values.to_dtype(kv_dtype)?,
@@ -168,7 +164,7 @@ mod tests {
                 assert_eq!(
                     got.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
                     want.flatten_all()?.to_vec1::<f32>()?,
-                    "{cache_dtype:?}"
+                    "{cache_dtype:?} as {kv_dtype:?}"
                 );
             }
         }

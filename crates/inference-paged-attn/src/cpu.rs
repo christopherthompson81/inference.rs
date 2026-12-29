@@ -803,16 +803,6 @@ pub fn copy_blocks(
     Ok(())
 }
 
-/// FP8 caches, whose scales this updates, are CUDA and Metal only.
-pub fn kv_scale_update(
-    _key: &Tensor,
-    _value: &Tensor,
-    _k_scales: &Tensor,
-    _v_scales: &Tensor,
-) -> Result<()> {
-    inference_tensor::bail!("kv_scale_update: FP8 KV caches are not supported on the CPU")
-}
-
 mod quant;
 mod rows;
 #[cfg(test)]

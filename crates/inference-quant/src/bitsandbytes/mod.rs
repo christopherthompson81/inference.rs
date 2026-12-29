@@ -173,7 +173,8 @@ impl BnbLinear {
         let mut absmax = params.absmax.clone();
         if let Some(nested) = &params.nested {
             absmax = Self::dequantize(&params.absmax, nested, BnbQuantType::Int8, nested.dtype)?;
-            absmax = (absmax + params.offset.context("`offset` must be present.")?)?;
+            let offset = params.offset.context("`offset` must be present.")?;
+            absmax = (absmax.to_dtype(DType::F32)? + offset)?;
         }
 
         let out_shape = params.shape.clone().unwrap_or(input.shape().clone());
@@ -352,6 +353,83 @@ mod tests {
         )?;
         assert_eq!(quantized.uqff_type(), Some(IsqType::Q4_0));
         assert!(quantized.has_bias());
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_weights_match_the_cpus() -> Result<()> {
+        const ROWS: usize = 7;
+        // an odd count, whose last byte holds one 4-bit code
+        const COLS: usize = 15;
+        const BLOCK: usize = 64;
+        let metal = Device::new_metal(0)?;
+        let n = ROWS * COLS;
+        let bytes = |n: usize| (0..n).map(|i| (i * 89 + 31) as u8).collect::<Vec<_>>();
+        let floats = |n: usize, scale: f32| {
+            (0..n)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) * scale)
+                .collect::<Vec<_>>()
+        };
+        for quant_ty in [BnbQuantType::Nf4, BnbQuantType::Fp4, BnbQuantType::Int8] {
+            let (packed, codes) = match quant_ty {
+                BnbQuantType::Int8 => (n, 256),
+                _ => (n.div_ceil(2), 16),
+            };
+            for nested in [
+                None,
+                Some(BnbDType::F32),
+                Some(BnbDType::BF16),
+                Some(BnbDType::F16),
+            ] {
+                let layer = |device: &Device| -> Result<BnbLinear> {
+                    let blocks = n.div_ceil(BLOCK);
+                    let absmax = match nested {
+                        Some(_) => Tensor::from_vec(bytes(blocks), blocks, device)?,
+                        None => Tensor::from_vec(floats(blocks, 0.03), blocks, device)?,
+                    };
+                    let nested = match nested {
+                        Some(dtype) => Some(Arc::new(BnbQuantParams {
+                            absmax: Tensor::new(&[0.75f32], device)?,
+                            code: Tensor::from_vec(floats(256, 0.02), 256, device)?,
+                            blocksize: 256,
+                            shape: None,
+                            nested: None,
+                            offset: None,
+                            dtype,
+                        })),
+                        None => None,
+                    };
+                    BnbLinear::new(QuantMethodConfig::Bnb {
+                        weight: Tensor::from_vec(bytes(packed), packed, device)?,
+                        bias: None,
+                        params: BnbQuantParams {
+                            absmax,
+                            code: Tensor::from_vec(floats(codes, 0.02), codes, device)?,
+                            blocksize: BLOCK,
+                            shape: Some(Shape::from_dims(&[ROWS, COLS])),
+                            offset: nested.is_some().then_some(0.125),
+                            nested,
+                            dtype: BnbDType::F32,
+                        },
+                        quant_ty,
+                    })
+                };
+                // the identity's product is the weight in the activations' dtype
+                for dtype in [DType::F32, DType::BF16, DType::F16] {
+                    let read = |device: &Device| -> Result<Vec<f32>> {
+                        layer(device)?
+                            .forward_raw(&Tensor::eye(COLS, dtype, device)?)?
+                            .to_device(&Device::Cpu)?
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1()
+                    };
+                    let (got, want) = (read(&metal)?, read(&Device::Cpu)?);
+                    assert_eq!(got, want, "{quant_ty:?} {nested:?} {dtype:?}");
+                }
+            }
+        }
         Ok(())
     }
 }

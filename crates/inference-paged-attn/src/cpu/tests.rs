@@ -1728,6 +1728,26 @@ fn quantized_cache_scores_case(
                 DType::F32,
             )?
         };
+        for dtype in [DType::BF16, DType::F16] {
+            let (k16, v16) = crate::gather_kv_cache_quant(
+                &qk,
+                &qv,
+                &on(&table_t)?,
+                &on(&cu)?,
+                context,
+                head,
+                dtype,
+            )?;
+            for (got, full) in [(k16, &gk), (v16, &gv)] {
+                assert_eq!(got.dtype(), dtype);
+                let once = back(full.clone())?.to_dtype(dtype)?;
+                let diff = max_diff(
+                    &back(got)?.to_dtype(DType::F32)?,
+                    &once.to_dtype(DType::F32)?,
+                )?;
+                assert_eq!(diff, 0.0, "{what} gathered as {dtype:?}");
+            }
+        }
         for (got, want, side) in [(gk, &want_k, "K"), (gv, &want_v, "V")] {
             let diff = max_diff(&back(got)?, want)?;
             assert!(

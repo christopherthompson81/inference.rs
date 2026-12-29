@@ -774,10 +774,9 @@ pub fn metal_topk_logits_packed(
         inference_tensor::bail!("metal_topk_logits_packed requires a positive finite temperature");
     }
     let input = input.contiguous()?;
-    if !matches!(input.dtype(), DType::F32 | DType::F16 | DType::BF16) {
-        inference_tensor::bail!("metal_topk_logits_packed requires F32/F16/BF16 logits");
+    if input.dtype() != DType::F32 {
+        inference_tensor::bail!("metal_topk_logits_packed requires F32 logits");
     }
-    let dtype = input.dtype();
     let ncols = input.elem_count();
     if ncols == 0 {
         inference_tensor::bail!("metal_topk_logits_packed got empty logits");
@@ -810,8 +809,7 @@ pub fn metal_topk_logits_packed(
         device.device(),
         &encoder,
         inference_quant::metal_kernels::Kernels::global(),
-        dtype,
-        input_s.buffer(),
+        (input_s.buffer(), input_offset),
         &block_values_buf,
         &block_indices_buf,
         &block_maxes_buf,
@@ -825,13 +823,6 @@ pub fn metal_topk_logits_packed(
     .map_err(|e| {
         inference_tensor::Error::Msg(format!("metal_topk_logits_packed kernel error: {e}"))
     })?;
-    let _ = (
-        input_offset,
-        &block_values_buf,
-        &block_indices_buf,
-        &block_maxes_buf,
-        &block_sums_buf,
-    );
 
     let packed = Tensor::from((
         Storage::Metal(MetalStorage::new(
