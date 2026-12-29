@@ -17,7 +17,8 @@ use crate::hf_convert_tiny::{write_spm, write_synthetic_rwkv_vocab};
 use crate::local_attention_tiny::{tiny_gemma4, tiny_llama4};
 use crate::tiny_harness::convert_hf_to_gguf;
 use crate::tiny_models::{
-    Fault, Load, Medium, Steps, TinyModel, apart, assert_no_new_faults, media_answer, prompt,
+    Fault, Load, Medium, Steps, TinyModel, apart, assert_no_new_faults, media_answer, one_device,
+    prompt,
 };
 use crate::{published_tiny, small_vlm_tiny};
 
@@ -248,7 +249,8 @@ async fn load(dir: &Path, config: Option<&Path>) -> anyhow::Result<Model> {
     let mut builder = GgufModelBuilder::new(dir.to_string_lossy(), vec![TEXT_GGUF])
         .with_dtype(ModelDType::F32)
         .with_load_recipes(false)
-        .with_force_cpu();
+        .with_force_cpu()
+        .with_device_layers(one_device());
     if dir.join(MMPROJ_GGUF).exists() {
         builder = builder.with_mmproj_files(vec![MMPROJ_GGUF]);
     }
