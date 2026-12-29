@@ -4649,19 +4649,26 @@ impl DFlashDraftModel {
     }
 
     pub fn contexts_ready_for_draft(&self, seq_ids: &[usize]) -> bool {
+        // behind a cached prefix the sliding layers draft from what followed it: the target checks every draft
+        #[cfg(all(feature = "cuda", target_family = "unix"))]
+        if let Some(pool) = &self.windowed_pool {
+            let pool = pool.lock().expect("dflash windowed pool poisoned");
+            if !seq_ids
+                .iter()
+                .all(|seq_id| pool.sequence_has_context(*seq_id))
+            {
+                return false;
+            }
+            if self.windowed_only() {
+                return true;
+            }
+        }
         if self.uses_paged_kv() {
             let positions = self
                 .paged_next_pos
                 .lock()
                 .expect("dflash paged positions poisoned");
             return seq_ids.iter().all(|seq_id| positions.contains_key(seq_id));
-        }
-        #[cfg(all(feature = "cuda", target_family = "unix"))]
-        if let Some(pool) = &self.windowed_pool {
-            let pool = pool.lock().expect("dflash windowed pool poisoned");
-            return seq_ids
-                .iter()
-                .all(|seq_id| pool.sequence_query_ready(*seq_id));
         }
         let cache = self.ctx_cache.lock().expect("dflash cache poisoned");
         seq_ids.iter().all(|seq_id| cache.contains_key(seq_id))
