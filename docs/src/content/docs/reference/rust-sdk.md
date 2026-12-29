@@ -99,7 +99,7 @@ Each document scored against `query` by a cross-encoder or a ColBERT model, most
 
 ## Speech recognition
 
-Through the engine: `transcription(TranscriptionRequest, &[u8])` transcribes encoded audio, as `/v1/audio/transcriptions` does; `transcription_session` opens a streaming session, and `diarization` and `voice_activity` take the same audio. Guide: [speech models](/guides/models/use-speech-models/).
+Through the engine: `transcription(TranscriptionRequest, &[u8])` transcribes encoded audio, as `/v1/audio/transcriptions` does; `transcription_session` opens a streaming session, and `diarization` and `voice_activity` take the same audio. `open_audio_buffer` and `push_audio_buffer` give a chat model a clip while it is recorded, and a request names it with `add_media_url_message`. Guide: [speech models](/guides/models/use-speech-models/).
 
 ## Image and speech generation
 

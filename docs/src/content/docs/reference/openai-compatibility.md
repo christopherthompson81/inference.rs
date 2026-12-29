@@ -32,7 +32,7 @@ Loaded dynamic LoRA aliases receive stable qualified model-card IDs from `GET /v
 - `tools[*].function.strict`: accepted on function tools. When `true`, inference.rs constrains generated tool arguments to the tool's `parameters` JSON Schema. See [tool calling](/guides/agents/tool-calling-basics/).
 - `tools[*]` of type `function`: the chat template is given the definition as the client wrote it: the order of the keys at every depth, fields this engine does not know (such as `returns` or `examples`), explicit nulls, and nothing that was not sent. The order of `properties` is also the order in which constrained arguments are generated, except for models whose format sorts them.
 - `tools[*].type="code_interpreter"`: accepted as the OpenAI-compatible opt-in for the built-in Python executor. The server must be started with code execution enabled. The only supported container form is `{"type":"auto"}`. Container ids, `container.file_ids`, `container.memory_limit`, and OpenAI container lifecycle endpoints are not supported.
-- `messages[].content[]` audio parts: OpenAI's `{"type":"input_audio","input_audio":{"data":"<base64>","format":"wav"}}` (a missing `format` reads as WAV), and the inference.rs extension `{"type":"audio_url","audio_url":{"url":"..."}}`, which also takes `http(s)` URLs.
+- `messages[].content[]` audio parts: OpenAI's `{"type":"input_audio","input_audio":{"data":"<base64>","format":"wav"}}` (a missing `format` reads as WAV), and the inference.rs extension `{"type":"audio_url","audio_url":{"url":"..."}}`, which also takes `http(s)` URLs and an [audio buffer](/guides/models/use-speech-models/#audio-buffers)'s `buffer://` URL.
 - `messages[].content[]` file parts: `{"type":"file","file":{"file_id":"file-..."}}` and `{"type":"file","file":{"filename":"data.csv","file_data":"data:text/csv;base64,..."}}` are supported. Chat Completions file URLs are not supported; upload the file first or use Responses.
 - `response_format` with `json_schema`: supported; output shape may differ from OpenAI's on ambiguous schemas. `json_object` constrains output to a JSON object. See [structured output](/guides/serve/structured-output/).
 - `seed`: initializes a deterministic request-scoped sampling stream. Requests with multiple choices derive a distinct stream for each choice.
@@ -220,6 +220,15 @@ long recordings: `started` (the recording's `duration` and the `windows` planned
 `words`) and a `progress` (`done`, `total`, `seconds_done`) as each window finishes, and last `done` (the
 `verbose_json` transcript, with the diarizer's `speaker_turns` when `diarization_model` is named), `canceled` or
 `error`. Closing the connection stops it before its next window. The web UI's speech-to-text view shows these.
+
+### `/v1/audio/buffers`
+
+An inference.rs route: a clip pushed while it is recorded, which a chat request then names instead of carrying it. See
+[audio buffers](/guides/models/use-speech-models/#audio-buffers).
+
+- `POST /v1/audio/buffers` opens one: `model`, `sample_rate` and `expires_after_seconds`, all optional.
+- `POST /v1/audio/buffers/{id}/append` adds the raw little-endian 16-bit mono PCM of its body.
+- `GET` and `DELETE /v1/audio/buffers/{id}` describe and drop it.
 
 ### `/v1/audio/translations`
 

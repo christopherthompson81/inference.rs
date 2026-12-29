@@ -329,6 +329,159 @@
         }
       }
     },
+    "/v1/audio/buffers": {
+      "post": {
+        "tags": [
+          "inference.rs"
+        ],
+        "operationId": "open_audio_buffer",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AudioBufferRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The opened buffer, with the `url` a chat request names it by",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AudioBufferObject"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request, or a model that needs the whole clip"
+          },
+          "429": {
+            "description": "Too many buffers open"
+          }
+        }
+      }
+    },
+    "/v1/audio/buffers/{id}": {
+      "get": {
+        "tags": [
+          "inference.rs"
+        ],
+        "operationId": "get_audio_buffer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Audio buffer ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The buffer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AudioBufferObject"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Buffer not found or expired"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "inference.rs"
+        ],
+        "operationId": "delete_audio_buffer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Audio buffer ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Buffer deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AudioBufferDeleted"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Buffer not found or expired"
+          }
+        }
+      }
+    },
+    "/v1/audio/buffers/{id}/append": {
+      "post": {
+        "tags": [
+          "inference.rs"
+        ],
+        "summary": "The body is little-endian 16-bit mono PCM at the buffer's `sample_rate`; the response comes once it is encoded.",
+        "operationId": "append_audio_buffer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Audio buffer ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The buffer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AudioBufferObject"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Buffer not found or expired"
+          },
+          "409": {
+            "description": "A request has used the buffer, which ended it"
+          },
+          "413": {
+            "description": "The buffer is full, or the body too large"
+          }
+        }
+      }
+    },
     "/v1/audio/diarization": {
       "post": {
         "tags": [
@@ -4500,6 +4653,111 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "AudioBufferDeleted": {
+        "type": "object",
+        "required": [
+          "id",
+          "object",
+          "deleted"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "object": {
+            "type": "string"
+          }
+        }
+      },
+      "AudioBufferObject": {
+        "type": "object",
+        "description": "A buffer as its client sees it.",
+        "required": [
+          "id",
+          "object",
+          "url",
+          "model",
+          "sample_rate",
+          "duration",
+          "ended",
+          "created_at",
+          "expires_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "duration": {
+            "type": "number",
+            "format": "double",
+            "description": "The seconds pushed so far."
+          },
+          "ended": {
+            "type": "boolean",
+            "description": "A request has used the buffer, so it takes no more audio."
+          },
+          "expires_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it goes away unless it is used before.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "object": {
+            "type": "string"
+          },
+          "sample_rate": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The rate of the mono audio pushed, which is the model's own.",
+            "minimum": 0
+          },
+          "url": {
+            "type": "string",
+            "description": "What a chat request's `audio_url` part gives as its `url` to use the buffer."
+          }
+        }
+      },
+      "AudioBufferRequest": {
+        "type": "object",
+        "description": "Opens an audio buffer on a model that hears audio as it is recorded (Fish Realtime): mono audio at the model's rate is\npushed as it arrives and encoded there and then, and a chat request names the buffer in place of the clip; an\ninference.rs extension.",
+        "properties": {
+          "expires_after_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The seconds without a push or a request after which the buffer goes away: 600 by default, 3600 at most.",
+            "example": 600,
+            "minimum": 0
+          },
+          "model": {
+            "type": "string",
+            "example": "ggml-org/Realtime1-Mini-Thinker-GGUF"
+          },
+          "sample_rate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The rate of the audio to be pushed, to have a rate the model does not hear at refused; the opened buffer states\nthe model's.",
+            "example": 16000,
+            "minimum": 0
           }
         }
       },

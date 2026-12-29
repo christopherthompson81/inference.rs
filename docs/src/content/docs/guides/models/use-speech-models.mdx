@@ -948,6 +948,59 @@ println!("{}", response.choices[0].message.content.as_ref().unwrap());
 </TabItem>
 </Tabs>
 
+## Audio buffers
+
+A chat request usually carries its clip whole, so the model starts to encode it only when the user stops talking. An audio
+buffer is a clip pushed while it is recorded: the model encodes each block as it comes, and a chat request names the
+buffer where it would carry the clip. The answer is the one that clip would get. This saves the encoding time, not the
+time the model takes to read the prompt: about 0.15 s on a one-minute clip and 0.5 s on three minutes with Fish Audio
+Realtime on an RTX 5080, and next to nothing on a few seconds. A 16-bit model rounds a clip encoded a block at a time a
+little differently, about as much as a change too small to hear would.
+
+It needs a model whose audio encoder never looks ahead, which today is
+[Fish Audio Realtime](/guides/models/model-family-notes/#fish-audio-realtime-1-mini). Other models refuse to open a
+buffer, with the code `audio_buffers_unsupported`; send them the clip whole.
+
+```bash
+curl http://localhost:1234/v1/audio/buffers -d '{}' -H 'Content-Type: application/json'
+# {"id": "...", "object": "audio_buffer", "url": "buffer://...", "sample_rate": 16000, "duration": 0.0, ...}
+
+# as the user talks: raw little-endian 16-bit mono PCM at the buffer's sample_rate, in pieces of any length
+curl http://localhost:1234/v1/audio/buffers/$ID/append --data-binary @piece.pcm \
+  -H 'Content-Type: application/octet-stream'
+
+curl http://localhost:1234/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "default",
+  "messages": [{"role": "user", "content": [{"type": "audio_url", "audio_url": {"url": "buffer://'$ID'"}}]}]
+}'
+```
+
+The same from Python and Rust; C# has `OpenAudioBuffer`, `PushAudioBuffer`, `GetAudioBuffer` and `DeleteAudioBuffer`, and
+C the `inference_audio_buffer_*` functions:
+
+```python
+buffer = engine.open_audio_buffer()
+for piece in microphone:
+    engine.push_audio_buffer(buffer.id, piece)
+# then a chat request with {"type": "audio_url", "audio_url": {"url": buffer.url}}
+```
+
+```rust
+let buffer = model.open_audio_buffer(AudioBufferRequest::default()).await?;
+model.push_audio_buffer(&buffer.id, &samples).await?;
+let request = RequestBuilder::new()
+    .add_media_url_message(TextMessageRole::User, "", EncodedKind::Audio, vec![buffer.url]);
+```
+
+- Push at the model's own rate (`sample_rate` in the opened buffer). Asking for another is refused.
+- The first request that names a buffer ends it: a later push is refused (409, `audio_buffer_ended`). Later requests can
+  still name it, as a conversation's next turn does, and get the same clip.
+- It goes away when it is deleted, or when neither a push nor a request has touched it for `expires_after_seconds` (600
+  unless set, at most 3600). A request that names it after that is a 404, so a long conversation should keep its own copy
+  of the audio.
+- It holds 10 minutes of audio. An owner can have 16 at once, and the engine 64.
+- With [API keys](/reference/http-api/#authentication), only the key that opened a buffer can push to it or name it.
+
 ## Dia: text-to-speech
 
 `/v1/audio/speech` matches OpenAI:

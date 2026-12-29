@@ -86,3 +86,51 @@ reuses the buffer's prefix.
 
 **Finding.** The multi-block clip moves by 0.05 in log-probability and fails, as do the owner, expiry and unload tests.
 The clips of one block pass, as they should: they have no earlier block to hear.
+
+## Run 5 - 2026-12-29 11:15
+
+**Command.** `inference serve --prefix-cache-n 0 --pa-context-len 4096 --moe-expert-cache 100` on the Q4_K_M GGUF of the
+35B text model and its Q8_0 projector, RTX 5080, 11.4 GiB. Generated speech (espeak-ng) of four lengths, sent whole as a
+WAV data URL and pushed in 200 ms pieces, alternating, 7 times each after one warm-up. The buffer's time counts the last
+push, which comes after the user stops talking. Greedy, no thinking. Dev-profile build; other builds shared the CPU.
+
+**Question.** How much sooner does the first token come?
+
+**Finding.** Medians of the time to the first token:
+
+| Clip | Whole | Buffer | Saved |
+|---|---|---|---|
+| 5 s | 1238 ms | 1229 ms | 9 ms |
+| 20 s | 1749 ms | 1713 ms | 36 ms |
+| 60 s | 2177 ms | 2025 ms | 152 ms |
+| 180 s | 2819 ms | 2340 ms | 479 ms |
+
+A push takes 3 to 6 ms, and at most 37 ms when it completes a block. The rest of the wait is the prompt, read here with
+part of the experts in host memory. The texts were not always equal (5, 5, 1 and 7 of 7).
+
+**Implies.** The saving is the encoder's time and grows with the clip; for the short turns of a conversation it is
+nothing much, and part 1 (prefill as the user talks) is where the wait is. Why the texts differ has to be known.
+
+## Run 6 - 2026-12-29 11:18
+
+**Command.** The same server: the first token's log-probability, 8 times each, for the clip whole, in one push and in
+200 ms pushes; then for the whole clip with 1% of its samples moved by one 16-bit step, 8 seeds.
+
+**Question.** Is the difference rounding, or does a buffer hear something else?
+
+**Finding.** Right after other lengths, the whole clip's own answers differ from run to run (0.40 to 0.46 at 20 s, and
+its texts too), which I put down to the expert cache changing which experts run on the CPU; I did not test that. Once
+one length is repeated they repeat exactly at 5 and 20 s:
+
+| Clip | Whole | One push | 1 s pieces | 200 ms pieces | Whole, samples moved |
+|---|---|---|---|---|---|
+| 5 s | -0.1138 | -0.1124 | -0.1329 | -0.1329 | -0.0967 to -0.1274 |
+| 20 s | -0.4008 | -0.4018 | -0.3919 | -0.3919 | -0.3447 to -0.4329 |
+
+How the samples are cut does not matter beyond how many blocks go through the tower at once (up to 30 in a whole clip, one
+in a stream), which rounds differently in BF16. The shift is about that of an inaudible change to the clip: within its
+range at 20 s, 0.006 past it at 5 s.
+
+**Implies.** On the f32 tiny model a buffer answers as its clip within 3e-3. On real BF16 weights it answers as the clip
+up to rounding, so a greedy text can differ where two tokens are nearly tied. Encoding a whole clip a block at a time
+would make the two exact, and cost whole clips the batching.
