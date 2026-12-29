@@ -6662,11 +6662,13 @@ fn qwen35_text_config_inner(
     }
     rope_params.insert("partial_rotary_factor".into(), json!(partial_rotary_factor));
     config.insert("rope_parameters".into(), JsonValue::Object(rope_params));
-    let recurrent_layers =
-        metadata.bool_array("attention.recurrent_layers", fields.num_hidden_layers)?;
+    // an entry a block, the MTP layers' last
+    let blocks = metadata.required_usize("block_count")?;
+    let recurrent_layers = metadata.bool_array("attention.recurrent_layers", blocks)?;
     if let Some(recurrent) = recurrent_layers {
         let layer_types: Vec<&str> = recurrent
             .into_iter()
+            .take(fields.num_hidden_layers)
             .map(|is_recr| {
                 if is_recr {
                     "linear_attention"
@@ -9970,6 +9972,26 @@ mod tests {
             inference_models_qwen::qwen3_5::TextConfig::from_json(&config.to_string()).unwrap();
         parsed.validate().unwrap();
         assert!(!parsed.has_shared_expert());
+    }
+
+    #[test]
+    fn qwen35_reads_its_layer_types_beside_an_mtp_layer() {
+        let loader = NormalLoaderType::Qwen3_5;
+        let architecture = CanonicalGgufArchitecture::Qwen35;
+        let (mut metadata, tensors) = fixture(&loader, architecture);
+        let blocks = value_usize(&metadata["qwen35.block_count"]).unwrap();
+        insert_u32(&mut metadata, architecture, "nextn_predict_layers", 1);
+        let recurrent = (0..blocks).map(|i| GgufValue::Bool(i % 2 == 0)).collect();
+        metadata.insert(
+            "qwen35.attention.recurrent_layers".into(),
+            GgufValue::Array(recurrent),
+        );
+
+        let config = synthesize_normal_config_value(&loader, &metadata, &tensors).unwrap();
+        let layer_types = config["layer_types"].as_array().unwrap();
+        assert_eq!(config["num_hidden_layers"], json!(blocks - 1));
+        assert_eq!(layer_types.len(), blocks - 1);
+        assert_eq!(layer_types[0], json!("linear_attention"));
     }
 
     #[test]
