@@ -617,6 +617,37 @@
         }
       }
     },
+    "/v1/audio/music": {
+      "post": {
+        "tags": [
+          "inference.rs"
+        ],
+        "summary": "Music generation endpoint handler. A client that disconnects stops its song.",
+        "operationId": "music_generation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MusicGenerationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The song in `response_format`, with `stop` or `length` in `X-Finish-Reason`; with `details`, the JSON carrying it, its length and its score",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MusicWithDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/audio/speech": {
       "post": {
         "tags": [
@@ -10022,6 +10053,7 @@
           "voice_activity",
           "diarization",
           "language_id",
+          "music",
           "layout"
         ]
       },
@@ -10723,6 +10755,7 @@
           "diarization",
           "language_id",
           "speech",
+          "music",
           "embedding"
         ]
       },
@@ -11972,7 +12005,7 @@
                       "string",
                       "null"
                     ],
-                    "description": "DAC Model ID to load from. If not provided, this is automatically downloaded from the default path for the model.\nThis may be a HF hub repo or a local path."
+                    "description": "DAC (or YuE2 audio decoder) Model ID to load from. If not provided, this is automatically downloaded from the default path for the model.\nThis may be a HF hub repo or a local path."
                   },
                   "dtype": {
                     "oneOf": [
@@ -12644,6 +12677,145 @@
           "hy_v4_flash_vl",
           "minimax_m3_vl"
         ]
+      },
+      "MusicFinishReason": {
+        "type": "string",
+        "description": "Why a song ended.",
+        "enum": [
+          "stop",
+          "length"
+        ]
+      },
+      "MusicGenerationRequest": {
+        "type": "object",
+        "description": "Music generation request. A field the loaded model has no use for is an error.",
+        "required": [
+          "prompt"
+        ],
+        "properties": {
+          "details": {
+            "type": "boolean",
+            "description": "Answers with JSON (`MusicWithDetails`): the audio in `response_format`, base64-encoded, its length, why it\nended and its score."
+          },
+          "guidance_scale": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Classifier-free guidance strength, 1 having none (YuE2: 0 to 20). Any but 1 takes twice the work."
+          },
+          "lyrics": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What to sing, with its sections marked (`[Verse]`, `[Chorus]`). YuE2 needs it.",
+            "example": "[Verse]\nThe tide turns at noon\nThe boats turn with it\n"
+          },
+          "max_duration": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The most seconds of audio, up to the model's limit (YuE2: 360), which it is when unset. The model ends a song\nitself; one that reaches this first is cut there, and its finish reason is `length`."
+          },
+          "model": {
+            "type": "string",
+            "description": "The music model to use.",
+            "example": "m-a-p/YuE2-3B"
+          },
+          "prompt": {
+            "type": "string",
+            "description": "The style: genre, mood, instruments, voice, tempo.",
+            "example": "indie folk, warm female voice, acoustic guitar, 92 bpm"
+          },
+          "response_format": {
+            "$ref": "#/components/schemas/AudioResponseFormat",
+            "description": "`wav` or `pcm` (16-bit little-endian), `wav` when unset."
+          },
+          "score": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A score to sing in ABC notation, in place of one of the model's own."
+          },
+          "score_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MusicScoreMode",
+                "description": "The score the model writes first, `full` when unset."
+              }
+            ]
+          },
+          "seed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seeds the model's sampling, so a request repeats exactly.",
+            "minimum": 0
+          },
+          "steps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The steps from noise to sound (YuE2: 32 when unset).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "MusicScoreMode": {
+        "type": "string",
+        "description": "The score a music model writes before it sings, in ABC notation.",
+        "enum": [
+          "full",
+          "melody",
+          "off"
+        ]
+      },
+      "MusicWithDetails": {
+        "type": "object",
+        "description": "The answer to a music request with `details`.",
+        "required": [
+          "audio",
+          "content_type",
+          "duration",
+          "finish_reason"
+        ],
+        "properties": {
+          "audio": {
+            "type": "string",
+            "description": "The audio in the request's `response_format`, base64-encoded."
+          },
+          "content_type": {
+            "type": "string",
+            "description": "The audio's media type."
+          },
+          "duration": {
+            "type": "number",
+            "format": "double",
+            "description": "Seconds of audio."
+          },
+          "finish_reason": {
+            "$ref": "#/components/schemas/MusicFinishReason"
+          },
+          "score": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The score it was sung from, in ABC notation; null without one."
+          }
+        }
       },
       "NamedFunctionToolChoice": {
         "type": "object",
@@ -17540,7 +17712,7 @@
               "integer",
               "null"
             ],
-            "description": "Dia's audio tokens, OuteTTS's for each part of a text, Chatterbox's 40 ms ones, Qwen3-TTS's and LFM2-Audio's 80 ms frames, or\nVoxCPM2's 160 ms ones.",
+            "description": "Dia's audio tokens, OuteTTS's for each part of a text, Chatterbox's 40 ms ones, Qwen3-TTS's and LFM2-Audio's 80 ms frames, or\nVoxCPM2's 160 ms ones, or YuE2's 40 ms ones.",
             "minimum": 0
           },
           "speed": {
@@ -17556,7 +17728,7 @@
               "integer",
               "null"
             ],
-            "description": "OmniVoice's passes over the utterance, Pocket TTS's, Phonon's or VoxCPM2's steps for a frame, or Chatterbox's for the mels.",
+            "description": "OmniVoice's passes over the utterance, Pocket TTS's, Phonon's or VoxCPM2's steps for a frame, Chatterbox's for the mels, or\nYuE2's for the song.",
             "minimum": 0
           },
           "temperature": {
@@ -17595,6 +17767,7 @@
           "outetts",
           "voxcpm2",
           "zonos3",
+          "yue2",
           "lfm2_audio"
         ]
       },

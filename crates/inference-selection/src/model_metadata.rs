@@ -1605,6 +1605,11 @@ impl SupportedArch for SpeechLoaderType {
                 modalities: &[Text, Audio],
                 examples: &[ex!("Zyphra/ZONOS3-Mini")],
             },
+            Self::Yue2 => ArchMetadata {
+                families: &["YuE2"],
+                modalities: &[Text, Audio],
+                examples: &[ex!("m-a-p/YuE2-3B")],
+            },
             Self::Lfm2Audio => ArchMetadata {
                 families: &["LFM2-Audio", "LFM2.5-Audio", "LFM3-Audio", "LFM3-Omni"],
                 modalities: &[Text, Audio],
@@ -1750,7 +1755,17 @@ pub fn render_supported_models_markdown() -> String {
     md.push_str("## Speech\n\n");
     simple_table(
         &mut md,
-        listed::<SpeechLoaderType>().map(|t| (variant_name(&t), t.arch_metadata())),
+        listed::<SpeechLoaderType>()
+            .filter(|t| !t.writes_music())
+            .map(|t| (variant_name(&t), t.arch_metadata())),
+    );
+
+    md.push_str("## Music\n\n");
+    simple_table(
+        &mut md,
+        listed::<SpeechLoaderType>()
+            .filter(|t| t.writes_music())
+            .map(|t| (variant_name(&t), t.arch_metadata())),
     );
 
     md.push_str("## Transcription\n\n");

@@ -276,6 +276,12 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Zonos3` | ZONOS3-Mini | <details><summary><code>Zyphra/ZONOS3-Mini</code></summary><code>inference run -m Zyphra/ZONOS3-Mini</code></details> |
 | `Lfm2Audio` | LFM2-Audio, LFM2.5-Audio, LFM3-Audio, LFM3-Omni | <details><summary><code>LiquidAI/LFM2.5-Audio-1.5B</code>, <code>LiquidAI/LFM2-Audio-1.5B</code>, <code>LiquidAI/LFM3-Audio-2B</code>, <code>LiquidAI/LFM3-Omni-2B</code></summary><code>inference run -m LiquidAI/LFM2.5-Audio-1.5B</code><br><code>inference run -m LiquidAI/LFM2-Audio-1.5B</code><br><code>inference run -m LiquidAI/LFM3-Audio-2B</code><br><code>inference run -m LiquidAI/LFM3-Omni-2B</code></details> |
 
+## Music
+
+| Architecture | Model families | Example |
+|---|---|---|
+| `Yue2` | YuE2 | <details><summary><code>m-a-p/YuE2-3B</code></summary><code>inference run -m m-a-p/YuE2-3B</code></details> |
+
 ## Transcription
 
 | Architecture | Model families | Example |

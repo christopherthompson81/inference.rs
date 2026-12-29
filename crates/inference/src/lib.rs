@@ -31,6 +31,7 @@
 //! | GGUF quantized models | [`GgufModelBuilder`] | `examples/rust/getting_started/gguf/` |
 //! | Image generation | [`DiffusionModelBuilder`] | `examples/rust/models/diffusion/` |
 //! | Speech synthesis | [`SpeechModelBuilder`] | `examples/rust/models/speech/` |
+//! | Songs from a style and lyrics | [`SpeechModelBuilder`] with [`SpeechLoaderType::Yue2`] | [`Model::generate_music`] |
 //! | Speech recognition | [`TranscriptionModelBuilder`] | `examples/rust/models/transcription/` |
 //! | Voice activity detection | [`VoiceActivityModelBuilder`] | `examples/rust/models/voice_activity/` |
 //! | Speaker diarization | [`DiarizationModelBuilder`] | `examples/rust/models/diarization/` |
@@ -273,7 +274,7 @@ pub use inference_api::{
         Divergence, LogitsOutput, LogitsReference, PromptInput, PromptLogits, PromptLogitsRequest,
         base_record,
     },
-    generation::SpeechAudio,
+    generation::{MusicAudio, SpeechAudio},
     initialize_logging,
     logits_processors::{CustomLogitsProcessor, in_place},
     media_source::MediaAttachment,
@@ -285,7 +286,8 @@ pub use inference_api::{
         DiarizationOutput, DiarizationRequest, DiarizationResponse, DiarizationResponseFormat,
         DiarizationSegment, EmbeddingRequest, EmbeddingResponse, EmbeddingVector, Grammar,
         ImageEditRequest, ImageGenerationRequest, ImageReference, LanguageIdRequest,
-        LanguageIdResponse, LanguageScore, OpenAiTool, ReplyAudioOrder, ReplyModality,
+        LanguageIdResponse, LanguageScore, MusicFinishReason, MusicGenerationRequest,
+        MusicScoreMode, MusicWithDetails, OpenAiTool, ReplyAudioOrder, ReplyModality,
         RerankDocument, RerankRequest, RerankResponse, RerankResult, SpeechGenerationRequest,
         SpeechSegment, StopTokens, TimestampGranularity, TranscriptionDelta, TranscriptionOutput,
         TranscriptionRequest, TranscriptionResponse, TranscriptionResponseFormat,

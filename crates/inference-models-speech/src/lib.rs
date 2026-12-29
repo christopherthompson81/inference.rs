@@ -78,6 +78,9 @@ pub enum SpeechGenerationConfig {
     Zonos3 {
         sampling: zonos3::Zonos3Sampling,
     },
+    Yue2 {
+        sampling: yue2::Yue2Sampling,
+    },
     /// the model's own sampling stands for what is `None`
     Lfm2Audio {
         temperature: Option<f32>,
@@ -159,6 +162,12 @@ impl SpeechGenerationConfig {
     pub fn zonos3_default() -> Self {
         Self::Zonos3 {
             sampling: zonos3::Zonos3Sampling::default(),
+        }
+    }
+
+    pub fn yue2_default() -> Self {
+        Self::Yue2 {
+            sampling: yue2::Yue2Sampling::default(),
         }
     }
 

@@ -303,3 +303,27 @@ Finding: the ids of every text agree, among them Chinese, Japanese, Korean, Russ
 Implication: the port is theirs, and in bf16 it strays from f32 about as far as theirs does. The deep test allows 0.05 there.
 The other speech models whose shared code moved still pass: 226 tests (`_tiny` speech models, `inference-models-speech`, the
 tokenizer tests of nn and core).
+
+## Run 12 - 2026-12-29 16:27
+
+Command: Run 10's, now with a request through the engine, on the CPU.
+
+Question: does a song obey its request, and does a stop reach it?
+
+Finding: passes. A tiny model set to 100 million steps, which would take hours, answers the next request within the
+minute allowed after its caller is gone, and again after a cancel, whose stream ends in `canceled`.
+
+## Run 13 - 2026-12-29 16:42
+
+Command: Run 12's four tests, each time with one line broken.
+
+Question: can they fail?
+
+Finding, all as they should:
+
+| Broken | Tests that fail |
+|---|---|
+| the middle of a step read at a wrong time | the comparison with the package |
+| the flow never asks whether to stop | both tests of stopping |
+| a request never counts as gone | the engine's test of stopping |
+| only a cancel is missed, a dropped caller is not | the engine's test of stopping |

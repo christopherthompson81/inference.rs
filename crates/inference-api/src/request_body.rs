@@ -60,6 +60,7 @@ json_requests!(
     inference_protocol::openai::ImageGenerationRequest,
     inference_protocol::openai::ImageEditRequest,
     inference_protocol::openai::SpeechGenerationRequest,
+    inference_protocol::openai::MusicGenerationRequest,
     inference_protocol::openai::TranscriptionRequest,
     inference_protocol::openai::TranscriptionSessionRequest,
     inference_protocol::openai::AudioBufferRequest,

@@ -75,6 +75,7 @@ pub enum ManagedKind {
     VoiceActivity,
     Diarization,
     LanguageId,
+    Music,
     /// Document layout detection, through `POST /v1/layout/detect`.
     Layout,
 }
@@ -90,6 +91,7 @@ impl From<ModelCategory> for ManagedKind {
             ModelCategory::Diarization => Self::Diarization,
             ModelCategory::LanguageId => Self::LanguageId,
             ModelCategory::Speech => Self::Speech,
+            ModelCategory::Music => Self::Music,
             ModelCategory::Embedding => Self::Embedding,
         }
     }
@@ -1062,6 +1064,7 @@ fn loadable_kind(entry: &InventoryModel) -> Result<ManagedKind, ApiError> {
         Some(InventoryKind::Embedding) => ManagedKind::Embedding,
         Some(InventoryKind::ImageGeneration) => ManagedKind::ImageGeneration,
         Some(InventoryKind::Speech) => ManagedKind::Speech,
+        Some(InventoryKind::Music) => ManagedKind::Music,
         Some(InventoryKind::Transcription) => ManagedKind::Transcription,
         Some(InventoryKind::VoiceActivity) => ManagedKind::VoiceActivity,
         Some(InventoryKind::Diarization) => ManagedKind::Diarization,

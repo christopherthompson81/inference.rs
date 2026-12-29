@@ -441,7 +441,7 @@ impl InferenceRs {
         let speech_sample_rate = metadata.speech_sample_rate;
         // a sequence can't outgrow the paged KV cache, however long the model itself reads
         let max_seq_len = match &category {
-            ModelCategory::Diffusion | ModelCategory::Speech => None,
+            ModelCategory::Diffusion | ModelCategory::Speech | ModelCategory::Music => None,
             _ => Some(
                 metadata
                     .cache_config

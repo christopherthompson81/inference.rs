@@ -44,6 +44,9 @@ use super::{
     recurrent_slot::take_recurrent_slot, registered_tool_active_for_request,
 };
 
+const MUSIC_ONLY: &str = "this model writes songs: ask for one through `/v1/audio/music`";
+const SPEECH_ONLY: &str =
+    "this model speaks and writes no songs: ask for speech through `/v1/audio/speech`";
 const LATE_INTERACTION_ONLY_RANKS: &str = "this is a late-interaction model (ColBERT): it gives a vector per token, \
      where an embeddings request returns one vector an input. Send it `/v1/rerank` requests";
 
@@ -253,6 +256,10 @@ impl MessageExtras {
             RequestMessage::SpeechGeneration { options, .. } => {
                 extras.seq_step_type = SeqStepType::OneShot;
                 extras.one_shot = Some(OneShotParams::Speech(options.clone()));
+            }
+            RequestMessage::MusicGeneration { options, .. } => {
+                extras.seq_step_type = SeqStepType::OneShot;
+                extras.one_shot = Some(OneShotParams::Music(options.clone()));
             }
             RequestMessage::Transcription {
                 audio,
@@ -972,6 +979,9 @@ impl Engine {
             RequestMessage::SpeechGeneration { options, .. } => {
                 pipeline.validate_speech_options(options)
             }
+            RequestMessage::MusicGeneration { options, .. } => {
+                pipeline.validate_music_options(options)
+            }
             RequestMessage::ImageGeneration {
                 generation_params, ..
             } => pipeline.validate_image_params(generation_params),
@@ -1010,8 +1020,15 @@ impl Engine {
             (ModelCategory::VoiceActivity, RequestMessage::VoiceActivity { .. }) => Ok(()),
             (ModelCategory::Diarization, RequestMessage::Diarization { .. }) => Ok(()),
             (ModelCategory::LanguageId, RequestMessage::LanguageId { .. }) => Ok(()),
-            (ModelCategory::Speech, RequestMessage::SpeechGeneration { .. }) => {
+            (ModelCategory::Speech, RequestMessage::SpeechGeneration { .. })
+            | (ModelCategory::Music, RequestMessage::MusicGeneration { .. }) => {
                 options_check.map_err(|err| Box::new(Response::ValidationError(err.into())))
+            }
+            (ModelCategory::Music, RequestMessage::SpeechGeneration { .. }) => {
+                Err(Box::new(Response::ValidationError(MUSIC_ONLY.into())))
+            }
+            (ModelCategory::Speech, RequestMessage::MusicGeneration { .. }) => {
+                Err(Box::new(Response::ValidationError(SPEECH_ONLY.into())))
             }
             (ModelCategory::Embedding, RequestMessage::LateInteraction { .. }) => Ok(()),
             (ModelCategory::Embedding, _) if late_interaction => Err(Box::new(
@@ -1357,7 +1374,8 @@ impl Engine {
                 ))
             }
             RequestMessage::ImageGeneration { prompt, .. }
-            | RequestMessage::SpeechGeneration { prompt, .. } => Ok((vec![u32::MAX], prompt)),
+            | RequestMessage::SpeechGeneration { prompt, .. }
+            | RequestMessage::MusicGeneration { style: prompt, .. } => Ok((vec![u32::MAX], prompt)),
             RequestMessage::Transcription { .. }
             | RequestMessage::TranscriptionStream { .. }
             | RequestMessage::VoiceActivity { .. }

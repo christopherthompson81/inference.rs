@@ -12,7 +12,7 @@ use crate::pipeline::{
     ChatTemplate, EmbeddingModulePaths, Modalities, MultimodalLoaderType, SupportedModality,
 };
 use crate::prefix_cacher::PrefixCacheManagerV2;
-use crate::sequence::Sequence;
+use crate::sequence::{Abandonment, Sequence};
 use crate::utils::progress::ProgressScopeGuard;
 use crate::utils::varbuilder_utils::DeviceForLoadTensor;
 use crate::utils::varbuilder_utils::from_mmaped_safetensors;
@@ -31,8 +31,9 @@ use inference_models_speech::pocket_tts::{self, PocketTts};
 use inference_models_speech::qwen3_tts::{self, Qwen3Tts, Qwen3TtsConfig};
 use inference_models_speech::voxcpm2::{self, VoxCpm2, VoxCpm2Config};
 use inference_models_speech::wavtokenizer::is_wavtokenizer_gguf;
+use inference_models_speech::yue2::{self, Yue2, Yue2Config};
 use inference_models_speech::zonos3::{self, Zonos3, Zonos3Config};
-use inference_models_speech::{DiaConfig, DiaPipeline, SpeechOptions};
+use inference_models_speech::{DiaConfig, DiaPipeline, MusicOptions, SpeechOptions};
 #[cfg(feature = "models-ssm")]
 use inference_models_ssm::lfm2_audio::speech::{self as lfm2_speech, Lfm2AudioSpeaker};
 use inference_quant::IsqType;
@@ -87,6 +88,9 @@ pub enum SpeechLoaderType {
     VoxCpm2,
     #[serde(rename = "zonos3")]
     Zonos3,
+    /// writes music
+    #[serde(rename = "yue2")]
+    Yue2,
     /// LFM2-Audio, and LFM3-Audio and LFM3-Omni
     #[serde(rename = "lfm2_audio", alias = "lfm3_audio", alias = "lfm3_omni")]
     Lfm2Audio,
@@ -105,15 +109,21 @@ impl FromStr for SpeechLoaderType {
             "outetts" => Ok(Self::OuteTts),
             "voxcpm2" => Ok(Self::VoxCpm2),
             "zonos3" => Ok(Self::Zonos3),
+            "yue2" => Ok(Self::Yue2),
             "lfm2_audio" | "lfm3_audio" | "lfm3_omni" => Ok(Self::Lfm2Audio),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`, `outetts`, `voxcpm2`, `zonos3`, `lfm2_audio`."
+                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`, `outetts`, `voxcpm2`, `zonos3`, `yue2`, `lfm2_audio`."
             )),
         }
     }
 }
 
 impl SpeechLoaderType {
+    /// Whether the model writes songs rather than speaks.
+    pub fn writes_music(self) -> bool {
+        self == Self::Yue2
+    }
+
     /// Auto-detect speech loader type from a config.json string.
     pub fn auto_detect_from_config(config: &str) -> Option<Self> {
         if pocket_tts::is_phonon(config) {
@@ -136,6 +146,9 @@ impl SpeechLoaderType {
         }
         if Zonos3Config::from_json(config).is_ok() {
             return Some(Self::Zonos3);
+        }
+        if Yue2Config::from_json(config).is_ok() {
+            return Some(Self::Yue2);
         }
         None
     }
@@ -235,6 +248,8 @@ pub struct SpeechInputsProcessor;
 pub struct ModelInputs {
     pub(crate) prompts: Vec<String>,
     pub(crate) options: Vec<SpeechOptions>,
+    // of a music request
+    pub(crate) songs: Vec<(MusicOptions, Abandonment)>,
 }
 
 impl InputsProcessor for SpeechInputsProcessor {
@@ -265,6 +280,10 @@ impl InputsProcessor for SpeechInputsProcessor {
                 .iter()
                 .map(|seq| seq.speech_options().cloned().unwrap_or_default())
                 .collect(),
+            songs: input_seqs
+                .iter()
+                .filter_map(|seq| Some((seq.music_options()?.clone(), seq.abandonment())))
+                .collect(),
         };
         Ok(InputProcessorOutput {
             inputs: Box::new(inputs),
@@ -283,6 +302,7 @@ enum SpeechModel {
     OuteTts(Box<OuteTts>),
     VoxCpm2(Box<VoxCpm2>),
     Zonos3(Box<Zonos3>),
+    Yue2(Box<Yue2>),
     #[cfg(feature = "models-ssm")]
     Lfm2Audio(Box<Lfm2AudioSpeaker>),
 }
@@ -349,7 +369,7 @@ fn detect_arch(config: &std::path::Path) -> Result<SpeechLoaderType> {
     }
     SpeechLoaderType::auto_detect_from_config(&json).ok_or_else(|| {
         anyhow::anyhow!(
-            "`{}` is not the config of a Dia, Kokoro, Phonon, Qwen3-TTS, OmniVoice, VoxCPM2, ZONOS3, LFM2-Audio, LFM3-Audio or LFM3-Omni model; pass the architecture explicitly",
+            "`{}` is not the config of a Dia, Kokoro, Phonon, Qwen3-TTS, OmniVoice, VoxCPM2, ZONOS3, YuE2, LFM2-Audio, LFM3-Audio or LFM3-Omni model; pass the architecture explicitly",
             config.display()
         )
     })
@@ -491,6 +511,11 @@ impl Loader for SpeechLoader {
         }
         if arch == SpeechLoaderType::Zonos3 {
             let paths = zonos3_paths(&self.model_id, revision, &token_source, silent)?;
+            return self.load_model_from_path(&paths, options);
+        }
+        if arch == SpeechLoaderType::Yue2 {
+            let vae = self.dac_model_id.as_deref();
+            let paths = yue2_paths(&self.model_id, vae, revision, &token_source, silent)?;
             return self.load_model_from_path(&paths, options);
         }
         #[cfg(feature = "models-ssm")]
@@ -759,6 +784,26 @@ impl Loader for SpeechLoader {
                     None => SpeechGenerationConfig::zonos3_default(),
                     Some(cfg @ SpeechGenerationConfig::Zonos3 { .. }) => cfg,
                     Some(cfg) => anyhow::bail!("a ZONOS3 model was given {cfg:?}"),
+                },
+            ))));
+        }
+
+        if arch == SpeechLoaderType::Yue2 {
+            if in_situ_quant.is_some() {
+                anyhow::bail!("YuE2 does not support in-situ quantization.")
+            }
+            let (dir, dtype) = paths.dir_and_dtype(dtype, device)?;
+            let vae = paths.weights.last().and_then(|path| path.parent());
+            let vae = vae.ok_or_else(|| anyhow::anyhow!("YuE2 loads with its audio decoder"))?;
+            let model = Yue2::load(dir, vae, dtype, device)?;
+            return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
+                self.model_id.clone(),
+                SpeechModel::Yue2(Box::new(model)),
+                dtype,
+                match self.cfg {
+                    None => SpeechGenerationConfig::yue2_default(),
+                    Some(cfg @ SpeechGenerationConfig::Yue2 { .. }) => cfg,
+                    Some(cfg) => anyhow::bail!("a YuE2 model was given {cfg:?}"),
                 },
             ))));
         }
@@ -1348,6 +1393,26 @@ fn zonos3_paths(
     Ok(paths)
 }
 
+/// YuE2's files, then its audio decoder's: `vae`'s, or beside a local checkpoint, or from the publisher's repo.
+fn yue2_paths(
+    model_id: &str,
+    vae: Option<&str>,
+    revision: Option<String>,
+    token_source: &TokenSource,
+    silent: bool,
+) -> Result<SpeechModelPaths> {
+    let mut paths = beside_config(model_id, revision, token_source, silent, &yue2::FILES)?;
+    let beside = std::path::Path::new(model_id).join(yue2::VAE_DIR);
+    let vae = match vae {
+        Some(vae) => vae.to_string(),
+        None if beside.is_dir() => beside.to_string_lossy().into_owned(),
+        None => yue2::VAE_REPO.to_string(),
+    };
+    let vae = beside_config(&vae, None, token_source, silent, &[yue2::WEIGHTS])?;
+    paths.weights.extend(vae.weights);
+    Ok(paths)
+}
+
 /// Perth's weights beside a checkpoint, or its authors' own, downloaded once.
 fn perth_weights(beside: Option<&std::path::Path>) -> Result<PathBuf> {
     if let Some(path) = beside
@@ -1484,6 +1549,7 @@ impl MetadataMixin for SpeechPipeline {
             SpeechModel::OuteTts(model) => model.device().clone(),
             SpeechModel::VoxCpm2(model) => model.device().clone(),
             SpeechModel::Zonos3(model) => model.device().clone(),
+            SpeechModel::Yue2(model) => model.device().clone(),
             #[cfg(feature = "models-ssm")]
             SpeechModel::Lfm2Audio(model) => model.device().clone(),
         }
@@ -1510,7 +1576,30 @@ impl Pipeline for SpeechPipeline {
     ) -> inference_tensor::Result<ForwardInputsResult> {
         assert!(!return_raw_logits);
 
-        let ModelInputs { prompts, options } = *inputs.downcast().expect("Downcast failed.");
+        let ModelInputs {
+            prompts,
+            options,
+            songs,
+        } = *inputs.downcast().expect("Downcast failed.");
+        if let (SpeechModel::Yue2(model), SpeechGenerationConfig::Yue2 { sampling }) =
+            (&self.model, &self.cfg)
+        {
+            let songs = prompts.iter().zip(&songs);
+            let results = songs.map(|(style, (options, abandonment))| {
+                let stopped = || abandonment.is_abandoned();
+                match model.generate(style, options, sampling, &stopped) {
+                    Ok(song) => Ok(Ok(song)),
+                    // the engine's own failure, where any other is the request's
+                    Err(err) => match err.downcast::<inference_tensor::Error>() {
+                        Ok(err) => Err(err),
+                        Err(err) => Ok(Err(err.to_string())),
+                    },
+                }
+            });
+            return Ok(ForwardInputsResult::Music {
+                results: results.collect::<inference_tensor::Result<_>>()?,
+            });
+        }
         let mut outputs = Vec::new();
         for (prompt, options) in prompts.iter().zip(&options) {
             outputs.push(match (&self.model, self.cfg) {
@@ -1615,6 +1704,9 @@ impl Pipeline for SpeechPipeline {
                 (SpeechModel::Zonos3(_), _) => {
                     inference_tensor::bail!("ZONOS3 was given another model's speech config")
                 }
+                (SpeechModel::Yue2(_), _) => {
+                    inference_tensor::bail!("YuE2 was given another model's speech config")
+                }
                 #[cfg(feature = "models-ssm")]
                 (
                     SpeechModel::Lfm2Audio(model),
@@ -1665,7 +1757,19 @@ impl Pipeline for SpeechPipeline {
     }
 
     fn category(&self) -> ModelCategory {
-        ModelCategory::Speech
+        match &self.model {
+            SpeechModel::Yue2(_) => ModelCategory::Music,
+            _ => ModelCategory::Speech,
+        }
+    }
+
+    fn validate_music_options(&self, options: &MusicOptions) -> std::result::Result<(), String> {
+        match self.cfg {
+            SpeechGenerationConfig::Yue2 { sampling } => Yue2::draws(options, &sampling)
+                .map(|_| ())
+                .map_err(|err| err.to_string()),
+            _ => Ok(()),
+        }
     }
 
     fn validate_speech_options(&self, options: &SpeechOptions) -> std::result::Result<(), String> {
@@ -1687,6 +1791,8 @@ impl Pipeline for SpeechPipeline {
             SpeechModel::OuteTts(model) => model.validate(options).map_err(|err| err.to_string()),
             SpeechModel::VoxCpm2(_) => VoxCpm2::validate(options).map_err(|err| err.to_string()),
             SpeechModel::Zonos3(model) => model.validate(options).map_err(|err| err.to_string()),
+            // refused by its category
+            SpeechModel::Yue2(_) => Ok(()),
             #[cfg(feature = "models-ssm")]
             SpeechModel::Lfm2Audio(model) => model.validate(options).map_err(|err| err.to_string()),
         }

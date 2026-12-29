@@ -1125,6 +1125,7 @@ pub enum ModelCategory {
     Diarization,
     LanguageId,
     Speech,
+    Music,
     Embedding,
 }
 
@@ -1141,6 +1142,7 @@ impl std::fmt::Debug for ModelCategory {
             ModelCategory::Diarization => write!(f, "ModelCategory::Diarization"),
             ModelCategory::LanguageId => write!(f, "ModelCategory::LanguageId"),
             ModelCategory::Speech => write!(f, "ModelCategory::Speech"),
+            ModelCategory::Music => write!(f, "ModelCategory::Music"),
             ModelCategory::Embedding => write!(f, "ModelCategory::Embedding"),
         }
     }
@@ -1156,6 +1158,7 @@ impl PartialEq for ModelCategory {
             (Self::Diarization, Self::Diarization) => true,
             (Self::LanguageId, Self::LanguageId) => true,
             (Self::Speech, Self::Speech) => true,
+            (Self::Music, Self::Music) => true,
             (Self::Diffusion, Self::Diffusion) => true,
             (Self::Embedding, Self::Embedding) => true,
             (
@@ -1167,6 +1170,7 @@ impl PartialEq for ModelCategory {
                 | Self::Diarization
                 | Self::LanguageId
                 | Self::Speech
+                | Self::Music
                 | Self::Embedding,
                 _,
             ) => false,
@@ -1244,6 +1248,10 @@ pub enum ForwardInputsResult {
     LanguageId {
         results: Vec<Result<inference_models_speech::voxlingua::LanguageIdentification, String>>,
     },
+    /// One result per sequence, as for transcripts.
+    Music {
+        results: Vec<Result<inference_models_speech::GeneratedMusic, String>>,
+    },
 }
 
 impl ForwardInputsResult {
@@ -1283,6 +1291,9 @@ impl ForwardInputsResult {
             Self::LanguageId { results } => Ok(Self::LanguageId {
                 results: vec![results[bs_idx].clone()],
             }),
+            Self::Music { results } => Ok(Self::Music {
+                results: vec![results[bs_idx].clone()],
+            }),
         }
     }
 
@@ -1303,7 +1314,8 @@ impl ForwardInputsResult {
             | Self::Transcription { .. }
             | Self::VoiceActivity { .. }
             | Self::Diarization { .. }
-            | Self::LanguageId { .. } => Ok(self.clone()),
+            | Self::LanguageId { .. }
+            | Self::Music { .. } => Ok(self.clone()),
         }
     }
 
@@ -2016,6 +2028,11 @@ pub trait Pipeline:
 
     /// Rejects speech options this model refuses, so a bad request fails validation instead of mid-generation.
     fn validate_speech_options(&self, _options: &crate::SpeechOptions) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Rejects music options this model refuses, as [`Pipeline::validate_speech_options`] does for speech.
+    fn validate_music_options(&self, _options: &crate::MusicOptions) -> Result<(), String> {
         Ok(())
     }
 

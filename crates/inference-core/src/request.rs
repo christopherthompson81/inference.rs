@@ -99,6 +99,10 @@ pub enum RequestMessage {
         prompt: String,
         options: SpeechOptions,
     },
+    MusicGeneration {
+        style: String,
+        options: inference_models_speech::MusicOptions,
+    },
     Transcription {
         #[serde(skip)]
         audio: AudioInput,

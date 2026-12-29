@@ -148,6 +148,8 @@ SIGNATURES = {
     "inference_image_edit": (status, (c_void_p, *buffer, POINTER(Media), c_size_t, out)),
     "inference_prompt_logits": (status, (c_void_p, *buffer, out, out)),
     "inference_speech_generation": (status, (c_void_p, *buffer, out)),
+    "inference_music_generation": (status, (c_void_p, *buffer, out)),
+    "inference_music_generation_stream_open": (status, (c_void_p, *buffer, out)),
     "inference_transcription": (status, (c_void_p, *buffer, *buffer, out)),
     "inference_transcription_stream_open": (status, (c_void_p, *buffer, *buffer, out)),
     "inference_transcription_session_open": (status, (c_void_p, *buffer, out)),

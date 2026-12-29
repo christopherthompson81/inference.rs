@@ -4,9 +4,18 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+use futures::StreamExt;
+use inference::{
+    AudioResponseFormat, ModelBuilder, MusicFinishReason, MusicGenerationRequest, MusicScoreMode,
+    MusicWithDetails, SpeechGenerationRequest, SpeechGenerationSpec, SpeechLoaderType,
+    SpeechModelBuilder,
+};
+use inference_api::openai::ModelCategory;
 use inference_models_speech::yue2::{
-    CONFIG, Draw, Song, TOKENIZER, WEIGHTS, Written, Yue2, Yue2Sampling,
+    CONFIG, Draw, Song, TOKENIZER, VAE_DIR, WEIGHTS, Written, Yue2, Yue2Sampling,
 };
 use inference_models_speech::{MUSIC_STOPPED, MusicOptions, ScoreMode};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
@@ -442,11 +451,171 @@ fn a_song_stops_wherever_it_is_asked_to() -> anyhow::Result<()> {
     let times = asked.get();
     // each token, each reading, each prompt and the one tile
     let readings = 2 * golden.steps;
-    assert!(times >= 4 + 6 + readings + 1, "asked only {times} times");
+    assert!(times > 4 + 6 + readings, "asked only {times} times");
     for stop_at in 0..times {
         let err = generate(stop_at).expect_err("the song was to stop");
         assert_eq!(err.to_string(), MUSIC_STOPPED);
         assert_eq!(asked.get(), stop_at + 1);
     }
+    Ok(())
+}
+
+/// The tiny checkpoint in one directory, as a release beside its audio decoder.
+fn checkpoint(golden: &Golden, dir: &Path) -> anyhow::Result<String> {
+    let [model, vae] = golden.write(dir)?;
+    std::fs::rename(vae, model.join(VAE_DIR))?;
+    Ok(model.to_string_lossy().into_owned())
+}
+
+// sung from the lyrics alone, since a score's limit is past what the tiny model reads
+fn asked(golden: &Golden) -> MusicGenerationRequest {
+    MusicGenerationRequest {
+        lyrics: Some(golden.lyrics.clone()),
+        score_mode: Some(MusicScoreMode::Off),
+        max_duration: Some(0.4),
+        steps: Some(1),
+        seed: Some(5),
+        ..MusicGenerationRequest::new(&golden.style, AudioResponseFormat::Pcm)
+    }
+}
+
+#[tokio::test]
+async fn it_is_detected_and_sings_through_the_engine() -> anyhow::Result<()> {
+    let golden = Golden::read()?;
+    let dir = tempfile::tempdir()?;
+    let path = checkpoint(&golden, dir.path())?;
+    let model = ModelBuilder::new(&path).with_force_cpu().build().await?;
+    let listed = model.models()?;
+    assert_eq!(listed.data[0].category, Some(ModelCategory::Music));
+
+    let song = model.generate_music(asked(&golden)).await?;
+    assert_eq!(song.finish_reason, MusicFinishReason::Length);
+    assert_eq!(song.score, None);
+    // ten codes, less what the odd stride leaves out
+    let frames = 10 * 1920 - 64;
+    assert_eq!(song.bytes.len(), frames * 2 * 2);
+    assert_eq!(song.duration, frames as f64 / 48_000.0);
+    assert!(song.content_type.contains("rate=48000; channels=2"));
+    let again = model.generate_music(asked(&golden)).await?;
+    assert_eq!(song.bytes, again.bytes);
+    for changed in [
+        MusicGenerationRequest {
+            seed: Some(6),
+            ..asked(&golden)
+        },
+        MusicGenerationRequest {
+            steps: Some(2),
+            ..asked(&golden)
+        },
+        MusicGenerationRequest {
+            guidance_scale: Some(3.0),
+            ..asked(&golden)
+        },
+        MusicGenerationRequest {
+            score: Some("K:C\nCDEF|".into()),
+            score_mode: Some(MusicScoreMode::Melody),
+            ..asked(&golden)
+        },
+    ] {
+        assert_ne!(song.bytes, model.generate_music(changed).await?.bytes);
+    }
+    let detailed = MusicGenerationRequest {
+        response_format: AudioResponseFormat::Wav,
+        score: Some("K:C\nCDEF|".into()),
+        score_mode: None,
+        details: true,
+        ..asked(&golden)
+    };
+    let detailed = model.generate_music(detailed).await?;
+    assert_eq!(detailed.content_type, "application/json");
+    let detailed: MusicWithDetails = serde_json::from_slice(&detailed.bytes)?;
+    assert_eq!(detailed.score.as_deref(), Some("K:C\nCDEF|"));
+    assert_eq!(detailed.finish_reason, MusicFinishReason::Length);
+    assert_eq!(detailed.duration, song.duration);
+    assert!(BASE64_STANDARD.decode(detailed.audio)?.starts_with(b"RIFF"));
+
+    let with = |change: fn(&mut MusicGenerationRequest)| {
+        let mut request = asked(&golden);
+        change(&mut request);
+        request
+    };
+    for (request, message) in [
+        (with(|r| r.lyrics = None), "`lyrics`"),
+        (with(|r| r.prompt = " ".into()), "`prompt`"),
+        (with(|r| r.score = Some("K:C\nC|".into())), "`score`"),
+        (with(|r| r.max_duration = Some(361.0)), "`max_duration`"),
+        (with(|r| r.max_duration = Some(0.0)), "`max_duration`"),
+        (with(|r| r.max_duration = Some(f64::NAN)), "`max_duration`"),
+        (with(|r| r.guidance_scale = Some(21.0)), "`guidance_scale`"),
+        (with(|r| r.steps = Some(0)), "`steps`"),
+        (
+            with(|r| r.response_format = AudioResponseFormat::Mp3),
+            "wav and pcm",
+        ),
+    ] {
+        let refused = model.generate_music(request).await;
+        let refused = refused.err().map(|err| err.to_string()).unwrap_or_default();
+        assert!(refused.contains(message), "{refused}");
+    }
+    let unknown = model.music_generation_json(br#"{"prompt": "x", "voice": "y"}"#);
+    let unknown = unknown.await.err().expect("a field songs do not have");
+    assert!(unknown.to_string().contains("voice"), "{unknown}");
+    let spoken = SpeechGenerationRequest::new("The tide turns.", AudioResponseFormat::Pcm);
+    let spoken = model.generate_speech(spoken).await.err();
+    let spoken = spoken.map(|err| err.to_string()).unwrap_or_default();
+    assert!(spoken.contains("/v1/audio/music"), "{spoken}");
+    Ok(())
+}
+
+// a song of this many steps would take the tiny model hours
+const ENDLESS_STEPS: usize = 100_000_000;
+const PATIENCE: Duration = Duration::from_secs(60);
+
+#[tokio::test]
+async fn a_dropped_or_canceled_song_leaves_the_engine_to_the_next() -> anyhow::Result<()> {
+    let golden = Golden::read()?;
+    let dir = tempfile::tempdir()?;
+    let path = checkpoint(&golden, dir.path())?;
+    let endless = SpeechGenerationSpec {
+        steps: Some(ENDLESS_STEPS),
+        ..Default::default()
+    };
+    let model = SpeechModelBuilder::new(&path, SpeechLoaderType::Yue2)
+        .with_generation(endless)
+        .with_force_cpu()
+        .build()
+        .await?;
+    let long = MusicGenerationRequest {
+        steps: None,
+        ..asked(&golden)
+    };
+    let next = async || {
+        let song = tokio::time::timeout(PATIENCE, model.generate_music(asked(&golden))).await;
+        anyhow::Ok(song.map_err(|_| anyhow::anyhow!("the last song still runs"))??)
+    };
+
+    // long enough to be in the flow
+    let dropped = model.generate_music(long.clone());
+    let dropped = tokio::time::timeout(Duration::from_secs(1), dropped).await;
+    assert!(dropped.is_err(), "the song ended");
+    assert!(!next().await?.bytes.is_empty());
+
+    let body = serde_json::to_vec(&long)?;
+    let mut song = model.music_generation_stream_json(&body).await?;
+    let early = tokio::time::timeout(Duration::from_secs(1), song.events.next()).await;
+    assert!(early.is_err(), "the song ended: {early:?}");
+    song.cancellation.cancel();
+    let last = tokio::time::timeout(PATIENCE, song.events.next()).await?;
+    let last: serde_json::Value = serde_json::from_str(&last.expect("a last event"))?;
+    assert_eq!(last["event"], "canceled", "{last}");
+    assert!(song.events.next().await.is_none());
+    assert!(!next().await?.bytes.is_empty());
+
+    let body = serde_json::to_vec(&asked(&golden))?;
+    let mut song = model.music_generation_stream_json(&body).await?;
+    let last = song.events.next().await.expect("an event");
+    let last: serde_json::Value = serde_json::from_str(&last)?;
+    assert_eq!(last["event"], "done", "{last}");
+    assert_eq!(last["data"]["finish_reason"], "length");
     Ok(())
 }

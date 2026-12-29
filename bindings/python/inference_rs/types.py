@@ -171,6 +171,7 @@ class ManagedKind(str, Enum):
     VOICE_ACTIVITY = "voice_activity"
     DIARIZATION = "diarization"
     LANGUAGE_ID = "language_id"
+    MUSIC = "music"
     LAYOUT = "layout"
 
 
@@ -200,6 +201,7 @@ class ModelCategory(str, Enum):
     DIARIZATION = "diarization"
     LANGUAGE_ID = "language_id"
     SPEECH = "speech"
+    MUSIC = "music"
     EMBEDDING = "embedding"
 
 
@@ -306,6 +308,21 @@ class MultimodalLoaderType(str, Enum):
     HUNYUAN_VL = "hunyuan_vl"
     HY_V4_FLASH_VL = "hy_v4_flash_vl"
     MINIMAX_M3_VL = "minimax_m3_vl"
+
+
+class MusicFinishReason(str, Enum):
+    """Why a song ended."""
+
+    STOP = "stop"
+    LENGTH = "length"
+
+
+class MusicScoreMode(str, Enum):
+    """The score a music model writes before it sings, in ABC notation."""
+
+    FULL = "full"
+    MELODY = "melody"
+    OFF = "off"
 
 
 class NetworkMode(str, Enum):
@@ -587,6 +604,7 @@ class SpeechLoaderType(str, Enum):
     OUTETTS = "outetts"
     VOXCPM2 = "voxcpm2"
     ZONOS3 = "zonos3"
+    YUE2 = "yue2"
     LFM2_AUDIO = "lfm2_audio"
 
 
@@ -2737,6 +2755,34 @@ class MtpSpec:
     greedy_tolerance: float | None = None
     model: str | None = None
     n_predict: int | None = None
+
+
+@dataclass(kw_only=True)
+class MusicGenerationRequest:
+    """Music generation request. A field the loaded model has no use for is an error."""
+
+    details: bool | None = None
+    guidance_scale: float | None = None
+    lyrics: str | None = None
+    max_duration: float | None = None
+    model: str | None = None
+    prompt: str
+    response_format: AudioResponseFormat | None = None
+    score: str | None = None
+    score_mode: MusicScoreMode | None = None
+    seed: int | None = None
+    steps: int | None = None
+
+
+@dataclass(kw_only=True)
+class MusicWithDetails:
+    """The answer to a music request with `details`."""
+
+    audio: str
+    content_type: str
+    duration: float
+    finish_reason: MusicFinishReason
+    score: str | None = None
 
 
 @dataclass(kw_only=True)

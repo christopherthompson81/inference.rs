@@ -42,6 +42,7 @@ use crate::{
     jobs::{cancel_job, delete_job, get_job, job_events, job_file, list_jobs, submit_job},
     lora_adapters::{list_lora_adapters, load_lora_adapter, unload_lora_adapter},
     metrics::{ObservabilityConfig, ObservabilityState, metrics, metrics_disabled, observe_http},
+    music_generation::music_generation,
     responses::{cancel_response, create_response, delete_response, get_response},
     route_registry::{
         ADD_MODEL_ROUTE, AGENT_APPROVAL_ROUTE, ANTHROPIC_COUNT_TOKENS_ROUTE,
@@ -57,12 +58,12 @@ use crate::{
         MANAGER_INVENTORY_ROUTE, MANAGER_LOAD_ROUTE, MANAGER_MODELS_ROUTE,
         MANAGER_SAVED_MODEL_ROUTE, MANAGER_SAVED_ROUTE, MANAGER_UNLOAD_ROUTE, MODEL_ALIAS_ROUTE,
         MODEL_CACHE_STATS_ROUTE, MODEL_SPECULATIVE_STATS_ROUTE, MODEL_STATUS_ROUTE, MODELS_ROUTE,
-        RE_ISQ_ROUTE, REALTIME_ROUTE, RELOAD_MODEL_ROUTE, REMOVE_MODEL_ROUTE, RERANK_ROUTE,
-        RESPONSE_ROUTE, RESPONSES_ROUTE, ROOT_ROUTE, SESSION_ROUTE, SET_CONTROL_VECTORS_ROUTE,
-        SKILL_VERSIONS_ROUTE, SKILLS_ROUTE, SPEECH_GENERATION_ROUTE, SYSTEM_DOCTOR_ROUTE,
-        SYSTEM_INFO_ROUTE, SYSTEMONE_ROUTE, TRANSCRIPTION_ROUTE, TRANSCRIPTION_STREAM_ROUTE,
-        TRANSLATION_ROUTE, TUNE_MODEL_ROUTE, UNLOAD_LORA_ADAPTER_ROUTE, UNLOAD_MODEL_ROUTE,
-        VOICE_ACTIVITY_ROUTE,
+        MUSIC_GENERATION_ROUTE, RE_ISQ_ROUTE, REALTIME_ROUTE, RELOAD_MODEL_ROUTE,
+        REMOVE_MODEL_ROUTE, RERANK_ROUTE, RESPONSE_ROUTE, RESPONSES_ROUTE, ROOT_ROUTE,
+        SESSION_ROUTE, SET_CONTROL_VECTORS_ROUTE, SKILL_VERSIONS_ROUTE, SKILLS_ROUTE,
+        SPEECH_GENERATION_ROUTE, SYSTEM_DOCTOR_ROUTE, SYSTEM_INFO_ROUTE, SYSTEMONE_ROUTE,
+        TRANSCRIPTION_ROUTE, TRANSCRIPTION_STREAM_ROUTE, TRANSLATION_ROUTE, TUNE_MODEL_ROUTE,
+        UNLOAD_LORA_ADAPTER_ROUTE, UNLOAD_MODEL_ROUTE, VOICE_ACTIVITY_ROUTE,
     },
     skills::{list_skill_versions, list_skills, upload_skill, upload_skill_version},
     speech_generation::speech_generation,
@@ -407,6 +408,7 @@ fn init_router(
             get(get_container_file_content),
         )
         .route(SPEECH_GENERATION_ROUTE.path, post(speech_generation))
+        .route(MUSIC_GENERATION_ROUTE.path, post(music_generation))
         .route(
             TRANSCRIPTION_ROUTE.path,
             post(transcription).layer(DefaultBodyLimit::max(audio_limit)),

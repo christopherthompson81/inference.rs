@@ -1511,6 +1511,8 @@ pub enum ModelCategory {
     LanguageId,
     /// Speech synthesis
     Speech,
+    /// Songs from a style and lyrics
+    Music,
     Embedding,
 }
 
@@ -2795,6 +2797,113 @@ impl SpeechGenerationRequest {
             timestamps: false,
         }
     }
+}
+
+/// The score a music model writes before it sings, in ABC notation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, inference_json::FromJson, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicScoreMode {
+    /// The melody and its chords.
+    Full,
+    Melody,
+    /// None: the song is sung from its style and lyrics alone.
+    Off,
+}
+
+/// Music generation request. A field the loaded model has no use for is an error.
+#[derive(Debug, Clone, inference_json::FromJson, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MusicGenerationRequest {
+    /// The music model to use.
+    #[schema(example = "m-a-p/YuE2-3B")]
+    #[serde(default = "default_model")]
+    pub model: String,
+    /// The style: genre, mood, instruments, voice, tempo.
+    #[schema(example = "indie folk, warm female voice, acoustic guitar, 92 bpm")]
+    pub prompt: String,
+    /// What to sing, with its sections marked (`[Verse]`, `[Chorus]`). YuE2 needs it.
+    #[serde(default)]
+    #[schema(example = "[Verse]\nThe tide turns at noon\nThe boats turn with it\n")]
+    pub lyrics: Option<String>,
+    /// The most seconds of audio, up to the model's limit (YuE2: 360), which it is when unset. The model ends a song
+    /// itself; one that reaches this first is cut there, and its finish reason is `length`.
+    #[serde(default)]
+    pub max_duration: Option<f64>,
+    /// Seeds the model's sampling, so a request repeats exactly.
+    #[serde(default)]
+    pub seed: Option<u64>,
+    /// `wav` or `pcm` (16-bit little-endian), `wav` when unset.
+    #[schema(example = "wav")]
+    #[serde(default)]
+    pub response_format: AudioResponseFormat,
+    /// Classifier-free guidance strength, 1 having none (YuE2: 0 to 20). Any but 1 takes twice the work.
+    #[serde(default)]
+    pub guidance_scale: Option<f32>,
+    /// The steps from noise to sound (YuE2: 32 when unset).
+    #[serde(default)]
+    pub steps: Option<usize>,
+    /// The score the model writes first, `full` when unset.
+    #[serde(default)]
+    pub score_mode: Option<MusicScoreMode>,
+    /// A score to sing in ABC notation, in place of one of the model's own.
+    #[serde(default)]
+    pub score: Option<String>,
+    /// Answers with JSON (`MusicWithDetails`): the audio in `response_format`, base64-encoded, its length, why it
+    /// ended and its score.
+    #[serde(default)]
+    pub details: bool,
+}
+
+impl MusicGenerationRequest {
+    /// A request for a song in the style of `prompt` with the default model.
+    pub fn new(prompt: impl Into<String>, response_format: AudioResponseFormat) -> Self {
+        Self {
+            model: default_model(),
+            prompt: prompt.into(),
+            lyrics: None,
+            max_duration: None,
+            seed: None,
+            response_format,
+            guidance_scale: None,
+            steps: None,
+            score_mode: None,
+            score: None,
+            details: false,
+        }
+    }
+}
+
+/// Why a song ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, inference_json::FromJson, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicFinishReason {
+    /// The model ended it.
+    Stop,
+    /// It, or its score, reached its limit and was cut.
+    Length,
+}
+
+impl MusicFinishReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+        }
+    }
+}
+
+/// The answer to a music request with `details`.
+#[derive(Debug, Clone, PartialEq, inference_json::FromJson, Serialize, ToSchema)]
+pub struct MusicWithDetails {
+    /// The audio in the request's `response_format`, base64-encoded.
+    pub audio: String,
+    /// The audio's media type.
+    pub content_type: String,
+    /// Seconds of audio.
+    pub duration: f64,
+    pub finish_reason: MusicFinishReason,
+    /// The score it was sung from, in ABC notation; null without one.
+    pub score: Option<String>,
 }
 
 /// What a transcription answers with: OpenAI's formats.

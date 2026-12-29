@@ -61,7 +61,7 @@ pub async fn send_transcription_responses(
     Ok(())
 }
 
-/// One analysis result per sequence (voice activity, diarization, language): each is answered with its own result, or
+/// One result per sequence (voice activity, diarization, language, a song): each is answered with its own result, or
 /// its error, and finishes with `stop`.
 pub async fn send_analysis_responses<T>(
     input_seqs: &mut [&mut Sequence],

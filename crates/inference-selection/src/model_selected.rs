@@ -13,7 +13,7 @@ use inference_core::{
 #[serde(deny_unknown_fields)]
 pub struct SpeechGenerationSpec {
     /// Dia's audio tokens, OuteTTS's for each part of a text, Chatterbox's 40 ms ones, Qwen3-TTS's and LFM2-Audio's 80 ms frames, or
-    /// VoxCPM2's 160 ms ones.
+    /// VoxCPM2's 160 ms ones, or YuE2's 40 ms ones.
     #[serde(default)]
     pub max_tokens: Option<usize>,
     /// Classifier-free guidance strength.
@@ -25,7 +25,8 @@ pub struct SpeechGenerationSpec {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub top_k: Option<usize>,
-    /// OmniVoice's passes over the utterance, Pocket TTS's, Phonon's or VoxCPM2's steps for a frame, or Chatterbox's for the mels.
+    /// OmniVoice's passes over the utterance, Pocket TTS's, Phonon's or VoxCPM2's steps for a frame, Chatterbox's for the mels, or
+    /// YuE2's for the song.
     #[serde(default)]
     pub steps: Option<usize>,
     /// How expressive Chatterbox is, 0.5 being its own default and 1.0 dramatic.
@@ -53,6 +54,7 @@ impl SpeechGenerationSpec {
             SpeechLoaderType::OuteTts => SpeechGenerationConfig::outetts_default(),
             SpeechLoaderType::VoxCpm2 => SpeechGenerationConfig::voxcpm2_default(),
             SpeechLoaderType::Zonos3 => SpeechGenerationConfig::zonos3_default(),
+            SpeechLoaderType::Yue2 => SpeechGenerationConfig::yue2_default(),
             SpeechLoaderType::Lfm2Audio => SpeechGenerationConfig::lfm2_audio_default(),
         };
         match &mut config {
@@ -113,6 +115,15 @@ impl SpeechGenerationSpec {
                 set(&mut sampling.top_p, self.top_p);
                 set(&mut sampling.guidance_scale, self.cfg_scale);
                 set(&mut sampling.max_frames, self.max_tokens);
+            }
+            SpeechGenerationConfig::Yue2 { sampling } => {
+                let among = &mut sampling.codes.among;
+                set(&mut among.temperature, self.temperature);
+                set(&mut among.top_k, self.top_k);
+                set(&mut among.top_p, self.top_p);
+                set(&mut sampling.codes.max_tokens, self.max_tokens);
+                set(&mut sampling.steps, self.steps);
+                sampling.guidance_scale = self.cfg_scale.or(sampling.guidance_scale);
             }
             SpeechGenerationConfig::Lfm2Audio {
                 temperature,
@@ -669,7 +680,7 @@ pub enum ModelSelected {
         /// Model ID to load from. This may be a HF hub repo or a local path.
         model_id: String,
 
-        /// DAC Model ID to load from. If not provided, this is automatically downloaded from the default path for the model.
+        /// DAC (or YuE2 audio decoder) Model ID to load from. If not provided, this is automatically downloaded from the default path for the model.
         /// This may be a HF hub repo or a local path.
         dac_model_id: Option<String>,
 

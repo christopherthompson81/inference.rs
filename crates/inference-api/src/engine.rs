@@ -27,8 +27,8 @@ use crate::{
         FileListObject, FileMetadata, FileUpload,
     },
     generation::{
-        SpeechAudio, detect_voice_activity, diarize, edit_image, generate_image, generate_speech,
-        identify_language, transcribe,
+        MusicAudio, SpeechAudio, detect_voice_activity, diarize, edit_image, generate_image,
+        generate_music, generate_speech, identify_language, transcribe,
     },
     inference_for_server_builder::{
         InferenceRsForServerBuilder, ModelConfig, ModelLoadSettings, defaults, init_device,
@@ -52,8 +52,8 @@ use crate::{
         AudioBufferRequest, ChatCompletionRequest, CompletionRequest, DecisionRequest,
         DecisionResponse, DiarizationOutput, DiarizationRequest, EmbeddingRequest,
         EmbeddingResponse, ImageEditRequest, ImageGenerationRequest, LanguageIdRequest,
-        LanguageIdResponse, ModelObjects, OpenAiToolSurface, RerankRequest, RerankResponse,
-        SpeechGenerationRequest, TranscriptionOutput, TranscriptionRequest,
+        LanguageIdResponse, ModelObjects, MusicGenerationRequest, OpenAiToolSurface, RerankRequest,
+        RerankResponse, SpeechGenerationRequest, TranscriptionOutput, TranscriptionRequest,
         TranscriptionSessionRequest, VoiceActivityRequest, VoiceActivityResponse,
     },
     operations::{
@@ -1981,6 +1981,27 @@ impl Engine {
         request: SpeechGenerationRequest,
     ) -> Result<SpeechAudio, ApiError> {
         generate_speech(self.state(), request).await
+    }
+
+    /// Writes a song with a music model, as WAV or 16-bit PCM. Dropping the future stops the song.
+    pub async fn music_generation(
+        &self,
+        request: MusicGenerationRequest,
+    ) -> Result<MusicAudio, ApiError> {
+        generate_music(self.state(), request, None).await
+    }
+
+    pub async fn music_generation_json(&self, request: &[u8]) -> Result<MusicAudio, ApiError> {
+        self.music_generation(parse_json(request)?).await
+    }
+
+    /// Writes a song as a stream of one event, `done` (data: `MusicWithDetails`), `canceled` or `error`, for a caller
+    /// that may cancel it: a cancel stops it before its next token or step.
+    pub async fn music_generation_stream_json(
+        &self,
+        request: &[u8],
+    ) -> Result<crate::speech_streams::SpeechStream, ApiError> {
+        crate::speech_streams::music_events(self.state().clone(), parse_json(request)?)
     }
 
     pub async fn image_generation_json(&self, request: &[u8]) -> Result<String, ApiError> {
