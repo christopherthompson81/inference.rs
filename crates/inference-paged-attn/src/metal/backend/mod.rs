@@ -4,7 +4,55 @@ mod paged_attention;
 mod quant_cache;
 mod scale_update;
 
-use inference_tensor::{DType, Result, Tensor};
+use std::ops::Deref;
+
+use inference_tensor::{DType, Layout, Result, Storage, Tensor};
+
+use crate::metal::kernels::{PagedAttentionDType, utils::At};
+
+/// A tensor's Metal buffer, held for as long as its offset is used.
+struct Buffered<'a, S: Deref<Target = Storage>>(S, &'a Layout, DType);
+
+impl<S: Deref<Target = Storage>> Buffered<'_, S> {
+    fn at(&self) -> Result<At<'_>> {
+        let Storage::Metal(storage) = &*self.0 else {
+            inference_tensor::bail!("a Metal cache needs every tensor on Metal");
+        };
+        Ok(At(
+            storage.buffer(),
+            self.1.start_offset() * self.2.size_in_bytes(),
+        ))
+    }
+}
+
+macro_rules! buffered {
+    ($tensor:expr) => {{
+        let tensor: &inference_tensor::Tensor = $tensor;
+        let (storage, layout) = tensor.storage_and_layout();
+        $crate::metal::backend::Buffered(storage, layout, tensor.dtype())
+    }};
+}
+
+use buffered;
+
+fn float_type(dtype: DType) -> Result<PagedAttentionDType> {
+    Ok(match dtype {
+        DType::F16 => PagedAttentionDType::F16,
+        DType::BF16 => PagedAttentionDType::BF16,
+        DType::F32 => PagedAttentionDType::F32,
+        other => inference_tensor::bail!("dtype {other:?} is not supported"),
+    })
+}
+
+fn check_index(what: &str, tensor: &Tensor) -> Result<()> {
+    if !matches!(tensor.dtype(), DType::I32 | DType::U32) || !tensor.is_contiguous() {
+        inference_tensor::bail!(
+            "{what} must be contiguous i32 or u32, got {:?}",
+            tensor.dtype()
+        );
+    }
+    Ok(())
+}
 
 fn validate_kv_cache_scales(
     cache_dtype: DType,
