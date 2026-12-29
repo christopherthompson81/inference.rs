@@ -232,8 +232,7 @@ constant bool flash_attn_ext_has_kvpad
 // simdgroups per threadgroup
 #define FA_NSG 8
 
-// Q/K/V: bfloat. QK accumulator + softmax: float. O accumulator: half.
-// Output: bfloat.
+// Q/K/V and the output are bfloat, and every sum float.
 kernel void kernel_flash_attn_ext_bf16_dk512_dv512(
     constant flash_attn_ext_kargs &args [[buffer(0)]],
     device const char *q [[buffer(1)]], device const char *k [[buffer(2)]],
@@ -276,8 +275,8 @@ kernel void kernel_flash_attn_ext_bf16_dk512_dv512(
 
   threadgroup bfloat *sq = (threadgroup bfloat *)(shmem_f16 + 0 * T);
   threadgroup bfloat4 *sq4 = (threadgroup bfloat4 *)(shmem_f16 + 0 * T);
-  threadgroup half *so = (threadgroup half *)(shmem_f16 + 0 * T + Q * DK);
-  threadgroup half4 *so4 = (threadgroup half4 *)(shmem_f16 + 0 * T + Q * DK);
+  threadgroup float *so = (threadgroup float *)(shmem_f16 + 0 * T + Q * DK);
+  threadgroup float4 *so4 = (threadgroup float4 *)(shmem_f16 + 0 * T + Q * DK);
   threadgroup float *ss = (threadgroup float *)(shmem_f16 + Q * T);
   threadgroup float2 *ss2 = (threadgroup float2 *)(shmem_f16 + Q * T);
 
@@ -332,7 +331,7 @@ kernel void kernel_flash_attn_ext_bf16_dk512_dv512(
   FOR_UNROLL(short jj = 0; jj < NQ; ++jj) {
     const short j = jj * NSG + sgitg;
     for (short i = tiisg; i < DV4; i += NW) {
-      so4[j * PV4 + i] = half4(0);
+      so4[j * PV4 + i] = float4(0.0f);
     }
     for (short i = tiisg; i < SH; i += NW) {
       ss[j * SH + i] = 0.0f;
@@ -508,7 +507,7 @@ kernel void kernel_flash_attn_ext_bf16_dk512_dv512(
         static_assert(PV8 % NSG == 0, "");
         constexpr short NO = PV8 / NSG;
 
-        simdgroup_half8x8 lo[NO];
+        simdgroup_float8x8 lo[NO];
 
         {
           auto sot = so + 8 * sgitg;
@@ -603,11 +602,11 @@ kernel void kernel_flash_attn_ext_bf16_dk512_dv512(
     if (DV4 % NW == 0) {
       FOR_UNROLL(short ii = 0; ii < DV4 / NW; ++ii) {
         const short i = ii * NW + tiisg;
-        dst4[i] = bfloat4(float4(so4[j * PV4 + i]) * scale);
+        dst4[i] = bfloat4(so4[j * PV4 + i] * scale);
       }
     } else {
       for (short i = tiisg; i < DV4; i += NW) {
-        dst4[i] = bfloat4(float4(so4[j * PV4 + i]) * scale);
+        dst4[i] = bfloat4(so4[j * PV4 + i] * scale);
       }
     }
   }
@@ -615,6 +614,9 @@ kernel void kernel_flash_attn_ext_bf16_dk512_dv512(
 #undef NS10
 #undef NS20
 }
+
+// a hidden key's score, finite as fast math assumes, whose weight is 0
+constant constexpr float LOWEST = -FLT_MAX / 4;
 
 // Vector flash-attn for decode: q_seq=1, DK=DV=512, bf16. Ported from
 // llama.cpp's kernel_flash_attn_ext_vec
@@ -662,8 +664,8 @@ kernel void kernel_flash_attn_ext_vec_bf16_dk512_dv512(
       (threadgroup float4 *)(shmem_f16 + sgitg * SH + Q * DK);
   threadgroup float *sm =
       (threadgroup float *)(shmem_f16 + sgitg * SH + 2 * C + Q * DK);
-  threadgroup bfloat4 *sr4 =
-      (threadgroup bfloat4 *)(shmem_f16 + sgitg * DV + Q * T);
+  threadgroup float4 *sr4 =
+      (threadgroup float4 *)(shmem_f16 + sgitg * 2 * DV + Q * T);
 
   float4 lo[DV4 / NL];
 
@@ -691,8 +693,7 @@ kernel void kernel_flash_attn_ext_vec_bf16_dk512_dv512(
 
   {
     float S = 0.0f;
-    // finite, as two simdgroups without keys may be combined
-    float M = -FLT_MAX / 2;
+    float M = LOWEST;
 
     const short tx = tiisg % NL;
     const short ty = tiisg / NL;
@@ -713,24 +714,25 @@ kernel void kernel_flash_attn_ext_vec_bf16_dk512_dv512(
         break;
       }
 
-      // the last step's keys past K's end are masked, and read its last one
-      if (ic + tiisg >= args.ne11) {
-        sm[tiisg] = -INFINITY;
-      } else {
-        sm[tiisg] = has_mask ? float(pm[ic + tiisg]) : 0.0f;
+      float bias = LOWEST;
+      if (ic + tiisg < args.ne11) {
+        bias = has_mask ? float(pm[ic + tiisg]) : 0.0f;
+        bias = bias > -MAXHALF / 2 ? bias : LOWEST;
       }
+      sm[tiisg] = bias;
 
-      if (simd_max(sm[tiisg]) == -INFINITY) {
+      if (simd_max(bias) == LOWEST) {
         continue;
       }
 
       for (short cc = 0; cc < C / NE; ++cc) {
-        const int row = min(ic + NE * cc + ty, args.ne11 - 1);
         float mqk = 0.0f;
+        // past the last key, which no weight reaches, reread it
+        const int key = min(ic + NE * cc + ty, args.ne11 - 1);
 
         device const bfloat4 *pk =
             (device const bfloat4 *)((device const char *)k +
-                                     (row * args.nb11 + ikv2 * args.nb12 +
+                                     (key * args.nb11 + ikv2 * args.nb12 +
                                       ikv3 * args.nb13));
 
 #pragma unroll(DK4 / NL)
@@ -773,13 +775,13 @@ kernel void kernel_flash_attn_ext_vec_bf16_dk512_dv512(
       simdgroup_barrier(mem_flags::mem_threadgroup);
 
       for (short cc = 0; cc < C / NE; ++cc) {
-        const int row = min(ic + NE * cc + ty, args.ne11 - 1);
+        const int key = min(ic + NE * cc + ty, args.ne11 - 1);
         device const bfloat4 *pv4 =
             (device const bfloat4 *)((device const char *)v +
-                                     (row * args.nb21 + ikv2 * args.nb22 +
+                                     (key * args.nb21 + ikv2 * args.nb22 +
                                       ikv3 * args.nb23));
 
-        const float4 ms_p = float4(ss[NE * cc + ty]);
+        const float ms_p = ss[NE * cc + ty];
 
 #pragma unroll(DV4 / NL)
         for (short ii = 0; ii < DV4; ii += NL) {
@@ -806,7 +808,7 @@ kernel void kernel_flash_attn_ext_vec_bf16_dk512_dv512(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   for (short i = tiisg; i < DV4; i += NL) {
-    sr4[i] = bfloat4(lo[i / NL]);
+    sr4[i] = lo[i / NL];
   }
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -830,10 +832,10 @@ kernel void kernel_flash_attn_ext_vec_bf16_dk512_dv512(
         ss[1] = Mn;
       }
 
-      threadgroup bfloat4 *sr_other =
-          (threadgroup bfloat4 *)(shmem_f16 + (sgitg + r) * DV + Q * T);
+      threadgroup float4 *sr_other =
+          (threadgroup float4 *)(shmem_f16 + (sgitg + r) * 2 * DV + Q * T);
       for (short i = tiisg; i < DV4; i += NW) {
-        sr4[i] = bfloat4(float4(sr4[i]) * ms0 + float4(sr_other[i]) * ms1);
+        sr4[i] = sr4[i] * ms0 + sr_other[i] * ms1;
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -850,7 +852,7 @@ kernel void kernel_flash_attn_ext_vec_bf16_dk512_dv512(
             DV4;
 
     for (short i = tiisg; i < DV4; i += NW) {
-      dst4[i] = bfloat4(float4(sr4[i]) * inv);
+      dst4[i] = bfloat4(sr4[i] * inv);
     }
   }
 }

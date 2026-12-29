@@ -336,8 +336,7 @@ pub fn call_flash_attn_ext_bf16_dk512(
 }
 
 /// Decode-specialized flash attention for DK=DV=512 BF16, q_seq=1.
-/// Threadgroup memory: DK*2 + NSG*SH*2 + NSG*DV*2 = 1024 + NSG*256 + NSG*1024
-/// = 1024 + NSG*1280 bytes. For NSG=4: 6144 bytes (well under 32KB).
+/// Threadgroup memory: DK*2 + NSG*SH*2 + NSG*DV*4 = 1024 + NSG*2304 bytes. For NSG=4: 10240 bytes (well under 32KB).
 #[allow(clippy::too_many_arguments)]
 pub fn call_flash_attn_ext_vec_bf16_dk512(
     device: &Device,
@@ -443,11 +442,10 @@ pub fn call_flash_attn_ext_vec_bf16_dk512(
     encoder.set_input_buffer(4, Some(mask.0), mask.1);
     encoder.set_output_buffer(8, Some(out), 0);
 
-    // Shared mem: DK*2 + NSG*SH*2 + NSG*DV*2 bytes. For NSG=4: 1024 + 1024 + 4096 = 6144.
     const FA_VEC_NSG: usize = 4;
     const FA_VEC_C: usize = 32;
     let smem_bytes =
-        FA_HEAD_DIM * 2 + FA_VEC_NSG * (4 * FA_VEC_C) * 2 + FA_VEC_NSG * FA_HEAD_DIM * 2;
+        FA_HEAD_DIM * 2 + FA_VEC_NSG * (4 * FA_VEC_C) * 2 + FA_VEC_NSG * FA_HEAD_DIM * 4;
     encoder.set_threadgroup_memory_length(0, smem_bytes);
 
     let grid = MTLSize {

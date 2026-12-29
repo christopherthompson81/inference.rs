@@ -36,10 +36,12 @@ Derived from [candle](https://github.com/huggingface/candle) 0.11.0 at rev `e65e
 - `src/sort.rs`: the CUDA arm of `arg_sort_last_dim`/`sort_last_dim` launches inference-tensor-kernels' `asort_*`
   (one block a row from shared memory up to 8192 padded columns; past that a global bitonic sort over every row, a
   launch a step) in place of candle's per-row kernel.
-- `src/conv.rs`, `src/metal_backend/`, `build.rs`: a Metal `conv1d` of many small groups runs one kernel of ours
-  (`kernels/metal/grouped_conv1d.metal`) in place of one convolution a group, and `rms_norm` and `layer_norm` ones
-  that round f16 and bf16 once, at the store (`kernels/metal/{rms,layer}_norm.metal`). The other Metal kernels are
-  candle-metal-kernels'.
+- `src/conv.rs`, `src/metal_backend/`, `src/nn/ops.rs`, `build.rs`: a Metal `conv1d` of many small groups runs one
+  kernel of ours (`kernels/metal/grouped_conv1d.metal`) in place of one convolution a group. So do f16 and bf16
+  `rms_norm`, `layer_norm`, sums, `softmax_last_dim` and attention over more than one query, each summing in f32 and
+  rounding once, at the store (`kernels/metal/{rms_norm,layer_norm,sum,softmax,attention}.metal`). candle's sums add in
+  the input's type, and its attention rounds the scaled queries to it. `attention.metal` is written after the steel
+  attention of [MLX](https://github.com/ml-explore/mlx) (MIT). The other Metal kernels are candle-metal-kernels'.
 - `src/quantized/metal.rs`: a quantized product with one vector a batch dispatches candle's matvec kernels itself, once
   for the whole batch. Those compute whole groups of rows (upstream wrote past the output and read past the weight), so
   leftover rows run as the weight's last full group, and a weight smaller than a group goes to the matrix kernel, which

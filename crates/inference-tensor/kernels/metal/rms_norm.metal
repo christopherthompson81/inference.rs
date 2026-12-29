@@ -1,13 +1,9 @@
-#include <metal_stdlib>
-
-using namespace metal;
+#include "rows.metal"
 
 struct RmsNormParams {
   uint dim;
   float eps;
 };
-
-constant constexpr uint READS = 8;
 
 // A threadgroup per row, each thread on runs of READS values: f32 until the one rounding of the store
 template <typename T>

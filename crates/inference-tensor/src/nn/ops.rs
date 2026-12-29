@@ -538,6 +538,15 @@ impl crate::CustomOp1 for SoftmaxLastDim {
     ) -> Result<(crate::MetalStorage, Shape)> {
         use crate::backend::BackendStorage;
         let device = storage.device();
+        let n = layout.stride().len();
+        if !(layout.is_contiguous() && layout.stride()[n - 1] == 1) {
+            crate::bail!("Non contiguous softmax-last-dim is not implemented");
+        }
+        let last_dim = layout.dims()[layout.shape().rank() - 1];
+        if matches!(storage.dtype(), DType::F16 | DType::BF16) {
+            let out = storage.softmax_half(layout, last_dim)?;
+            return Ok((out, layout.shape().clone()));
+        }
         let encoder = device.command_encoder()?;
         encoder.set_label("softmax");
         let kernels = device.kernels();
@@ -548,12 +557,6 @@ impl crate::CustomOp1 for SoftmaxLastDim {
             dtype => crate::bail!("softmax-last-dim is not implemented for {dtype:?}"),
         };
 
-        let n = layout.stride().len();
-        if !(layout.is_contiguous() && layout.stride()[n - 1] == 1) {
-            crate::bail!("Non contiguous softmax-last-dim is not implemented");
-        }
-
-        let last_dim = layout.dims()[layout.shape().rank() - 1];
         let elem_count = layout.shape().elem_count();
         let output = device
             .new_buffer_builder()
@@ -1293,7 +1296,7 @@ impl crate::CustomOp3 for Sdpa {
         v: &crate::MetalStorage,
         v_l: &Layout,
     ) -> Result<(crate::MetalStorage, Shape)> {
-        use crate::backend::BackendStorage;
+        use crate::backend::{BackendDevice, BackendStorage};
         use candle_metal_kernels::SdpaDType;
 
         let device = q.device();
@@ -1302,12 +1305,6 @@ impl crate::CustomOp3 for Sdpa {
         let elem_count: usize = out_dims.iter().product();
         let out_shape = Shape::from_dims(&out_dims);
         let out_layout = Layout::contiguous(out_shape.clone());
-
-        let output = device
-            .new_buffer_builder()
-            .with_size_for(elem_count, q.dtype())
-            .with_label("sdpa_o")
-            .build()?;
 
         // q,k must have matching emb dim
         if q_l.dim(D::Minus1)? != k_l.dim(D::Minus1)? {
@@ -1328,6 +1325,9 @@ impl crate::CustomOp3 for Sdpa {
         let q_head = q_l.dim(D::Minus1)?;
         let q_seq = q_l.dim(2)?;
         let k_seq = k_l.dim(2)?;
+        if elem_count == 0 || k_seq == 0 {
+            return Ok((device.zeros_impl(&out_shape, q.dtype())?, out_shape));
+        }
 
         let mut implementation_supports_use_case = q_head == k_head;
         let supported_head_dim = q_head == 32
@@ -1379,6 +1379,49 @@ impl crate::CustomOp3 for Sdpa {
             other => crate::bail!("unsupported sdpa type {other:?}"),
         };
 
+        let mask_s_l = self.mask.as_ref().map(|m| m.storage_and_layout());
+        let mask = match &mask_s_l {
+            Some((mask_s, mask_l)) => {
+                let crate::Storage::Metal(mask) = &**mask_s else {
+                    crate::bail!("Expected metal device for mask")
+                };
+                if mask.dtype() != q.dtype() {
+                    crate::bail!(
+                        "Mask type {:?} must match q type {:?}",
+                        mask.dtype(),
+                        q.dtype()
+                    );
+                }
+                let want = [q_l.dim(0)?, q_l.dim(1)?, q_seq, k_seq];
+                if mask_l.dims() != want {
+                    crate::bail!(
+                        "Mask shape must be {want:?} (bs, qheads, qseq, kseq), got {:?}",
+                        mask_l.dims()
+                    );
+                }
+                Some((mask, *mask_l))
+            }
+            None => None,
+        };
+        if supports_sdpa_full && self.softcapping != 1. {
+            crate::bail!("SDPA full requires softcapping to be disabled (1.0)");
+        }
+        if supports_sdpa_full && q.dtype() != DType::F32 {
+            return q.attention(&crate::metal_backend::Attention {
+                q: q_l,
+                k: (k, k_l),
+                v: (v, v_l),
+                mask,
+                causal: self.do_causal,
+                scale: self.scale,
+            });
+        }
+
+        let output = device
+            .new_buffer_builder()
+            .with_size_for(elem_count, q.dtype())
+            .with_label("sdpa_o")
+            .build()?;
         let encoder = q.device().command_encoder()?;
         if supports_sdpa_vector {
             // Route to the 2 pass fused attention if the k seqlen is large.
@@ -1457,46 +1500,7 @@ impl crate::CustomOp3 for Sdpa {
             }
         } else if supports_sdpa_full {
             encoder.set_label("full_attention");
-            if self.softcapping != 1. {
-                crate::bail!("SDPA full requires softcapping to be disabled (1.0)");
-            }
-
-            let mask_s_l = self.mask.as_ref().map(|m| m.storage_and_layout());
-
-            let (mask_type, mask_buffer, mask_strides) = if let Some(mask) = &self.mask {
-                let (mask_s, mask_l) = mask_s_l.as_ref().unwrap();
-
-                let mask_buffer = match &**mask_s {
-                    crate::Storage::Metal(m) => m.buffer(),
-                    _ => crate::bail!("Expected metal device for mask"),
-                };
-
-                let mask_type = match mask.dtype() {
-                    DType::BF16 => SdpaDType::BF16,
-                    DType::F16 => SdpaDType::F16,
-                    DType::F32 => SdpaDType::F32,
-                    other => crate::bail!("unsupported sdpa type {other:?}"),
-                };
-                if mask_type != itype {
-                    crate::bail!("Mask type {mask_type:?} must match q type {itype:?}");
-                }
-
-                if mask_l.dims() != [q_l.dim(0)?, q_l.dim(1)?, q_l.dim(2)?, k_seq] {
-                    crate::bail!(
-                        "Mask shape must be {:?} (bs, qheads, qseq, kseq), got {:?}",
-                        [q_l.dim(0)?, q_head, q_l.dim(2)?, k_seq],
-                        mask_l.dims()
-                    );
-                }
-
-                (
-                    Some(mask_type),
-                    Some(mask_buffer),
-                    Some(mask_l.stride().to_vec()),
-                )
-            } else {
-                (None, None, None)
-            };
+            let mask_strides = mask.map(|(_, layout)| layout.stride().to_vec());
 
             candle_metal_kernels::call_sdpa_full(
                 q.device().device(),
@@ -1513,8 +1517,8 @@ impl crate::CustomOp3 for Sdpa {
                 v_l.start_offset() * v.dtype().size_in_bytes(),
                 v.buffer(),
                 v_l.stride(),
-                mask_type,
-                mask_buffer,
+                mask.map(|_| itype),
+                mask.map(|(storage, _)| storage.buffer()),
                 mask_strides.as_deref(),
                 &output,
                 out_layout.stride(),
