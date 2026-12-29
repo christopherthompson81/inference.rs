@@ -82,6 +82,26 @@ pub fn python_json(value: &Value, ensure_ascii: bool, out: &mut String) {
     PythonJson::default_layout(ensure_ascii).write(value, 0, out);
 }
 
+/// `f"{value:g}"`: six significant digits without trailing zeros, in exponent form below 1e-4 and from 1e6.
+pub(crate) fn general(value: f64) -> String {
+    const DIGITS: i32 = 6;
+    let sci = format!("{value:.*e}", DIGITS as usize - 1);
+    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp = exp.parse::<i32>().unwrap_or_default();
+    let trimmed = |digits: &str| match digits.contains('.') {
+        true => digits
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string(),
+        false => digits.to_string(),
+    };
+    if (-4..DIGITS).contains(&exp) {
+        return trimmed(&format!("{value:.*}", (DIGITS - 1 - exp) as usize));
+    }
+    let sign = if exp < 0 { '-' } else { '+' };
+    format!("{}e{sign}{:02}", trimmed(mantissa), exp.abs())
+}
+
 /// Python's `repr` of a float: the shortest digits that read back, in exponent form below 1e-4 and from 1e16.
 fn python_float(value: f64, out: &mut String) {
     let sci = format!("{value:e}");
@@ -161,6 +181,27 @@ pub fn as_text(value: &Value, ensure_ascii: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // each as Python 3 prints it
+    #[test]
+    fn a_general_float_has_six_digits() {
+        for (value, want) in [
+            (0.0, "0"),
+            (-0.0, "-0"),
+            (10.0, "10"),
+            (0.1 + 0.2, "0.3"),
+            (1000.0 / 127.0, "7.87402"),
+            (999_999.0, "999999"),
+            (999_999.5, "1e+06"),
+            (1_234_567.0, "1.23457e+06"),
+            (-0.000_1, "-0.0001"),
+            (0.000_012_5, "1.25e-05"),
+            (1e100, "1e+100"),
+            (0.5e-5, "5e-06"),
+        ] {
+            assert_eq!(general(value), want);
+        }
+    }
 
     #[test]
     fn non_text_values_read_as_python_writes_them() {

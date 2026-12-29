@@ -383,7 +383,28 @@ Legacy OpenAI compatible text completion request
 
 ## `DecisionAnswer`
 
-One of: `Union[DecisionAnswerChoice, DecisionAnswerChoices, DecisionAnswerScore, DecisionAnswerNoul]`.
+One of: `Union[DecisionAnswerChoice, DecisionAnswerChoices, DecisionAnswerScore, DecisionAnswerNoul, DecisionAnswerEstimate, DecisionAnswerNumber, DecisionAnswerText, DecisionAnswerDate, DecisionAnswerBox, DecisionAnswerBoxes]`.
+
+
+## `DecisionAnswerBox`
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `box` | `DecisionBox \| None` | optional |
+| `confidence` | `float` | required |
+| `found` | `float` | required |
+| `type` | `Literal['box']` | `'box'` |
+
+
+## `DecisionAnswerBoxes`
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `at_least` | `bool` | required |
+| `boxes` | `list[DecisionFoundBox]` | required |
+| `count` | `int` | required |
+| `presence` | `list[float]` | required |
+| `type` | `Literal['boxes']` | `'boxes'` |
 
 
 ## `DecisionAnswerChoice`
@@ -407,12 +428,51 @@ To a `choice` with `multiple`.
 | `type` | `Literal['choice']` | `'choice'` |
 
 
+## `DecisionAnswerDate`
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `date` | `str \| None` | optional |
+| `found` | `float` | required |
+| `path` | `str \| None` | optional |
+| `span` | `list[int] \| None` | optional |
+| `text` | `str \| None` | optional |
+| `type` | `Literal['date']` | `'date'` |
+
+
+## `DecisionAnswerEstimate`
+
+To a `number` with a `range`.
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `interval` | `list[float]` | required |
+| `number` | `float` | required |
+| `type` | `Literal['number']` | `'number'` |
+| `unit` | `str \| None` | optional |
+
+
 ## `DecisionAnswerNoul`
 
 | Field | Type | Default |
 | --- | --- | --- |
 | `noul` | `float` | required |
 | `type` | `Literal['noul']` | `'noul'` |
+
+
+## `DecisionAnswerNumber`
+
+To a `number` without a `range`.
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `found` | `float` | required |
+| `number` | `float \| None` | optional |
+| `path` | `str \| None` | optional |
+| `span` | `list[int] \| None` | optional |
+| `text` | `str \| None` | optional |
+| `type` | `Literal['number']` | `'number'` |
+| `unit` | `str \| None` | optional |
 
 
 ## `DecisionAnswerScore`
@@ -426,6 +486,40 @@ To a `choice` with `multiple`.
 | `type` | `Literal['score']` | `'score'` |
 
 
+## `DecisionAnswerText`
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `found` | `float` | required |
+| `path` | `str \| None` | optional |
+| `span` | `list[int] \| None` | optional |
+| `text` | `str \| None` | optional |
+| `type` | `Literal['text']` | `'text'` |
+
+
+## `DecisionBox`
+
+The edges of a box, as fractions of the picture's height and width from its top left corner.
+
+| Field | Type |
+| --- | --- |
+| `bottom` | `float` |
+| `left` | `float` |
+| `right` | `float` |
+| `top` | `float` |
+
+
+## `DecisionFoundBox`
+
+One of the instances a `boxes` question found.
+
+| Field | Type |
+| --- | --- |
+| `box` | `DecisionBox` |
+| `confidence` | `float` |
+| `found` | `float` |
+
+
 ## `DecisionQuestionType`
 
 The kind of a decision question, which sets the shape of its criteria and of its answer.
@@ -437,6 +531,11 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `DecisionQuestionType.CHOICE` | `'choice'` |
 | `DecisionQuestionType.SCORE` | `'score'` |
 | `DecisionQuestionType.NOUL` | `'noul'` |
+| `DecisionQuestionType.NUMBER` | `'number'` |
+| `DecisionQuestionType.TEXT` | `'text'` |
+| `DecisionQuestionType.DATE` | `'date'` |
+| `DecisionQuestionType.BOX` | `'box'` |
+| `DecisionQuestionType.BOXES` | `'boxes'` |
 
 
 ## `DecisionRequest`
@@ -461,8 +560,12 @@ One typed question about the request's state.
 | --- | --- | --- |
 | `criteria` | `dict[str, Any] \| None` | optional |
 | `instructions` | `dict[str, Any] \| None` | optional |
+| `max` | `int \| None` | optional |
 | `multiple` | `bool \| None` | optional |
+| `range` | `list[float] \| None` | optional |
+| `step` | `float \| None` | optional |
 | `type` | `DecisionQuestionType \| None` | optional |
+| `unit` | `str \| None` | optional |
 
 
 ## `DecisionResponse`

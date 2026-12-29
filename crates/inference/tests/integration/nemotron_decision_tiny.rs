@@ -92,6 +92,7 @@ fn margins(answer: &DecisionAnswer) -> Vec<f64> {
         DecisionAnswer::Choice { probabilities, .. }
         | DecisionAnswer::Choices { probabilities, .. }
         | DecisionAnswer::Score { probabilities, .. } => probabilities.values().copied().collect(),
+        other => panic!("no options in {other:?}"),
     };
     let first = probabilities[0].ln();
     probabilities.iter().map(|p| p.ln() - first).collect()

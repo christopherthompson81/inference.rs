@@ -155,6 +155,12 @@ async fn load_gguf(dir: &Path, device: Option<&str>, paged: bool) -> anyhow::Res
     load_gguf_drafting(dir, device, paged, None).await
 }
 
+async fn load_gguf_pair(dir: &Path, device: Option<&str>, paged: bool) -> anyhow::Result<Model> {
+    let builder = GgufModelBuilder::new(dir.to_string_lossy(), vec![GGUF.to_string()])
+        .with_mmproj_files(vec![MMPROJ]);
+    load!(builder, device, paged, None::<usize>)
+}
+
 async fn load_safetensors_drafting(
     dir: &Path,
     device: Option<&str>,
@@ -881,31 +887,114 @@ struct BothWays {
     logits: Vec<Vec<f32>>,
 }
 
+const D1_YES: usize = 267;
+const D1_NO: usize = 268;
+const D1_COLON_BREAK: usize = 269;
+// the same in the LFM3-VL fixture
+const VL_YES: usize = 269;
+const VL_NO: usize = 270;
+const VL_COLON_BREAK: usize = 271;
+const MMPROJ: &str = "mmproj.gguf";
+
+/// `source` written to `path` with its metadata and tensors edited.
+fn edited_gguf(
+    source: &Path,
+    path: &Path,
+    edit: impl FnOnce(
+        &mut HashMap<String, GgufValue>,
+        &mut HashMap<String, QTensor>,
+    ) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut file = std::fs::File::open(source)?;
+    let content = gguf_file::Content::read(&mut file)?;
+    let mut metadata: HashMap<_, _> = content.metadata.clone().into_iter().collect();
+    let mut tensors = content
+        .tensor_infos
+        .keys()
+        .map(|name| {
+            let tensor = content.tensor(&mut file, name, &Device::Cpu)?;
+            Ok((name.clone(), tensor))
+        })
+        .collect::<anyhow::Result<HashMap<_, _>>>()?;
+    edit(&mut metadata, &mut tensors)?;
+    let metadata: Vec<_> = metadata.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let tensors: Vec<_> = tensors.iter().map(|(name, t)| (name.as_str(), t)).collect();
+    gguf_file::write(&mut std::fs::File::create(path)?, &metadata, &tensors)?;
+    Ok(())
+}
+
 /// The tiny LFM3 GGUF with its metadata edited.
 fn lfm3_gguf(
     edit: impl FnOnce(&mut HashMap<String, GgufValue>),
 ) -> anyhow::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
-    let mut file = std::fs::File::open(Path::new(FIXTURES).join("lfm3").join(GGUF))?;
-    let content = gguf_file::Content::read(&mut file)?;
-    let mut metadata: HashMap<_, _> = content.metadata.clone().into_iter().collect();
-    edit(&mut metadata);
-    let metadata: Vec<_> = metadata.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    let tensors = content
-        .tensor_infos
-        .keys()
-        .map(|name| {
-            let tensor = content.tensor(&mut file, name, &Device::Cpu)?;
-            Ok((name.as_str(), tensor))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let tensors: Vec<_> = tensors.iter().map(|(name, t)| (*name, t)).collect();
-    gguf_file::write(
-        &mut std::fs::File::create(dir.path().join(GGUF))?,
-        &metadata,
-        &tensors,
-    )?;
+    let source = Path::new(FIXTURES).join("lfm3").join(GGUF);
+    edited_gguf(&source, &dir.path().join(GGUF), |metadata, _| {
+        edit(metadata);
+        Ok(())
+    })?;
     Ok(dir)
+}
+
+/// The tiny LFM3 GGUF as a d1 decision model with `calibration`, over a vocabulary with the tokens its answers need.
+fn lfm3_d1_gguf(calibration: &[(&str, &[f32])]) -> anyhow::Result<tempfile::TempDir> {
+    // ids the fixture's vocabulary leaves for these
+    const TOKENS: [(usize, &str); 7] = [
+        (3, "<|im_start|>"),
+        (4, "<|im_end|>"),
+        (266, "ye"),
+        (D1_YES, "yes"),
+        (D1_NO, "no"),
+        (D1_COLON_BREAK, ":\u{10a}"),
+        (270, "[PAD270]"),
+    ];
+    lfm3_gguf(|metadata| as_d1(metadata, calibration, &TOKENS))
+}
+
+/// Makes a tiny LFM3's metadata that of a d1 decision model, with `tokens` at their ids.
+fn as_d1(
+    metadata: &mut HashMap<String, GgufValue>,
+    calibration: &[(&str, &[f32])],
+    tokens: &[(usize, &str)],
+) {
+    // an ordinary token's type
+    const NORMAL: GgufValue = GgufValue::I32(1);
+    let template = "<|im_start|>user\n{% for image in images %}{{ image }}{% endfor %}\
+                    {% if state is not none %}{{ state if state is string else state | tojson(indent=2) }}\n{% endif %}\
+                    {{ instructions }}\
+                    \n\nyes or no?<|im_end|>\n<|im_start|>assistant\n!";
+    let text = |s: &str| GgufValue::String(s.into());
+    metadata.insert("lfm3.attention.causal".into(), GgufValue::Bool(false));
+    metadata.insert("lfm3.decision.type".into(), text("lfm3-d1"));
+    metadata.insert("tokenizer.chat_template.systemone".into(), text(template));
+    for (name, knots) in calibration {
+        metadata.insert(
+            format!("lfm3.decision.calibration.{name}"),
+            GgufValue::Array(knots.iter().copied().map(GgufValue::F32).collect()),
+        );
+    }
+    let mut set = |key: &str, edit: &dyn Fn(&mut Vec<GgufValue>)| {
+        let Some(GgufValue::Array(values)) = metadata.get_mut(key) else {
+            panic!("{key} is a list");
+        };
+        edit(values);
+    };
+    set("tokenizer.ggml.tokens", &|own| {
+        for &(id, token) in tokens {
+            own[id] = text(token);
+        }
+    });
+    set("tokenizer.ggml.token_type", &|types| {
+        for (id, _) in tokens
+            .iter()
+            .filter(|(_, token)| !token.starts_with(['<', '[']))
+        {
+            types[*id] = NORMAL;
+        }
+    });
+    set("tokenizer.ggml.merges", &|merges| {
+        *merges = ["y e", "ye s", "n o", ": \u{10a}"].map(text).into();
+    });
 }
 
 /// A `multiple` choice asks about each option in one prompt, and its probability is read where the option's line of
@@ -915,49 +1004,8 @@ async fn lfm3_d1_reads_each_option_of_a_multiple_choice() -> anyhow::Result<()> 
     const TOLERANCE: f64 = 1e-3;
     const OPTIONS: [&str; 3] = ["late", "torn", "wet"];
     const MAP: [f32; 4] = [0.0, 0.2, 1.0, 0.7];
-    // ids the fixture's vocabulary leaves for these
-    const TOKENS: [(usize, &str); 7] = [
-        (3, "<|im_start|>"),
-        (4, "<|im_end|>"),
-        (266, "ye"),
-        (267, "yes"),
-        (268, "no"),
-        (269, ":\u{10a}"),
-        (270, "[PAD270]"),
-    ];
-    const YES: usize = 267;
-    const NO: usize = 268;
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let template = "<|im_start|>user\n{% if state is not none %}{{ state }}\n{% endif %}{{ instructions }}\
-                    \n\nyes or no?<|im_end|>\n<|im_start|>assistant\n!";
-    let text = |s: &str| GgufValue::String(s.into());
-    let gguf = lfm3_gguf(|metadata| {
-        metadata.insert("lfm3.attention.causal".into(), GgufValue::Bool(false));
-        metadata.insert("lfm3.decision.type".into(), text("lfm3-d1"));
-        metadata.insert("tokenizer.chat_template.systemone".into(), text(template));
-        metadata.insert(
-            "lfm3.decision.calibration.multiple".into(),
-            GgufValue::Array(MAP.map(GgufValue::F32).into()),
-        );
-        let mut set = |key: &str, edit: &dyn Fn(&mut Vec<GgufValue>)| {
-            let Some(GgufValue::Array(values)) = metadata.get_mut(key) else {
-                panic!("{key} is a list");
-            };
-            edit(values);
-        };
-        set("tokenizer.ggml.tokens", &|tokens| {
-            for (id, token) in TOKENS {
-                tokens[id] = text(token);
-            }
-        });
-        set("tokenizer.ggml.token_type", &|types| {
-            let plain = types[7].clone();
-            types[266..270].fill(plain);
-        });
-        set("tokenizer.ggml.merges", &|merges| {
-            *merges = ["y e", "ye s", "n o", ": \u{10a}"].map(text).into();
-        });
-    })?;
+    let gguf = lfm3_d1_gguf(&[("multiple", &MAP)])?;
     let request = json!({"state": "a box", "questions": {"marks": {
         "type": "choice", "multiple": true, "instructions": "which?",
         "criteria": {"late": "came late", "torn": null, "wet": ""},
@@ -968,29 +1016,27 @@ async fn lfm3_d1_reads_each_option_of_a_multiple_choice() -> anyhow::Result<()> 
     for device in devices() {
         for paged in [false, true] {
             let model = load_gguf(gguf.path(), device, paged).await?;
-            let tokenized = model
-                .tokenize(TokenizeRequest {
-                    model: None,
-                    text: prompt.into(),
-                    add_special_tokens: false,
-                })
-                .await?;
-            let ids = tokenized.tokens;
+            let ids = token_ids(&model, prompt).await?;
             let logits = prompt_logits(&model, &ids).await?;
             let vocab = logits.len() / ids.len();
             let quote = ids[ids.len() - 2];
-            let joined = ids.iter().filter(|&&id| id == 269).count();
+            let joined = ids
+                .iter()
+                .filter(|&&id| id as usize == D1_COLON_BREAK)
+                .count();
             assert_eq!(joined, 3, "`:` and a line break are one token: {ids:?}");
             // the answer's lines are its last three closing quotes, each with its colon after it
             let mut ends: Vec<_> = (1..ids.len())
                 .rev()
-                .filter(|&i| ids[i - 1] == quote && (ids[i] == 269 || i + 1 == ids.len()))
+                .filter(|&i| {
+                    ids[i - 1] == quote && (ids[i] as usize == D1_COLON_BREAK || i + 1 == ids.len())
+                })
                 .take(OPTIONS.len())
                 .collect();
             ends.reverse();
             let want = ends.iter().map(|end| {
                 let row = &logits[end * vocab..][..vocab];
-                let holds = 1.0 / (1.0 + f64::from(row[NO] - row[YES]).exp());
+                let holds = 1.0 / (1.0 + f64::from(row[D1_NO] - row[D1_YES]).exp());
                 f64::from(MAP[1]) + holds * f64::from(MAP[3] - MAP[1])
             });
             let want: Vec<_> = want.collect();
@@ -1019,6 +1065,445 @@ async fn lfm3_d1_reads_each_option_of_a_multiple_choice() -> anyhow::Result<()> 
         }
     }
     Ok(())
+}
+
+async fn token_ids(model: &Model, text: &str) -> anyhow::Result<Vec<u32>> {
+    let request = TokenizeRequest {
+        model: None,
+        text: text.into(),
+        add_special_tokens: false,
+    };
+    Ok(model.tokenize(request).await?.tokens)
+}
+
+/// A `number` with a `range` is the median over its values' own tokens at the prompt's end, under its calibration.
+#[tokio::test]
+async fn lfm3_d1_estimates_a_number_in_its_range() -> anyhow::Result<()> {
+    // half of the answers are under the model's 0.8 quantile
+    const MAP: [f32; 6] = [0.0, 0.0, 0.8, 0.5, 1.0, 1.0];
+    const ASKED: [&str; 4] = ["how many?", "how late?", "how old?", "what?"];
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let gguf = lfm3_d1_gguf(&[("estimate", &MAP)])?;
+    for device in devices() {
+        for paged in [false, true] {
+            let model = load_gguf(gguf.path(), device, paged).await?;
+            let mut seen = Vec::new();
+            for asked in ASKED {
+                let prompt = format!(
+                    "<|im_start|>user\na box\n{asked}\n\nEstimate from 0 to 9 days, in steps of 1. Reply with the number \
+                     only.<|im_end|>\n<|im_start|>assistant\n!"
+                );
+                let ids = token_ids(&model, &prompt).await?;
+                let logits = prompt_logits(&model, &ids).await?;
+                let row = &logits[logits.len() / ids.len() * (ids.len() - 1)..];
+                let mut mass = Vec::new();
+                for value in 0..10 {
+                    let token = token_ids(&model, &value.to_string()).await?;
+                    mass.push(f64::from(row[token[0] as usize]).exp());
+                }
+                let total = mass.iter().sum::<f64>();
+                // where the map takes 0.1, 0.5 and 0.9 from
+                let want = [0.16, 0.8, 0.96].map(|share| {
+                    let reached = |n: &usize| mass[..*n].iter().sum::<f64>() / total >= share;
+                    ((1..=10).find(reached).unwrap() - 1) as f64
+                });
+                let response = model
+                    .decide(serde_json::from_value(
+                        json!({"state": "a box", "questions": {"n": {
+                            "type": "number", "instructions": asked, "range": [0, 9], "step": 1, "unit": "days",
+                        }}}),
+                    )?)
+                    .await?;
+                assert_eq!(response.usage.input_tokens as usize, ids.len());
+                let DecisionAnswer::Estimate {
+                    number,
+                    interval,
+                    unit,
+                } = &response.answers["n"]
+                else {
+                    panic!("{:?}", response.answers["n"]);
+                };
+                assert_eq!(
+                    [interval[0], *number, interval[1]],
+                    want,
+                    "{device:?} paged={paged}: {asked} {mass:?}"
+                );
+                assert_eq!(unit.as_deref(), Some("days"));
+                seen.push(want);
+            }
+            let varied = seen.iter().any(|want| *want != seen[0]);
+            assert!(varied, "the questions read alike: {seen:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A value read from the state runs between the tokens that the hidden rows of `start:` and `end:` score highest, and
+/// the first row stands for no answer. The head writes the hidden states out, so the test scores the rows itself.
+#[tokio::test]
+async fn lfm3_d1_reads_a_value_from_the_state() -> anyhow::Result<()> {
+    const TOLERANCE: f64 = 1e-3;
+    const MAP: [f32; 4] = [0.0, 0.1, 1.0, 0.9];
+    const HEAD: &str = "<|im_start|>user\n";
+    const EMBEDDINGS: &str = "token_embd.weight";
+    const FOUND: [&str; 3] = ["found:text", "found:number", "found:date"];
+    // each kind and the most tokens it runs over
+    const KINDS: [(&str, usize); 3] = [("text", 512), ("number", 32), ("date", 32)];
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let tied = lfm3_d1_gguf(&FOUND.map(|name| (name, &MAP[..])))?;
+    let gguf = tempfile::tempdir()?;
+    edited_gguf(
+        &tied.path().join(GGUF),
+        &gguf.path().join(GGUF),
+        |_, tensors| {
+            let (vocab, width) = tensors[EMBEDDINGS].shape().dims2()?;
+            let mut head = vec![0f32; vocab * width];
+            (0..width).for_each(|i| head[i * width + i] = 1.0);
+            let head = Tensor::from_vec(head, (vocab, width), &Device::Cpu)?;
+            let head = QTensor::quantize(&head, GgmlDType::F32)?;
+            tensors.insert("output.weight".into(), head);
+            Ok(())
+        },
+    )?;
+    let width = {
+        let mut file = std::fs::File::open(gguf.path().join(GGUF))?;
+        let content = gguf_file::Content::read(&mut file)?;
+        content.tensor_infos["output.weight"].shape.dims2()?.1
+    };
+    let states = [
+        json!("late by 12 days, paid 120 on 13/04/2026"),
+        json!("a  b 7"),
+        json!({"size": 4, "tag": "x\\y 5"}),
+    ];
+    for device in devices() {
+        for paged in [false, true] {
+            let model = load_gguf(gguf.path(), device, paged).await?;
+            let mut lengths = Vec::new();
+            for state in &states {
+                let written = match state.as_str() {
+                    Some(text) => text.to_string(),
+                    None => serde_json::to_string_pretty(state)?,
+                };
+                let first = token_ids(&model, HEAD).await?.len();
+                for (kind, most) in KINDS {
+                    let prompt = format!(
+                        "{HEAD}{written}\nwhere?\n\nRead the {kind} from the state, or nothing if it is absent.\
+                         <|im_end|>\n<|im_start|>assistant\n!start:\nend:"
+                    );
+                    let ids = token_ids(&model, &prompt).await?;
+                    let hidden = prompt_logits(&model, &ids).await?;
+                    let vocab = hidden.len() / ids.len();
+                    let row = |i: usize| &hidden[i * vocab..][..width];
+                    // each character is a token of its own
+                    let shown = written
+                        .char_indices()
+                        .filter(|(_, c)| *c != ' ' && *c != '\n');
+                    let places = shown.map(|(at, _)| at).collect::<Vec<_>>();
+                    let slot = |slot: usize| {
+                        let score = |i: usize| {
+                            let dot = row(slot).iter().zip(row(i)).map(|(a, b)| f64::from(a * b));
+                            dot.sum::<f64>() / (width as f64).sqrt()
+                        };
+                        let rows = std::iter::once(0).chain(places.iter().map(|at| first + at));
+                        let scores = rows.map(score).collect::<Vec<_>>();
+                        let total = scores.iter().map(|z| z.exp()).sum::<f64>().ln();
+                        scores.iter().map(|z| z - total).collect::<Vec<_>>()
+                    };
+                    let starts_at = ids.iter().rposition(|&id| id as usize == D1_COLON_BREAK);
+                    let (starts, ends) = (slot(starts_at.unwrap()), slot(ids.len() - 1));
+                    let want_found =
+                        f64::from(MAP[1]) + (1.0 - starts[0].exp()) * f64::from(MAP[3] - MAP[1]);
+                    let mut best = (f64::NEG_INFINITY, 0, 0);
+                    for (s, start) in places.iter().enumerate() {
+                        for (e, end) in places.iter().enumerate().skip(s) {
+                            let score = starts[s + 1] + ends[e + 1];
+                            if end - start < most && score > best.0 {
+                                best = (score, *start, end + 1);
+                            }
+                        }
+                    }
+                    let response = model
+                        .decide(serde_json::from_value(
+                            json!({"state": state, "questions": {
+                                "v": {"type": kind, "instructions": "where?"},
+                            }}),
+                        )?)
+                        .await?;
+                    assert_eq!(response.usage.input_tokens as usize, ids.len());
+                    let (span, text, found) = match &response.answers["v"] {
+                        DecisionAnswer::Text {
+                            span, text, found, ..
+                        }
+                        | DecisionAnswer::Number {
+                            span, text, found, ..
+                        }
+                        | DecisionAnswer::Date {
+                            span, text, found, ..
+                        } => (span, text, found),
+                        other => panic!("{other:?}"),
+                    };
+                    let asked = format!("{device:?} paged={paged}: {kind} of {written:?}");
+                    assert!(
+                        (found - want_found).abs() < TOLERANCE,
+                        "{asked}: {found} vs {want_found}"
+                    );
+                    assert!(
+                        want_found >= 0.5,
+                        "{asked}: nothing found, which tests no span"
+                    );
+                    let span = span.expect("a span");
+                    if state.is_string() {
+                        assert_eq!(span, [best.1, best.2], "{asked}");
+                        assert_eq!(text.as_deref(), Some(&written[best.1..best.2]), "{asked}");
+                    }
+                    lengths.push(span[1] - span[0]);
+                }
+            }
+            let varied = lengths.iter().any(|length| *length != lengths[0]);
+            assert!(varied, "the answers all run alike: {lengths:?}");
+        }
+    }
+    Ok(())
+}
+
+/// The tiny LFM3-VL as a d1 decision model whose tokenizer has the numbers to 999, and whose projector turns every patch
+/// of a picture into the embedding of `patch`, so a text of that token reads as the picture does.
+fn lfm3_vl_d1(calibration: &[(&str, &[f32])], patch: usize) -> anyhow::Result<tempfile::TempDir> {
+    const TOKENS: [(usize, &str); 4] = [
+        (268, "ye"),
+        (VL_YES, "yes"),
+        (VL_NO, "no"),
+        (VL_COLON_BREAK, ":\u{10a}"),
+    ];
+    // spreads the numbers' scores, so the edges are not all about the middle
+    const NUMBER_STD: f32 = 0.5;
+    const EMBEDDINGS: &str = "token_embd.weight";
+    let source = Path::new(crate::small_vlm_tiny::FIXTURES).join("lfm3_vl");
+    let dir = tempfile::tempdir()?;
+    let text = |s: String| GgufValue::String(s);
+    let mut picture = None;
+    edited_gguf(
+        &source.join(GGUF),
+        &dir.path().join(GGUF),
+        |metadata, tensors| {
+            as_d1(metadata, calibration, &TOKENS);
+            metadata.insert("lfm3.context_length".into(), GgufValue::U32(2048));
+            let mut extend = |key: &str, more: Vec<GgufValue>| {
+                let Some(GgufValue::Array(values)) = metadata.get_mut(key) else {
+                    panic!("{key} is a list");
+                };
+                values.extend(more);
+            };
+            // 12 is in the fixture
+            let numbers = || (10..1000u32).filter(|&n| n != 12);
+            extend(
+                "tokenizer.ggml.tokens",
+                numbers().map(|n| text(n.to_string())).collect(),
+            );
+            let normal = numbers().map(|_| GgufValue::I32(1)).collect();
+            extend("tokenizer.ggml.token_type", normal);
+            let merges = (10..1000).flat_map(|n: u32| {
+                let (head, tail) = (n / 10, n % 10);
+                let first = n / 100;
+                let two = (first > 0 && n / 10 % 10 > 0).then(|| format!("{first} {}", n % 100));
+                [Some(format!("{head} {tail}")), two]
+            });
+            extend(
+                "tokenizer.ggml.merges",
+                merges.flatten().map(text).collect(),
+            );
+            let embeddings = tensors[EMBEDDINGS].dequantize(&Device::Cpu)?;
+            let (_, width) = embeddings.dims2()?;
+            picture = Some(embeddings.get(patch)?);
+            let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(7);
+            let rows = crate::tiny_harness::rand_tensor(
+                &mut rng,
+                &[numbers().count(), width],
+                NUMBER_STD,
+            )?;
+            let embeddings = Tensor::cat(&[&embeddings, &rows], 0)?;
+            let embeddings = QTensor::quantize(&embeddings, GgmlDType::F32)?;
+            tensors.insert(EMBEDDINGS.into(), embeddings);
+            Ok(())
+        },
+    )?;
+    let picture = picture.expect("the edit took the row");
+    edited_gguf(
+        &source.join(MMPROJ),
+        &dir.path().join(MMPROJ),
+        |_, tensors| {
+            let zeros = tensors["mm.2.weight"]
+                .dequantize(&Device::Cpu)?
+                .zeros_like()?;
+            tensors.insert(
+                "mm.2.weight".into(),
+                QTensor::quantize(&zeros, GgmlDType::F32)?,
+            );
+            tensors.insert(
+                "mm.2.bias".into(),
+                QTensor::quantize(&picture, GgmlDType::F32)?,
+            );
+            Ok(())
+        },
+    )?;
+    Ok(dir)
+}
+
+/// A `box` and `boxes` are read at the colons of their answer: yes or no, then a number for each edge.
+#[tokio::test]
+async fn lfm3_d1_places_boxes_in_a_picture() -> anyhow::Result<()> {
+    const EDGE_TOLERANCE: f64 = 0.02;
+    const FOUND_TOLERANCE: f64 = 5e-3;
+    const MAP: [f32; 4] = [0.0, 0.6, 1.0, 0.9];
+    const PATCH: usize = 127;
+    const PATCHES: usize = 64;
+    const MOST: usize = 2;
+    let ask_box = "Presence is yes or no.";
+    let ask_boxes = "Every one of them, 16 at most, in reading order (left edge, then top). Present k is yes when there are \
+                     at least k.";
+    let scale = "Each edge is a number from 0 to 999, in thousandths of the picture: top and bottom from its top edge, \
+                 left and right from its left edge.";
+    let reply_box =
+        "Reply with yes or no at present, then one number at top, bottom, left and right.";
+    let reply_boxes = "Reply with yes or no at each present, then its top, bottom, left and right.";
+    let cases = [
+        (
+            json!({"type": "box", "instructions": "where?"}),
+            ask_box,
+            reply_box,
+            "present:\ntop:\nbottom:\nleft:\nright:",
+        ),
+        // the last line break is one a third box would follow
+        (
+            json!({"type": "boxes", "instructions": "where?", "max": MOST}),
+            ask_boxes,
+            reply_boxes,
+            "present 1:\ntop 1:\nbottom 1:\nleft 1:\nright 1:\npresent 2:\ntop 2:\nbottom 2:\nleft 2:\nright 2:\n",
+        ),
+    ];
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let dir = lfm3_vl_d1(&[("found:box", &MAP), ("found:boxes", &MAP)], PATCH)?;
+    let image = data_url((256, 256))?;
+    for device in devices() {
+        for paged in [false, true] {
+            let model = load_gguf_pair(dir.path(), device, paged).await?;
+            let case = format!("{device:?} paged={paged}");
+            let patch = token_ids(&model, "x").await?;
+            assert_eq!(patch, [PATCH as u32]);
+            let mut numbers = Vec::new();
+            for value in 0..1000 {
+                let ids = token_ids(&model, &value.to_string()).await?;
+                assert_eq!(ids.len(), 1, "{value} is one token");
+                numbers.push(ids[0] as usize);
+            }
+            let colon = token_ids(&model, ":").await?[0];
+            for (question, ask, reply, lines) in &cases {
+                let picture = "x".repeat(PATCHES);
+                let prompt = format!(
+                    "<|im_start|>user\n<|vision_start|>{picture}<|vision_end|>a box\nwhere?\n\n{ask} {scale} {reply}\
+                     <|im_end|>\n<|im_start|>assistant\n!{lines}"
+                );
+                let ids = token_ids(&model, &prompt).await?;
+                let logits = prompt_logits(&model, &ids).await?;
+                let vocab = logits.len() / ids.len();
+                let slots = ids.iter().enumerate().rev();
+                let slots =
+                    slots.filter(|(_, id)| **id == colon || **id as usize == VL_COLON_BREAK);
+                let mut slots: Vec<_> = slots.take(lines.matches(':').count()).collect();
+                slots.reverse();
+                let mut found = 1.0f64;
+                let mut want = Vec::new();
+                for block in slots.chunks(5) {
+                    let row = |slot: usize| &logits[block[slot].0 * vocab..][..vocab];
+                    let present = 1.0 / (1.0 + f64::from(row(0)[VL_NO] - row(0)[VL_YES]).exp());
+                    found = found.min(f64::from(MAP[1]) + present * f64::from(MAP[3] - MAP[1]));
+                    let median = |slot: usize| {
+                        let mass: Vec<_> = numbers
+                            .iter()
+                            .map(|&n| f64::from(row(slot)[n]).exp())
+                            .collect();
+                        let half = mass.iter().sum::<f64>() / 2.0;
+                        let mut sum = 0.0;
+                        let reached = |p: &f64| {
+                            sum += p;
+                            sum >= half
+                        };
+                        mass.iter().position(reached).unwrap() as f64 / 1000.0
+                    };
+                    let side = |low: f64, high: f64| match low < high {
+                        true => [low, high],
+                        false => [(low + high - 0.001) / 2.0, (low + high + 0.001) / 2.0],
+                    };
+                    want.push((
+                        found,
+                        [side(median(1), median(2)), side(median(3), median(4))],
+                    ));
+                }
+                want.sort_by(|(_, [a_top, a]), (_, [b_top, b])| {
+                    (a[0], a_top[0]).partial_cmp(&(b[0], b_top[0])).unwrap()
+                });
+                let response = model
+                    .decide(serde_json::from_value(json!({
+                        "state": "a box", "files": [image], "questions": {"q": question},
+                    }))?)
+                    .await?;
+                assert_eq!(response.usage.input_tokens as usize, ids.len(), "{case}");
+                let got: Vec<_> = match &response.answers["q"] {
+                    DecisionAnswer::Box { area, found, .. } => {
+                        vec![(*found, area.expect("it is found"))]
+                    }
+                    DecisionAnswer::Boxes {
+                        boxes,
+                        count,
+                        at_least,
+                        presence,
+                    } => {
+                        assert_eq!((*count, *at_least, presence.len()), (MOST, true, MOST));
+                        boxes.iter().map(|one| (one.found, one.area)).collect()
+                    }
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(got.len(), want.len());
+                for ((found, area), (want_found, sides)) in got.iter().zip(&want) {
+                    assert!(
+                        (found - want_found).abs() < FOUND_TOLERANCE,
+                        "{case}: {got:?} vs {want:?}"
+                    );
+                    let edges = [area.top, area.bottom, area.left, area.right];
+                    for (edge, want) in edges.iter().zip(sides.as_flattened()) {
+                        assert!(
+                            (edge - want).abs() < EDGE_TOLERANCE,
+                            "{case}: {got:?} vs {want:?}"
+                        );
+                    }
+                }
+                let edges = want.iter().flat_map(|(_, sides)| sides.as_flattened());
+                let (low, high) = edges.fold((1.0f64, 0.0f64), |(low, high), &e| {
+                    (low.min(e), high.max(e))
+                });
+                assert!(
+                    high - low > 5.0 * EDGE_TOLERANCE,
+                    "the edges read alike: {want:?}"
+                );
+            }
+            let pictures =
+                json!({"state": "a box", "files": [image, image], "questions": {"q": cases[0].0}});
+            let error = model
+                .decide(serde_json::from_value(pictures)?)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("exactly one picture"), "{error}");
+        }
+    }
+    Ok(())
+}
+
+fn data_url((width, height): (u32, u32)) -> anyhow::Result<String> {
+    use base64::Engine as _;
+    let mut png = std::io::Cursor::new(Vec::new());
+    crate::small_vlm_tiny::picture((width, height)).write_to(&mut png, image::ImageFormat::Png)?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    Ok(format!("data:image/png;base64,{encoded}"))
 }
 
 /// The d1 decision models' reading: every row of the full attention sees the whole prompt, from either format, and a

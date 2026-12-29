@@ -10,7 +10,9 @@ use crate::{
     },
     prefix_cacher::MatchingCache,
     reasoning_parsers::{ReasoningParser, TagReasoningContext, tag_based::THINK_OPEN_TAG},
-    request::{Constraint, DetokenizationRequest, NormalRequest, TokenizationRequest},
+    request::{
+        Constraint, DetokenizationRequest, NormalRequest, TokenizationRequest, TokenizedText,
+    },
     sequence::{EmbeddingParams, OneShotParams, SeqPreallocatedCache, SeqStepType, TokenVectors},
     tools::{ToolCallFormat, ToolCallState, ToolChoice, allow_reasoning_first, allow_tokens_first},
 };
@@ -19,7 +21,9 @@ use inference_nn::embedding::late_interaction::LateInteractionPrompt;
 use inference_nn::embedding::media::{
     EmbeddingMediaProcessor, EmbeddingPart, PlacedMedia, encode_parts,
 };
-use inference_nn::prompt_text::{PromptPiece, encode_prompt, encode_prompt_pieces};
+use inference_nn::prompt_text::{
+    PromptPiece, encode_prompt, encode_prompt_offsets, encode_prompt_pieces,
+};
 use inference_tensor::Tensor;
 use std::{
     ops::Deref,
@@ -1886,7 +1890,10 @@ impl Engine {
                 };
                 request
                     .response
-                    .send(Ok(toks))
+                    .send(Ok(TokenizedText {
+                        tokens: toks,
+                        offsets: Vec::new(),
+                    }))
                     .await
                     .unwrap_or_else(|_| warn!("Receiver disconnected"));
             }
@@ -1907,21 +1914,15 @@ impl Engine {
                     }
                 };
                 // text a decision prompt has guarded stays text
-                let toks = encode_prompt(&tokenizer, &text, request.add_special_tokens);
-                let toks = match toks {
-                    Ok(tokenizer) => tokenizer,
-                    Err(e) => {
-                        request
-                            .response
-                            .send(Err(e))
-                            .await
-                            .unwrap_or_else(|_| warn!("Receiver disconnected"));
-                        return;
-                    }
+                let special = request.add_special_tokens;
+                let encoded = match request.with_offsets {
+                    true => encode_prompt_offsets(&tokenizer, &text, special),
+                    false => encode_prompt(&tokenizer, &text, special).map(|ids| (ids, Vec::new())),
                 };
+                let encoded = encoded.map(|(tokens, offsets)| TokenizedText { tokens, offsets });
                 request
                     .response
-                    .send(Ok(toks))
+                    .send(encoded)
                     .await
                     .unwrap_or_else(|_| warn!("Receiver disconnected"));
             }

@@ -42,7 +42,7 @@ inference serve --format gguf -m <repo or folder> -f <file>.gguf
 
 `lfm2-d1` chooses each question's labels from its type and keys (a choice's single-letter keys, else `A`, `B`, ...; a score's level digits; `yes` / `no` for a noul) and scores each by its best spelling. It and `vllm-d3` accept a null `state`.
 
-`lfm3-d1` (LiquidAI's d1-2B, e.g. `LiquidAI/d1-2B-GGUF`) asks as `lfm2-d1` does; a `score` is its median level, not the expected one. Its full-attention layers read the prompt both ways, so the whole prompt runs in one pass and the server keeps no prefix cache for it. It also answers a `choice` with `multiple`, where any number of the options may hold (below). The `number`, `text`, `date` and `box` questions that LiquidAI's own code also asks are not part of the API here. `lfm3-d1-omni` (d1-Omni-2B) is the same over LFM3-Omni and also hears audio clips (below). The [LFM Open License](/guides/models/model-family-notes/#lfm3) limits the commercial use of both.
+`lfm3-d1` (LiquidAI's d1-2B, e.g. `LiquidAI/d1-2B-GGUF`) asks as `lfm2-d1` does; a `score` is its median level, not the expected one. Its full-attention layers read the prompt both ways, so the whole prompt runs in one pass and the server keeps no prefix cache for it. It also answers a `choice` with `multiple`, where any number of the options may hold, estimates a `number` within a `range`, reads a `text`, a `number` or a `date` from the state, and finds a `box` or several `boxes` in a picture (below). `lfm3-d1-omni` (d1-Omni-2B) is the same over LFM3-Omni and also hears audio clips (below). The [LFM Open License](/guides/models/model-family-notes/#lfm3) limits the commercial use of both.
 
 `clef` (its own `clef` architecture over Qwen3.5) decides every question of a request together: one prompt lists them all, and a joint head scores each option from the question and option spans of that prompt. Like `kev`, it answers decisions only.
 
@@ -119,6 +119,9 @@ Each question has a `type`, its `instructions` (text, or any JSON value), and `c
 - `choice`: an object mapping each option (2 to 255) to its description, or `null`. An array of option names works too. With `"multiple": true` (`lfm3-d1` and `lfm3-d1-omni` only) any number of the options may hold, and one option is enough.
 - `score`: an array of 2 to 10 level descriptions, lowest level first (Nemotron 3.5 Decision takes up to 256).
 - `noul`: optional; an object with descriptions of `true` and `false`.
+- `number` (`lfm3-d1` and `lfm3-d1-omni` only): no criteria, but a `range`, its lowest and highest value. An optional `step`, which has to divide the range, says how far apart the values are, and an optional `unit` what they count: `{"type": "number", "instructions": "How many days late was it?", "range": [0, 10], "step": 1, "unit": "days"}`. The model chooses among at most 128 values, so a finer `step`, or none, spreads that many over the range.
+- `text`, `date`, and `number` without a `range` (`lfm3-d1` and `lfm3-d1-omni` only): no criteria. The model points at the part of the `state` that answers the instructions, or at nothing: `{"type": "date", "instructions": "When is the invoice due?"}`. A number may have a `unit`, which the prompt names. An answer runs over at most 512 tokens of the state, a number or date over at most 32; pictures and clips are not read from.
+- `box` and `boxes` (`lfm3-d1` and `lfm3-d1-omni` only): no criteria; the instructions say what to look for, one thing or every instance of it, in the request's picture, of which there has to be exactly one: `{"type": "boxes", "instructions": "Every signature.", "max": 4}`. An optional `max` for `boxes`, 1 to 16 (16 by default), is the most instances read; fewer take a shorter prompt.
 
 A `state` that is not a string reaches the model as JSON text. Questions are answered independently, and a request's questions batch together.
 
@@ -130,6 +133,19 @@ A `state` that is not a string reaches the model as JSON text. Questions are ans
 - `choice` with `multiple`: `choices` (the options that hold, those with a probability of at least 0.5; it can be empty) and `probabilities` (one per option, each on its own, so they need not sum to 1). There is no `confidence`.
 - `score`: `score` (the expected level index, which can fall between two levels), `legend` (each level's description), `probabilities` and `confidence`.
 - `noul`: `noul`, the probability that the statement holds.
+- `number`: `number`, the median estimate; `interval`, the values between which it lies with a probability of 80%; and the question's `unit`, or `null`. There are no probabilities.
+- `text`, and `number` or `date` read from the state: `found`, the probability that the state has an answer; `text`, the state's own characters, and `span`, where they start and end, counted in characters of the state as the prompt has it. Both are `null` when the model has no answer: when `found` is below 0.5, or was before its calibration (so a `number` can have a `found` of 0.6 and no answer). In a `state` that is not a string, an answer within one string value also has its `path`, a JSON pointer such as `/lines/0/item`, and `text` has the string's characters rather than their escapes. `number` is the number those characters write, with the question's `unit`, else the percent sign or currency beside it; `date` is an ISO 8601 date (see below).
+- `box`: `box`, its `top`, `bottom`, `left` and `right` edges as fractions of the picture's height and width from its top left corner, or `null` when `found` is below 0.5; `found`, the probability that the thing is in the picture; and `confidence`, the probability that the box is right.
+- `boxes`: `boxes`, each instance found with its own `box`, `found` and `confidence`, from left to right; their `count`; `at_least`, `true` when as many were found as the question reads, so there may be more; and `presence`, for each k up to `max` the probability that there are at least k.
+
+### How numbers and dates are read
+
+A writing that could mean two values gives `null` for `number` or `date`, beside the `text`, so you can settle it yourself:
+
+- `1,250` and `1.250` are a thousand or a little more than one. The currency written with the number settles which where it can only group (`$1,250`, `1.250 PLN`), else the state's other numbers, else the currencies it names, else a locale tag in it such as `de-DE`. `1,250.50`, `1.234.567` and `1 250` mean one number anywhere.
+- Digits of other scripts, a percent sign (`12%` is 12), a minus sign, brackets around a negative amount and words such as `million`, `Mrd.` or `crore` are read in the languages the model knows. German's `Billion` is not English's, so with a capital it is `null`. A letter such as in `5k` or `2bn` counts only beside a currency or what is counted (`2m users`).
+- `03/04/2026` needs a format in the state (`dd/mm/yyyy`), a locale tag, or other dates that can be read in one way only. `13/04/2026` does not. A year of two digits takes its century from the state's full dates.
+- Signs that contradict each other settle nothing, and a day that does not exist is `null`.
 
 `usage.input_tokens` counts every question's prompt tokens; `output_tokens` is always 0.
 

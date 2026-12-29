@@ -24,6 +24,9 @@ const LAYA_NOUL_TRUE: &str = "yes, the statement holds";
 const MAX_LABELS: usize = 255;
 /// kev reads an option's hidden state at the token that closes it
 pub const KEV_OPTION_END: &str = "<|box_end|>";
+// how far from a whole number a number's value may be and still be read as one
+const D1_WHOLE: f64 = 1e-6;
+const D1_WHOLE_RELATIVE: f64 = 1e-9;
 // d1 reads a noul's answer as any of these spellings
 const D1_YES: [&str; 3] = ["yes", "Yes", "YES"];
 const D1_NO: [&str; 3] = ["no", "No", "NO"];
@@ -34,8 +37,8 @@ const NEMOTRON_NOUL_TRUE: &str = "Yes, the condition holds.";
 pub const NEMOTRON_DECISION: &str = "nvidia-nemotron-decision";
 /// The questions one request of it may ask.
 pub const NEMOTRON_MAX_QUESTIONS: usize = 512;
-// d1's score levels, as digits
-const D1_LEVELS: usize = 10;
+// the values an lfm3-d1 number is read as, each one token of its tokenizer
+const D1_NUMBERS: usize = 1000;
 /// lev answers a noul by rating it on this many levels
 pub const LEV_NOUL_RATINGS: usize = 9;
 /// Where a decoder's decision head sits in the native weights, beside `lm_head`, whose place it takes.
@@ -503,13 +506,13 @@ impl LabelFamily {
         })
     }
 
-    /// The labels follow each question's type and keys (d1's `prompt.py`), so they are chosen per question.
+    /// The labels follow each question's type and keys, so they are chosen per question.
     pub fn labels_per_question(self) -> bool {
         matches!(self, Self::Lfm2D1 | Self::Lfm3D1)
     }
 
-    /// A choice may ask about each option on its own (`multiple`), read at a line per option after the prompt.
-    pub fn takes_multiple(self) -> bool {
+    /// The questions with an answer of their own shape: a `multiple` choice, a `number`, a `box`.
+    pub fn takes_typed(self) -> bool {
         self == Self::Lfm3D1
     }
 
@@ -726,7 +729,8 @@ impl LabelDecision {
 
     /// d1's question labels: each label's text and the tokens that spell it, whose best logit scores it. A score
     /// reads its level digits, a noul `yes` / `no` in three cases; a choice its single-letter keys, else `A`, `B`, ...
-    /// (or `00`, `01`, ... past 26), each falling back to the first unused code of the pool when it is not one token.
+    /// (past 26 `00`, `01`, ..., or `AA`, `AB`, ... for lfm3-d1), each falling back to the first unused code of the pool
+    /// when it is not one token.
     pub fn question_labels(
         &self,
         kind: QuestionKind,
@@ -772,6 +776,7 @@ impl LabelDecision {
             let code = match (letters, keys.len()) {
                 (true, _) => key.to_string(),
                 (false, 0..=26) => char::from(b'A' + i as u8).to_string(),
+                _ if self.family == LabelFamily::Lfm3D1 => column_name(i),
                 _ => format!("{i:02}"),
             };
             let taken = std::iter::once(&code).chain(&pool).find_map(|code| {
@@ -798,6 +803,28 @@ impl LabelDecision {
             groups.push(group);
         }
         Ok((texts, groups))
+    }
+
+    /// The tokens a number is read as at each of `values`, plain and after a space; `None` unless every value is a whole
+    /// number the tokenizer writes as one token.
+    pub fn number_labels(&self, values: &[f64]) -> Option<Vec<Vec<u32>>> {
+        let labels = values.iter().map(|&value| {
+            let whole = value.round_ties_even();
+            let off = (whole - value).abs();
+            if off > D1_WHOLE.max(D1_WHOLE_RELATIVE * value.abs()) {
+                return None;
+            }
+            let form = format!("{}", whole as i64);
+            let &token = self.single_tokens.get(&form)?;
+            let spaced = self.single_tokens.get(&format!(" {form}")).copied();
+            Some(
+                [token]
+                    .into_iter()
+                    .chain(spaced.filter(|&t| t != token))
+                    .collect(),
+            )
+        });
+        labels.collect()
     }
 
     /// The GGUF's own labels in option order, each of which must be one distinct token.
@@ -827,18 +854,17 @@ impl LabelDecision {
 
     /// `value` through the knots of the map `name`: linear between them, flat past the ends, unchanged without one.
     pub fn calibrated(&self, name: &str, value: f64) -> f64 {
-        let knots = self.calibration.get(name).map_or(&[][..], Vec::as_slice);
-        let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
-            return value;
-        };
-        match knots.partition_point(|&(raw, _)| raw < value) {
-            0 => first.1,
-            i if i == knots.len() => last.1,
-            i => {
-                let ((a, pa), (b, pb)) = (knots[i - 1], knots[i]);
-                pa + (value - a) * (pb - pa) / (b - a)
-            }
-        }
+        through(
+            self.calibration.get(name).map_or(&[][..], Vec::as_slice),
+            value,
+        )
+    }
+
+    /// The raw value that the map `name` takes to `value`: its knots read backwards.
+    pub fn uncalibrated(&self, name: &str, value: f64) -> f64 {
+        let knots = self.calibration.get(name).into_iter().flatten();
+        let back = knots.map(|&(raw, own)| (own, raw)).collect::<Vec<_>>();
+        through(&back, value)
     }
 
     /// The most options a question can have: one per label, or llama.cpp's request limit for a pointer head.
@@ -872,6 +898,30 @@ impl LabelDecision {
     }
 }
 
+/// The name of a spreadsheet's column: `A`..`Z`, `AA`, `AB`..
+fn column_name(i: usize) -> String {
+    let letter = |i: usize| char::from(b'A' + (i % 26) as u8);
+    match i.checked_sub(26) {
+        None => letter(i).to_string(),
+        Some(i) => format!("{}{}", letter(i / 26), letter(i)),
+    }
+}
+
+/// `value` through increasing knots: linear between them, flat past the ends, unchanged without any.
+fn through(knots: &[(f64, f64)], value: f64) -> f64 {
+    let (Some(first), Some(last)) = (knots.first(), knots.last()) else {
+        return value;
+    };
+    if value <= first.0 {
+        return first.1;
+    }
+    let segment = knots.windows(2).find(|pair| value <= pair[1].0);
+    segment.map_or(last.1, |pair| {
+        let [(x0, y0), (x1, y1)] = [pair[0], pair[1]];
+        y0 + (y1 - y0) * (value - x0) / (x1 - x0)
+    })
+}
+
 /// d1's label pool in the order it is tried: `A`..`Z`, `00`..`99`, `a`..`z`, `#0`..`#199`, `AA`..`ZZ`.
 fn d1_codes() -> Vec<String> {
     let upper = || ('A'..='Z').map(String::from);
@@ -883,11 +933,12 @@ fn d1_codes() -> Vec<String> {
         .collect()
 }
 
-/// Every text d1's labels may be read as: the pool, the score digits and the noul words, each also after a space.
+/// Every text d1's labels may be read as: the pool, the numbers (a score's levels too) and the noul words, each also
+/// after a space.
 pub fn d1_label_forms() -> Vec<String> {
     let bare = d1_codes()
         .into_iter()
-        .chain((0..D1_LEVELS).map(|i| i.to_string()))
+        .chain((0..D1_NUMBERS).map(|i| i.to_string()))
         .chain(D1_YES.iter().chain(&D1_NO).map(|word| word.to_string()))
         .collect::<Vec<_>>();
     let spaced = bare
@@ -1341,6 +1392,19 @@ mod tests {
         assert_eq!(texts, ["true", "false"]);
         assert_eq!((groups[0].len(), groups[1].len()), (2, 1));
         assert!(d1.question_labels(QuestionKind::Score, &["0", "1"]).is_ok());
+        // past 26 options lfm3-d1 counts on in letters, lfm2-d1 in digits
+        let keys = (0..60).map(|i| format!("option {i}")).collect::<Vec<_>>();
+        let keys = keys.iter().map(String::as_str).collect::<Vec<_>>();
+        d1.single_tokens
+            .extend((0..60).map(|i| (format!("{i:02}"), 10_000 + i)));
+        let columns = ["AA", "AB", "AZ", "BA"];
+        d1.single_tokens
+            .extend(columns.iter().map(|c| c.to_string()).zip(20_000..));
+        let texts = |d1: &LabelDecision| d1.question_labels(QuestionKind::Choice, &keys).unwrap().0;
+        assert_eq!(texts(&d1)[26..28], ["26", "27"]);
+        d1.family = LabelFamily::Lfm3D1;
+        let lettered = texts(&d1);
+        assert_eq!([26, 27, 51, 52].map(|i| lettered[i].as_str()), columns);
     }
 
     #[test]

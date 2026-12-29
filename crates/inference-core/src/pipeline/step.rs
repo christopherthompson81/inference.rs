@@ -326,8 +326,10 @@ impl dyn Pipeline {
         let capturing = self.begin_capture_for(input_seqs, ctx);
         let start = Instant::now();
         let bf16 = self.get_metadata().bf16_matmuls;
-        let result = in_precision(bf16, || self.forward_inputs(inputs, ctx.return_raw_logits))?
-            .into_cpu_for_batch(input_seqs.len(), preserve_causal_generation)?;
+        self.set_row_scorer(input_seqs[0].row_scorer.clone());
+        let result = in_precision(bf16, || self.forward_inputs(inputs, ctx.return_raw_logits));
+        self.set_row_scorer(None);
+        let result = result?.into_cpu_for_batch(input_seqs.len(), preserve_causal_generation)?;
         let mut exec_duration = start.elapsed();
         outputs.scatter(0, &result, seq_indices, input_seqs)?;
         if capturing {

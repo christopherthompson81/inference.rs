@@ -89,6 +89,23 @@ class Decisions(unittest.TestCase):
         self.assertIsInstance(answer, ir.types.DecisionAnswerChoices)
         self.assertEqual(answer.choices, ["a"])
 
+    def test_an_estimate_is_a_number_answer_with_an_interval(self):
+        estimate = {"type": "number", "number": 2.0, "interval": [1.0, 4.0], "unit": None}
+        self.assertIsInstance(_codec.from_data(ir.types.DecisionAnswer, estimate), ir.types.DecisionAnswerEstimate)
+        read = {"type": "number", "number": None, "unit": None, "text": "1,250", "span": [7, 12], "found": 0.9}
+        self.assertIsInstance(_codec.from_data(ir.types.DecisionAnswer, read), ir.types.DecisionAnswerNumber)
+
+    def test_boxes_are_read_with_their_edges(self):
+        edges = {"top": 0.0, "bottom": 0.5, "left": 0.25, "right": 1.0}
+        found = {"box": edges, "found": 0.75, "confidence": 0.5}
+        one = _codec.from_data(ir.types.DecisionAnswer, {"type": "box", **found})
+        self.assertIsInstance(one, ir.types.DecisionAnswerBox)
+        self.assertEqual(one.box.right, 1.0)
+        answer = {"type": "boxes", "boxes": [found], "count": 1, "at_least": False, "presence": [0.75, 0.25]}
+        several = _codec.from_data(ir.types.DecisionAnswer, answer)
+        self.assertIsInstance(several, ir.types.DecisionAnswerBoxes)
+        self.assertEqual(several.boxes[0].box.bottom, 0.5)
+
 
 class Arguments(unittest.TestCase):
     def test_a_short_pixel_buffer_is_refused(self):

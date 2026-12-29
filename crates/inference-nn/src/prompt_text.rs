@@ -8,7 +8,7 @@ use std::{borrow::Cow, ops::Range};
 
 use anyhow::Result;
 use tokenizers::{
-    AddedToken, Model, OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer,
+    AddedToken, Encoding, Model, OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer,
     SplitDelimiterBehavior, Tokenizer, pattern::Pattern,
 };
 
@@ -383,9 +383,34 @@ pub fn encode_prompt(
     prompt: &str,
     add_special_tokens: bool,
 ) -> Result<Vec<u32>> {
-    let encode = |apart: bool| encode_pieces(tokenizer, prompt, add_special_tokens, apart);
+    let encoding = encode_prompt_as(tokenizer, prompt, add_special_tokens, OffsetType::None)?;
+    Ok(encoding.get_ids().to_vec())
+}
+
+/// As [`encode_prompt`], with the bytes of `prompt` each token stands for: whole characters, which the tokens that share
+/// one repeat.
+pub fn encode_prompt_offsets(
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    add_special_tokens: bool,
+) -> Result<(Vec<u32>, Vec<Range<usize>>)> {
+    let encoding = encode_prompt_as(tokenizer, prompt, add_special_tokens, OffsetType::Byte)?;
+    let offsets = encoding.get_offsets().iter();
+    Ok((
+        encoding.get_ids().to_vec(),
+        offsets.map(|&(start, end)| start..end).collect(),
+    ))
+}
+
+fn encode_prompt_as(
+    tokenizer: &Tokenizer,
+    prompt: &str,
+    add_special_tokens: bool,
+    offsets: OffsetType,
+) -> Result<Encoding> {
+    let encode = |apart: bool| encode_pieces(tokenizer, prompt, add_special_tokens, apart, offsets);
     let encoded = match encode(false).map_err(anyhow::Error::msg)? {
-        Some(ids) => Some(ids),
+        Some(encoding) => Some(encoding),
         None => encode(true).map_err(anyhow::Error::msg)?,
     };
     encoded.ok_or_else(|| anyhow::anyhow!("text of the prompt became a control token"))
@@ -397,7 +422,8 @@ fn encode_pieces(
     prompt: &str,
     add_special_tokens: bool,
     apart: bool,
-) -> tokenizers::Result<Option<Vec<u32>>> {
+    offsets: OffsetType,
+) -> tokenizers::Result<Option<Encoding>> {
     let vocabulary = tokenizer.get_added_vocabulary();
     let tokens = vocabulary.get_added_tokens_decoder();
     let spelled = readable_prompt(prompt);
@@ -430,9 +456,9 @@ fn encode_pieces(
     if control_count(&pieces, tokens, &spelled) != written {
         return Ok(None);
     }
-    let encoding = pieces.into_encoding(None, 0, OffsetType::None)?;
+    let encoding = pieces.into_encoding(None, 0, offsets)?;
     let encoding = tokenizer.post_process(encoding, None, add_special_tokens)?;
-    Ok(Some(encoding.get_ids().to_vec()))
+    Ok(Some(encoding))
 }
 
 /// How many control tokens stand for their own spelling. `spelled` is the prompt as text.

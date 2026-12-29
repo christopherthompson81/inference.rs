@@ -2114,6 +2114,16 @@ pub enum DecisionQuestionType {
     Score,
     /// Whether a statement holds.
     Noul,
+    /// A number read from the state, or estimated within a `range`. Only lfm3-d1 and lfm3-d1-omni answer it.
+    Number,
+    /// A passage of the state. Only lfm3-d1 and lfm3-d1-omni answer it.
+    Text,
+    /// A date read from the state. Only lfm3-d1 and lfm3-d1-omni answer it.
+    Date,
+    /// Where something is in the request's one picture. Only lfm3-d1 and lfm3-d1-omni answer it.
+    Box,
+    /// As `box`, for every instance of something.
+    Boxes,
 }
 
 /// Whether a JSON object lacks the field's key, for a model that reads a null there and refuses an absent one.
@@ -2131,7 +2141,7 @@ impl inference_json::FromJson for KeyAbsent {
 }
 
 /// One typed question about the request's state.
-#[derive(Debug, Clone, inference_json::FromJson, Serialize, ToSchema)]
+#[derive(Debug, Clone, Default, inference_json::FromJson, Serialize, ToSchema)]
 pub struct DecisionRequestQuestion {
     /// Required, except by h2o-lightning, which then asks a `choice`.
     #[serde(rename = "type", default)]
@@ -2153,6 +2163,21 @@ pub struct DecisionRequestQuestion {
     /// lfm3-d1-omni answer it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multiple: bool,
+    /// For a `number`: the lowest and the highest value it can be, among which the model estimates it. Without it, the
+    /// number is read from the state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = json!([0, 10]))]
+    pub range: Option<[f64; 2]>,
+    /// For a `number` with a `range`: how far apart the values are, which has to divide the range. The model reads at
+    /// most 128 values, so a finer step, or none, spreads that many over the range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    /// For a `number`: what it counts or is measured in, such as `minutes`, which the model reads and the answer repeats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// For `boxes`: the most instances to read, 1 to 16; 16 by default. Fewer take a shorter prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<usize>,
 }
 
 /// Decision request: typed questions about a state, each answered by a decision model in one pass. It takes the shape
@@ -2179,6 +2204,26 @@ pub struct DecisionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub assets: Option<Value>,
+}
+
+/// The edges of a box, as fractions of the picture's height and width from its top left corner.
+#[derive(Debug, Clone, Copy, PartialEq, inference_json::FromJson, Serialize, ToSchema)]
+pub struct DecisionBox {
+    pub top: f64,
+    pub bottom: f64,
+    pub left: f64,
+    pub right: f64,
+}
+
+/// One of the instances a `boxes` question found.
+#[derive(Debug, Clone, Copy, PartialEq, inference_json::FromJson, Serialize, ToSchema)]
+pub struct DecisionFoundBox {
+    #[serde(rename = "box")]
+    pub area: DecisionBox,
+    /// The probability that the picture has at least this many instances, in the order the model found them.
+    pub found: f64,
+    /// The probability that the box is right.
+    pub confidence: f64,
 }
 
 /// A question's answer, shaped by its type.
@@ -2219,6 +2264,73 @@ pub enum DecisionAnswer {
         /// The probability that the statement holds.
         noul: f64,
     },
+    /// To a `number` with a `range`.
+    #[serde(rename = "number")]
+    #[schema(title = "Estimate")]
+    Estimate {
+        /// The median estimate, one of the values the range and the step give.
+        number: f64,
+        /// The values that hold the middle 80% of the probability, from the 10th to the 90th percentile.
+        interval: [f64; 2],
+        /// The question's `unit`.
+        unit: Option<String>,
+    },
+    /// To a `number` without a `range`.
+    Number {
+        /// The number written there; null when there is none, or when the state leaves open which one it is.
+        number: Option<f64>,
+        /// The question's `unit`, else the percent sign or the currency written beside the number.
+        unit: Option<String>,
+        /// The passage it is read from; null when the model finds no answer.
+        text: Option<String>,
+        /// Where `text` starts and ends in the state, in characters; a state that is not text is JSON indented by two
+        /// spaces.
+        span: Option<[usize; 2]>,
+        /// The probability that the state has an answer.
+        found: f64,
+        /// The JSON pointer of the string that holds it, if one string of a JSON state does.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    Text {
+        /// The passage of the state; null when the model finds no answer.
+        text: Option<String>,
+        /// As a `number`'s.
+        span: Option<[usize; 2]>,
+        found: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    Date {
+        /// The date written there, as ISO 8601 has it (`2026-04-30`); null when there is none, or when the state leaves
+        /// open which one it is.
+        date: Option<String>,
+        /// As a `number`'s.
+        text: Option<String>,
+        span: Option<[usize; 2]>,
+        found: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    Box {
+        /// Where it is; null when `found` is below 0.5.
+        #[serde(rename = "box")]
+        area: Option<DecisionBox>,
+        /// The probability that it is in the picture.
+        found: f64,
+        /// The probability that the box is right; 0 without one.
+        confidence: f64,
+    },
+    Boxes {
+        /// The instances found, by their left edge, then their top.
+        boxes: Vec<DecisionFoundBox>,
+        /// How many they are.
+        count: usize,
+        /// Whether as many were found as the question reads, so there may be more.
+        at_least: bool,
+        /// For each k up to the question's `max`, the probability that there are at least k.
+        presence: Vec<f64>,
+    },
 }
 
 impl<'de> serde::Deserialize<'de> for DecisionAnswer {
@@ -2227,13 +2339,19 @@ impl<'de> serde::Deserialize<'de> for DecisionAnswer {
     }
 }
 
-// by hand, since two shapes share the tag `choice`
+// by hand, since two shapes share the tag `choice`, and two `number`
 impl FromJson for DecisionAnswer {
     fn from_json(answer: &Value) -> Result<Self, JsonError> {
         #[derive(inference_json::FromJson)]
         struct Choices {
             choices: Vec<String>,
             probabilities: IndexMap<String, f64>,
+        }
+        #[derive(inference_json::FromJson)]
+        struct Estimate {
+            number: f64,
+            interval: [f64; 2],
+            unit: Option<String>,
         }
         #[derive(inference_json::FromJson)]
         #[serde(tag = "type", rename_all = "lowercase")]
@@ -2252,6 +2370,39 @@ impl FromJson for DecisionAnswer {
             Noul {
                 noul: f64,
             },
+            Number {
+                number: Option<f64>,
+                unit: Option<String>,
+                text: Option<String>,
+                span: Option<[usize; 2]>,
+                found: f64,
+                path: Option<String>,
+            },
+            Text {
+                text: Option<String>,
+                span: Option<[usize; 2]>,
+                found: f64,
+                path: Option<String>,
+            },
+            Date {
+                date: Option<String>,
+                text: Option<String>,
+                span: Option<[usize; 2]>,
+                found: f64,
+                path: Option<String>,
+            },
+            Box {
+                #[serde(rename = "box")]
+                area: Option<DecisionBox>,
+                found: f64,
+                confidence: f64,
+            },
+            Boxes {
+                boxes: Vec<DecisionFoundBox>,
+                count: usize,
+                at_least: bool,
+                presence: Vec<f64>,
+            },
         }
         if answer.get("type").and_then(Value::as_str) == Some("choice")
             && answer.get("choices").is_some()
@@ -2263,6 +2414,20 @@ impl FromJson for DecisionAnswer {
             return Ok(Self::Choices {
                 choices,
                 probabilities,
+            });
+        }
+        if answer.get("type").and_then(Value::as_str) == Some("number")
+            && answer.get("interval").is_some()
+        {
+            let Estimate {
+                number,
+                interval,
+                unit,
+            } = from_value(answer)?;
+            return Ok(Self::Estimate {
+                number,
+                interval,
+                unit,
             });
         }
         Ok(match from_value(answer)? {
@@ -2287,6 +2452,65 @@ impl FromJson for DecisionAnswer {
                 confidence,
             },
             Single::Noul { noul } => Self::Noul { noul },
+            Single::Number {
+                number,
+                unit,
+                text,
+                span,
+                found,
+                path,
+            } => Self::Number {
+                number,
+                unit,
+                text,
+                span,
+                found,
+                path,
+            },
+            Single::Text {
+                text,
+                span,
+                found,
+                path,
+            } => Self::Text {
+                text,
+                span,
+                found,
+                path,
+            },
+            Single::Date {
+                date,
+                text,
+                span,
+                found,
+                path,
+            } => Self::Date {
+                date,
+                text,
+                span,
+                found,
+                path,
+            },
+            Single::Box {
+                area,
+                found,
+                confidence,
+            } => Self::Box {
+                area,
+                found,
+                confidence,
+            },
+            Single::Boxes {
+                boxes,
+                count,
+                at_least,
+                presence,
+            } => Self::Boxes {
+                boxes,
+                count,
+                at_least,
+                presence,
+            },
         })
     }
 }
@@ -4030,6 +4254,11 @@ mod tests {
             json!({"type": "choice", "choices": [], "probabilities": {"a": 0.25}}),
             json!({"type": "choice", "choice": "a", "probabilities": {"a": 1.0}, "confidence": 1.0}),
             json!({"type": "noul", "noul": 0.5}),
+            json!({"type": "number", "number": 2.0, "interval": [1.0, 4.5], "unit": null}),
+            json!({"type": "box", "box": null, "found": 0.25, "confidence": 0.0}),
+            json!({"type": "boxes", "count": 1, "at_least": false, "presence": [0.75, 0.25], "boxes": [
+                {"box": {"top": 0.0, "bottom": 0.5, "left": 0.25, "right": 1.0}, "found": 0.75, "confidence": 0.5},
+            ]}),
         ] {
             let read: DecisionAnswer = serde_json::from_value(answer.clone()).unwrap();
             assert_eq!(serde_json::to_value(read).unwrap(), answer);
@@ -4038,6 +4267,6 @@ mod tests {
             json!({"type": "choice", "instructions": "", "criteria": ["a"]}),
         )
         .unwrap();
-        assert!(!bare.multiple);
+        assert!(!bare.multiple && bare.range.is_none());
     }
 }

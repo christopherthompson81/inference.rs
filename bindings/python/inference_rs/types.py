@@ -62,6 +62,11 @@ class DecisionQuestionType(str, Enum):
     CHOICE = "choice"
     SCORE = "score"
     NOUL = "noul"
+    NUMBER = "number"
+    TEXT = "text"
+    DATE = "date"
+    BOX = "box"
+    BOXES = "boxes"
 
 
 class DiarizationResponseFormat(str, Enum):
@@ -1360,6 +1365,84 @@ class DecisionAnswerNoul:
 
 
 @dataclass(kw_only=True)
+class DecisionAnswerEstimate:
+    """To a `number` with a `range`."""
+
+    interval: list[float]
+    number: float
+    type: Literal["number"] = "number"
+    unit: str | None = None
+
+
+@dataclass(kw_only=True)
+class DecisionAnswerNumber:
+    """To a `number` without a `range`."""
+
+    found: float
+    number: float | None = None
+    path: str | None = None
+    span: list[int] | None = None
+    text: str | None = None
+    type: Literal["number"] = "number"
+    unit: str | None = None
+
+
+@dataclass(kw_only=True)
+class DecisionAnswerText:
+    found: float
+    path: str | None = None
+    span: list[int] | None = None
+    text: str | None = None
+    type: Literal["text"] = "text"
+
+
+@dataclass(kw_only=True)
+class DecisionAnswerDate:
+    date: str | None = None
+    found: float
+    path: str | None = None
+    span: list[int] | None = None
+    text: str | None = None
+    type: Literal["date"] = "date"
+
+
+@dataclass(kw_only=True)
+class DecisionAnswerBox:
+    box: DecisionBox | None = None
+    confidence: float
+    found: float
+    type: Literal["box"] = "box"
+
+
+@dataclass(kw_only=True)
+class DecisionAnswerBoxes:
+    at_least: bool
+    boxes: list[DecisionFoundBox]
+    count: int
+    presence: list[float]
+    type: Literal["boxes"] = "boxes"
+
+
+@dataclass(kw_only=True)
+class DecisionBox:
+    """The edges of a box, as fractions of the picture's height and width from its top left corner."""
+
+    bottom: float
+    left: float
+    right: float
+    top: float
+
+
+@dataclass(kw_only=True)
+class DecisionFoundBox:
+    """One of the instances a `boxes` question found."""
+
+    box: DecisionBox
+    confidence: float
+    found: float
+
+
+@dataclass(kw_only=True)
 class DecisionRequest:
     """Decision request: typed questions about a state, each answered by a decision model in one pass. It takes the shape of TypeSafe's System One API, which `/v1/systemone` also serves."""
 
@@ -1377,8 +1460,12 @@ class DecisionRequestQuestion:
 
     criteria: dict[str, Any] | None = None
     instructions: dict[str, Any] | None = None
+    max: int | None = None
     multiple: bool | None = None
+    range: list[float] | None = None
+    step: float | None = None
     type: DecisionQuestionType | None = None
+    unit: str | None = None
 
 
 @dataclass(kw_only=True)
@@ -4125,7 +4212,7 @@ AnthropicMessageContent = Union[str, list[AnthropicContentBlock]]
 AnthropicSystem = Union[str, list[AnthropicContentBlock]]
 AnyMoeExpertType = Union[Literal["fine_tuned"], AnyMoeExpertTypeLoraAdapter]
 CompletionPrompt = Union[str, list[int]]
-DecisionAnswer = Union[DecisionAnswerChoice, DecisionAnswerChoices, DecisionAnswerScore, DecisionAnswerNoul]
+DecisionAnswer = Union[DecisionAnswerChoice, DecisionAnswerChoices, DecisionAnswerScore, DecisionAnswerNoul, DecisionAnswerEstimate, DecisionAnswerNumber, DecisionAnswerText, DecisionAnswerDate, DecisionAnswerBox, DecisionAnswerBoxes]
 MessageInnerContent = Union[str, dict[str, str]]
 EmbeddingInput = Union[str, list[str], list[int], list[list[int]], list[Union[str, list[dict[str, MessageInnerContent]]]]]
 EmbeddingVector = Union[list[float], str]

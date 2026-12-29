@@ -1,0 +1,112 @@
+# The words and signs numbers and dates are written with: `<kind> <key> <forms>`, `_` for a space within a form.
+# Case and accents do not matter, but for currencies and for the scales that are `cased`.
+# Months, weekdays, scales and separators follow CLDR; codes and the currencies without cents follow ISO 4217.
+
+# powers of ten
+scale 3 thousand thousands tausend tsd mille mil mila ribu rb nghìn ngàn тысяча тысячи тысяч тыс tysiąc tysiące tysięcy tys
+scale 3 ألف آلاف हज़ार พัน 千 천
+scale 4 万 萬 만 หมื่น
+scale 5 lakh lakhs lac lacs लाख แสน
+scale 6 million millions millionen mio mln millones millón milhão milhões milione milioni juta jt triệu
+scale 6 миллион миллиона миллионов млн milion miliony milionów مليون ملايين ล้าน मिलियन
+scale 7 crore crores करोड़
+scale 8 亿 億 억
+scale 9 milliard milliards milliarde milliarden mrd miliardo miliardi mld miliar millardo mil_millones mil_milhões bilhão bilhões
+scale 9 миллиард миллиарда миллиардов млрд miliard miliardy miliardów مليار مليارات अरब
+scale 12 triliun trilhão trilhões billionen billón billones 조
+# German's Billion and Trillion are larger, and Vietnamese has words that differ in their accents alone
+cased 9 billion billions tỷ tỉ Tỷ
+cased 12 trillion trillions
+
+# after a number, stand for more than one amount, or for one that is not a power of ten here
+vague - dozen dozens hundred hundreds dutzend hundert douzaine douzaines cent cents centaines docena docenas cien cientos
+vague - dúzia dúzias centinaia сотен сотни tá
+
+# before a number, says that it is rounded
+about - about approximately approx. approx around roughly circa ca. ca c. etwa ungefähr rund environ aproximadamente около około sekitar
+about - khoảng ประมาณ लगभग حوالي 约 約 약 ~ ≈
+
+# what is counted in thousands and millions, so that a letter may stand for them
+counted - users followers subscribers people inhabitants residents visitors viewers views downloads installs customers clients
+counted - members employees players students readers copies units items votes likes
+
+# the separator before the decimals where the currency is used, after `=` for one without cents; `?` where both are used
+currency USD . US$ $
+currency GBP . £
+currency EUR ? €
+currency JPY =. JP¥ ¥ 円
+currency CNY . CN¥ 元 RMB
+currency KRW =. ₩ 원
+currency INR . ₹ Rs. Rs रु
+currency PKR .
+currency LKR .
+currency NPR .
+currency BDT . ৳
+currency CAD . CA$ C$
+currency AUD . AU$ A$
+currency NZD . NZ$
+currency HKD . HK$
+currency SGD . S$
+currency TWD . NT$
+currency MXN . MX$
+currency PHP . ₱
+currency THB . ฿ บาท
+currency MYR . RM
+currency ILS . ₪
+currency AED .
+currency SAR .
+currency EGP .
+currency NGN . ₦
+currency KES .
+currency PEN . S/
+currency BRL , R$
+currency PLN , zł
+currency CZK , Kč
+currency HUF , Ft
+currency SEK , kr
+currency NOK ,
+currency DKK ,
+currency ISK =,
+currency RUB , ₽ руб. руб
+currency UAH , ₴
+currency TRY , ₺ TL
+currency IDR =, Rp. Rp
+currency VND =, ₫ đ
+currency CLP =,
+currency PYG =,
+currency ARS ,
+currency COP ,
+currency UYU ,
+currency RON , lei
+currency CHF ? Fr.
+currency ZAR ?
+currency KWD ?
+currency BHD ?
+currency OMR ?
+currency JOD ?
+currency TND ?
+
+month 1 january jan januar janvier janv gennaio gen janeiro enero ene januari января январь янв stycznia styczeń sty يناير जनवरी जन॰ มกราคม ม.ค. كانون_الثاني
+month 2 february feb februar février févr fév febbraio fevereiro fev febrero februari февраля февраль февр фев lutego luty lut فبراير شباط फ़रवरी फ़र॰ กุมภาพันธ์ ก.พ.
+month 3 march mar märz mär mrz mars marzo março maret марта март мар marca marzec مارس آذار मार्च มีนาคม มี.ค.
+month 4 april apr avril avr aprile abril abr апреля апрель апр kwietnia kwiecień kwi أبريل إبريل نيسان अप्रैल เมษายน เม.ย.
+month 5 may mai maggio mag maio mayo mei мая май maja maj مايو أيار मई พฤษภาคม พ.ค.
+month 6 june jun juni juin giugno giu junho junio июня июнь июн czerwca czerwiec cze يونيو حزيران जून มิถุนายน มิ.ย.
+month 7 july jul juli juillet juil luglio lug julho julio июля июль июл lipca lipiec lip يوليو تموز जुलाई जुल॰ กรกฎาคม ก.ค.
+month 8 august aug août agosto ago agustus agu августа август авг sierpnia sierpień sie أغسطس آب अगस्त अग॰ สิงหาคม ส.ค.
+month 9 september sep sept septembre settembre set setembro septiembre сентября сентябрь сент сен września wrzesień wrz سبتمبر أيلول सितंबर सितम्बर सित॰ กันยายน ก.ย.
+month 10 october oct oktober okt octobre ottobre ott outubro out octubre октября октябрь окт października październik paź أكتوبر تشرين_الأول अक्टूबर अक्तूबर अक्टू॰ ตุลาคม ต.ค.
+month 11 november nov novembre novembro noviembre ноября ноябрь нояб ноя listopada listopad lis نوفمبر تشرين_الثاني नवंबर नवम्बर नव॰ พฤศจิกายน พ.ย.
+month 12 december dec dezember dez décembre déc dicembre dic dezembro diciembre desember des декабря декабрь дек grudnia grudzień gru ديسمبر كانون_الأول दिसंबर दिसम्बर दिस॰ ธันวาคม ธ.ค.
+
+weekday 1 monday mon montag mo lundi lun lunedì segunda-feira segunda seg lunes senin sen понедельник пн poniedziałek pon الاثنين الإثنين सोमवार सोम จันทร์ วันจันทร์ thứ_hai 星期一 周一 月曜日 月 월요일 월
+weekday 2 tuesday tue tues dienstag di mardi martedì terça-feira terça ter martes selasa sel вторник вт wtorek wt الثلاثاء मंगलवार मंगल อังคาร วันอังคาร thứ_ba 星期二 周二 火曜日 火 화요일 화
+weekday 3 wednesday wed mittwoch mi mercredi mer mercoledì quarta-feira quarta qua miércoles mié rabu rab среда среду ср środa śr الأربعاء बुधवार बुध พุธ วันพุธ thứ_tư 星期三 周三 水曜日 水 수요일 수
+weekday 4 thursday thu thur thurs donnerstag do jeudi jeu giovedì gio quinta-feira quinta qui jueves jue kamis kam четверг чт czwartek czw الخميس गुरुवार गुरु พฤหัสบดี วันพฤหัสบดี thứ_năm 星期四 周四 木曜日 木 목요일 목
+weekday 5 friday fri freitag fr vendredi ven venerdì sexta-feira sexta sex viernes vie jumat jum пятница пятницу пт piątek pt الجمعة शुक्रवार शुक्र ศุกร์ วันศุกร์ thứ_sáu 星期五 周五 金曜日 金 금요일 금
+weekday 6 saturday sat samstag sonnabend sa samedi sam sabato sab sábado sáb sabtu суббота субботу сб sobota sob السبت शनिवार शनि เสาร์ วันเสาร์ thứ_bảy 星期六 周六 土曜日 土 토요일 토
+weekday 7 sunday sun sonntag so dimanche dim domenica dom domingo minggu min воскресенье вс niedziela niedz الأحد रविवार रवि อาทิตย์ วันอาทิตย์ chủ_nhật 星期日 星期天 周日 日曜日 日 일요일 일
+
+# words between the parts of a date
+filler - of the de del di den der le am on at um dated ngày วันที่ ที่ roku r. r года году г. г ad พ.ศ. ค.ศ.
+ordinal - st nd rd th er º ª ° ième

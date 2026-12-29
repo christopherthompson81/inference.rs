@@ -689,3 +689,209 @@ It chose 7 and 12 and nothing else, among 20 options and among 255. Two earlier 
 replaced the `inference` binary with one built without CUDA, so they ran on the CPU.
 
 **Implies:** the time follows the prompt's length, and the calls per option need no work of their own.
+
+## Run 41 - 2026-12-29 07:33
+
+**Command:** a scratch script asking the publisher's code (d1-2B, bf16, `set_size=1`, RTX 5080) and llama.cpp (build 13041, BF16
+and Q8_0 GGUFs, RTX 3090) five `number` questions with a `range` about four states and two about a drawn picture, one a request
+
+**Question:** do the two references for a ranged `number` agree, and what do they cover?
+
+**Finding:** they agree: the same prompt lengths, and medians and interval ends within 0.020 of the range. The largest
+differences are in "Which year is it?" about states that do not say. llama.cpp answers a `number` only with a `range` and has
+no `text` or `date`, so for those the publisher's code is the only reference. Both name the options past Z `AA`, `AB`, ...;
+our `lfm3-d1` used `00`, `01`, ..., which are the codes of `lfm2-d1`.
+
+**Implies:** either can check the estimates. The option codes are fixed with this change. A question whose options are nearly
+tied ("closest to the count of words", 40 options, best 0.14) flips between the two, so the parity script asks for the
+language instead.
+
+## Run 42 - 2026-12-29 08:52
+
+**Command:** `scripts/decision_parity.py d1-2B-Q8_0.gguf mmproj-d1-2B-Q8_0.gguf --llama-server ... --alone --multiple --number
+--image shapes.png`, ours on an RTX 5080, llama.cpp on an RTX 3090
+
+**Question:** do our estimates, and a choice of 40 options, answer as llama.cpp's do?
+
+**Finding:** yes, all 45 answers. The estimates (whole numbers read as such, 9 values and 21 and 128 read as codes, two of them
+about a picture) are within 0.020 of their range, and the choice of 40 is within 0.012.
+
+**Implies:** done for ranged numbers and the option codes. d1-Omni's own weights were not run.
+
+## Run 43 - 2026-12-29 09:09
+
+**Command:** a scratch script asking the publisher's code (d1-2B, bf16, `set_size=1`, RTX 5080) and llama.cpp (build 13041, BF16
+and Q8_0 GGUFs, Q8_0 projector, RTX 3090) seven `box` and `boxes` questions about each of four drawn pictures (shapes, a page of
+text, a grid of dots, a scene), and one with a state, one a request
+
+**Question:** do the two references for boxes agree?
+
+**Finding:** they agree on what is there: the same prompt lengths, the same 31 boxes, the same nulls, presences within 0.017. The 23
+boxes both are sure of (confidence 0.8 or more) have edges within 0.002, `found` within 0.014 and a confidence within 0.017. The
+rest differ in two ways:
+
+- An edge is a median, and jumps where the model wavers between two places. "Where is the largest thing?" about a circle and a
+  larger rectangle has a confidence of 0.21, and its bottom edge is 0.48 apart.
+- `boxes` are sorted by left edge, and the lines of a page start at the same one. Two of them are 0.001 apart in one reference and
+  level in the other, so they swap.
+
+**Implies:** either can check ours. The parity script pairs boxes by place, and reports the edges and the confidence of a box the
+reference is not sure of without failing on them; it asks for the largest circle.
+
+## Run 44 - 2026-12-29 09:38
+
+**Command:** `scripts/decision_parity.py ... --alone --box` over the four pictures of Run 43, ours on an RTX 5080: the BF16 GGUF with
+`--published d1-2B` (bf16, same GPU), then the Q8_0 GGUF with `--llama-server` (RTX 3090)
+
+**Question:** do our boxes answer as theirs do?
+
+**Finding:** the first passes. The second has every box, null, count and prompt length, but fails on one confidence, 0.081 off: a dot
+of the grid, whose edges are within 0.002. That confidence is 0.755 from the publisher and 0.807 from llama.cpp's BF16, and ours is
+0.768 (BF16) and 0.729 (Q8_0): the calibration map is steep there, so the references are 0.052 apart themselves.
+
+**Implies:** no mistake of ours. The script now calls a box sure from a confidence of 0.85.
+
+## Run 45 - 2026-12-29 09:51
+
+**Command:** as Run 44, on the final code
+
+**Question:** does the committed code pass, and what does a box cost?
+
+**Finding:** both pass, 48 requests each. Of the boxes the reference is sure of:
+
+| Ours | Reference | Edges | `found` and presence | Confidence |
+|---|---|---|---|---|
+| BF16 | publisher, bf16 | 0.001 | 0.013 | 0.017 |
+| Q8_0 | llama.cpp, Q8_0 | 0.001 | 0.027 | 0.006 |
+
+Of the six it is not sure of, an edge is up to 0.09 and 0.23 off and a confidence up to 0.051 and 0.081. A question about the page takes 105 ms
+for a `box`, 110 ms for `boxes` with a `max` of 3 and 135 ms for 16, against 93 ms for a `noul` (Q8_0, RTX 5080, dev build).
+
+**Implies:** done for d1-2B. d1-Omni's own weights were not run, nor were 128-code edges on real weights: d1-2B has the numbers to 999
+as tokens.
+
+## Run 46 - 2026-12-29 11:27
+
+**Command:** `cargo nextest run -p inference-models-decision -p inference-nn -E 'package(inference-models-decision) or
+(package(inference-nn) and test(/^decision::/))'`
+
+**Question:** d1's calibration map, its Halton draws and the box helpers were written again from their description, without the
+publisher's Python (its license limits commercial use) or our earlier version. Do the tests of the earlier version pass?
+
+**Finding:** 50 of 50.
+
+**Implies:** parity with the published model is still to be run (below), as the tests only pin invented values.
+
+## Run 47 - 2026-12-29 11:27
+
+**Command:** 194 states with one question each, to the published d1-2B through `system_one_batch`, as a black box
+
+**Question:** which shapes do its answers to `number`, `date` and `text` have, and what does it make of the ways to write a number?
+
+**Finding:** a value has `text`, `span` (characters of the state as the prompt writes it, a JSON string's escapes counted as written),
+`found` and, within one string of a JSON state, `path`. Under 0.5 all but `found` are null; an empty state has a `found` of 0. For
+numbers, `1,250` and `1.250` alone are null, and so are ranges, ordinals, fractions, exponents, words for numbers and any unknown
+word after the number (`12 kg`). A letter counts beside a currency only (`$2bn`, not `2bn`). A currency settles the separator, also
+to three decimals (`$1.250` is 1.25), but EUR and CHF do not. `0.125`, `.5` and `(5` with its bracket cut off are null.
+
+**Implies:** ours reads the first two of those last three, which mean one number, and leaves the third alone too. It does not read
+`$1.250` as 1.25 without more to go by: a dollar has two decimals (ISO 4217), so the currency speaks against that.
+
+## Run 48 - 2026-12-29 12:01
+
+**Command:** 275 states about numbers (units, letters, evidence for a separator, approximations, scale words), then 232 about dates,
+to the same black box
+
+**Question:** what settles `1,250` or `03/04/2026` for it, and which words does it know?
+
+**Finding:** a separator is settled by the number's own currency, then the state's other numbers (3.20 beside 12.50 settles nothing),
+then its currencies, then a tag as `de-DE` or `lang: de`. Dates, times, versions and addresses are no evidence. Scale words of
+Polish, Indonesian, Vietnamese, Thai, Hindi and Arabic are mostly null, and so are the months of the last five. A date is settled by
+a format, a tag, then other dates; years of two digits take the century the full dates agree on. A format that contradicts the only
+real reading (`13/04/2026` under `mm/dd/yyyy`) gives null.
+
+**Implies:** the same order for ours, with the words of every language the README names (CLDR). The first part of this run overlapped
+another suite's start on the GPU by some seconds, which can have changed its speed only.
+
+## Run 49 - 2026-12-29 12:29
+
+**Command:** 90000 generated states, half with a number and half with a date, in 44 contexts with some 40 kinds of evidence beside them, to
+the black box (4 minutes per 45000 at a batch of 128); then our readers on its own spans. For the second half, made after the first
+was looked at, the generator also kept the value it meant.
+
+**Question:** where do our readers differ, and who is right?
+
+**Finding:** over all 90000 (those it found, plus the probes above):
+
+| | Same | Ours only | Theirs only | Both, but different |
+|---|---|---|---|---|
+| Dates | 72.5% | 27.1% | 0.4% | 2 |
+| Numbers (value) | 68.9% | 26.7% | 2.5% | 1.9% |
+
+Against what the generator meant, in the second half (null where a writing is open; a wrong one is mostly a separator or an order
+that the evidence beside it, drawn at random, settles the other way):
+
+| | Right | Null | Other |
+|---|---|---|---|
+| Dates, ours | 14910 | 6032 | 620 |
+| Dates, theirs | 9098 | 12019 | 445 |
+| Numbers, ours | 16775 | 2128 | 592 |
+| Numbers, theirs | 11183 | 7130 | 1182 |
+
+What the comparison changed in ours: a scale word after the span counts (`519` before ` mil`), and an uncertain one (`Billion`,
+`dozen`) gives null; a minus sign ahead of a currency counts, and one set apart after a colon gives null; a span that cuts a grouped
+number gives null; a detached `bn` or `k` gives null; two currencies give null; a currency without cents groups with either separator;
+`26-04-13` gives null, as the year may come first; `JJ/MM/AAAA` is a format.
+
+What stays different, on purpose:
+
+- Ours only: months and scale words of all the README's languages, `20260403`, `2026 April 3`, `3-Apr-2026`, `2026. 4. 3`, a Thai year
+  of the Buddhist era, a year of two digits after a month's name, numbers with four decimals, `0.125`, currencies it does not know
+  (THB, AED, ...).
+- Theirs only: `$1.250` as 1.25, an amount in brackets given in passing or as a loss, `$1,250` with a dash set apart, `742b` where
+  money is named elsewhere, `Trillion`, `en-CA` as day first (CLDR has the year first), `de-CH` with a decimal comma.
+- Different: it leaves out a scale word after its span (693), or a minus sign ahead of a currency or of other digits (65), reads
+  `0,270` as 270 beside a currency (which cannot be a group), and gives a time of day when the span holds one.
+- Units: ours names the currency when the span leaves it out, and `HK$` rather than `$`.
+
+**Implies:** no difference is left where ours guesses more. Dead ends: a state's zero-decimal currency was first taken as evidence for a
+decimal point, and a bracket just outside of the span as a sign; both gave wrong values here.
+
+## Run 50 - 2026-12-29 12:48
+
+**Command:** `scripts/decision_parity.py d1-2B-BF16.gguf mmproj-d1-2B-Q8_0.gguf --published d1-2B --alone --multiple --number --box
+--value` with the four pictures of Run 43, RTX 5080
+
+**Question:** do whole answers agree on real weights, the rewritten calibration, draws and boxes among them?
+
+**Finding:** passes. Of the 13 values every span, text, number, date and `path` agrees and `found` is within 0.0124. The edges of the
+boxes it is sure of are within 0.001, `found` and presence within 0.013 and confidences within 0.017, as in Run 45.
+
+**Implies:** the rewrite of Run 46 is as good as what it replaces.
+
+## Run 51 - 2026-12-29 12:49
+
+**Command:** 520 requests to both, over HTTP for ours: 500 of Run 49's states, and long ones (9000 words), null, empty, with control
+tokens, emoji, escapes in JSON, a chat, a picture beside the state
+
+**Question:** do rows, offsets and spans agree beyond the script's states?
+
+**Finding:** `found` is 0.0022 off on average, 0.0143 at worst. The 20 written by hand agree in every field; the prompt's length differs for the two
+that spell control tokens, as for the other question types. 13 of the 500 differ: 2 by a neighbouring token, and 11 numbers with a
+`found` of 0.51 to 0.62 where it gives no answer. Over the 90000 the line is sharp: no number is answered under a `found` of 0.6312,
+which is what its calibration makes of 0.5, and no date under 0.5, though its calibration makes 0.454 of 0.5.
+
+**Implies:** an answer needs 0.5 both before and after the calibration. A `box` does not: over 168 of them the line is at 0.5 after
+it. Ours follows both.
+
+## Run 52 - 2026-12-29 13:09
+
+**Command:** Runs 49 to 51 again, on the final code
+
+**Question:** does an answer now need 0.5 on both sides of the calibration, and did the last changes (a span that is one side of a
+range, a time or a fraction gives null) move anything?
+
+**Finding:** the counts of Run 49 and the parity of Run 50 are the same. Of the 520 requests 3 differ, each by a rounding: 2 spans
+start a token apart, and one number is at the line.
+
+**Implies:** done for d1-2B. d1-Omni's weights were not run, nor values beside an audio clip.

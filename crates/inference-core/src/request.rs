@@ -495,9 +495,20 @@ pub struct TokenizationRequest {
     pub add_special_tokens: bool,
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Where each token is in a raw string.
+    #[serde(default)]
+    pub with_offsets: bool,
     #[serde(default = "default_responder")]
     #[serde(skip)]
-    pub response: Sender<anyhow::Result<Vec<u32>>>,
+    pub response: Sender<anyhow::Result<TokenizedText>>,
+}
+
+/// The answer to a [`TokenizationRequest`].
+#[derive(Clone, Debug)]
+pub struct TokenizedText {
+    pub tokens: Vec<u32>,
+    /// The bytes of the text each token stands for; empty unless asked for.
+    pub offsets: Vec<std::ops::Range<usize>>,
 }
 
 #[derive(Clone, Serialize, inference_json::FromJson)]

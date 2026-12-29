@@ -2,14 +2,23 @@
 //! answer. The engine runs the passes; this crate knows what goes in and what comes out.
 
 use inference_nn::decision::QuestionKind;
-use inference_protocol::openai::DecisionQuestionType;
+use inference_protocol::openai::{DecisionQuestionType, DecisionRequestQuestion};
 use serde_json::Value;
 
+mod boxes;
+mod date;
+mod estimate;
 pub mod head;
 pub mod labels;
+mod number;
 mod python_json;
+mod value;
+mod words;
+mod writing;
 
+pub use boxes::MAX_BOXES;
 pub use python_json::{PythonJson, as_text, python_json};
+pub use value::{Place, StateText, ValueQuestion};
 
 /// Why a request's questions cannot be read: the caller's input at `param`, or a prompt the template laid out wrong.
 #[derive(Debug)]
@@ -70,11 +79,49 @@ pub(crate) fn no_multiple(id: &str) -> FormatError {
     )
 }
 
-pub fn kind_of(kind: DecisionQuestionType) -> QuestionKind {
+/// The refusal of a question type by a model that chooses among options.
+fn only_d1(id: &str, kind: &str) -> FormatError {
+    FormatError::invalid(
+        format!(
+            "this model answers choice, score and noul questions; `{kind}` is for lfm3-d1 or lfm3-d1-omni"
+        ),
+        format!("questions.{id}.type"),
+    )
+}
+
+/// The question's options are of this kind, unless its answer is a value.
+pub fn kind_of(id: &str, kind: DecisionQuestionType) -> Result<QuestionKind, FormatError> {
     match kind {
-        DecisionQuestionType::Choice => QuestionKind::Choice,
-        DecisionQuestionType::Score => QuestionKind::Score,
-        DecisionQuestionType::Noul => QuestionKind::Noul,
+        DecisionQuestionType::Choice => Ok(QuestionKind::Choice),
+        DecisionQuestionType::Score => Ok(QuestionKind::Score),
+        DecisionQuestionType::Noul => Ok(QuestionKind::Noul),
+        DecisionQuestionType::Number => Err(only_d1(id, "number")),
+        DecisionQuestionType::Box => Err(only_d1(id, "box")),
+        DecisionQuestionType::Boxes => Err(only_d1(id, "boxes")),
+        DecisionQuestionType::Text => Err(only_d1(id, "text")),
+        DecisionQuestionType::Date => Err(only_d1(id, "date")),
+    }
+}
+
+/// Refuses the fields that belong to a `number` or to `boxes` on any other question.
+fn check_fields(
+    id: &str,
+    kind: DecisionQuestionType,
+    question: &DecisionRequestQuestion,
+) -> Result<(), FormatError> {
+    use DecisionQuestionType::{Boxes, Number};
+    let given = [
+        ("range", question.range.is_some(), Number, "number"),
+        ("step", question.step.is_some(), Number, "number"),
+        ("unit", question.unit.is_some(), Number, "number"),
+        ("max", question.max.is_some(), Boxes, "boxes"),
+    ];
+    match given.iter().find(|(_, given, of, _)| *given && *of != kind) {
+        Some((field, _, _, of)) => Err(FormatError::invalid(
+            format!("`{field}` is for a {of} question"),
+            format!("questions.{id}.{field}"),
+        )),
+        None => Ok(()),
     }
 }
 

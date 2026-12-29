@@ -253,6 +253,11 @@ pub fn score_rows_host(
 /// final head hands them over as it computes them instead of returning the whole prompt's.
 pub trait RowScorer: Send + Sync {
     fn score(&self, logits: &Tensor) -> inference_tensor::Result<()>;
+
+    /// Whether it takes the normed hidden states the head reads instead, `(rows, width)`, a forward's all at once.
+    fn reads_hidden(&self) -> bool {
+        false
+    }
 }
 
 /// A [`RowScorer`] the paged metadata can carry.

@@ -131,6 +131,14 @@ async fn run_decision(model: &Model) -> anyhow::Result<(Vec<f32>, usize, usize)>
                 vals.extend(probabilities.values().map(|&v| v as f32));
             }
             DecisionAnswer::Noul { noul } => vals.push(*noul as f32),
+            DecisionAnswer::Estimate { number, .. } => vals.push(*number as f32),
+            DecisionAnswer::Box { found, .. }
+            | DecisionAnswer::Number { found, .. }
+            | DecisionAnswer::Text { found, .. }
+            | DecisionAnswer::Date { found, .. } => vals.push(*found as f32),
+            DecisionAnswer::Boxes { presence, .. } => {
+                vals.extend(presence.iter().map(|&v| v as f32))
+            }
         }
     }
     let n = vals.len();

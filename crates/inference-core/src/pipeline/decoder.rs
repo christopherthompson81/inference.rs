@@ -299,6 +299,7 @@ pub struct DecoderPipeline {
     media: Option<MediaState>,
     // Attention inputs of the last prompt-chunk forward, so a built-in drafter can prefill with them
     last_prompt_attention: StdMutex<Option<(PagedAttentionInputMetadata, FlashParams)>>,
+    row_scorer: Option<inference_nn::logits_reference::RowScorerHandle>,
 }
 
 impl DecoderPipeline {
@@ -398,6 +399,7 @@ impl DecoderPipeline {
             core,
             media,
             last_prompt_attention: StdMutex::new(None),
+            row_scorer: None,
         }
     }
 }
@@ -1873,6 +1875,10 @@ impl Pipeline for DecoderPipeline {
         }
     }
 
+    fn set_row_scorer(&mut self, scorer: Option<inference_nn::logits_reference::RowScorerHandle>) {
+        self.row_scorer = scorer;
+    }
+
     fn begin_layer_capture(&self) -> bool {
         match &self.model {
             DecoderModel::Text(model) => model.begin_layer_capture(),
@@ -2047,7 +2053,8 @@ impl Pipeline for DecoderPipeline {
             )
             .with_recurrent_cache(self.model.cache(), recurrent_batch_kind)
             .with_token_window(token_window.as_ref())
-            .with_sequence_rows(&sequence_rows);
+            .with_sequence_rows(&sequence_rows)
+            .with_row_scorer(self.row_scorer.as_ref());
             let eager_result = inference_quant::with_lora_execution(lora_execution, || {
                 self.model
                     .forward(&input_ids, pixel_values, model_specific_args, &mut ctx)

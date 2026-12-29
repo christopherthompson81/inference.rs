@@ -6,6 +6,8 @@ extend-exclude = [
     "crates/inference-models-speech/src/omnivoice/languages.tsv",
     # words of several languages with their audio tokens
     "crates/inference-models-speech/src/outetts/voices/",
+    # words of many languages that numbers and dates are written with
+    "crates/inference-models-decision/data/words.txt",
     "**/third_party/",
     # FlashAttention-3 sources copied unchanged (see crates/inference-flash-attn-v3/third_party/README.md)
     "crates/inference-flash-attn-v3/hkernel/",
@@ -141,3 +143,5 @@ shll = "shll"
 "layrnorm" = "layrnorm"
 "pre_layrnorm" = "pre_layrnorm"
 "numer_denom_ms" = "numer_denom_ms"
+# Vietnamese for a year, without its accent
+"nam" = "nam"
