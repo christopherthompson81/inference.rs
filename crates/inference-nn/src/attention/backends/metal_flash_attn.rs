@@ -100,7 +100,7 @@ pub fn try_flash_attn_ext_bf16_dk512(
     call_flash_attn_ext_bf16_dk512(
         device.device(),
         &encoder,
-        &Kernels::new(),
+        Kernels::global(),
         (
             q_s.buffer(),
             q.layout().start_offset() * q.dtype().size_in_bytes(),
@@ -248,7 +248,7 @@ pub fn try_flash_attn_ext_vec_bf16_dk512(
     call_flash_attn_ext_vec_bf16_dk512(
         device.device(),
         &encoder,
-        &Kernels::new(),
+        Kernels::global(),
         (
             q_s.buffer(),
             q.layout().start_offset() * q.dtype().size_in_bytes(),

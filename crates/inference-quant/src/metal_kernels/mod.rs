@@ -9,9 +9,9 @@ use candle_metal_kernels::metal::{
 };
 use inference_tensor::DType;
 use objc2_metal::{MTLDevice, MTLSize};
+use std::collections::HashMap;
 use std::os::raw::c_void;
-use std::sync::RwLock;
-use std::{collections::HashMap, sync::OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 pub mod utils;
 use utils::{
@@ -53,79 +53,72 @@ impl<T> From<std::sync::PoisonError<T>> for MetalKernelError {
     }
 }
 
-type Pipelines = HashMap<(String, Option<ConstantValues>), ComputePipeline>;
+fn compile_kernels_at_runtime(device: &Device) -> Result<Library, MetalKernelError> {
+    inference_metal_compile::compile_runtime_library(device, &QUANT_METAL_SOURCE_SET)
+        .map_err(MetalKernelError::CompilationError)
+}
 
-static LIBRARY: OnceLock<Library> = OnceLock::new();
-static GLOBAL_KERNELS: OnceLock<Kernels> = OnceLock::new();
+// A device's registry ID, a function's name and its constants
+type PipelineKey = (u64, String, Option<ConstantValues>);
 
 #[derive(Debug)]
 pub struct Kernels {
-    pipelines: RwLock<Pipelines>,
-}
-
-impl Default for Kernels {
-    fn default() -> Self {
-        Self::new()
-    }
+    libraries: Mutex<HashMap<u64, Library>>,
+    pipelines: RwLock<HashMap<PipelineKey, ComputePipelineState>>,
 }
 
 impl Kernels {
+    /// The process's kernels, whose pipelines each load once.
     pub fn global() -> &'static Self {
-        GLOBAL_KERNELS.get_or_init(Self::new)
+        static GLOBAL: OnceLock<Kernels> = OnceLock::new();
+        GLOBAL.get_or_init(|| Self {
+            libraries: Mutex::default(),
+            pipelines: RwLock::default(),
+        })
     }
 
-    pub fn new() -> Self {
-        let pipelines = RwLock::new(Pipelines::new());
-        Self { pipelines }
-    }
-
-    /// Load the library from precompiled metallib, falling back to runtime compilation if needed.
-    /// If this has been previously loaded it will just fetch it from cache.
+    /// The device's library, precompiled or compiled now; the lock is held meanwhile so it is compiled once.
     #[allow(clippy::const_is_empty)] // KERNELS can be empty when INFERENCE_RS_METAL_PRECOMPILE=0
     pub fn load_library(&self, device: &Device) -> Result<Library, MetalKernelError> {
-        if let Some(lib) = LIBRARY.get() {
-            Ok(lib.clone())
-        } else {
-            // Try to load precompiled metallib first (faster startup)
-            let lib = if !KERNELS.is_empty() {
-                // Load precompiled metallib directly from embedded bytes via DispatchData.
-                // This avoids writing to a temp file, which can fail in sandboxed
-                // environments (e.g. macOS apps distributed via TestFlight).
-                // https://github.com/EricLBuehler/mistral.rs/issues/1897
-                let data = dispatch2::DispatchData::from_static_bytes(KERNELS);
-
-                let raw_lib = device
-                    .as_ref()
-                    .newLibraryWithData_error(&data)
-                    .map_err(|e| {
-                        MetalKernelError::CompilationError(format!(
-                            "Failed to load precompiled metallib: {e}"
-                        ))
-                    })?;
-                Library::new(raw_lib)
-            } else {
-                // Fall back to runtime compilation if precompiled lib is not available
-                // (e.g., when INFERENCE_RS_METAL_PRECOMPILE=0)
-                self.compile_kernels_at_runtime(device)?
-            };
-            Ok(LIBRARY.get_or_init(|| lib).clone())
+        let mut libraries = self.libraries.lock()?;
+        if let Some(lib) = libraries.get(&device.registry_id()) {
+            return Ok(lib.clone());
         }
-    }
+        // Try to load precompiled metallib first (faster startup)
+        let lib = if !KERNELS.is_empty() {
+            // Load precompiled metallib directly from embedded bytes via DispatchData.
+            // This avoids writing to a temp file, which can fail in sandboxed
+            // environments (e.g. macOS apps distributed via TestFlight).
+            // https://github.com/EricLBuehler/mistral.rs/issues/1897
+            let data = dispatch2::DispatchData::from_static_bytes(KERNELS);
 
-    fn compile_kernels_at_runtime(&self, device: &Device) -> Result<Library, MetalKernelError> {
-        inference_metal_compile::compile_runtime_library(device, &QUANT_METAL_SOURCE_SET)
-            .map_err(MetalKernelError::CompilationError)
+            let raw_lib = device
+                .as_ref()
+                .newLibraryWithData_error(&data)
+                .map_err(|e| {
+                    MetalKernelError::CompilationError(format!(
+                        "Failed to load precompiled metallib: {e}"
+                    ))
+                })?;
+            Library::new(raw_lib)
+        } else {
+            // Fall back to runtime compilation if precompiled lib is not available
+            // (e.g., when INFERENCE_RS_METAL_PRECOMPILE=0)
+            compile_kernels_at_runtime(device)?
+        };
+        libraries.insert(device.registry_id(), lib.clone());
+        Ok(lib)
     }
 
     fn load_function(
         &self,
         device: &Device,
-        name: impl ToString,
+        name: &str,
         constants: Option<&ConstantValues>,
     ) -> Result<Function, MetalKernelError> {
         let func = self
             .load_library(device)?
-            .get_function(&name.to_string(), constants)
+            .get_function(name, constants)
             .map_err(|e| MetalKernelError::LoadFunctionError(e.to_string()))?;
         Ok(func)
     }
@@ -139,35 +132,28 @@ impl Kernels {
         self.load_pipeline_with_constants(device, name, None)
     }
 
-    /// Load a kernel pipeline, specializing it with the given Metal function
-    /// constants if any. Cached per (name, constants) so distinct
-    /// specializations don't share a slot. Hot path (no constants): a
-    /// read-lock lookup, no contention.
+    /// Load a kernel pipeline, specializing it with the given Metal function constants if any.
     pub fn load_pipeline_with_constants(
         &self,
         device: &Device,
         name: impl ToString,
         constants: Option<ConstantValues>,
     ) -> Result<ComputePipelineState, MetalKernelError> {
-        let name_str = name.to_string();
-        if constants.is_none() {
-            let pipelines = self.pipelines.read()?;
-            if let Some(pipeline) = pipelines.get(&(name_str.clone(), None)) {
-                return Ok(pipeline.clone());
-            }
-        }
-        let mut pipelines = self.pipelines.write()?;
-        let key = (name_str, constants);
-        if let Some(pipeline) = pipelines.get(&key) {
+        let key = (device.registry_id(), name.to_string(), constants);
+        if let Some(pipeline) = self.pipelines.read()?.get(&key) {
             return Ok(pipeline.clone());
         }
-        let (name, constants) = key;
-        let func = self.load_function(device, &name, constants.as_ref())?;
+        // Built outside the lock so other threads keep dispatching; the first of two equal builds stays.
+        let func = self.load_function(device, &key.1, key.2.as_ref())?;
         let pipeline = device
             .new_compute_pipeline_state_with_function(&func)
             .map_err(|e| MetalKernelError::FailedToCreatePipeline(e.to_string()))?;
-        pipelines.insert((name, constants), pipeline.clone());
-        Ok(pipeline)
+        Ok(self
+            .pipelines
+            .write()?
+            .entry(key)
+            .or_insert(pipeline)
+            .clone())
     }
 }
 
@@ -208,15 +194,14 @@ pub use gguf_raw::*;
 
 #[cfg(test)]
 mod tests {
-    use super::Kernels;
+    use super::compile_kernels_at_runtime;
     use inference_tensor::{Device, Result};
 
     // Precompiled builds compile each file alone, so only this sees one file's names or constants clash with another's
     #[test]
     fn metal_runtime_source_compiles() -> Result<()> {
         let device = Device::new_metal(0)?;
-        Kernels::new()
-            .compile_kernels_at_runtime(device.as_metal_device()?.device())
+        compile_kernels_at_runtime(device.as_metal_device()?.device())
             .map_err(inference_tensor::Error::wrap)?;
         Ok(())
     }

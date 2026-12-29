@@ -414,7 +414,7 @@ pub fn metal_rms_norm_residual(
     inference_quant::metal_kernels::call_rmsnorm_residual(
         device.device(),
         &encoder,
-        &inference_quant::metal_kernels::Kernels::new(),
+        inference_quant::metal_kernels::Kernels::global(),
         dtype,
         (input_storage.buffer(), x_offset),
         (residual_storage.buffer(), res_offset),

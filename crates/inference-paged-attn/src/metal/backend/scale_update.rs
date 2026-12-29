@@ -60,7 +60,7 @@ impl inference_tensor::InplaceOp2 for KvScaleUpdate {
         kernels::call_kv_scale_update(
             dev.device(),
             &encoder,
-            &kernels::Kernels::new(),
+            kernels::Kernels::shared(),
             ty,
             k.buffer(),
             k_layout.start_offset() * k.dtype().size_in_bytes(),

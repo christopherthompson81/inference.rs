@@ -578,7 +578,7 @@ fn try_kv_append_dual_metal(
     inference_quant::metal_kernels::call_kv_append_dual(
         device.device(),
         &encoder,
-        &inference_quant::metal_kernels::Kernels::new(),
+        inference_quant::metal_kernels::Kernels::global(),
         k_src.dtype(),
         k_src_m.buffer(),
         k_src_l.start_offset() * k_src.dtype().size_in_bytes(),
@@ -675,7 +675,7 @@ fn try_kv_append_rotating_metal(
         inference_quant::metal_kernels::call_kv_append_dual(
             device.device(),
             &encoder,
-            &inference_quant::metal_kernels::Kernels::new(),
+            inference_quant::metal_kernels::Kernels::global(),
             k_src.dtype(),
             k_src_m.buffer(),
             k_src_l.start_offset() * k_src.dtype().size_in_bytes(),

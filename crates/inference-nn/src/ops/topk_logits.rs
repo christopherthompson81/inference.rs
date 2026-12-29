@@ -809,7 +809,7 @@ pub fn metal_topk_logits_packed(
     inference_quant::metal_kernels::call_topk_logits_packed(
         device.device(),
         &encoder,
-        &inference_quant::metal_kernels::Kernels::new(),
+        inference_quant::metal_kernels::Kernels::global(),
         dtype,
         input_s.buffer(),
         &block_values_buf,

@@ -493,7 +493,7 @@ pub fn metal_apply_sparse_penalties(
         inference_quant::metal_kernels::call_copy_logits(
             device.device(),
             &encoder,
-            &Kernels::new(),
+            Kernels::global(),
             dtype,
             input_s.buffer(),
             input_l.start_offset() * input.dtype().size_in_bytes(),
@@ -506,7 +506,7 @@ pub fn metal_apply_sparse_penalties(
     inference_quant::metal_kernels::call_apply_sparse_penalties(
         device.device(),
         &encoder,
-        &inference_quant::metal_kernels::Kernels::new(),
+        inference_quant::metal_kernels::Kernels::global(),
         dtype,
         &out_buf,
         tok_s.buffer(),
