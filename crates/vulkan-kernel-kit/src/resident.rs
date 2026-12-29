@@ -27,9 +27,15 @@ const RESIDENCY_ITERATIONS: u32 = 4096;
 // a grid this much slower than one workgroup a unit has run past what fits
 #[cfg(feature = "residency")]
 const RESIDENCY_STEP: f64 = 1.5;
-// the probe's best of this many timings a grid
+// the timings a grid the probe compares
 #[cfg(feature = "residency")]
-const RESIDENCY_ROUNDS: usize = 3;
+const RESIDENCY_ROUNDS: usize = 7;
+// dispatches thrown away first: a new pipeline's first two report a fraction of their time on RADV
+#[cfg(feature = "residency")]
+const RESIDENCY_WARMUP: usize = 2;
+// probes tried for two in a row that agree
+#[cfg(feature = "residency")]
+const RESIDENCY_PROBES: usize = 4;
 // a push value the probe's chain never reaches, so it never writes
 #[cfg(feature = "residency")]
 const NEVER: u32 = u32::MAX;
@@ -45,6 +51,9 @@ pub(crate) const NVIDIA_VENDOR_ID: u32 = 0x10de;
 const WARP: u32 = 32;
 #[cfg(feature = "residency")]
 const CACHE_DIR: &str = "vulkan-kernel-kit";
+// raised when the probe changes, so that what an earlier one measured is not read
+#[cfg(feature = "residency")]
+const PROBE_VERSION: u32 = 2;
 
 /// A compute unit's limits on the workgroups it holds at once.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,8 +126,14 @@ impl Device {
         self.unit_limits
             .get_or_init(|| {
                 let residency = self.cached_residency().or_else(|| {
-                    let measured = measure_residency(self).ok().filter(|r| !r.is_empty())?;
-                    self.cache_residency(&measured);
+                    let (measured, settled) = settled(|| measure_residency(self)).ok()?;
+                    if measured.is_empty() {
+                        return None;
+                    }
+                    // a busy GPU's probes disagree: a later process, finding no file, asks again
+                    if settled {
+                        self.cache_residency(&measured);
+                    }
                     Some(measured)
                 })?;
                 Some(UnitLimits {
@@ -149,7 +164,7 @@ impl Device {
             .collect();
         crate::pipeline::user_cache().map(|dir| {
             dir.join(CACHE_DIR).join(format!(
-                "residency-{:x}-{name}-{:x}.txt",
+                "residency{PROBE_VERSION}-{:x}-{name}-{:x}.txt",
                 properties.vendor_id, properties.driver_version
             ))
         })
@@ -202,6 +217,28 @@ impl Pipeline {
     }
 }
 
+// `probe`'s result once two in a row agree, or its last after RESIDENCY_PROBES; and whether they agreed
+#[cfg(feature = "residency")]
+fn settled<T: PartialEq>(mut probe: impl FnMut() -> Result<T>) -> Result<(T, bool)> {
+    let mut last = probe()?;
+    for _ in 1..RESIDENCY_PROBES {
+        let next = probe()?;
+        if next == last {
+            return Ok((next, true));
+        }
+        last = next;
+    }
+    Ok((last, false))
+}
+
+// a dispatch's time undisturbed, of several timings: near the fastest, since other work on the GPU only adds to them,
+// but not the fastest, which on RADV is now and then a fraction of the time taken
+#[cfg(feature = "residency")]
+fn undisturbed(mut times: [f64; RESIDENCY_ROUNDS]) -> f64 {
+    times.sort_by(f64::total_cmp);
+    times[1]
+}
+
 #[cfg(feature = "residency")]
 /// Workgroups of 32 invocations holding each probe size of shared memory that fit on a compute unit at once: a chain
 /// timed at k workgroups a unit steps up once k passes what fits.
@@ -231,21 +268,27 @@ pub(crate) fn measure_residency(device: &Arc<Device>) -> Result<Vec<(u32, u32)>>
             .build_all(device, &[spec])?
             .pop()
             .expect("a pipeline a spec");
-        let time = |k: u32| -> Result<f64> {
-            let mut best = f64::INFINITY;
-            for _ in 0..RESIDENCY_ROUNDS {
-                device.submit(|r| {
-                    r.mark(&timer, 0);
-                    pipeline.dispatch(r, &[out.buffer], &push, [units * k, 1, 1]);
-                    r.mark(&timer, 1);
-                    r.retain(out.clone());
-                    Ok(())
-                })?;
-                device.synchronize()?;
-                best = best.min(timer.read()?[1]);
-            }
-            Ok(best)
+        let run = |k: u32| -> Result<f64> {
+            device.submit(|r| {
+                r.mark(&timer, 0);
+                pipeline.dispatch(r, &[out.buffer], &push, [units * k, 1, 1]);
+                r.mark(&timer, 1);
+                r.retain(out.clone());
+                Ok(())
+            })?;
+            device.synchronize()?;
+            Ok(timer.read()?[1])
         };
+        let time = |k: u32| -> Result<f64> {
+            let mut times = [0.0; RESIDENCY_ROUNDS];
+            for time in &mut times {
+                *time = run(k)?;
+            }
+            Ok(undisturbed(times))
+        };
+        for _ in 0..RESIDENCY_WARMUP {
+            run(1)?;
+        }
         let one = time(1)?;
         let mut fit = RESIDENCY_MAX;
         for k in 2..=RESIDENCY_MAX {
@@ -287,7 +330,10 @@ mod tests {
         };
         eprintln!("{limits:?}");
         assert!(!limits.residency.is_empty());
-        assert_eq!(device.cached_residency().as_ref(), Some(&limits.residency));
+        // none is kept while other work on the GPU disturbs the probe
+        if let Some(cached) = device.cached_residency() {
+            assert_eq!(cached, limits.residency);
+        }
         let Some(&(bytes, fit)) = limits.residency.iter().max_by_key(|r| r.0) else {
             unreachable!("non-empty")
         };
@@ -363,12 +409,36 @@ mod tests {
         unsafe { pipeline.destroy(device.raw()) };
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(before, None, "nothing was measured yet");
-        assert_eq!(stored, measured);
+        assert!(measured || !stored);
         assert_eq!(
             after.is_some(),
             measured && device.executable_properties.is_some(),
             "an unknown count is asked again once the limits are measured"
         );
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "residency"))]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn a_probe_settles_once_two_in_a_row_agree() -> Result<()> {
+        let run = |results: [u32; RESIDENCY_PROBES]| {
+            let mut results = results.into_iter();
+            settled(|| Ok(results.next().expect("no more probes than allowed")))
+        };
+        assert_eq!(run([2, 2, 9, 9])?, (2, true));
+        assert_eq!(run([1, 2, 2, 9])?, (2, true));
+        // apart, two that agree may both be chance
+        assert_eq!(run([2, 1, 2, 3])?, (3, false));
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_timing_is_not_the_undisturbed_one() {
+        let times = [139.0, 16.5, 141.0, 280.0, 139.5, 140.0, 410.0];
+        assert_eq!(undisturbed(times), 139.0);
     }
 }
