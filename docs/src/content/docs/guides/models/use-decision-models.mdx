@@ -42,7 +42,7 @@ inference serve --format gguf -m <repo or folder> -f <file>.gguf
 
 `lfm2-d1` chooses each question's labels from its type and keys (a choice's single-letter keys, else `A`, `B`, ...; a score's level digits; `yes` / `no` for a noul) and scores each by its best spelling. It and `vllm-d3` accept a null `state`.
 
-`lfm3-d1` (LiquidAI's d1-2B, e.g. `LiquidAI/d1-2B-GGUF`) asks as `lfm2-d1` does; a `score` is its median level, not the expected one. Its full-attention layers read the prompt both ways, so the whole prompt runs in one pass and the server keeps no prefix cache for it. It also answers a `choice` with `multiple`, where any number of the options may hold, estimates a `number` within a `range`, reads a `text`, a `number` or a `date` from the state, and finds a `box` or several `boxes` in a picture (below). `lfm3-d1-omni` (d1-Omni-2B) is the same over LFM3-Omni and also hears audio clips (below). The [LFM Open License](/guides/models/model-family-notes/#lfm3) limits the commercial use of both.
+`lfm3-d1` (LiquidAI's d1-2B, e.g. `LiquidAI/d1-2B-GGUF`) asks as `lfm2-d1` does; a `score` is its median level, not the expected one, unless the request asks otherwise (below). Its full-attention layers read the prompt both ways, so the whole prompt runs in one pass and the server keeps no prefix cache for it. It also answers a `choice` with `multiple`, where any number of the options may hold, estimates a `number` within a `range`, reads a `text`, a `number` or a `date` from the state, and finds a `box` or several `boxes` in a picture (below). `lfm3-d1-omni` (d1-Omni-2B) is the same over LFM3-Omni and also hears audio clips (below). The [LFM Open License](/guides/models/model-family-notes/#lfm3) limits the commercial use of both.
 
 `clef` (its own `clef` architecture over Qwen3.5) decides every question of a request together: one prompt lists them all, and a joint head scores each option from the question and option spans of that prompt. Like `kev`, it answers decisions only.
 
@@ -123,15 +123,32 @@ Each question has a `type`, its `instructions` (text, or any JSON value), and `c
 - `text`, `date`, and `number` without a `range` (`lfm3-d1` and `lfm3-d1-omni` only): no criteria. The model points at the part of the `state` that answers the instructions, or at nothing: `{"type": "date", "instructions": "When is the invoice due?"}`. A number may have a `unit`, which the prompt names. An answer runs over at most 512 tokens of the state, a number or date over at most 32; pictures and clips are not read from.
 - `box` and `boxes` (`lfm3-d1` and `lfm3-d1-omni` only): no criteria; the instructions say what to look for, one thing or every instance of it, in the request's picture, of which there has to be exactly one: `{"type": "boxes", "instructions": "Every signature.", "max": 4}`. An optional `max` for `boxes`, 1 to 16 (16 by default), is the most instances read; fewer take a shorter prompt.
 
-A `state` that is not a string reaches the model as JSON text. Questions are answered independently, and a request's questions batch together.
+A `state` that is not a string reaches the model as JSON text. Questions are answered independently, unless `set_size` says otherwise, and a request's questions batch together.
+
+### Options of a request
+
+`lfm3-d1` and `lfm3-d1-omni` take three more fields beside `state` and `questions`, which hold for the whole request; other models refuse them:
+
+- `score_readout`: how every `score` is read from its probabilities: `median` (the default, the first level by which half of the probability is reached), `mean` (the expected level, which can fall between two) or `argmax` (the most probable level). The probabilities stay as they are.
+- `abstain_below`: a share over 0 and at most 1. A `choice` that offers "I don't know" picks it when none of the other options has at least this share of the probability of the others together, even when the model holds another option more likely; `confidence` is then the probability of "I don't know". An option counts as that when its description, or its key where it has none, reads `I don't know` or `I do not know`, with or without `the answer` after it. A choice without such an option is not changed, nor one with `multiple`.
+- `set_size`: how many questions share one prompt, 1 by default. The state is then read once per set rather than once per question, which is faster where the state is long. The questions of a set are hidden from each other but not from the state, so an answer moves a little with the questions beside it, and with their order. LiquidAI's own code reads 16 together unless told otherwise, llama.cpp up to 16.
+
+```json
+{"state": "The parcel was sent on Monday and has not come.",
+ "score_readout": "mean", "abstain_below": 0.6, "set_size": 16,
+ "questions": {
+   "urgency": {"type": "score", "instructions": "How urgent is it?", "criteria": ["can wait", "this week", "today"]},
+   "carrier": {"type": "choice", "instructions": "Who shipped it?",
+               "criteria": {"ups": "UPS", "dhl": "DHL", "unknown": "I don't know"}}}}
+```
 
 ## Answers
 
 `answers` maps each question id to its answer, in the request's order:
 
-- `choice`: `choice` (the most probable option), `probabilities` (one per option, summing to 1) and `confidence` (from 0, every option equally likely, to 1). laya and Julia-1 report one minus the normalized entropy; the chat models TypeSafe's formulas, `(p_max - 1/k) / (1 - 1/k)` for a choice and, for a score, one minus the mean distance to the most probable level relative to a uniform distribution's.
+- `choice`: `choice` (the most probable option), `probabilities` (one per option, summing to 1) and `confidence` (from 0, every option equally likely, to 1). laya and Julia-1 report one minus the normalized entropy; the chat models TypeSafe's formulas, `(p_max - 1/k) / (1 - 1/k)` for a choice and, for a score, one minus the mean distance to the most probable level relative to a uniform distribution's. For `lfm3-d1` and `lfm3-d1-omni` it is the probability of the option or level that is most probable, as in LiquidAI's own code.
 - `choice` with `multiple`: `choices` (the options that hold, those with a probability of at least 0.5; it can be empty) and `probabilities` (one per option, each on its own, so they need not sum to 1). There is no `confidence`.
-- `score`: `score` (the expected level index, which can fall between two levels), `legend` (each level's description), `probabilities` and `confidence`.
+- `score`: `score` (the expected level index, which can fall between two levels; `lfm3-d1` gives the median level, or what `score_readout` asks for), `legend` (each level's description), `probabilities` and `confidence`.
 - `noul`: `noul`, the probability that the statement holds.
 - `number`: `number`, the median estimate; `interval`, the values between which it lies with a probability of 80%; and the question's `unit`, or `null`. There are no probabilities.
 - `text`, and `number` or `date` read from the state: `found`, the probability that the state has an answer; `text`, the state's own characters, and `span`, where they start and end, counted in characters of the state as the prompt has it. Both are `null` when the model has no answer: when `found` is below 0.5, or was before its calibration (so a `number` can have a `found` of 0.6 and no answer). In a `state` that is not a string, an answer within one string value also has its `path`, a JSON pointer such as `/lines/0/item`, and `text` has the string's characters rather than their escapes. `number` is the number those characters write, with the question's `unit`, else the percent sign or currency beside it; `date` is an ISO 8601 date (see below).

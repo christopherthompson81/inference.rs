@@ -620,6 +620,26 @@ impl FeedForward {
     }
 }
 
+/// The mask of a prompt of `tokens` that ends in `groups`, each of which reads itself and what comes before them all.
+fn grouped_sight(tokens: usize, groups: &[usize], dtype: DType, device: &Device) -> Result<Tensor> {
+    let shared = tokens
+        .checked_sub(groups.iter().sum())
+        .ok_or_else(|| inference_tensor::Error::msg("the groups are longer than the prompt"))?;
+    let mut mask = vec![0f32; tokens * tokens];
+    let mut start = shared;
+    for group in groups {
+        let end = start + group;
+        for row in mask[start * tokens..end * tokens].chunks_exact_mut(tokens) {
+            row[shared..start].fill(f32::NEG_INFINITY);
+            row[end..].fill(f32::NEG_INFINITY);
+        }
+        start = end;
+    }
+    Tensor::from_vec(mask, (tokens, tokens), &Device::Cpu)?
+        .to_dtype(dtype)?
+        .to_device(device)
+}
+
 /// What a layer's tokens may attend to.
 #[derive(Clone, Copy)]
 struct Sight<'a> {
@@ -1706,8 +1726,11 @@ impl Model {
                 );
             }
             let tokens = x.dim(1)?;
-            let all = Tensor::zeros((tokens, tokens), x.dtype(), x.device())?;
-            DeviceMappedMask::new(AttentionMask::Custom(all), &*self.mapper)?
+            let sight = match ctx.prompt_groups() {
+                [] => Tensor::zeros((tokens, tokens), x.dtype(), x.device())?,
+                groups => grouped_sight(tokens, groups, x.dtype(), x.device())?,
+            };
+            DeviceMappedMask::new(AttentionMask::Custom(sight), &*self.mapper)?
         } else {
             mask(None)?
         };
@@ -2014,7 +2037,27 @@ impl AnyMoeBaseModelMixin for Model {}
 
 #[cfg(test)]
 mod tests {
-    use super::{PackedShortConvShape, packed_short_conv_ranges};
+    use inference_tensor::{DType, Device};
+
+    use super::{PackedShortConvShape, grouped_sight, packed_short_conv_ranges};
+
+    #[test]
+    fn a_group_of_a_prompt_reads_itself_and_what_all_share() {
+        let mask = grouped_sight(6, &[1, 2], DType::F32, &Device::Cpu).unwrap();
+        let sees = mask.to_vec2::<f32>().unwrap().into_iter().map(|row| {
+            let row = row.into_iter().map(|bias| match bias {
+                0.0 => 'x',
+                f32::NEG_INFINITY => '.',
+                _ => '?',
+            });
+            row.collect::<String>()
+        });
+        assert_eq!(
+            sees.collect::<Vec<_>>(),
+            ["xxxxxx", "xxxxxx", "xxxxxx", "xxxx..", "xxx.xx", "xxx.xx"]
+        );
+        assert!(grouped_sight(2, &[1, 2], DType::F32, &Device::Cpu).is_err());
+    }
 
     fn shape() -> PackedShortConvShape {
         PackedShortConvShape {

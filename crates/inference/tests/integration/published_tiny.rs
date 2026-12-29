@@ -1140,6 +1140,181 @@ async fn lfm3_d1_estimates_a_number_in_its_range() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The options of a request change what is made of a question's probabilities, which stay as they are.
+#[tokio::test]
+async fn lfm3_d1_reads_scores_and_choices_as_the_request_asks() -> anyhow::Result<()> {
+    const ASKED: [&str; 5] = ["who?", "which?", "by what?", "a or b?", "from where?"];
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let gguf = lfm3_d1_gguf(&[])?;
+    let Some(&device) = devices().first() else {
+        return Ok(());
+    };
+    let model = load_gguf(gguf.path(), device, false).await?;
+    let read = async |asked: &str, options: Value| {
+        let mut request = json!({"state": "a box", "questions": {
+            "level": {"type": "score", "instructions": "how late?", "criteria": ["a", "b", "c", "d"]},
+            "carrier": {"type": "choice", "instructions": asked, "criteria": {
+                "z": "I don't know", "x": null, "y": null,
+            }},
+        }});
+        let options = options.as_object().cloned().unwrap_or_default();
+        request.as_object_mut().unwrap().extend(options);
+        let answers = model.decide(serde_json::from_value(request)?).await?;
+        let DecisionAnswer::Score {
+            score,
+            probabilities: levels,
+            ..
+        } = &answers.answers["level"]
+        else {
+            panic!("{answers:?}");
+        };
+        let DecisionAnswer::Choice {
+            choice,
+            confidence,
+            probabilities,
+        } = &answers.answers["carrier"]
+        else {
+            panic!("{answers:?}");
+        };
+        assert_eq!(*confidence, probabilities[choice]);
+        let levels = levels.values().copied().collect::<Vec<_>>();
+        let known = probabilities["x"].max(probabilities["y"]);
+        anyhow::Ok((
+            *score,
+            levels,
+            choice.clone(),
+            known / (1.0 - probabilities["z"]),
+        ))
+    };
+    let (median, levels, ..) = read(ASKED[0], json!({})).await?;
+    let mean = levels.iter().enumerate().map(|(i, p)| i as f64 * p);
+    let mean = mean.sum::<f64>();
+    let most = (0..levels.len()).max_by(|&a, &b| levels[a].total_cmp(&levels[b]));
+    let half = |level: &usize| levels[..=*level].iter().sum::<f64>() >= 0.5;
+    assert_eq!(Some(median), (0..levels.len()).find(half).map(|i| i as f64));
+    let (got, same, ..) = read(ASKED[0], json!({"score_readout": "mean"})).await?;
+    assert_eq!(same, levels);
+    assert!(
+        (got - mean).abs() < 1e-9 && (mean - median).abs() > 1e-3,
+        "{got} {mean}"
+    );
+    let (got, ..) = read(ASKED[0], json!({"score_readout": "argmax"})).await?;
+    assert_eq!(Some(got), most.map(|i| i as f64));
+
+    let mut chosen = 0;
+    for asked in ASKED {
+        let (_, _, choice, share) = read(asked, json!({})).await?;
+        if choice == "z" {
+            continue;
+        }
+        chosen += 1;
+        let (_, _, below, _) = read(asked, json!({"abstain_below": share + 0.01})).await?;
+        let (_, _, above, _) = read(asked, json!({"abstain_below": share - 0.01})).await?;
+        assert_eq!((below.as_str(), &above), ("z", &choice), "{asked}");
+    }
+    assert!(chosen > 0, "it never knows, which tests nothing");
+    Ok(())
+}
+
+/// The questions of a set share one prompt, after one state: each is hidden from the others in full attention, which
+/// no longer gives the answers of the same prompt read whole, nor those of each question alone.
+#[tokio::test]
+async fn lfm3_d1_reads_a_set_of_questions_in_one_prompt() -> anyhow::Result<()> {
+    const TOLERANCE: f64 = 2e-3;
+    const TEMPLATE: &str = "tokenizer.chat_template.systemone";
+    const ASK: &str = "\n\nyes or no?<|im_end|>\n<|im_start|>assistant\n!";
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let plain = lfm3_d1_gguf(&[])?;
+    let gguf = tempfile::tempdir()?;
+    edited_gguf(
+        &plain.path().join(GGUF),
+        &gguf.path().join(GGUF),
+        |metadata, _| {
+            let GgufValue::String(template) = &metadata[TEMPLATE] else {
+                panic!("the template is text");
+            };
+            let template = template.replace("\n{% endif %}", "\nQUESTION:\n{% endif %}");
+            metadata.insert(TEMPLATE.into(), GgufValue::String(template));
+            Ok(())
+        },
+    )?;
+    let questions = json!({
+        "a": {"type": "noul", "instructions": "late?"},
+        "b": {"type": "noul", "instructions": "is it torn?"},
+        "c": {"type": "text", "instructions": "what?"},
+        "d": {"type": "noul", "instructions": "wet?"},
+    });
+    let mut seen: Vec<Vec<f64>> = Vec::new();
+    for device in devices() {
+        for paged in [false, true] {
+            let model = load_gguf(gguf.path(), device, paged).await?;
+            let read = async |questions: &Value, size: Option<usize>| {
+                let mut request = json!({"state": "a box", "questions": questions});
+                if let Some(size) = size {
+                    request["set_size"] = json!(size);
+                }
+                let response = model.decide(serde_json::from_value(request)?).await?;
+                let values = response.answers.values().map(|answer| match answer {
+                    DecisionAnswer::Noul { noul } => *noul,
+                    DecisionAnswer::Text { found, .. } => *found,
+                    other => panic!("{other:?}"),
+                });
+                anyhow::Ok((
+                    values.collect::<Vec<_>>(),
+                    response.usage.input_tokens as usize,
+                ))
+            };
+            let far = |a: &[f64], b: &[f64]| {
+                let apart = a.iter().zip(b).map(|(a, b)| (a - b).abs());
+                apart.fold(0.0, f64::max)
+            };
+            let asked = format!("{device:?} paged={paged}");
+            let (alone, alone_tokens) = read(&questions, None).await?;
+            assert_eq!(read(&questions, Some(1)).await?.1, alone_tokens);
+            let (set, set_tokens) = read(&questions, Some(4)).await?;
+            assert!(set_tokens < alone_tokens, "{asked}");
+            assert!(
+                far(&alone, &set) > 5.0 * TOLERANCE,
+                "{asked}: {alone:?} {set:?}"
+            );
+
+            // the second set starts over from the state
+            let (pairs, _) = read(&questions, Some(2)).await?;
+            let last = json!({"c": questions["c"], "d": questions["d"]});
+            let (last, _) = read(&last, Some(2)).await?;
+            assert!(
+                far(&pairs[2..], &last) < TOLERANCE,
+                "{asked}: {pairs:?} {last:?}"
+            );
+
+            let nouls = json!({"a": questions["a"], "b": questions["b"]});
+            let (two, tokens) = read(&nouls, Some(2)).await?;
+            let first = format!("<|im_start|>user\na box\nQUESTION:\nlate?{ASK}");
+            let ids = token_ids(&model, &format!("{first}QUESTION:\nis it torn?{ASK}")).await?;
+            assert_eq!(tokens, ids.len(), "{asked}");
+            let logits = prompt_logits(&model, &ids).await?;
+            let vocab = logits.len() / ids.len();
+            let whole = [token_ids(&model, &first).await?.len(), ids.len()].map(|end| {
+                let row = &logits[(end - 1) * vocab..][..vocab];
+                1.0 / (1.0 + f64::from(row[D1_NO] - row[D1_YES]).exp())
+            });
+            assert!(
+                far(&two, &whole) > 5.0 * TOLERANCE,
+                "{asked}: {two:?} {whole:?}"
+            );
+            seen.push(set);
+        }
+    }
+    for set in &seen {
+        let same = set.iter().zip(&seen[0]);
+        assert!(
+            same.clone().all(|(a, b)| (a - b).abs() < 10.0 * TOLERANCE),
+            "{seen:?}"
+        );
+    }
+    Ok(())
+}
+
 /// A value read from the state runs between the tokens that the hidden rows of `start:` and `end:` score highest, and
 /// the first row stands for no answer. The head writes the hidden states out, so the test scores the rows itself.
 #[tokio::test]

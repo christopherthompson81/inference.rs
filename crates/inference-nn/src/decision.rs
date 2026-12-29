@@ -521,6 +521,11 @@ impl LabelFamily {
         self == Self::Lfm3D1
     }
 
+    /// The confidence of a choice or a score is the probability of its answer, not TypeSafe's per-type formulas.
+    pub fn plain_confidence(self) -> bool {
+        self == Self::Lfm3D1
+    }
+
     /// The prompt reads without a state, for example to ask about images only.
     pub fn accepts_null_state(self) -> bool {
         matches!(

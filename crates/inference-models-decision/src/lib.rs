@@ -2,7 +2,7 @@
 //! answer. The engine runs the passes; this crate knows what goes in and what comes out.
 
 use inference_nn::decision::QuestionKind;
-use inference_protocol::openai::{DecisionQuestionType, DecisionRequestQuestion};
+use inference_protocol::openai::{DecisionQuestionType, DecisionRequest, DecisionRequestQuestion};
 use serde_json::Value;
 
 mod boxes;
@@ -123,6 +123,37 @@ fn check_fields(
         )),
         None => Ok(()),
     }
+}
+
+/// Checks the options of a request, which only a model that takes `typed` questions has.
+pub fn check_options(request: &DecisionRequest, typed: bool) -> Result<(), FormatError> {
+    let given = [
+        ("score_readout", request.score_readout.is_some()),
+        ("abstain_below", request.abstain_below.is_some()),
+        ("set_size", request.set_size.is_some()),
+    ];
+    if let Some((option, _)) = given.iter().find(|(_, given)| *given && !typed) {
+        return Err(FormatError::invalid(
+            format!("`{option}` is for lfm3-d1 or lfm3-d1-omni"),
+            *option,
+        ));
+    }
+    if request
+        .abstain_below
+        .is_some_and(|share| !(share > 0.0 && share <= 1.0))
+    {
+        return Err(FormatError::invalid(
+            "`abstain_below` must be over 0 and at most 1",
+            "abstain_below",
+        ));
+    }
+    if request.set_size == Some(0) {
+        return Err(FormatError::invalid(
+            "`set_size` must be at least 1",
+            "set_size",
+        ));
+    }
+    Ok(())
 }
 
 /// The index of the largest probability, the first among equals as numpy's and C++'s argmax take it.

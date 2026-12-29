@@ -69,6 +69,14 @@ class DecisionQuestionType(str, Enum):
     BOXES = "boxes"
 
 
+class DecisionScoreReadout(str, Enum):
+    """How a `score` is read from the probabilities of its levels."""
+
+    MEDIAN = "median"
+    MEAN = "mean"
+    ARGMAX = "argmax"
+
+
 class DiarizationResponseFormat(str, Enum):
     """What a diarization answers with."""
 
@@ -1446,11 +1454,14 @@ class DecisionFoundBox:
 class DecisionRequest:
     """Decision request: typed questions about a state, each answered by a decision model in one pass. It takes the shape of TypeSafe's System One API, which `/v1/systemone` also serves."""
 
+    abstain_below: float | None = None
     assets: dict[str, Any] | None = None
     files: list[str] | None = None
     images: list[str] | None = None
     model: str | None = None
     questions: dict[str, Any]
+    score_readout: DecisionScoreReadout | None = None
+    set_size: int | None = None
     state: dict[str, Any]
 
 
