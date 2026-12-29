@@ -161,7 +161,7 @@ pub struct Device {
     // immutable physical-device unit counts cached on first query to avoid per-dispatch Vulkan property queries
     compute_units: std::sync::OnceLock<Option<u32>>,
     unit_threads: std::sync::OnceLock<Option<u32>>,
-    // the compute unit's limits, probed on first ask (see `Device::unit_limits`)
+    // the compute unit's limits, probed on first `Device::unit_limits`
     #[cfg(feature = "residency")]
     pub(crate) unit_limits: std::sync::OnceLock<Option<crate::UnitLimits>>,
 }
