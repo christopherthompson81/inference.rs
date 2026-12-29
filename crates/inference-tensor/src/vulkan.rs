@@ -1693,6 +1693,39 @@ pub fn paged_cache_write(
     }
 }
 
+/// The rows a quantized cache holds for each `block_tables` row's sequence, end to end and rotated back: f32 keys and
+/// values `(tokens, kv_heads, head_size)`, sequence s's from `starts[s]` to `starts[s + 1]`.
+pub fn paged_gather_quant(
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    block_tables: &Tensor,
+    starts: &Tensor,
+    tokens: usize,
+    head_size: usize,
+) -> Result<(Tensor, Tensor)> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::paged_gather_quant(
+        key_cache,
+        value_cache,
+        block_tables,
+        starts,
+        tokens,
+        head_size,
+    );
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (
+            key_cache,
+            value_cache,
+            block_tables,
+            starts,
+            tokens,
+            head_size,
+        );
+        Err(crate::Error::NotCompiledWithVulkanSupport)
+    }
+}
+
 /// Fused attention: softmax(`scale` q k^T + `mask`) v over `q` `(batch, heads, positions, head_size)` and `k`, `v`
 /// `(batch, kv_heads, keys, head_size)` of one float dtype (summed in f32), `mask` additive and broadcast from
 /// `(positions, keys)`; `causal` lets the kernel skip keys past each position's diagonal, which the mask must hide as

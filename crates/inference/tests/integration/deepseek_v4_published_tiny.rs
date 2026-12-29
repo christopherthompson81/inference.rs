@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 use inference::PagedCacheType;
 use inference::{IsqType, Model, ModelDType, PagedAttentionMetaBuilder, TextModelBuilder};
 use inference_models_deepseek::deepseek_v4::{DeepseekV4, DeepseekV4Config};
@@ -96,7 +96,7 @@ const Q8_0_TOL: f32 = 3e-1;
 // FP8 weights reload as f32, and Q8_0 kernels round the activations that differ in their last bits
 const Q8_0_DECODE_TOL: f32 = 1e-3;
 // 8-bit K/V moves the sparse attention's picks a little further than f32 K/V on CUDA does
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 const QUANTIZED_KV_TOL: f32 = 2e-1;
 #[cfg(feature = "cuda")]
 const DECODED_CUDA_TOL: f32 = 1e-3;
@@ -696,6 +696,28 @@ async fn published_layout_vulkan_matches_transformers() -> anyhow::Result<()> {
         return Ok(());
     }
     check_on_gpu("vulkan:0", VULKAN_TOL, DECODED_VULKAN_TOL).await
+}
+
+#[cfg(feature = "vulkan")]
+#[tokio::test]
+async fn quantized_kv_on_vulkan_matches_transformers() -> anyhow::Result<()> {
+    if Device::new_vulkan(0).is_err() {
+        return Ok(());
+    }
+    let tiny = build_tiny(ExpertDtype::Fp4, DENSE_TOPK)?;
+    let reference = reference(ExpertDtype::Fp4, DENSE_TOPK, tiny.published.path())?;
+    let cache = PagedCacheType::Quant { k: 8, v: 8 };
+    let paged = PagedAttentionMetaBuilder::default().with_paged_cache_type(cache);
+    let model = TextModelBuilder::new(tiny.published.path().to_string_lossy())
+        .with_dtype(ModelDType::F32)
+        .with_device("vulkan:0")
+        .with_paged_attn(paged.build()?)
+        .build()
+        .await?;
+    let label = format!("deepseek_v4 fp4 vulkan, K/V {cache}");
+    let tol = QUANTIZED_KV_TOL;
+    assert_matches_reference_logits(&label, &model, &prompt(), &reference, tol).await?;
+    Ok(())
 }
 
 #[tokio::test]

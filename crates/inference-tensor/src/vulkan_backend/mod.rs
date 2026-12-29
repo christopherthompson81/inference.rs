@@ -4892,6 +4892,65 @@ pub(crate) fn paged_cache_write(
         .map_err(vk_err)
 }
 
+pub(crate) fn paged_gather_quant(
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    block_tables: &Tensor,
+    starts: &Tensor,
+    tokens: usize,
+    head_size: usize,
+) -> Result<(Tensor, Tensor)> {
+    let shape = cache_shape(key_cache, value_cache, head_size)?;
+    let (sequences, table_width) = block_tables.dims2()?;
+    if starts.dims1()? != sequences + 1 {
+        crate::bail!(
+            "{sequences} sequences' rows gathered with starts {:?}",
+            starts.shape()
+        );
+    }
+    let on_device = |t: &Tensor| -> Result<Tensor> {
+        t.to_device(key_cache.device())?
+            .to_dtype(DType::U32)?
+            .contiguous()
+    };
+    let (tables, starts) = (on_device(block_tables)?, on_device(starts)?);
+    let (kc, vc) = (
+        bound(key_cache, key_cache.dtype())?,
+        bound(value_cache, value_cache.dtype())?,
+    );
+    let (tb, sb) = (bound(&tables, DType::U32)?, bound(&starts, DType::U32)?);
+    let device = key_cache.device().as_vulkan_device()?.clone();
+    let count = tokens * shape.kv_heads * head_size;
+    let out = || -> Result<VulkanStorage> {
+        Ok(VulkanStorage {
+            buffer: Arc::new(device.buffer(count * 4)?),
+            device: device.clone(),
+            count,
+            dtype: DType::F32,
+        })
+    };
+    let (keys, values) = (out()?, out()?);
+    device
+        .context
+        .record(|r| {
+            r.kv_gather(&inference_vulkan::KvGather {
+                shape,
+                sequences,
+                tokens,
+                key_cache: &kc.0,
+                value_cache: &vc.0,
+                block_tables: (&tb.0, tb.1),
+                table_width,
+                starts: (&sb.0, sb.1),
+                key_out: &keys.buffer,
+                value_out: &values.buffer,
+            })
+        })
+        .map_err(vk_err)?;
+    let rows = (tokens, shape.kv_heads, head_size);
+    Ok((tensor_of(keys, rows), tensor_of(values, rows)))
+}
+
 // `rows` `(tokens, heads, row)` into a head-major float cache `(pages, heads, block_size, row)` at the i64 slots
 fn paged_rows_write(rows: &Tensor, cache: &Tensor, slot_mapping: &Tensor) -> Result<()> {
     let (_, heads, block_size, row) = cache.dims4()?;

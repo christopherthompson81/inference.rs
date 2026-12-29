@@ -407,6 +407,7 @@ inference_tensor::gpu_cases!(
         vulkan_quantized_cache_scores_as_its_dequantized_rows,
         vulkan_qsa_rows_attend_their_kept_cells,
         vulkan_quantized_cache_rows_match_the_cpu,
+        vulkan_gathers_quantized_rows_of_ragged_sequences,
     ]
 );
 
@@ -1185,6 +1186,9 @@ fn vulkan_quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
     for head in [128, 256] {
         quantized_cache_case(&vk, head)?;
     }
+    for head in [64, 128, 256] {
+        quantized_cache_scores_case(&vk, (HEADS, KV_HEADS, head), 300)?;
+    }
     Ok(())
 }
 
@@ -1608,9 +1612,9 @@ fn quantized_cache_scores_as_its_dequantized_rows() -> Result<()> {
     Ok(())
 }
 
-// A device's quantized caches against dense attention on the CPU over their dequantized rows: decode (softcap, ALiBi
-// and sinks included), the gather a prompt reads, and a block copy; scattered slots, a skipped one, K and V at other
-// widths
+// A device's quantized caches against dense attention on the CPU over their dequantized rows: decode (softcap, sinks
+// and, except on Vulkan, ALiBi), the gather a prompt reads, and a block copy; scattered slots, a skipped one, K and V
+// at other widths
 fn quantized_cache_scores_case(
     device: &Device,
     (heads, kv_heads, head): (usize, usize, usize),
@@ -1666,7 +1670,7 @@ fn quantized_cache_scores_case(
         crate::reshape_and_cache(&on(&k)?, &on(&v)?, None, None, &qk, &qv, &on(&slot_t)?)?;
         for (softcap, alibi, sinks) in [
             (NO_SOFTCAP, None, None),
-            (30.0, Some(&slopes), Some(&sinks)),
+            (30.0, (!device.is_vulkan()).then_some(&slopes), Some(&sinks)),
         ] {
             let want = paged_attention(
                 &q, None, None, &kc, &vc, &tables, &lens, alibi, context, scale, softcap, sinks,
@@ -1709,8 +1713,23 @@ fn quantized_cache_scores_case(
             head,
             DType::F32,
         )?;
-        for (got, want, side) in [(gk, &kd, "K"), (gv, &vd, "V")] {
-            let diff = max_diff(&back(got)?, &want.narrow(0, 0, context)?)?;
+        // a device's write may round a value halfway between two codes to the other one: its gather is held to the
+        // CPU's of the same bytes, and the CPU's to the reference
+        let (want_k, want_v) = if device.is_cpu() {
+            (kd.narrow(0, 0, context)?, vd.narrow(0, 0, context)?)
+        } else {
+            super::gather_kv_cache_quant(
+                &back(qk.clone())?,
+                &back(qv.clone())?,
+                &table_t,
+                &cu,
+                context,
+                head,
+                DType::F32,
+            )?
+        };
+        for (got, want, side) in [(gk, &want_k, "K"), (gv, &want_v, "V")] {
+            let diff = max_diff(&back(got)?, want)?;
             assert!(
                 diff <= GATHER_TOLERANCE,
                 "{what} gathered {side}: max diff {diff}"
@@ -1746,6 +1765,39 @@ fn vulkan_quantized_cache_rows_match_the_cpu() -> Result<()> {
     let k = (rand(&[QUANT_ROWS, KV_HEADS, QUANT_ROWS_HEAD], 31)? * 3.0)?;
     let v = rand(&[QUANT_ROWS, KV_HEADS, QUANT_ROWS_HEAD], 32)?;
     quantized_cache_rows_match_the_cpu(&vk, &k, &v)
+}
+
+// sequences of other lengths, one with no rows, their blocks out of order
+fn vulkan_gathers_quantized_rows_of_ragged_sequences() -> Result<()> {
+    const BLOCK: usize = 16;
+    const BLOCKS: usize = 4;
+    const HEAD: usize = 64;
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    let cpu = &Device::Cpu;
+    let on = |t: &Tensor| t.to_device(&vk);
+    let k = rand(&[BLOCKS * BLOCK, KV_HEADS, HEAD], 41)?;
+    let v = rand(&[BLOCKS * BLOCK, KV_HEADS, HEAD], 42)?;
+    let slots = Tensor::arange(0i64, (BLOCKS * BLOCK) as i64, cpu)?;
+    let tables = Tensor::new(&[[2u32, 0], [1, 1], [3, 1], [0, 3]], cpu)?;
+    let starts = Tensor::new(&[0u32, 21, 21, 53, 60], cpu)?;
+    let nvfp4 = crate::kv_quant::NVFP4_BITS;
+    for (k_bits, v_bits) in [(8, 8), (3, 5), (nvfp4, nvfp4)] {
+        let cache = |bits| quant_cache(cpu, BLOCKS, KV_HEADS, BLOCK, HEAD, bits);
+        let (kc, vc) = (cache(k_bits)?, cache(v_bits)?);
+        reshape_and_cache(&k, &v, None, None, &kc, &vc, &slots)?;
+        let gather = |k: &Tensor, v: &Tensor, tables: &Tensor, starts: &Tensor| {
+            crate::gather_kv_cache_quant(k, v, tables, starts, 60, HEAD, DType::F32)
+        };
+        let want = gather(&kc, &vc, &tables, &starts)?;
+        let got = gather(&on(&kc)?, &on(&vc)?, &on(&tables)?, &on(&starts)?)?;
+        for (got, want) in [(got.0, want.0), (got.1, want.1)] {
+            let diff = max_diff(&got.to_device(cpu)?, &want)?;
+            assert!(diff <= 1e-6, "q{k_bits}/q{v_bits}: max diff {diff}");
+        }
+    }
+    Ok(())
 }
 
 const QUANT_ROWS: usize = 9;

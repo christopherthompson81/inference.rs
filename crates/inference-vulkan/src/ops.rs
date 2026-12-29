@@ -3894,6 +3894,8 @@ pub(crate) const PAGED_PREFILL_BINDINGS: usize = 7;
 pub(crate) const PAGED_PREFILL_PUSH_BYTES: u32 = 24 * 4;
 pub(crate) const KV_DEQUANT_BINDINGS: usize = 5;
 pub(crate) const KV_DEQUANT_PUSH_BYTES: u32 = 7 * 4;
+pub(crate) const KV_GATHER_BINDINGS: usize = 4;
+pub(crate) const KV_GATHER_PUSH_BYTES: u32 = 9 * 4;
 pub(crate) const QSA_ROWS_BINDINGS: usize = 7;
 pub(crate) const QSA_ROWS_PUSH_BYTES: u32 = 17 * 4;
 // a QSA row's query heads a kv head: one matrix's rows (qsa_rows_cm2.comp's BR)
@@ -4099,6 +4101,22 @@ impl KvDequantF16<'_> {
             * shape.head_size
             * 2
     }
+}
+
+/// The rows `sequences` hold in a quantized cache as f32, rotated back, into `key_out` and `value_out` `(tokens,
+/// kv_heads, head_size)`: sequence s's are tokens `starts[s]` to `starts[s + 1]`, read through `block_tables`' row s
+/// of `table_width` (both u32).
+pub struct KvGather<'a> {
+    pub shape: CacheShape,
+    pub sequences: usize,
+    pub tokens: usize,
+    pub key_cache: &'a Arc<Buffer>,
+    pub value_cache: &'a Arc<Buffer>,
+    pub block_tables: At<'a>,
+    pub table_width: usize,
+    pub starts: At<'a>,
+    pub key_out: &'a Arc<Buffer>,
+    pub value_out: &'a Arc<Buffer>,
 }
 
 /// Writes `tokens` key and value rows `(tokens, kv_heads, head_size)` into the caches at the i64 `slots`.
@@ -4919,6 +4937,50 @@ impl Recorder<'_> {
         );
         for buffer in buffers {
             self.retain(buffer.clone());
+        }
+        Ok(())
+    }
+
+    pub fn kv_gather(&self, op: &KvGather<'_>) -> Result<()> {
+        let s = op.shape;
+        if s.quant.is_none() || !s.readable() {
+            return Err(Error::Invalid(format!("quantized rows of a {s:?} cache")));
+        }
+        let values = op.tokens * s.kv_heads * s.head_size;
+        if op.key_out.len() < values * 4 || op.value_out.len() < values * 4 {
+            return Err(Error::Invalid(format!("{values} gathered f32 values")));
+        }
+        if values == 0 {
+            return Ok(());
+        }
+        let groups = (values / QUANT_GROUP).div_ceil(QUANT_THREADS);
+        let groups_x = grid_x(groups);
+        let [k_bits, v_bits] = s.bits();
+        for (cache, bits, out) in [
+            (op.key_cache, k_bits, op.key_out),
+            (op.value_cache, v_bits, op.value_out),
+        ] {
+            let push = words(&[
+                op.tokens,
+                s.kv_heads,
+                s.head_size,
+                s.block_size,
+                bits,
+                op.sequences,
+                op.table_width,
+                op.block_tables.1,
+                op.starts.1,
+            ])?;
+            let buffers = [cache, op.block_tables.0, op.starts.0, out];
+            self.context.kernels.kv_gather.dispatch(
+                self,
+                &buffers.map(|b| b.buffer),
+                &push,
+                [groups_x as u32, groups.div_ceil(groups_x) as u32, 1],
+            );
+            for buffer in buffers {
+                self.retain(buffer.clone());
+            }
         }
         Ok(())
     }
