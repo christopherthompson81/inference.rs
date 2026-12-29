@@ -2,6 +2,7 @@
 //! goldens in with `--published`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use inference_models_speech::SpeechReference;
 use inference_models_speech::chatterbox::{
@@ -16,6 +17,7 @@ use inference_models_speech::pocket_tts::{
 };
 use inference_models_speech::voxcpm2::VoxCpm2;
 use inference_models_speech::wavtokenizer::WavTokenizer;
+use inference_models_speech::zonos3::{CODEC_DIR, Zonos3};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_tensor::{DType, Device};
 use serde::de::DeserializeOwned;
@@ -28,7 +30,7 @@ use crate::{
     phonon_tiny,
     pocket_tts_tiny::{KEPT_LATENTS, signed},
     speech_drawn::{samples_off_by, uniform},
-    voxcpm2_tiny,
+    voxcpm2_tiny, zonos3_tiny,
 };
 
 const POCKET_TTS_ENV: &str = "INFERENCE_TEST_POCKET_TTS";
@@ -44,6 +46,8 @@ const PERTH_ENV: &str = "INFERENCE_TEST_PERTH";
 // a folder of both published sizes of 500M and `interface`, the codec's repo
 const OUTETTS_ENV: &str = "INFERENCE_TEST_OUTETTS";
 const VOXCPM2_ENV: &str = "INFERENCE_TEST_VOXCPM2";
+// `Zyphra/ZONOS3-Mini` with `Zyphra/ZAC-1` in it as `ZAC-1`
+const ZONOS3_ENV: &str = "INFERENCE_TEST_ZONOS3";
 const GOLDENS: &str = "speech.json";
 // of the largest sample
 const SAMPLES_TOL: f32 = 1e-2;
@@ -57,6 +61,9 @@ const KEPT: usize = 997;
 // the values of the first 16 frames: CUDA's attention rounds to f16, which feeding each frame back then multiplies, in
 // the authors' code as here
 const OPENING: usize = 16 * 32;
+const ZONOS3_TOL: f32 = 1e-3;
+// the reference makes the features of the semantic latents in f64
+const ZONOS3_HEARD_TOL: f32 = 5e-3;
 const VOXCPM2_CPU_TOL: f32 = 1e-3;
 const VOXCPM2_GPU_TOL: f32 = 1e-2;
 // the tokens of each part whose logits are compared one by one; the greedy choice is compared to the end
@@ -686,6 +693,52 @@ fn voxcpm2_speaks_as_its_code() -> anyhow::Result<()> {
         };
         for said in &golden.said {
             failures.extend(voxcpm2_tiny::failures(&model, said, &setting)?);
+        }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct Zonos3Golden {
+    clip: Zonos3Clip,
+    said: Vec<zonos3_tiny::Said>,
+    most: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct Zonos3Clip {
+    samples: Vec<f32>,
+    rate: u32,
+    #[serde(flatten)]
+    heard: zonos3_tiny::Heard,
+}
+
+#[test]
+fn zonos3_speaks_as_transformers_does() -> anyhow::Result<()> {
+    // the default f16 cache rounds
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Some((root, golden)) = goldens::<Zonos3Golden>(ZONOS3_ENV)? else {
+        return Ok(());
+    };
+    let Zonos3Clip {
+        samples,
+        rate,
+        heard,
+    } = golden.clip;
+    let clip = Arc::new(SpeechReference {
+        pcm: samples,
+        sample_rate: rate,
+        text: None,
+    });
+    let mut failures = Vec::new();
+    for device in devices() {
+        let model = Zonos3::load(&root, &root.join(CODEC_DIR), &[], DType::F32, &device)?;
+        let unlike = zonos3_tiny::heard_unlike(&model, &clip, &heard, ZONOS3_HEARD_TOL)?;
+        failures.extend(unlike);
+        for said in &golden.said {
+            let unlike = zonos3_tiny::failures(&model, said, &heard, golden.most, ZONOS3_TOL)?;
+            failures.extend(unlike);
         }
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));

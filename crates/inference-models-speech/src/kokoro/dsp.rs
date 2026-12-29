@@ -156,6 +156,12 @@ pub fn istft(rows: &[Vec<f32>], n_fft: usize, hop: usize) -> Vec<f32> {
     overlap_add(rows, n_fft, hop, f32::sin, n_fft / 2, len)
 }
 
+/// The rows of [`istft_same`] with each frame centred on its first sample, `hop` samples a frame.
+pub fn istft_centered(rows: &[Vec<f32>], n_fft: usize, hop: usize) -> Vec<f32> {
+    let len = hop * rows[0].len();
+    overlap_add(rows, n_fft, hop, |angle| angle, n_fft / 2, len)
+}
+
 /// Vocos's "same" padding, `hop` samples a frame, of `exp(rows[..bins]) * e^(i rows[bins..])`.
 pub fn istft_same(rows: &[Vec<f32>], n_fft: usize, hop: usize) -> Vec<f32> {
     let len = hop * rows[0].len();

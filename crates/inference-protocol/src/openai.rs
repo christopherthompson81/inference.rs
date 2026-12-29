@@ -2478,7 +2478,7 @@ pub struct SpeechGenerationRequest {
     #[serde(default)]
     pub language: Option<String>,
     /// A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base,
-    /// OmniVoice, Chatterbox, VoxCPM2).
+    /// OmniVoice, Chatterbox, VoxCPM2, ZONOS3).
     #[serde(default)]
     pub reference_audio: Option<String>,
     /// What `reference_audio` says. With it the model continues the clip, which copies the voice most closely;

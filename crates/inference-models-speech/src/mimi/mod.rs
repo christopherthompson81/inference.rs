@@ -599,7 +599,11 @@ impl Transformer {
     }
 
     /// Over the steps after those `state` has read, or over a whole sequence without one.
-    fn run(&self, xs: &Tensor, mut state: Option<&mut TransformerState>) -> Result<Tensor> {
+    pub(crate) fn run(
+        &self,
+        xs: &Tensor,
+        mut state: Option<&mut TransformerState>,
+    ) -> Result<Tensor> {
         let (b, seq, _) = xs.dims3()?;
         let (past, read) = state.as_mut().map_or_else(Default::default, |state| {
             state.read += seq;

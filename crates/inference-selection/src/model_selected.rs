@@ -52,6 +52,7 @@ impl SpeechGenerationSpec {
             SpeechLoaderType::Chatterbox => SpeechGenerationConfig::chatterbox_default(),
             SpeechLoaderType::OuteTts => SpeechGenerationConfig::outetts_default(),
             SpeechLoaderType::VoxCpm2 => SpeechGenerationConfig::voxcpm2_default(),
+            SpeechLoaderType::Zonos3 => SpeechGenerationConfig::zonos3_default(),
             SpeechLoaderType::Lfm2Audio => SpeechGenerationConfig::lfm2_audio_default(),
         };
         match &mut config {
@@ -105,6 +106,13 @@ impl SpeechGenerationSpec {
                 set(&mut sampling.guidance_scale, self.cfg_scale);
                 set(&mut sampling.temperature, self.temperature);
                 set(&mut sampling.max_patches, self.max_tokens);
+            }
+            SpeechGenerationConfig::Zonos3 { sampling } => {
+                set(&mut sampling.temperature, self.temperature);
+                set(&mut sampling.top_k, self.top_k);
+                set(&mut sampling.top_p, self.top_p);
+                set(&mut sampling.guidance_scale, self.cfg_scale);
+                set(&mut sampling.max_frames, self.max_tokens);
             }
             SpeechGenerationConfig::Lfm2Audio {
                 temperature,

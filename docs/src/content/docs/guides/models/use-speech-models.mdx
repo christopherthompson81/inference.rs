@@ -1,6 +1,6 @@
 ---
 title: Speech models
-description: Parakeet, Whisper, Cohere Transcribe 1 and 2, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, Phonon, OuteTTS, Qwen3-TTS, OmniVoice, Chatterbox and VoxCPM2 (the last four with voice cloning) for text-to-speech.
+description: Parakeet, Whisper, Cohere Transcribe 1 and 2, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, Phonon, OuteTTS, Qwen3-TTS, OmniVoice, Chatterbox, VoxCPM2 and ZONOS3-Mini (the last five with voice cloning) for text-to-speech.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
@@ -62,11 +62,13 @@ inference.rs supports these speech-related model families:
   `[laugh]`.
 - **VoxCPM2**: OpenBMB's 48 kHz text-to-speech in 30 languages, in a voice described in words or cloned from a clip,
   also served via `/v1/audio/speech`.
+- **ZONOS3-Mini**: Zyphra's small 44.1 kHz text-to-speech in 43 languages, in one of 27 voices or cloned from a clip,
+  also served via `/v1/audio/speech`.
 - **OuteTTS**: OuteAI's text-to-speech in English, German and French over the WavTokenizer codec, also served via
   `/v1/audio/speech`.
 
 VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime are classified as multimodal models because audio is an input modality. Parakeet,
-Whisper and Cohere Transcribe (1 and 2) are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Phonon, Qwen3-TTS, OmniVoice, Chatterbox, VoxCPM2 and OuteTTS are dedicated speech models.
+Whisper and Cohere Transcribe (1 and 2) are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Phonon, Qwen3-TTS, OmniVoice, Chatterbox, VoxCPM2, ZONOS3-Mini and OuteTTS are dedicated speech models.
 
 ## Parakeet: speech recognition
 
@@ -1535,6 +1537,53 @@ more, and 14 GB.
 
 The weights and code are licensed Apache 2.0. The authors forbid using a cloned voice to impersonate or deceive, and ask
 that generated speech be labelled as such; neither their code nor this one marks the audio.
+
+## ZONOS3-Mini: text to speech with voice cloning
+
+```bash
+inference serve -m Zyphra/ZONOS3-Mini
+```
+
+ZONOS3-Mini loads from its release (1.8 GB) and its codec, `Zyphra/ZAC-1` (5.3 GB), which downloads the first time or is
+read from a `ZAC-1` folder in a local checkpoint. A small mixture of experts speaks ten codes for each 67 ms, and the
+codec's decoder turns them into 44.1 kHz audio. Most of the codec is an encoder that stays on disk.
+
+It speaks Arabic, Bengali, Bulgarian, Chinese, Czech, Danish, Dutch, English, Finnish, French, Georgian, German, Greek,
+Gujarati, Hebrew, Hindi, Hungarian, Indonesian, Italian, Japanese, Kannada, Korean, Malay, Malayalam, Marathi,
+Norwegian, Odia, Polish, Portuguese, Punjabi, Romanian, Russian, Slovak, Spanish, Swedish, Tagalog, Tamil, Telugu, Thai,
+Turkish, Ukrainian, Urdu and Vietnamese, and tells the language from the text.
+
+Request fields ZONOS3-Mini reads:
+
+- `voice`: one of the release's voices, such as `savannah`, `rupert`, `gaspard` or `meilin`; an unknown name is answered
+  with the list. Without one, and without a clip, each seed speaks in a voice of its own.
+- `reference_audio`: a clip of the voice to clone, of half a second to a minute. It needs no transcript.
+- `speed`: 0.5 to 2, by asking the model for more or fewer bytes of text a second. It suits languages in Latin letters:
+  others take two or three bytes a letter.
+- `seed`: repeats a request's audio.
+
+`language`, `instructions` and `phonemes` are refused.
+
+The model was trained on text whose numbers, dates, prices and units are written out in words, which the publisher's code
+does with a library of its own. This engine does not, so write them out (`twenty five`, not `25`).
+
+```bash
+curl http://localhost:1234/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"model\": \"default\",
+    \"input\": \"The quick brown fox jumps over the lazy dog.\",
+    \"reference_audio\": \"$(base64 -w0 voice.wav)\",
+    \"response_format\": \"wav\"
+  }" \
+  --output out.wav
+```
+
+The spec's `generation` sets `temperature` (0.75), `top_k` (80), `top_p` (0.69), `cfg_scale` (1.0; above it the voice is
+followed more closely, at twice the work) and `max_tokens` (9000 frames, ten minutes).
+PERF_TODO
+
+The weights and code are licensed Apache 2.0. The audio is not watermarked.
 
 ## OuteTTS: text to speech
 

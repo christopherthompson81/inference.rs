@@ -11,6 +11,7 @@ const HOP_SECONDS: f32 = 0.010;
 const PREEMPHASIS: f32 = 0.97;
 const LOW_HERTZ: f32 = 20.0;
 const POVEY_POWER: f32 = 0.85;
+const HAMMING: f64 = 0.54;
 
 fn mel(hertz: f32) -> f32 {
     1127.0 * (1.0 + hertz / 700.0).ln()
@@ -37,8 +38,35 @@ fn filterbank(sample_rate: f32, n_fft: usize, n_mels: usize) -> Vec<Vec<f32>> {
         .collect()
 }
 
+/// What a frame is weighed by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameWindow {
+    /// Kaldi's own, a Hann window to a power.
+    Povey,
+    Hamming,
+}
+
+impl FrameWindow {
+    fn at(self, angle: f64) -> f32 {
+        match self {
+            Self::Povey => ((0.5 - 0.5 * angle.cos()) as f32).powf(POVEY_POWER),
+            Self::Hamming => (HAMMING - (1.0 - HAMMING) * angle.cos()) as f32,
+        }
+    }
+}
+
 /// `[frames][n_mels]` natural-log mel powers of mono `samples`; none when they are shorter than a frame.
 pub fn fbank(samples: &[f32], sample_rate: u32, n_mels: usize) -> Vec<Vec<f32>> {
+    fbank_windowed(samples, sample_rate, n_mels, FrameWindow::Povey)
+}
+
+/// As [`fbank`], with another window.
+pub fn fbank_windowed(
+    samples: &[f32],
+    sample_rate: u32,
+    n_mels: usize,
+    window: FrameWindow,
+) -> Vec<Vec<f32>> {
     let rate = sample_rate as f32;
     let (len, hop) = (
         (rate * FRAME_SECONDS) as usize,
@@ -49,10 +77,7 @@ pub fn fbank(samples: &[f32], sample_rate: u32, n_mels: usize) -> Vec<Vec<f32>> 
     }
     let n_fft = len.next_power_of_two();
     let window = (0..len)
-        .map(|n| {
-            let angle = 2.0 * std::f64::consts::PI * n as f64 / (len - 1) as f64;
-            ((0.5 - 0.5 * angle.cos()) as f32).powf(POVEY_POWER)
-        })
+        .map(|n| window.at(2.0 * std::f64::consts::PI * n as f64 / (len - 1) as f64))
         .collect::<Vec<_>>();
     let bands = FilterBands::new(&filterbank(rate, n_fft, n_mels));
     let fft = plan_forward_f32(n_fft);

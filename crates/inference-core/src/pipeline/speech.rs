@@ -31,6 +31,7 @@ use inference_models_speech::pocket_tts::{self, PocketTts};
 use inference_models_speech::qwen3_tts::{self, Qwen3Tts, Qwen3TtsConfig};
 use inference_models_speech::voxcpm2::{self, VoxCpm2, VoxCpm2Config};
 use inference_models_speech::wavtokenizer::is_wavtokenizer_gguf;
+use inference_models_speech::zonos3::{self, Zonos3, Zonos3Config};
 use inference_models_speech::{DiaConfig, DiaPipeline, SpeechOptions};
 #[cfg(feature = "models-ssm")]
 use inference_models_ssm::lfm2_audio::speech::{self as lfm2_speech, Lfm2AudioSpeaker};
@@ -84,6 +85,8 @@ pub enum SpeechLoaderType {
     OuteTts,
     #[serde(rename = "voxcpm2")]
     VoxCpm2,
+    #[serde(rename = "zonos3")]
+    Zonos3,
     /// LFM2-Audio, and LFM3-Audio and LFM3-Omni
     #[serde(rename = "lfm2_audio", alias = "lfm3_audio", alias = "lfm3_omni")]
     Lfm2Audio,
@@ -101,9 +104,10 @@ impl FromStr for SpeechLoaderType {
             "chatterbox" => Ok(Self::Chatterbox),
             "outetts" => Ok(Self::OuteTts),
             "voxcpm2" => Ok(Self::VoxCpm2),
+            "zonos3" => Ok(Self::Zonos3),
             "lfm2_audio" | "lfm3_audio" | "lfm3_omni" => Ok(Self::Lfm2Audio),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`, `outetts`, `voxcpm2`, `lfm2_audio`."
+                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`, `outetts`, `voxcpm2`, `zonos3`, `lfm2_audio`."
             )),
         }
     }
@@ -129,6 +133,9 @@ impl SpeechLoaderType {
         }
         if VoxCpm2Config::from_json(config).is_ok() {
             return Some(Self::VoxCpm2);
+        }
+        if Zonos3Config::from_json(config).is_ok() {
+            return Some(Self::Zonos3);
         }
         None
     }
@@ -275,6 +282,7 @@ enum SpeechModel {
     Chatterbox(Box<Chatterbox>),
     OuteTts(Box<OuteTts>),
     VoxCpm2(Box<VoxCpm2>),
+    Zonos3(Box<Zonos3>),
     #[cfg(feature = "models-ssm")]
     Lfm2Audio(Box<Lfm2AudioSpeaker>),
 }
@@ -341,7 +349,7 @@ fn detect_arch(config: &std::path::Path) -> Result<SpeechLoaderType> {
     }
     SpeechLoaderType::auto_detect_from_config(&json).ok_or_else(|| {
         anyhow::anyhow!(
-            "`{}` is not the config of a Dia, Kokoro, Phonon, Qwen3-TTS, OmniVoice, VoxCPM2, LFM2-Audio, LFM3-Audio or LFM3-Omni model; pass the architecture explicitly",
+            "`{}` is not the config of a Dia, Kokoro, Phonon, Qwen3-TTS, OmniVoice, VoxCPM2, ZONOS3, LFM2-Audio, LFM3-Audio or LFM3-Omni model; pass the architecture explicitly",
             config.display()
         )
     })
@@ -479,6 +487,10 @@ impl Loader for SpeechLoader {
         if arch == SpeechLoaderType::VoxCpm2 {
             let files = voxcpm2::FILES;
             let paths = beside_config(&self.model_id, revision, &token_source, silent, &files)?;
+            return self.load_model_from_path(&paths, options);
+        }
+        if arch == SpeechLoaderType::Zonos3 {
+            let paths = zonos3_paths(&self.model_id, revision, &token_source, silent)?;
             return self.load_model_from_path(&paths, options);
         }
         #[cfg(feature = "models-ssm")]
@@ -727,6 +739,26 @@ impl Loader for SpeechLoader {
                     None => SpeechGenerationConfig::voxcpm2_default(),
                     Some(cfg @ SpeechGenerationConfig::VoxCpm2 { .. }) => cfg,
                     Some(cfg) => anyhow::bail!("a VoxCPM2 model was given {cfg:?}"),
+                },
+            ))));
+        }
+
+        if arch == SpeechLoaderType::Zonos3 {
+            if in_situ_quant.is_some() {
+                anyhow::bail!("ZONOS3 does not support in-situ quantization.")
+            }
+            let (dir, dtype) = paths.dir_and_dtype(dtype, device)?;
+            let codec = paths.weights.last().and_then(|path| path.parent());
+            let codec = codec.ok_or_else(|| anyhow::anyhow!("ZONOS3 loads with its codec"))?;
+            let model = Zonos3::load(dir, codec, &paths.voices, dtype, device)?;
+            return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
+                self.model_id.clone(),
+                SpeechModel::Zonos3(Box::new(model)),
+                dtype,
+                match self.cfg {
+                    None => SpeechGenerationConfig::zonos3_default(),
+                    Some(cfg @ SpeechGenerationConfig::Zonos3 { .. }) => cfg,
+                    Some(cfg) => anyhow::bail!("a ZONOS3 model was given {cfg:?}"),
                 },
             ))));
         }
@@ -1274,6 +1306,48 @@ fn outetts_paths(
     Ok(paths)
 }
 
+/// ZONOS3's files and voices, then its codec's weights: beside a local checkpoint, or from the publisher's repo.
+fn zonos3_paths(
+    model_id: &str,
+    revision: Option<String>,
+    token_source: &TokenSource,
+    silent: bool,
+) -> Result<SpeechModelPaths> {
+    let revision = revision.unwrap_or_else(|| "main".to_string());
+    let (at, files) = (Some(revision.clone()), zonos3::FILES);
+    let mut paths = beside_config(model_id, at, token_source, silent, &files)?;
+    let repo = Repo::with_revision(model_id.to_string(), RepoType::Model, revision.clone());
+    let api = crate::pipeline::hf::build_api(token_source, !silent)?.repo(repo);
+    let id = std::path::Path::new(model_id);
+    let is_voice = |file: &str| file.ends_with(".safetensors");
+    let voices = if id.is_dir() {
+        // a checkpoint without voices speaks in a clip's, or in one it makes up
+        let files = std::fs::read_dir(id.join(zonos3::VOICES_DIR));
+        let paths = files.into_iter().flatten().flatten();
+        paths
+            .map(|entry| entry.path())
+            .filter(|path| path.to_str().is_some_and(is_voice))
+            .collect()
+    } else {
+        let dir = format!("{}/", zonos3::VOICES_DIR);
+        crate::pipeline::hf::list_repo_files(&api, id, true, &revision)?
+            .iter()
+            .filter(|file| file.starts_with(&dir) && is_voice(file))
+            .map(|file| crate::pipeline::hf::get_file(&api, id, file, &revision))
+            .collect::<Result<Vec<_>>>()?
+    };
+    paths.voices = voices;
+    let codec = id.join(zonos3::CODEC_DIR);
+    let codec = if codec.is_dir() {
+        codec.to_string_lossy().into_owned()
+    } else {
+        zonos3::CODEC_REPO.to_string()
+    };
+    let codec = beside_config(&codec, None, token_source, silent, &[zonos3::WEIGHTS])?;
+    paths.weights.extend(codec.weights);
+    Ok(paths)
+}
+
 /// Perth's weights beside a checkpoint, or its authors' own, downloaded once.
 fn perth_weights(beside: Option<&std::path::Path>) -> Result<PathBuf> {
     if let Some(path) = beside
@@ -1409,6 +1483,7 @@ impl MetadataMixin for SpeechPipeline {
             SpeechModel::Chatterbox(model) => model.device().clone(),
             SpeechModel::OuteTts(model) => model.device().clone(),
             SpeechModel::VoxCpm2(model) => model.device().clone(),
+            SpeechModel::Zonos3(model) => model.device().clone(),
             #[cfg(feature = "models-ssm")]
             SpeechModel::Lfm2Audio(model) => model.device().clone(),
         }
@@ -1529,6 +1604,17 @@ impl Pipeline for SpeechPipeline {
                 (SpeechModel::VoxCpm2(_), _) => {
                     inference_tensor::bail!("VoxCPM2 was given another model's speech config")
                 }
+                (SpeechModel::Zonos3(model), SpeechGenerationConfig::Zonos3 { sampling }) => model
+                    .generate(
+                        prompt,
+                        options,
+                        &sampling,
+                        options.seed.unwrap_or_else(rand::random),
+                    )
+                    .map_err(inference_tensor::Error::msg)?,
+                (SpeechModel::Zonos3(_), _) => {
+                    inference_tensor::bail!("ZONOS3 was given another model's speech config")
+                }
                 #[cfg(feature = "models-ssm")]
                 (
                     SpeechModel::Lfm2Audio(model),
@@ -1600,6 +1686,7 @@ impl Pipeline for SpeechPipeline {
             }
             SpeechModel::OuteTts(model) => model.validate(options).map_err(|err| err.to_string()),
             SpeechModel::VoxCpm2(_) => VoxCpm2::validate(options).map_err(|err| err.to_string()),
+            SpeechModel::Zonos3(model) => model.validate(options).map_err(|err| err.to_string()),
             #[cfg(feature = "models-ssm")]
             SpeechModel::Lfm2Audio(model) => model.validate(options).map_err(|err| err.to_string()),
         }
