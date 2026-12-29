@@ -11,8 +11,8 @@ use inference_tensor::{DType, Device, Result, Tensor};
 use super::config::CodecDecoderConfig;
 use crate::layers::Activation;
 use crate::mimi::{CausalConv, CausalTransConv, Rvq, linear};
+use crate::weight_norm::Snake1d;
 
-const SNAKE_EPS: f64 = 1e-9;
 const CONVNEXT_KERNEL: usize = 7;
 const CONVNEXT_EXPANSION: usize = 4;
 const CONVNEXT_LN_EPS: f64 = 1e-6;
@@ -24,29 +24,8 @@ const DECODER_KERNEL: usize = 7;
 pub const CHUNK_FRAMES: usize = 300;
 pub const CONTEXT_FRAMES: usize = 25;
 
-/// `x + sin(x * e^alpha)^2 / e^beta`, per channel.
-struct SnakeBeta {
-    alpha: Tensor,
-    inv_beta: Tensor,
-}
-
-impl SnakeBeta {
-    fn new(channels: usize, vb: &ShardedVarBuilder) -> Result<Self> {
-        let alpha = vb
-            .get(channels, "alpha")?
-            .exp()?
-            .reshape((1, channels, 1))?;
-        let beta = vb.get(channels, "beta")?.exp()?;
-        let inv_beta = ((beta + SNAKE_EPS)?.recip()?).reshape((1, channels, 1))?;
-        Ok(Self { alpha, inv_beta })
-    }
-}
-
-impl Module for SnakeBeta {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let wave = xs.broadcast_mul(&self.alpha)?.sin()?.sqr()?;
-        xs + wave.broadcast_mul(&self.inv_beta)?
-    }
+fn snake(channels: usize, vb: &ShardedVarBuilder) -> Result<Snake1d> {
+    Snake1d::of_logs(&vb.get(channels, "alpha")?, &vb.get(channels, "beta")?)
 }
 
 struct ConvNeXt {
@@ -92,16 +71,16 @@ impl Module for ConvNeXt {
 }
 
 struct ResidualUnit {
-    act1: SnakeBeta,
+    act1: Snake1d,
     conv1: CausalConv,
-    act2: SnakeBeta,
+    act2: Snake1d,
     conv2: CausalConv,
 }
 
 impl ResidualUnit {
     fn new(dim: usize, dilation: usize, vb: &ShardedVarBuilder) -> Result<Self> {
         Ok(Self {
-            act1: SnakeBeta::new(dim, &vb.pp("act1"))?,
+            act1: snake(dim, &vb.pp("act1"))?,
             conv1: CausalConv::new(
                 dim,
                 dim,
@@ -110,7 +89,7 @@ impl ResidualUnit {
                 1,
                 &vb.pp("conv1").pp("conv"),
             )?,
-            act2: SnakeBeta::new(dim, &vb.pp("act2"))?,
+            act2: snake(dim, &vb.pp("act2"))?,
             conv2: CausalConv::new(dim, dim, 1, 1, 1, &vb.pp("conv2").pp("conv"))?,
         })
     }
@@ -125,7 +104,7 @@ impl Module for ResidualUnit {
 }
 
 struct DecoderBlock {
-    act: SnakeBeta,
+    act: Snake1d,
     upsample: CausalTransConv,
     units: Vec<ResidualUnit>,
 }
@@ -139,7 +118,7 @@ impl DecoderBlock {
             .map(|(i, &dilation)| ResidualUnit::new(out_dim, dilation, &vb.pp(i + 2)))
             .collect::<Result<_>>()?;
         Ok(Self {
-            act: SnakeBeta::new(in_dim, &vb.pp(0))?,
+            act: snake(in_dim, &vb.pp(0))?,
             upsample: CausalTransConv::new(in_dim, out_dim, 2 * rate, rate, &vb.pp(1).pp("conv"))?,
             units,
         })
@@ -299,7 +278,7 @@ pub struct CodecDecoder {
     upsample: Vec<(CausalTransConv, ConvNeXt)>,
     decoder_in: CausalConv,
     blocks: Vec<DecoderBlock>,
-    out_act: SnakeBeta,
+    out_act: Snake1d,
     out_conv: CausalConv,
     /// Samples per frame.
     pub upsample_rate: usize,
@@ -373,7 +352,7 @@ impl CodecDecoder {
                 &dvb.pp(0).pp("conv"),
             )?,
             blocks,
-            out_act: SnakeBeta::new(out_dim, &dvb.pp(last))?,
+            out_act: snake(out_dim, &dvb.pp(last))?,
             out_conv: CausalConv::new(
                 out_dim,
                 1,

@@ -3281,6 +3281,7 @@ dependencies = [
  "ahash",
  "akin",
  "anyhow",
+ "base64 0.22.1",
  "candle-metal-kernels",
  "csv",
  "float8",

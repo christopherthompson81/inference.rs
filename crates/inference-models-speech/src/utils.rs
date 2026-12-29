@@ -99,7 +99,7 @@ pub fn write_pcm_as_wav<W: Write, S: Sample>(
     Ok(())
 }
 
-/// Divides the likelihood of the tokens `seen`, each once.
+/// Divides the likelihood of the tokens `seen`, once for each time a token is among them.
 pub fn penalize(logits: &mut [f32], seen: &[u32], penalty: f32) {
     for &id in seen {
         let logit = &mut logits[id as usize];
@@ -111,6 +111,17 @@ pub fn penalize(logits: &mut [f32], seen: &[u32], penalty: f32) {
     }
 }
 
+/// Which tokens can be drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Likeliest {
+    pub temperature: f32,
+    /// 0 for all.
+    pub top_k: usize,
+    pub top_p: f32,
+    /// Kept however much of the mass they have.
+    pub least: usize,
+}
+
 /// Draws from the `top_k` likeliest (0 for all) within `top_p` of the mass; a temperature of 0 takes the likeliest.
 pub fn sample_token(
     logits: &[f32],
@@ -119,6 +130,17 @@ pub fn sample_token(
     top_p: f32,
     rng: &mut Isaac64Rng,
 ) -> u32 {
+    let among = Likeliest {
+        temperature,
+        top_k,
+        top_p,
+        least: 1,
+    };
+    sample_among(logits, &among, rng)
+}
+
+/// [`sample_token`] of the tokens `among` keeps.
+pub fn sample_among(logits: &[f32], among: &Likeliest, rng: &mut Isaac64Rng) -> u32 {
     let argmax = || {
         logits
             .iter()
@@ -126,10 +148,10 @@ pub fn sample_token(
             .max_by(|a, b| a.1.total_cmp(b.1))
             .map_or(0, |(i, _)| i)
     };
-    if temperature <= 0.0 {
+    if among.temperature <= 0.0 {
         return u32::try_from(argmax()).expect("vocab fits u32");
     }
-    let (ranked, probs) = likeliest(logits, temperature, top_k, top_p);
+    let (ranked, probs) = likeliest(logits, among);
     let mut draw: f32 = rng.random();
     for (p, (i, _)) in probs.iter().zip(&ranked) {
         draw -= p;
@@ -143,7 +165,13 @@ pub fn sample_token(
 /// Leaves only what [`sample_token`] would draw from; a temperature of 0 filters as 1 does.
 pub fn keep_top(logits: &mut [f32], temperature: f32, top_k: usize, top_p: f32) {
     let temperature = if temperature > 0.0 { temperature } else { 1.0 };
-    let (ranked, _) = likeliest(logits, temperature, top_k, top_p);
+    let among = Likeliest {
+        temperature,
+        top_k,
+        top_p,
+        least: 1,
+    };
+    let (ranked, _) = likeliest(logits, &among);
     let kept: Vec<(usize, f32)> = ranked.iter().map(|&(i, _)| (i, logits[i])).collect();
     logits.fill(f32::NEG_INFINITY);
     for (i, logit) in kept {
@@ -151,24 +179,27 @@ pub fn keep_top(logits: &mut [f32], temperature: f32, top_k: usize, top_p: f32) 
     }
 }
 
-// the `top_k` likeliest (0 for all) within `top_p` of the mass, by likelihood, with their logits over `temperature`, and
-// their probabilities
-fn likeliest(
-    logits: &[f32],
-    temperature: f32,
-    top_k: usize,
-    top_p: f32,
-) -> (Vec<(usize, f32)>, Vec<f32>) {
+/// The tokens kept, by likelihood, with their logits over the temperature, and their probabilities.
+pub(crate) fn likeliest(logits: &[f32], among: &Likeliest) -> (Vec<(usize, f32)>, Vec<f32>) {
+    let &Likeliest {
+        temperature,
+        top_k,
+        top_p,
+        least,
+    } = among;
     let mut ranked: Vec<(usize, f32)> = logits
         .iter()
         .enumerate()
         .filter(|(_, l)| l.is_finite())
         .map(|(i, &l)| (i, l / temperature))
         .collect();
-    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-    if top_k > 0 {
+    let by_likelihood = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1);
+    // a vocabulary is much longer than what is kept of it
+    if top_k > 0 && top_k < ranked.len() {
+        ranked.select_nth_unstable_by(top_k, by_likelihood);
         ranked.truncate(top_k);
     }
+    ranked.sort_unstable_by(by_likelihood);
     let max = ranked.first().map_or(0.0, |r| r.1);
     let mut probs: Vec<f32> = ranked.iter().map(|r| (r.1 - max).exp()).collect();
     let total: f32 = probs.iter().sum();
@@ -181,7 +212,7 @@ fn likeliest(
                 mass += p;
                 mass >= top_p
             })
-            .map_or(probs.len(), |i| i + 1);
+            .map_or(probs.len(), |i| (i + 1).max(least).min(probs.len()));
         probs.truncate(keep);
         ranked.truncate(keep);
         let total: f32 = probs.iter().sum();
@@ -205,6 +236,25 @@ mod tests {
             assert_eq!(sample_token(&logits, 1.0, 1, 1.0, &mut rng), 1);
             assert_ne!(sample_token(&logits, 1.0, 3, 1.0, &mut rng), 3);
         }
+    }
+
+    #[test]
+    fn the_least_kept_can_be_drawn_past_the_mass() {
+        let mut rng = Isaac64Rng::seed_from_u64(7);
+        let logits = [2.0, 1.0, 0.0, -1.0];
+        let mut drawn = |least| {
+            let among = Likeliest {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 0.1,
+                least,
+            };
+            let mut seen = [false; 4];
+            (0..200).for_each(|_| seen[sample_among(&logits, &among, &mut rng) as usize] = true);
+            seen
+        };
+        assert_eq!(drawn(1), [true, false, false, false]);
+        assert_eq!(drawn(3), [true, true, true, false]);
     }
 
     #[test]

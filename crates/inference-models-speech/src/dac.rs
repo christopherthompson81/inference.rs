@@ -27,6 +27,9 @@ pub enum Layout {
     Descript,
     /// transformers' `DacModel`: named parts, plain convolutions.
     Transformers,
+    /// `stable-audio-tools`' Oobleck: Descript's order with SnakeBeta, a last block that keeps its width and no bias on the
+    /// last convolution.
+    Oobleck,
 }
 
 impl Layout {
@@ -39,7 +42,9 @@ impl Layout {
         vb: VarBuilder,
     ) -> Result<Conv1d> {
         match self {
-            Self::Descript => conv1d_weight_norm(in_c, out_c, kernel, true, cfg, vb),
+            Self::Descript | Self::Oobleck => {
+                conv1d_weight_norm(in_c, out_c, kernel, true, cfg, vb)
+            }
             Self::Transformers => conv1d(in_c, out_c, kernel, cfg, vb),
         }
     }
@@ -53,8 +58,33 @@ impl Layout {
         vb: VarBuilder,
     ) -> Result<ConvTranspose1d> {
         match self {
-            Self::Descript => conv_transpose1d_weight_norm(in_c, out_c, kernel, true, cfg, vb),
+            Self::Descript | Self::Oobleck => {
+                conv_transpose1d_weight_norm(in_c, out_c, kernel, true, cfg, vb)
+            }
             Self::Transformers => conv_transpose1d(in_c, out_c, kernel, cfg, vb),
+        }
+    }
+
+    fn last_conv(
+        self,
+        in_c: usize,
+        out_c: usize,
+        kernel: usize,
+        cfg: Conv1dConfig,
+        vb: VarBuilder,
+    ) -> Result<Conv1d> {
+        match self {
+            Self::Oobleck => conv1d_weight_norm(in_c, out_c, kernel, false, cfg, vb),
+            _ => self.conv(in_c, out_c, kernel, cfg, vb),
+        }
+    }
+
+    fn snake(self, channels: usize, vb: VarBuilder) -> Result<Snake1d> {
+        match self {
+            Self::Oobleck => {
+                Snake1d::of_logs(&vb.get(channels, "alpha")?, &vb.get(channels, "beta")?)
+            }
+            _ => snake(channels, vb),
         }
     }
 
@@ -63,6 +93,7 @@ impl Layout {
         match self {
             Self::Descript => ["block.0", "block.1", "block.2", "block.3"],
             Self::Transformers => ["snake1", "conv1", "snake2", "conv2"],
+            Self::Oobleck => ["layers.0", "layers.1", "layers.2", "layers.3"],
         }
     }
 
@@ -71,13 +102,14 @@ impl Layout {
         match self {
             Self::Descript => ["block.0", "block.1", "block.2", "block.3", "block.4"],
             Self::Transformers => ["snake1", "conv_t1", "res_unit1", "res_unit2", "res_unit3"],
+            Self::Oobleck => ["layers.0", "layers.1", "layers.2", "layers.3", "layers.4"],
         }
     }
 
     // a coder's first convolution, blocks, activation and last convolution
     fn coder(self, blocks: usize) -> (String, Vec<String>, String, String) {
         match self {
-            Self::Descript => (
+            Self::Descript | Self::Oobleck => (
                 "0".to_string(),
                 (1..=blocks).map(|i| i.to_string()).collect(),
                 (blocks + 1).to_string(),
@@ -122,14 +154,14 @@ impl ResidualUnit {
     pub fn new(dim: usize, dilation: usize, layout: Layout, vb: VarBuilder) -> Result<Self> {
         let pad = ((7 - 1) * dilation) / 2;
         let [act1, first, act2, second] = layout.unit();
-        let snake1 = snake(dim, vb.pp(act1))?;
+        let snake1 = layout.snake(dim, vb.pp(act1))?;
         let cfg1 = Conv1dConfig {
             dilation,
             padding: pad,
             ..Default::default()
         };
         let conv1 = layout.conv(dim, dim, 7, cfg1, vb.pp(first))?;
-        let snake2 = snake(dim, vb.pp(act2))?;
+        let snake2 = layout.snake(dim, vb.pp(act2))?;
         let conv2 = layout.conv(dim, dim, 1, Default::default(), vb.pp(second))?;
         Ok(Self {
             snake1,
@@ -190,7 +222,7 @@ impl DecoderBlock {
             ..Default::default()
         };
         Ok(Self {
-            snake1: snake(in_dim, vb.pp(act))?,
+            snake1: shape.layout.snake(in_dim, vb.pp(act))?,
             conv_tr1: shape.layout.conv_transpose(
                 in_dim,
                 out_dim,
@@ -215,6 +247,7 @@ impl inference_tensor::nn::Module for DecoderBlock {
 
 pub struct DecoderShape<'a> {
     pub in_c: usize,
+    pub out_c: usize,
     /// The first block's width; each block halves it.
     pub channels: usize,
     pub rates: &'a [usize],
@@ -242,13 +275,15 @@ impl Decoder {
         let (first, block_names, act, last) = layout.coder(shape.rates.len());
         let conv1 = layout.conv(shape.in_c, channels, 7, cfg1, vb.pp(first))?;
         let mut blocks = Vec::with_capacity(shape.rates.len());
-        for (name, stride) in block_names.iter().zip(shape.rates) {
-            let block = DecoderBlock::new(channels, channels / 2, *stride, shape, vb.pp(name))?;
-            channels /= 2;
+        for (i, (name, stride)) in block_names.iter().zip(shape.rates).enumerate() {
+            let keeps_width = layout == Layout::Oobleck && i + 1 == shape.rates.len();
+            let out = if keeps_width { channels } else { channels / 2 };
+            let block = DecoderBlock::new(channels, out, *stride, shape, vb.pp(name))?;
+            channels = out;
             blocks.push(block)
         }
-        let snake1 = snake(channels, vb.pp(act))?;
-        let conv2 = layout.conv(channels, 1, 7, cfg1, vb.pp(last))?;
+        let snake1 = layout.snake(channels, vb.pp(act))?;
+        let conv2 = layout.last_conv(channels, shape.out_c, 7, cfg1, vb.pp(last))?;
         Ok(Self {
             conv1,
             blocks,
@@ -428,6 +463,7 @@ impl Model {
         )?;
         let shape = DecoderShape {
             in_c: cfg.latent_dim,
+            out_c: 1,
             channels: 1536,
             rates: &[8, 8, 4, 2],
             layout: Layout::Descript,

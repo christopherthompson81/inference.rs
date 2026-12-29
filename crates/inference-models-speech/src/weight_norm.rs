@@ -5,6 +5,9 @@ use inference_tensor::nn::{
 };
 use inference_tensor::{Result, Tensor};
 
+// keeps a zero divisor of SnakeBeta finite
+const LOG_SNAKE_EPS: f64 = 1e-9;
+
 // https://pytorch.org/docs/stable/generated/torch.nn.utils.weight_norm.html, dim 0: one norm per leading channel
 fn folded(vb: &VarBuilder, lead: usize, rest: (usize, usize)) -> Result<Tensor> {
     // torch's older names, and those of `torch.nn.utils.parametrizations`
@@ -81,13 +84,24 @@ pub fn conv_transpose1d_weight_norm(
 #[derive(Debug, Clone)]
 pub struct Snake1d {
     alpha: Tensor,
-    inv_alpha: Tensor,
+    // one over what the wave is divided by
+    height: Tensor,
 }
 
 impl Snake1d {
     pub fn new(alpha: Tensor, eps: f64) -> Result<Self> {
-        let inv_alpha = (&alpha + eps)?.recip()?;
-        Ok(Self { alpha, inv_alpha })
+        let height = (&alpha + eps)?.recip()?;
+        Ok(Self { alpha, height })
+    }
+
+    /// `x + sin(e^alpha x)^2 / (e^beta + eps)` (SnakeBeta), given `alpha` and `beta` `(channels)`.
+    pub fn of_logs(alpha: &Tensor, beta: &Tensor) -> Result<Self> {
+        let channels = alpha.dim(0)?;
+        let shaped = |xs: Tensor| xs.reshape((1, channels, 1));
+        Ok(Self {
+            alpha: shaped(alpha.exp()?)?,
+            height: shaped((beta.exp()? + LOG_SNAKE_EPS)?.recip()?)?,
+        })
     }
 }
 
@@ -96,6 +110,6 @@ impl inference_tensor::Module for Snake1d {
         let xs_shape = xs.shape();
         let xs = xs.flatten_from(2)?;
         let sin = self.alpha.broadcast_mul(&xs)?.sin()?;
-        (xs + self.inv_alpha.broadcast_mul(&sin.sqr()?)?)?.reshape(xs_shape)
+        (xs + self.height.broadcast_mul(&sin.sqr()?)?)?.reshape(xs_shape)
     }
 }

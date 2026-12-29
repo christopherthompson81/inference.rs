@@ -214,3 +214,92 @@ Risks:
   codes and the noise given, and quality by ear.
 - A 6-minute WAV is 63 to 69 MB, a third more as base64. We encode neither MP3 nor FLAC.
 - MiniMax makes up to 8 language model passes a frame and 60 flow passes a window; its speed here is unknown.
+
+## Run 6 - 2026-12-29 15:50
+
+Run 4's route and Run 5's order are approved, YuE2 first; MiniMax waits, its weights too.
+
+Command: `hf download` of `m-a-p/YuE2-3B` (7,261,441,640 bytes of weights) and `m-a-p/YuE2-Vae` (530,512,720 bytes).
+
+Question: are these the weights the publisher lists?
+
+Finding: the model's sha256 is the `weights_manifest.json` one (`1d55c42c...1e59e9`). The audio decoder has no manifest and
+was not checked against one.
+
+## Run 7 - 2026-12-29 15:56
+
+Command: `scripts/yue2_reference.py --package YuE` (their package at 1116bea7, torch 2.11, transformers 5.19).
+
+Question: does a tiny checkpoint show the mistakes a port can make?
+
+Finding: only after tuning. With one scale for every weight the songs never ended, or all ended at once, and the places
+drowned the time, so a wrong time moved the velocity by under 1%. The scales by name, a `timestep_shift` of 4, ends whose
+rows of the head follow a late token's, and one song of a single step fixed it: four songs of 19, 140 (cut), 19 and 23 codes,
+and every mistake tried moves a value by 3.8% (steps without their middles) to 84% of the largest.
+
+Implication: the fixture is committed with those, and the script fails when a mistake would move less than 3%.
+
+## Run 8 - 2026-12-29 16:03
+
+Command: `INFERENCE_CPU_EXACT=1 cargo nextest run ... -E 'test(/^yue2_tiny::/)'`.
+
+Question: does the port agree?
+
+Finding: it does not load: `shape mismatch for decoder.layers.0.weight_g, expected: [256, 1, 1], got: [128, 1, 1]`. The
+audio decoder's width multipliers get a 1 put before them, so its last block keeps its width where DAC's halves it.
+
+Implication: `Layout::Oobleck` in the shared `dac.rs` says so.
+
+## Run 9 - 2026-12-29 16:07
+
+Command: `scripts/yue2_reference.py --package YuE --published YuE2-3B YuE2-Vae`, f32 on the CPU, 75 s.
+
+Question: goldens of the real weights, and how much does the publisher's own dtype (bf16 on CUDA) move them?
+
+Finding, as a part of each part's largest value: score logits 0.084, code logits 0.011, velocities 0.010 at time 1, 0.015
+at 0.984 and 0.026 at 0.4, latents after 32 steps 0.026, samples of the same latents 0.0003 (the audio decoder stays f32).
+
+Implication: the real weights in f32 do not fit the 5080, so CUDA there runs bf16 and is held to about these numbers, not to
+the tiny test's.
+
+## Run 10 - 2026-12-29 16:12
+
+Command: Run 8's, with the fix.
+
+Question: does the port agree, on the CPU and on the 5080?
+
+Finding, off by a part of the largest value:
+
+| | CPU | RTX 5080, f32 weights |
+|---|---|---|
+| logits | 5.5e-7 | 9.0e-5 |
+| chances | 1.9e-7 | 1.3e-5 |
+| velocities | 4.2e-7 | 1.9e-4 |
+| audio of fixed latents | 1.8e-5 | 1.8e-5 |
+| latents of whole songs | 3.0e-7 | 1.2e-4 |
+| audio of whole songs | 3.2e-5 | 3.4e-3 |
+
+Every token of the four songs is the package's, on both.
+
+Implication: the test holds the CPU to 1e-4 and the GPU to 1e-2; the script asks each mistake to move 3e-2.
+
+## Run 11 - 2026-12-29 16:14
+
+Command: `INFERENCE_CPU_EXACT=1 INFERENCE_TEST_YUE2=... cargo nextest run ... --profile deep -E 'test(/^speech_published::yue2/)'`
+(101 s, most of it the CPU).
+
+Question: the same on the real weights: a given score, 50 codes, fixed noise, 32 steps.
+
+Finding: the ids of every text agree, among them Chinese, Japanese, Korean, Russian, a combining accent and an ABC tune.
+
+| | CPU, f32 | RTX 5080, bf16 | their code in bf16 (Run 9) |
+|---|---|---|---|
+| score logits | 4.9e-6 | 0.015 | 0.084 |
+| code logits | 7.5e-7 | 0.008 | 0.011 |
+| velocity at 1, 0.984, 0.4 | 2.5e-6 | 0.006, 0.006, 0.012 | 0.010, 0.015, 0.026 |
+| latents | 1.8e-6 | 0.031 | 0.026 |
+| samples of the same latents | 1.4e-6 | 1.8e-6 | 3.3e-4 |
+
+Implication: the port is theirs, and in bf16 it strays from f32 about as far as theirs does. The deep test allows 0.05 there.
+The other speech models whose shared code moved still pass: 226 tests (`_tiny` speech models, `inference-models-speech`, the
+tokenizer tests of nn and core).

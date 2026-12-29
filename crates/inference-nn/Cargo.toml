@@ -16,6 +16,7 @@ ahash.workspace = true
 inference-json.workspace = true
 akin.workspace = true
 anyhow.workspace = true
+base64.workspace = true
 inference-tensor.workspace = true
 siphasher.workspace = true
 inference-flash-attn-v3 = { workspace = true, optional = true }

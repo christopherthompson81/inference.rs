@@ -1,7 +1,11 @@
 //! The decoder stacks speech models run inside themselves, over the shared one with caches of their own.
 
-use inference_nn::decoder::{DecoderSpec, ModuleNames, QkNorm, RopeKind};
+use inference_nn::decoder::{DecoderSpec, DecoderStack, ModuleNames, QkNorm, RopeKind};
 use inference_nn::kv_cache::KvCache;
+use inference_nn::model::NormalLoadingMetadata;
+use inference_nn::paged_attention::AttentionImplementation;
+use inference_quant::ShardedVarBuilder;
+use inference_tensor::{Device, Result};
 
 use crate::layers::Activation;
 
@@ -68,4 +72,20 @@ impl StackCache {
     pub fn reset(&mut self) {
         self.0.iter_mut().for_each(KvCache::reset);
     }
+}
+
+/// A stack of `spec` on one device, with nothing tied to its embedding.
+pub(crate) fn load(
+    spec: &DecoderSpec,
+    vb: ShardedVarBuilder,
+    device: &Device,
+) -> Result<DecoderStack> {
+    DecoderStack::new(
+        spec,
+        vb,
+        None,
+        true,
+        NormalLoadingMetadata::single_device(device),
+        &AttentionImplementation::Eager,
+    )
 }
