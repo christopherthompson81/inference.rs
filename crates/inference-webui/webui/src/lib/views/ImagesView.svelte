@@ -4,7 +4,7 @@
   import JobHistory from "../components/JobHistory.svelte";
   import SlotBar from "../components/SlotBar.svelte";
   import { jobsStore } from "../stores/jobs.svelte";
-  import { managerStore, SLOTS } from "../stores/manager.svelte";
+  import { managerStore } from "../stores/manager.svelte";
   import { editImage, generateImage, type ImageOptions } from "../services/manager";
   import { blobOf, jobFile, jobFileUrl, keptExtension, pngOf, type Job } from "../services/jobs";
 
@@ -228,8 +228,8 @@
     try {
       images =
         sent.length > 0
-          ? await editImage(SLOTS.images.id, job.prompt, sent, options)
-          : await generateImage(SLOTS.images.id, job.prompt, options);
+          ? await editImage(managerStore.idIn("images"), job.prompt, sent, options)
+          : await generateImage(managerStore.idIn("images"), job.prompt, options);
       status = `Done in ${((performance.now() - started) / 1000).toFixed(1)} s`;
       try {
         const outputs = await Promise.all(
@@ -275,7 +275,7 @@
     try {
       const source = await blobOf(anchor.url);
       const start = new File([source], "anchor.png", { type: source.type || "image/png" });
-      const [result] = await editImage(SLOTS.images.id, ask, [start], options);
+      const [result] = await editImage(managerStore.idIn("images"), ask, [start], options);
       if (!result) throw new Error("the model returned no image");
       thread[at].url = result;
       thread[at].status = "done";
