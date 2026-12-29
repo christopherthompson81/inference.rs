@@ -272,6 +272,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `Chatterbox` | Chatterbox | <details><summary><code>ResembleAI/chatterbox</code>, <code>ResembleAI/chatterbox-turbo</code>, <code>ResembleAI/chatterbox-nano</code>, <code>ResembleAI/chatterbox-flash</code></summary><code>inference run -m ResembleAI/chatterbox</code><br><code>inference run -m ResembleAI/chatterbox-turbo</code><br><code>inference run -m ResembleAI/chatterbox-nano</code><br><code>inference run -m ResembleAI/chatterbox-flash</code></details> |
 | `OuteTts` | OuteTTS | <details><summary><code>OuteAI/OuteTTS-0.3-500M</code></summary><code>inference run -m OuteAI/OuteTTS-0.3-500M</code></details> |
 | `VoxCpm2` | VoxCPM2 | <details><summary><code>openbmb/VoxCPM2</code></summary><code>inference run -m openbmb/VoxCPM2</code></details> |
+| `Zonos3` | ZONOS3-Mini | <details><summary><code>Zyphra/ZONOS3-Mini</code></summary><code>inference run -m Zyphra/ZONOS3-Mini</code></details> |
 | `Lfm2Audio` | LFM2-Audio, LFM2.5-Audio, LFM3-Audio, LFM3-Omni | <details><summary><code>LiquidAI/LFM2.5-Audio-1.5B</code>, <code>LiquidAI/LFM2-Audio-1.5B</code>, <code>LiquidAI/LFM3-Audio-2B</code>, <code>LiquidAI/LFM3-Omni-2B</code></summary><code>inference run -m LiquidAI/LFM2.5-Audio-1.5B</code><br><code>inference run -m LiquidAI/LFM2-Audio-1.5B</code><br><code>inference run -m LiquidAI/LFM3-Audio-2B</code><br><code>inference run -m LiquidAI/LFM3-Omni-2B</code></details> |
 
 ## Transcription

@@ -1595,6 +1595,11 @@ impl SupportedArch for SpeechLoaderType {
                 modalities: &[Text, Audio],
                 examples: &[ex!("openbmb/VoxCPM2")],
             },
+            Self::Zonos3 => ArchMetadata {
+                families: &["ZONOS3-Mini"],
+                modalities: &[Text, Audio],
+                examples: &[ex!("Zyphra/ZONOS3-Mini")],
+            },
             Self::Lfm2Audio => ArchMetadata {
                 families: &["LFM2-Audio", "LFM2.5-Audio", "LFM3-Audio", "LFM3-Omni"],
                 modalities: &[Text, Audio],

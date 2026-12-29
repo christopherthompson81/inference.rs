@@ -154,3 +154,4 @@ mod voxtral_tiny;
 mod whisper_tiny;
 mod xing4_0_tiny;
 mod zaya1_tiny;
+mod zonos3_tiny;

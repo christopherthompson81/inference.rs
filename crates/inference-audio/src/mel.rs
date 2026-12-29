@@ -242,7 +242,7 @@ pub fn resample(
 }
 
 // torchaudio's defaults: zero crossings each side, and the cutoff as a part of the lower Nyquist
-const HANN_LOWPASS_WIDTH: f64 = 6.0;
+const HANN_LOWPASS_WIDTH: usize = 6;
 const HANN_ROLLOFF: f64 = 0.99;
 
 fn gcd(a: usize, b: usize) -> usize {
@@ -251,25 +251,40 @@ fn gcd(a: usize, b: usize) -> usize {
 
 /// `torchaudio.functional.resample` at its defaults (a short Hann-windowed sinc), for a model whose own code resamples so.
 pub fn resample_hann(samples: &[f32], from_rate: u32, to_rate: u32) -> std::borrow::Cow<'_, [f32]> {
+    resample_hann_to(samples, from_rate, to_rate, HANN_LOWPASS_WIDTH)
+}
+
+/// As [`resample_hann`] with `crossings` of the sinc each side.
+pub fn resample_hann_to(
+    samples: &[f32],
+    from_rate: u32,
+    to_rate: u32,
+    crossings: usize,
+) -> std::borrow::Cow<'_, [f32]> {
     if from_rate == to_rate {
         return std::borrow::Cow::Borrowed(samples);
     }
     let (from, to) = (from_rate as usize, to_rate as usize);
     let common = gcd(from, to);
     let (from, to) = (from / common, to / common);
+    let crossings = crossings as f64;
     let cutoff = from.min(to) as f64 * HANN_ROLLOFF;
-    let width = (HANN_LOWPASS_WIDTH * from as f64 / cutoff).ceil() as usize;
+    let width = (crossings * from as f64 / cutoff).ceil() as usize;
     let taps = 2 * width + from;
-    // one filter per output phase, over the taps around an input step of `from` samples
+    // one filter per output phase, over the taps around an input step of `from` samples: where it starts, and its values
+    // from there to the window's end
     let filters = (0..to)
         .map(|phase| {
-            (0..taps)
-                .map(|i| {
-                    let t = (i as f64 - width as f64) / from as f64 - phase as f64 / to as f64;
-                    let t = (t * cutoff).clamp(-HANN_LOWPASS_WIDTH, HANN_LOWPASS_WIDTH);
-                    let window = (t * std::f64::consts::PI / HANN_LOWPASS_WIDTH / 2.0)
-                        .cos()
-                        .powi(2);
+            let at = |i: usize| {
+                let t = (i as f64 - width as f64) / from as f64 - phase as f64 / to as f64;
+                t * cutoff
+            };
+            let first = (0..taps).find(|&i| at(i) > -crossings).unwrap_or(taps);
+            let values = (first..taps)
+                .map(at)
+                .take_while(|&t| t < crossings)
+                .map(|t| {
+                    let window = (t * std::f64::consts::PI / crossings / 2.0).cos().powi(2);
                     let sinc = if t == 0.0 {
                         1.0
                     } else {
@@ -277,17 +292,22 @@ pub fn resample_hann(samples: &[f32], from_rate: u32, to_rate: u32) -> std::borr
                     };
                     (sinc * window * cutoff / from as f64) as f32
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (first, values)
         })
         .collect::<Vec<_>>();
     let len = (samples.len() * to).div_ceil(from);
     let at = |i: usize| {
-        let start = (i / to) * from;
-        let filter = &filters[i % to];
-        let first = width.saturating_sub(start);
-        let last = taps.min(samples.len() + width - start);
-        (first..last)
-            .map(|tap| filter[tap] * samples[start + tap - width])
+        let (first, filter) = &filters[i % to];
+        // the filter's first tap, past the `width` samples of silence before the first one
+        let start = (i / to) * from + first;
+        let skipped = width.saturating_sub(start);
+        let from = samples.len().min((start + skipped).saturating_sub(width));
+        filter
+            .iter()
+            .skip(skipped)
+            .zip(&samples[from..])
+            .map(|(tap, sample)| tap * sample)
             .sum::<f32>()
     };
     std::borrow::Cow::Owned((0..len).map(at).collect())

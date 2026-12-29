@@ -572,6 +572,7 @@ class SpeechLoaderType(str, Enum):
     CHATTERBOX = "chatterbox"
     OUTETTS = "outetts"
     VOXCPM2 = "voxcpm2"
+    ZONOS3 = "zonos3"
     LFM2_AUDIO = "lfm2_audio"
 
 

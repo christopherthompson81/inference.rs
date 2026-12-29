@@ -34,6 +34,7 @@ pub mod voxlingua;
 pub mod wavtokenizer;
 mod weight_norm;
 pub mod whisper;
+pub mod zonos3;
 
 pub use dia::{DiaConfig, DiaPipeline};
 pub use transcript::{
@@ -70,6 +71,9 @@ pub enum SpeechGenerationConfig {
     },
     VoxCpm2 {
         sampling: voxcpm2::VoxCpm2Sampling,
+    },
+    Zonos3 {
+        sampling: zonos3::Zonos3Sampling,
     },
     /// the model's own sampling stands for what is `None`
     Lfm2Audio {
@@ -149,6 +153,12 @@ impl SpeechGenerationConfig {
         }
     }
 
+    pub fn zonos3_default() -> Self {
+        Self::Zonos3 {
+            sampling: zonos3::Zonos3Sampling::default(),
+        }
+    }
+
     pub fn lfm2_audio_default() -> Self {
         Self::Lfm2Audio {
             temperature: None,
@@ -178,7 +188,8 @@ pub struct SpeechOptions {
     pub instructions: Option<String>,
     /// The language to speak, by name (Qwen3-TTS, OmniVoice, multilingual Chatterbox, OuteTTS); unset lets the model pick.
     pub language: Option<String>,
-    /// A clip of the voice to speak in, for a model that clones voices (Qwen3-TTS Base, OmniVoice, Chatterbox, VoxCPM2).
+    /// A clip of the voice to speak in, for a model that clones voices (Qwen3-TTS Base, OmniVoice, Chatterbox, VoxCPM2,
+    /// ZONOS3).
     #[serde(skip)]
     pub reference: Option<Arc<SpeechReference>>,
 }
