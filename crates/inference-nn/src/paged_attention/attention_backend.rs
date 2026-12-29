@@ -8,7 +8,7 @@ pub enum AttentionBackendKind {
 
 impl AttentionBackendKind {
     pub fn from_cache(key_cache: &Tensor, value_cache: &Tensor) -> Self {
-        // only CUDA reads HND caches through FlashInfer; Vulkan and the CPU read quantized HND rows behind Standard
+        // only CUDA reads HND caches through FlashInfer; the others read quantized HND rows behind Standard
         #[cfg(all(feature = "cuda", target_family = "unix"))]
         {
             if key_cache.device().is_cuda()

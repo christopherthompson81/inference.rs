@@ -525,7 +525,7 @@ pub fn paged_attention(
     );
     let out = if crate::kv_quant::is_quant_cache(key_cache.dtype()) {
         check_quant_cache("paged_attention", key_cache, k_scale, v_scale)?;
-        let geom = quant::QuantGeom::of(key_cache, value_cache, head_size)?;
+        let geom = crate::kv_quant::QuantGeom::of(key_cache, value_cache, head_size)?;
         if !num_heads.is_multiple_of(geom.kv_heads) {
             inference_tensor::bail!(
                 "paged_attention: {num_heads} query heads over {} kv heads",
@@ -686,7 +686,7 @@ pub fn gather_kv_cache_quant(
     out_dtype: DType,
 ) -> Result<(Tensor, Tensor)> {
     check_quant_cache("gather_kv_cache", key_cache, None, None)?;
-    let geom = quant::QuantGeom::of(key_cache, value_cache, head_dim)?;
+    let geom = crate::kv_quant::QuantGeom::of(key_cache, value_cache, head_dim)?;
     let (_, stride) = block_table.dims2()?;
     let table = host_vec::<u32>(block_table, DType::U32)?;
     let cu = host_vec::<u32>(cu_seq_lens, DType::U32)?;

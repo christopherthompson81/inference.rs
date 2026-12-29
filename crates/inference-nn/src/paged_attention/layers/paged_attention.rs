@@ -181,7 +181,7 @@ fn block_aligned_window_len_for_query(
     full_len - block_aligned_sliding_window_start(full_len, query_len, window, block_size)
 }
 
-// Vulkan's and the CPU's quantized caches: HND rows, though their kernels take the standard path
+// Quantized caches off CUDA: HND rows, though their kernels take the standard path
 fn is_hnd_quant_cache(key_cache: &Tensor) -> bool {
     !key_cache.device().is_cuda()
         && inference_paged_attn::kv_quant::is_quant_cache(key_cache.dtype())
@@ -454,10 +454,8 @@ fn gather_kv_cache_for_layout(
                 unreachable!("FlashInfer cache is only available with CUDA")
             }
         }
-        AttentionBackendKind::Standard
-            if key_cache.device().is_cpu() && is_hnd_quant_cache(key_cache) =>
-        {
-            inference_paged_attn::cpu::gather_kv_cache_quant(
+        AttentionBackendKind::Standard if is_hnd_quant_cache(key_cache) => {
+            inference_paged_attn::gather_kv_cache_quant(
                 key_cache,
                 value_cache,
                 block_tables,

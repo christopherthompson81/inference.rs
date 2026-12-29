@@ -8,10 +8,10 @@ use inference::{
     ModelDType,
 };
 use inference_api::engine::EngineSpec;
-#[cfg(any(feature = "cuda", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 use inference_api::engine::{Engine, PagedCacheLayers, PagedCacheSpec, PagedCacheType};
 use inference_api::engine_logits::{KldBaseWriter, KldRun};
-#[cfg(any(feature = "cuda", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 use inference_api::measure::{KvSweepConfig, cache_layers, sweep_kv_layers};
 use inference_api::measure::{Placement, ScoringPath, measure, score_bases};
 use inference_gguf::hf_convert::{ConvertOptions, FloatType, HfGgufSource};
@@ -29,7 +29,7 @@ use crate::tiny_models::{
 #[cfg(feature = "vulkan")]
 use crate::tiny_models::{VULKAN, vulkan_at_once};
 
-#[cfg(any(feature = "cuda", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 #[path = "../support/llama_tiny.rs"]
 mod support;
 
@@ -59,9 +59,9 @@ const CALIBRATION_TEXT: &str =
     "The quick brown fox jumps over the lazy dog, then naps beside the warm stove. ";
 const CALIBRATION_REPEATS: usize = 2;
 // a quantized cache's rows are blocks of 64 values
-#[cfg(any(feature = "cuda", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 const QUANT_KV_HEAD_DIM: usize = 64;
-#[cfg(any(feature = "cuda", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 const KV_CONTEXT: usize = 512;
 const SCORES: &str = "scores.json";
 const PRE_TOKENIZER: &str = "default";
@@ -520,7 +520,7 @@ async fn a_model_that_does_not_stream_is_measured_whole() -> anyhow::Result<()> 
     Ok(())
 }
 
-#[cfg(any(feature = "cuda", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 async fn layers_change_in_place_as_a_reload_does(device: &str) -> anyhow::Result<()> {
     let patch = serde_json::json!({ "head_dim": QUANT_KV_HEAD_DIM });
     let checkpoint = support::tiny_llama_checkpoint_with(patch)?;
@@ -588,6 +588,12 @@ async fn layers_change_in_place_as_a_reload_does(device: &str) -> anyhow::Result
         .collect();
     assert_eq!(kept, serde_json::Value::Object(costly));
     Ok(())
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test(flavor = "multi_thread")]
+async fn kv_layers_change_in_place_on_metal() -> anyhow::Result<()> {
+    layers_change_in_place_as_a_reload_does("metal:0").await
 }
 
 #[cfg(feature = "cuda")]

@@ -209,6 +209,67 @@ pub fn nvfp4_dequantize_into(row: &[u8], out: &mut [f32]) {
     }
 }
 
+// NVFP4 rows hold K and V as they are; every other width holds them rotated
+pub(crate) fn rotated(bits: u32) -> bool {
+    bits != NVFP4_BITS
+}
+
+/// A quantized cache pair's shape, `[blocks, kv_heads, block_size, row]`, and its rows' widths.
+pub(crate) struct QuantGeom {
+    pub(crate) kv_heads: usize,
+    pub(crate) head_size: usize,
+    pub(crate) block_size: usize,
+    pub(crate) k_bits: u32,
+    pub(crate) v_bits: u32,
+    // bytes
+    pub(crate) k_row: usize,
+    pub(crate) v_row: usize,
+}
+
+impl QuantGeom {
+    pub(crate) fn of(
+        key_cache: &inference_tensor::Tensor,
+        value_cache: &inference_tensor::Tensor,
+        head_size: usize,
+    ) -> inference_tensor::Result<Self> {
+        let (blocks, kv_heads, block_size, k_len) = key_cache.dims4()?;
+        let (v_blocks, v_heads, v_block_size, v_len) = value_cache.dims4()?;
+        if (blocks, kv_heads, block_size) != (v_blocks, v_heads, v_block_size)
+            || key_cache.dtype() != value_cache.dtype()
+        {
+            inference_tensor::bail!(
+                "shape mismatch key_cache {:?} and value_cache {:?}",
+                key_cache.shape(),
+                value_cache.shape()
+            );
+        }
+        let bits = |cache: &inference_tensor::Tensor, len| {
+            cache_bits(cache.dtype(), len, head_size).ok_or_else(|| {
+                inference_tensor::Error::msg(format!(
+                    "a {:?} cache's rows {:?} hold no {head_size}-value quantized row",
+                    cache.dtype(),
+                    cache.shape()
+                ))
+            })
+        };
+        let unit = key_cache.dtype().size_in_bytes();
+        Ok(Self {
+            kv_heads,
+            head_size,
+            block_size,
+            k_bits: bits(key_cache, k_len)?,
+            v_bits: bits(value_cache, v_len)?,
+            k_row: k_len * unit,
+            v_row: v_len * unit,
+        })
+    }
+
+    // the cache row (in rows) of `head`'s position `t` in `block`
+    pub(crate) fn row(&self, block: usize, head: usize, t: usize) -> usize {
+        (block * self.kv_heads + head) * self.block_size + t
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

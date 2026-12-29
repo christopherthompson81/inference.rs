@@ -3,8 +3,12 @@ use inference_tensor::{
     backend::BackendStorage,
 };
 
+use crate::kv_quant::is_quant_cache;
 use crate::metal::{
-    backend::validate_kv_cache_scales,
+    backend::{
+        quant_cache::{self, QuantDecode},
+        validate_kv_cache_scales,
+    },
     kernels::{self, PagedAttentionDType},
 };
 
@@ -361,6 +365,21 @@ pub fn paged_attention(
     if sliding_window.is_some() {
         inference_tensor::bail!("paged_attention: the Metal kernel takes no sliding window");
     }
+    if is_quant_cache(key_cache.dtype()) {
+        validate_kv_cache_scales(key_cache.dtype(), k_scale, v_scale, "paged_attention")?;
+        return quant_cache::attend(&QuantDecode {
+            q,
+            key_cache,
+            value_cache,
+            block_tables,
+            context_lens,
+            alibi_slopes,
+            max_context_len,
+            softmax_scale,
+            softcapping,
+            sinks,
+        });
+    }
     let op = PagedAttention {
         softmax_scale,
         key_cache: key_cache.clone(),
@@ -399,6 +418,9 @@ pub fn reshape_and_cache(
     slot_mapping: &Tensor,
 ) -> Result<()> {
     validate_kv_cache_scales(key_cache.dtype(), k_scale, v_scale, "reshape_and_cache")?;
+    if is_quant_cache(key_cache.dtype()) {
+        return quant_cache::write(key, value, key_cache, value_cache, slot_mapping);
+    }
     let kv_ty = match key.dtype() {
         DType::F16 => PagedAttentionDType::F16,
         DType::BF16 => PagedAttentionDType::BF16,

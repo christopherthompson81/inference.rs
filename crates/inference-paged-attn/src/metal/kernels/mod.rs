@@ -7,6 +7,7 @@ use objc2_metal::{MTLDevice, MTLSize};
 use std::sync::{OnceLock, RwLock};
 use std::{collections::HashMap, ffi::c_void};
 
+pub mod quant;
 pub mod utils;
 use utils::{EncoderProvider, RawBytesEncoder};
 
@@ -37,6 +38,12 @@ const FC_USE_PARTITIONING: usize = 10;
 const FC_USE_ALIBI: usize = 20;
 const FC_USE_FP8_SCALES: usize = 30;
 const FC_USE_SINKS: usize = 40;
+const FC_KV_BITS: usize = 50;
+const FC_KV_K_BITS: usize = 51;
+const FC_KV_V_BITS: usize = 52;
+const FC_KV_HEAD_SIZE: usize = 53;
+const FC_KV_BLOCK_SIZE: usize = 54;
+const FC_USE_SOFTCAP: usize = 55;
 
 #[derive(thiserror::Error, Debug)]
 pub enum MetalKernelError {
@@ -74,6 +81,12 @@ impl Default for Kernels {
 }
 
 impl Kernels {
+    /// The process's kernels, whose pipelines each load once.
+    pub fn shared() -> &'static Self {
+        static SHARED: OnceLock<Kernels> = OnceLock::new();
+        SHARED.get_or_init(Self::new)
+    }
+
     pub fn new() -> Self {
         let pipelines = RwLock::new(Pipelines::new());
         Self { pipelines }
@@ -187,6 +200,7 @@ pub fn call_copy_blocks(
         DType::BF16 => "copy_blocks_bfloat16_t",
         DType::F16 => "copy_blocks_half",
         DType::F8E4M3 | DType::U8 => "copy_blocks_uchar",
+        DType::I16 => "copy_blocks_ushort",
         other => {
             return Err(MetalKernelError::DTypeMismatch {
                 expected: vec![
@@ -195,6 +209,7 @@ pub fn call_copy_blocks(
                     DType::BF16,
                     DType::F8E4M3,
                     DType::U8,
+                    DType::I16,
                 ],
                 got: other,
             });

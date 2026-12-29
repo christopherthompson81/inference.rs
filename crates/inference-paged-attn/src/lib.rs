@@ -13,7 +13,10 @@ pub mod cpu;
 pub mod kv_quant;
 
 #[cfg(not(any(all(feature = "cuda", target_family = "unix"), feature = "metal")))]
-pub use cpu::{copy_blocks, gather_kv_cache, kv_scale_update, paged_attention, reshape_and_cache};
+pub use cpu::{
+    copy_blocks, gather_kv_cache, gather_kv_cache_quant, kv_scale_update, paged_attention,
+    reshape_and_cache,
+};
 
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 mod cuda;
@@ -25,7 +28,9 @@ mod metal;
 pub use metal::*;
 // a GPU build's other devices run the shared module's kernels, which hand Vulkan tensors to its backend
 #[cfg(any(all(feature = "cuda", target_family = "unix"), feature = "metal"))]
-pub use by_device::{copy_blocks, gather_kv_cache, paged_attention, reshape_and_cache};
+pub use by_device::{
+    copy_blocks, gather_kv_cache, gather_kv_cache_quant, paged_attention, reshape_and_cache,
+};
 
 #[cfg(any(all(feature = "cuda", target_family = "unix"), feature = "metal"))]
 mod by_device {
@@ -91,6 +96,32 @@ mod by_device {
             block_table,
             cu_seq_lens,
             num_tokens,
+            out_dtype,
+        )
+    }
+
+    /// [`crate::cpu::gather_kv_cache_quant`] on the cache's device.
+    pub fn gather_kv_cache_quant(
+        key_cache: &Tensor,
+        value_cache: &Tensor,
+        block_table: &Tensor,
+        cu_seq_lens: &Tensor,
+        num_tokens: usize,
+        head_dim: usize,
+        out_dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        let gather = if !on_gpu(key_cache) {
+            crate::cpu::gather_kv_cache_quant
+        } else {
+            gpu::gather_kv_cache_quant
+        };
+        gather(
+            key_cache,
+            value_cache,
+            block_table,
+            cu_seq_lens,
+            num_tokens,
+            head_dim,
             out_dtype,
         )
     }

@@ -35,8 +35,15 @@ const TRAINED: usize = 300;
 const PAST_TRAINED: usize = 700;
 const SHORT: usize = 37;
 const TURN: usize = 40;
+const GPU: Option<&str> = if cfg!(feature = "cuda") {
+    Some("cuda:0")
+} else if cfg!(feature = "metal") {
+    Some("metal:0")
+} else {
+    None
+};
 const CPU_TOLERANCE: f32 = 1e-3;
-const CUDA_TOLERANCE: f32 = 5e-2;
+const GPU_TOLERANCE: f32 = 5e-2;
 const QUANTIZED_TOLERANCE: f32 = 2e-1;
 const KEPT_PREFIXES: usize = 16;
 
@@ -116,9 +123,9 @@ async fn paged(dir: &Path, how: Paged, kept: Option<usize>) -> anyhow::Result<Mo
         })
         .with_paged_attn(cache)
         .with_prefix_cache_n(kept);
-    builder = match cfg!(feature = "cuda") {
-        true => builder.with_device("cuda:0"),
-        false => builder.with_force_cpu(),
+    builder = match GPU {
+        Some(gpu) => builder.with_device(gpu),
+        None => builder.with_force_cpu(),
     };
     if how.chunked {
         builder = builder
@@ -147,13 +154,13 @@ fn ways(chunked: bool) -> Vec<(Paged, f32)> {
         cache,
         chunked,
     };
-    if !cfg!(feature = "cuda") {
+    if GPU.is_none() {
         return vec![(way(DType::F32, PagedCacheType::Auto), CPU_TOLERANCE)];
     }
     let q8 = PagedCacheType::Quant { k: 8, v: 8 };
     vec![
-        (way(DType::F32, PagedCacheType::Auto), CUDA_TOLERANCE),
-        (way(DType::F16, PagedCacheType::Auto), CUDA_TOLERANCE),
+        (way(DType::F32, PagedCacheType::Auto), GPU_TOLERANCE),
+        (way(DType::F16, PagedCacheType::Auto), GPU_TOLERANCE),
         (way(DType::F16, q8), QUANTIZED_TOLERANCE),
     ]
 }

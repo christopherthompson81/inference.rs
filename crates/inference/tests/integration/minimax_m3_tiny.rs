@@ -11,7 +11,7 @@ use inference::{
     GgufModelBuilder, MemoryGpuConfig, ModelDType, PagedAttentionMetaBuilder, PagedCacheType,
     PromptInput, PromptLogitsRequest, TextModelBuilder,
 };
-#[cfg(any(feature = "cuda", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 use inference_tensor::Device;
 use inference_tensor::Tensor;
 use rand::{SeedableRng, rngs::StdRng};
@@ -366,6 +366,10 @@ fn devices() -> Vec<&'static str> {
     #[cfg(feature = "cuda")]
     if Device::new_cuda(0).is_ok() {
         return vec!["cpu", "cuda:0"];
+    }
+    #[cfg(feature = "metal")]
+    if Device::new_metal(0).is_ok() {
+        return vec!["cpu", "metal:0"];
     }
     vec!["cpu"]
 }
