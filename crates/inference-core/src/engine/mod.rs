@@ -61,6 +61,7 @@ pub mod agent;
 mod cuda_memory;
 #[cfg(any(device_decode, test))]
 mod decode_completion;
+mod heard_audio;
 pub(crate) use agent::EngineParts;
 pub use agent::{
     AGENTIC_LOOP_REENTRY_SENTINEL, AgentRunner, DEFAULT_MAX_TOOL_ROUNDS,
@@ -189,6 +190,7 @@ pub struct Engine {
     pending_notify: Arc<Notify>,
     session_store: Arc<std::sync::Mutex<agentic_session::AgenticSessionStore>>,
     file_store: crate::files::FileStore,
+    heard_clips: std::sync::Mutex<heard_audio::HeardClips>,
     // Re-runs the decode graph precapture after the recurrent pool grows and drops every graph
     pub(crate) graph_precapture_ctx: Option<DecodeGraphPrecaptureCtx>,
     // the chat template's turn markers, learned on the first chat request a hybrid model admits
@@ -856,6 +858,7 @@ impl Engine {
             pending_notify: Arc::new(Notify::new()),
             session_store,
             file_store,
+            heard_clips: Default::default(),
             graph_precapture_ctx,
             turn_markers: std::sync::OnceLock::new(),
             #[cfg(device_decode)]
@@ -990,6 +993,7 @@ impl Engine {
             | Request::Detokenize(_)
             | Request::JointDecision(_)
             | Request::WordTimestamps(_)
+            | Request::HearAudio(_)
             | Request::TerminateAllSeqsNextStep => admission::AdmissionClass::BypassControl,
             Request::Terminate => admission::AdmissionClass::Shutdown,
             Request::ReIsq(_)

@@ -12,6 +12,10 @@ use serde_json::{Value, json};
 #[path = "../../../inference/tests/support/paddleocr_vl_tiny.rs"]
 mod support;
 
+#[path = "../../../inference/tests/support/fish_realtime_tiny.rs"]
+#[allow(clippy::duplicate_mod)]
+mod fish_support;
+
 const MAX_TOKENS: usize = 6;
 const PROMPT: &str = "Reply with the single word: ok";
 // Long enough that the first poll never has to wait on a slow CI machine, short enough to fail a hang quickly.
@@ -2300,5 +2304,72 @@ fn tools_reach_the_template_as_the_client_sent_them() {
     };
     assert_ne!(status, INFERENCE_OK);
     assert!(refusal().contains(tools), "{}", refusal());
+    unsafe { inference_engine_free(engine) };
+}
+
+fn push_audio(
+    engine: *const inference_engine,
+    id: &str,
+    audio: &[u8],
+) -> (inference_status, Value) {
+    let mut response = null_mut();
+    let status = unsafe {
+        inference_audio_buffer_push(
+            engine,
+            id.as_ptr().cast::<c_char>(),
+            id.len(),
+            audio.as_ptr(),
+            audio.len(),
+            &mut response,
+        )
+    };
+    let text = if response.is_null() {
+        last_error()
+    } else {
+        take_string(response)
+    };
+    (status, serde_json::from_str(&text).unwrap())
+}
+
+#[test]
+fn a_chat_request_names_an_audio_buffer() {
+    const SAMPLES: usize = 20_000;
+    const PIECE: usize = 7_002;
+    let dir = fish_support::tiny_checkpoint().unwrap();
+    let (status, engine) = load(&spec(dir.path()));
+    assert_eq!(status, INFERENCE_OK, "{}", last_error());
+    let (status, buffer) = by_id(inference_audio_buffer_open, engine, "{}");
+    assert_eq!(status, INFERENCE_OK, "{buffer}");
+    let id = buffer["id"].as_str().unwrap();
+    for piece in vec![1u8; 2 * SAMPLES].chunks(PIECE) {
+        let (status, pushed) = push_audio(engine, id, piece);
+        assert_eq!(status, INFERENCE_OK, "{pushed}");
+    }
+    let (status, odd) = push_audio(engine, id, &[0]);
+    assert_eq!(status, INFERENCE_ERR_INVALID_REQUEST, "{odd}");
+    let request = json!({
+        "model": "default",
+        "messages": [{"role": "user", "content": [
+            {"type": "audio_url", "audio_url": {"url": buffer["url"]}},
+            {"type": "text", "text": PROMPT},
+        ]}],
+        "max_tokens": MAX_TOKENS,
+    })
+    .to_string();
+    let (status, _) = chat(engine, &request);
+    assert_eq!(status, INFERENCE_OK, "{}", last_error());
+    let (status, buffer) = by_id(inference_audio_buffer_get, engine, id);
+    assert_eq!(status, INFERENCE_OK, "{buffer}");
+    assert_eq!(
+        (&buffer["ended"], &buffer["duration"]),
+        (&json!(true), &json!(1.25))
+    );
+    let (status, late) = push_audio(engine, id, &[0, 0]);
+    assert_eq!(status, INFERENCE_ERR_INVALID_REQUEST, "{late}");
+    assert_eq!(late["error"]["code"], "audio_buffer_ended", "{late}");
+    let (status, deleted) = by_id(inference_audio_buffer_delete, engine, id);
+    assert_eq!((status, &deleted["deleted"]), (INFERENCE_OK, &json!(true)));
+    let (status, gone) = by_id(inference_audio_buffer_get, engine, id);
+    assert_eq!(status, INFERENCE_ERR_NOT_FOUND, "{gone}");
     unsafe { inference_engine_free(engine) };
 }

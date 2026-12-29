@@ -328,6 +328,10 @@ pub trait MultimodalModel:
     ) -> inference_tensor::Result<()> {
         Ok(())
     }
+    /// The model as one that hears a clip while it is recorded; `None` where the audio encoder needs the whole clip.
+    fn causal_audio(&self) -> Option<&dyn super::CausalAudio> {
+        None
+    }
     /// Whether `start_audio_reply` starts one.
     fn speaks_replies(&self) -> bool {
         false

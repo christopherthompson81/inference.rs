@@ -203,6 +203,7 @@ GROUPS = [
                 "SpeechWithTimestamps",
                 "SpeechWord",
                 "AudioResponseFormat",
+                "AudioBuffer",
                 "Transcription",
                 "VerboseTranscription",
                 "TimestampGranularity",

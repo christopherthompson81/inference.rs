@@ -27,6 +27,7 @@ internal static class Program
     private const string SileroDir = "silero";
     private const string LanguageIdDir = "language_id";
     private const string DiarizationDir = "diarization";
+    private const string FishRealtimeDir = "fish_realtime";
     private const int ToneRate = 16000;
     private const double ToneHz = 440.0;
 
@@ -69,6 +70,7 @@ internal static class Program
         VoiceActivityFindsTheSpeech(Path.Combine(model, SileroDir));
         DiarizationNamesWhoSpeaks(Path.Combine(model, DiarizationDir));
         LanguageIdNamesTheLanguage(Path.Combine(model, LanguageIdDir));
+        AChatRequestNamesAnAudioBuffer(Path.Combine(model, FishRealtimeDir));
 
         Console.WriteLine(failures == 0 ? "all engine checks passed" : $"{failures} engine checks failed");
         return failures == 0 ? 0 : 1;
@@ -466,6 +468,34 @@ internal static class Program
             System.Text.Encoding.UTF8.GetString(text.Data) == (string?)parsed["text"]);
         var bad = Throws(() => engine.Transcription("{}", "not audio"u8.ToArray()));
         Check("audio that does not decode is InvalidRequest", bad?.Status == InferenceStatus.InvalidRequest);
+    }
+
+    private static void AChatRequestNamesAnAudioBuffer(string fishRealtime)
+    {
+        var spec = new JsonObject
+        {
+            ["model"] = new JsonObject { ["MultimodalPlain"] = new JsonObject { ["model_id"] = fishRealtime, ["dtype"] = "f32" } },
+            ["runtime"] = new JsonObject { ["device"] = "cpu" },
+        }.ToJsonString();
+        using var engine = InferenceEngine.Load(spec);
+        string Answer(string url) => JsonNode.Parse(engine.Chat($$$"""
+            {"model": "default", "max_tokens": 6, "temperature": 0.0, "top_k": 1, "messages": [{"role": "user", "content": [
+                {"type": "audio_url", "audio_url": {"url": "{{{url}}}"}}, {"type": "text", "text": "Hi"}]}]}
+            """))!["choices"]![0]!["message"]!.ToJsonString();
+        var buffer = JsonNode.Parse(engine.OpenAudioBuffer())!;
+        var id = (string)buffer["id"]!;
+        var wav = ToneWav();
+        // the WAV's samples after its 44-byte header
+        var pcm = wav[44..];
+        for (var at = 0; at < pcm.Length; at += PcmPiece)
+        {
+            engine.PushAudioBuffer(id, pcm[at..Math.Min(at + PcmPiece, pcm.Length)]);
+        }
+        Check("a pushed buffer answers as its WAV",
+            Answer((string)buffer["url"]!) == Answer("data:audio/wav;base64," + Convert.ToBase64String(wav)));
+        Check("a used buffer has ended", (bool)JsonNode.Parse(engine.GetAudioBuffer(id))!["ended"]!);
+        engine.DeleteAudioBuffer(id);
+        Check("a deleted buffer is NotFound", Throws(() => engine.GetAudioBuffer(id))?.Status == InferenceStatus.NotFound);
     }
 
     private static void StreamedAudioTranscribes(string streaming, string offline)

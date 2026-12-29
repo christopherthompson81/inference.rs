@@ -474,6 +474,39 @@ transcription_session(
 
 A streamed transcription of 16-bit mono PCM pushed as it arrives, on a cache-aware streaming model.
 
+### `Engine.open_audio_buffer`
+
+```text
+open_audio_buffer(
+    request: types.AudioBufferRequest | str = '{}',
+) -> types.AudioBufferObject
+```
+
+A clip to push while it is recorded; a chat request names its url in an audio_url part.
+
+### `Engine.push_audio_buffer`
+
+```text
+push_audio_buffer(
+    buffer_id: str,
+    audio: bytes,
+) -> types.AudioBufferObject
+```
+
+Little-endian 16-bit mono PCM at the buffer's sample_rate; the buffer, once it is encoded.
+
+### `Engine.get_audio_buffer`
+
+```text
+get_audio_buffer(buffer_id: str) -> types.AudioBufferObject
+```
+
+### `Engine.delete_audio_buffer`
+
+```text
+delete_audio_buffer(buffer_id: str) -> types.AudioBufferDeleted
+```
+
 ### `Engine.diarization`
 
 ```text
@@ -1030,6 +1063,34 @@ transcription_session(
 ```
 
 Opens a streamed transcription on a cache-aware streaming recogniser; it keeps the engine open.
+
+### `JsonEngine.open_audio_buffer`
+
+```text
+open_audio_buffer(request_json: str = '{}') -> str
+```
+
+A clip to push while it is recorded; a chat request names its url in an audio_url part.
+
+### `JsonEngine.push_audio_buffer`
+
+```text
+push_audio_buffer(buffer_id: str, audio: bytes) -> str
+```
+
+Little-endian 16-bit mono PCM at the buffer's sample_rate; the buffer, once it is encoded.
+
+### `JsonEngine.get_audio_buffer`
+
+```text
+get_audio_buffer(buffer_id: str) -> str
+```
+
+### `JsonEngine.delete_audio_buffer`
+
+```text
+delete_audio_buffer(buffer_id: str) -> str
+```
 
 ### `JsonEngine.diarization`
 

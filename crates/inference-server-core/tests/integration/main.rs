@@ -35,6 +35,12 @@ mod diarization_support;
 #[allow(clippy::duplicate_mod)]
 mod hidream_support;
 
+// The tiny random-weight Fish Audio Realtime the audio buffers are pushed to.
+#[path = "../../../inference/tests/support/fish_realtime_tiny.rs"]
+#[allow(clippy::duplicate_mod)]
+mod fish_support;
+
+mod audio_buffers;
 mod cancel;
 mod chat_route;
 mod embeddings_route;

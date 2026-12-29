@@ -3,6 +3,7 @@
 pub mod agentic;
 pub mod api_error;
 pub mod asr_gguf;
+pub mod audio_buffers;
 pub mod audio_files;
 pub mod blocking;
 mod content_parts;

@@ -256,6 +256,22 @@ internal static unsafe partial class NativeMethods
     internal static partial void inference_transcription_session_free(IntPtr session);
 
     [LibraryImport(Library)]
+    internal static partial InferenceStatus inference_audio_buffer_open(
+        IntPtr engine, byte* request, nuint requestLen, out IntPtr outResponse);
+
+    [LibraryImport(Library)]
+    internal static partial InferenceStatus inference_audio_buffer_push(
+        IntPtr engine, byte* bufferId, nuint bufferIdLen, byte* audio, nuint audioLen, out IntPtr outResponse);
+
+    [LibraryImport(Library)]
+    internal static partial InferenceStatus inference_audio_buffer_get(
+        IntPtr engine, byte* bufferId, nuint bufferIdLen, out IntPtr outResponse);
+
+    [LibraryImport(Library)]
+    internal static partial InferenceStatus inference_audio_buffer_delete(
+        IntPtr engine, byte* bufferId, nuint bufferIdLen, out IntPtr outResponse);
+
+    [LibraryImport(Library)]
     internal static partial InferenceStatus inference_voice_activity(
         IntPtr engine, byte* request, nuint requestLen, byte* audio, nuint audioLen, out IntPtr outResponse);
 

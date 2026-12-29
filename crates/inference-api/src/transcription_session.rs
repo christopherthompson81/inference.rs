@@ -79,6 +79,23 @@ pub(crate) async fn open(
     })
 }
 
+/// The samples of little-endian 16-bit PCM bytes.
+pub(crate) fn pcm16_samples(audio: &[u8]) -> Result<Vec<f32>, ApiError> {
+    let (samples, rest) = audio.as_chunks::<PCM16_BYTES>();
+    if !rest.is_empty() {
+        return Err(ApiError::new(
+            ApiErrorKind::InvalidRequest,
+            "16-bit PCM takes an even number of bytes".to_string(),
+            Some("invalid_audio"),
+            Some("audio"),
+        ));
+    }
+    Ok(samples
+        .iter()
+        .map(|b| f32::from(i16::from_le_bytes(*b)) / PCM16_SCALE)
+        .collect())
+}
+
 async fn step(
     state: &SharedInferenceRsState,
     model: &str,
@@ -102,20 +119,7 @@ impl TranscriptionSession {
 
     /// As [`TranscriptionSession::push`], for little-endian 16-bit PCM bytes.
     pub async fn push_pcm16(&mut self, audio: &[u8]) -> Result<String, ApiError> {
-        let (samples, rest) = audio.as_chunks::<PCM16_BYTES>();
-        if !rest.is_empty() {
-            return Err(ApiError::new(
-                ApiErrorKind::InvalidRequest,
-                "16-bit PCM takes an even number of bytes".to_string(),
-                Some("invalid_audio"),
-                Some("audio"),
-            ));
-        }
-        let pcm = samples
-            .iter()
-            .map(|b| f32::from(i16::from_le_bytes(*b)) / PCM16_SCALE)
-            .collect();
-        self.push_samples(pcm).await
+        self.push_samples(pcm16_samples(audio)?).await
     }
 
     async fn push_samples(&mut self, pcm: Vec<f32>) -> Result<String, ApiError> {

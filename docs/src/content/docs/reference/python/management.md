@@ -32,6 +32,43 @@ Decision payload for a pending agentic tool approval.
 | `status` | `str` |
 
 
+## `AudioBufferDeleted`
+
+| Field | Type |
+| --- | --- |
+| `deleted` | `bool` |
+| `id` | `str` |
+| `object` | `str` |
+
+
+## `AudioBufferObject`
+
+A buffer as its client sees it.
+
+| Field | Type |
+| --- | --- |
+| `created_at` | `int` |
+| `duration` | `float` |
+| `ended` | `bool` |
+| `expires_at` | `int` |
+| `id` | `str` |
+| `model` | `str` |
+| `object` | `str` |
+| `sample_rate` | `int` |
+| `url` | `str` |
+
+
+## `AudioBufferRequest`
+
+Opens an audio buffer on a model that hears audio as it is recorded (Fish Realtime): mono audio at the model's rate is pushed as it arrives and encoded there and then, and a chat request names the buffer in place of the clip; an inference.rs extension.
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `expires_after_seconds` | `int \| None` | optional |
+| `model` | `str \| None` | optional |
+| `sample_rate` | `int \| None` | optional |
+
+
 ## `AudioResponseFormat`
 
 Audio format options for speech generation responses.

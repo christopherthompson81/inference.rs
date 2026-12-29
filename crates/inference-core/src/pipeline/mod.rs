@@ -1467,6 +1467,11 @@ pub trait Pipeline:
         Ok(())
     }
 
+    /// `MultimodalModel::causal_audio`.
+    fn causal_audio(&self) -> Option<&dyn inference_nn::model::CausalAudio> {
+        None
+    }
+
     /// `MultimodalModel::speech_needs`.
     fn speech_needs(&self) -> Option<&'static str> {
         None

@@ -2647,6 +2647,35 @@ impl TranscriptionSessionRequest {
     }
 }
 
+/// Opens an audio buffer on a model that hears audio as it is recorded (Fish Realtime): mono audio at the model's rate is
+/// pushed as it arrives and encoded there and then, and a chat request names the buffer in place of the clip; an
+/// inference.rs extension.
+#[derive(Debug, Clone, inference_json::FromJson, Serialize, ToSchema)]
+pub struct AudioBufferRequest {
+    #[schema(example = "ggml-org/Realtime1-Mini-Thinker-GGUF")]
+    #[serde(default = "default_model")]
+    pub model: String,
+    /// The rate of the audio to be pushed, to have a rate the model does not hear at refused; the opened buffer states
+    /// the model's.
+    #[serde(default)]
+    #[schema(example = 16000)]
+    pub sample_rate: Option<u32>,
+    /// The seconds without a push or a request after which the buffer goes away: 600 by default, 3600 at most.
+    #[serde(default)]
+    #[schema(example = 600)]
+    pub expires_after_seconds: Option<u64>,
+}
+
+impl Default for AudioBufferRequest {
+    fn default() -> Self {
+        Self {
+            model: default_model(),
+            sample_rate: None,
+            expires_after_seconds: None,
+        }
+    }
+}
+
 /// The text one push to a streamed transcription adds.
 #[derive(Debug, Clone, inference_json::FromJson, Serialize, ToSchema)]
 pub struct TranscriptionDelta {

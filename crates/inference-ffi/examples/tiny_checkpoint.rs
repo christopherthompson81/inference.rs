@@ -1,6 +1,6 @@
 //! Writes the tiny random-weight PaddleOCR-VL checkpoint the ABI tests use, and tiny speech models beside it
-//! (`parakeet/`, the streaming `parakeet_streaming/`, `silero/`, `diarization/`, `language_id/`), for binding tests in
-//! other languages.
+//! (`parakeet/`, the streaming `parakeet_streaming/`, `silero/`, `diarization/`, `language_id/`) and the audio chat model
+//! `fish_realtime/`, for binding tests in other languages.
 //! Usage: cargo run -p inference-ffi --example tiny_checkpoint -- <directory>
 
 use std::path::Path;
@@ -20,6 +20,10 @@ mod silero_support;
 #[allow(clippy::duplicate_mod)]
 mod language_id_support;
 
+#[path = "../../inference/tests/support/fish_realtime_tiny.rs"]
+#[allow(clippy::duplicate_mod)]
+mod fish_realtime_support;
+
 #[path = "../../inference/tests/support/parakeet_tiny.rs"]
 // each support file includes the recorder it needs, so both bring a copy
 #[allow(clippy::duplicate_mod)]
@@ -30,6 +34,7 @@ const STREAMING_DIR: &str = "parakeet_streaming";
 const STREAMING_HEAD: &str = "nemotron_asr_streaming";
 const SILERO_DIR: &str = "silero";
 const DIARIZATION_DIR: &str = "diarization";
+const FISH_REALTIME_DIR: &str = "fish_realtime";
 const LANGUAGE_ID_DIR: &str = "language_id";
 // the fixture's winning language, then the rest
 const LANGUAGES: [(&str, &str); 2] = [("de", "German"), ("en", "English")];
@@ -64,6 +69,11 @@ fn main() -> anyhow::Result<()> {
     copy_files(
         language_id.path(),
         &Path::new(&target).join(LANGUAGE_ID_DIR),
+    )?;
+    let fish_realtime = fish_realtime_support::tiny_checkpoint()?;
+    copy_files(
+        fish_realtime.path(),
+        &Path::new(&target).join(FISH_REALTIME_DIR),
     )?;
     println!("{target}");
     Ok(())

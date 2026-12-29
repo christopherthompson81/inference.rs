@@ -480,6 +480,28 @@ class JsonEngine:
                 raise
         return TranscriptionSession(self._handle, session.value)
 
+    def open_audio_buffer(self, request_json: str = "{}") -> str:
+        """A clip to push while it is recorded; a chat request names its url in an audio_url part."""
+        return self._call("inference_audio_buffer_open", request_json)
+
+    def push_audio_buffer(self, buffer_id: str, audio: bytes) -> str:
+        """Little-endian 16-bit mono PCM at the buffer's sample_rate; the buffer, once it is encoded."""
+        buffer = text_arg(buffer_id)
+        audio = bytes_arg(audio)
+        response = ctypes.c_void_p()
+        with Lease(self._handle) as engine:
+            check(
+                lib.inference_audio_buffer_push(engine, buffer, len(buffer), audio, len(audio), ctypes.byref(response)),
+                "inference_audio_buffer_push",
+            )
+        return take_string(response)
+
+    def get_audio_buffer(self, buffer_id: str) -> str:
+        return self._call("inference_audio_buffer_get", buffer_id)
+
+    def delete_audio_buffer(self, buffer_id: str) -> str:
+        return self._call("inference_audio_buffer_delete", buffer_id)
+
     def diarization(self, request_json: str, audio: bytes) -> Blob:
         """Who speaks when in encoded audio; the blob's MIME type names the response format (JSON or RTTM)."""
         request = text_arg(request_json)

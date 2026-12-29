@@ -985,6 +985,37 @@ class ApproximateUserLocation:
 
 
 @dataclass(kw_only=True)
+class AudioBufferDeleted:
+    deleted: bool
+    id: str
+    object: str
+
+
+@dataclass(kw_only=True)
+class AudioBufferObject:
+    """A buffer as its client sees it."""
+
+    created_at: int
+    duration: float
+    ended: bool
+    expires_at: int
+    id: str
+    model: str
+    object: str
+    sample_rate: int
+    url: str
+
+
+@dataclass(kw_only=True)
+class AudioBufferRequest:
+    """Opens an audio buffer on a model that hears audio as it is recorded (Fish Realtime): mono audio at the model's rate is pushed as it arrives and encoded there and then, and a chat request names the buffer in place of the clip; an inference.rs extension."""
+
+    expires_after_seconds: int | None = None
+    model: str | None = None
+    sample_rate: int | None = None
+
+
+@dataclass(kw_only=True)
 class BuiltinToolChoice:
     type: BuiltinToolChoiceType
 

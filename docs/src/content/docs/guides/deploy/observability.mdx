@@ -73,6 +73,7 @@ Timing is measured at the engine's token steps, not at SSE frames, so keep-alive
 | `inference_prefix_cache_lookups_total` | counter | - | New sequences that requested a prefix cache lookup. |
 | `inference_prefix_cache_hits_total` | counter | - | New sequences that found a cached KV prefix. |
 | `inference_prefix_cache_evictions_total` | counter | - | Prefix cache entries, logical recurrent owners, or paged KV hash keys evicted from cache. |
+| `inference_heard_audio_clips_total` | counter | - | Clips of a request that an audio buffer had already encoded. |
 | `inference_encoder_cache_hits_total` | counter | - | Multimodal encoder cache hits (multimodal models only). |
 | `inference_encoder_cache_misses_total` | counter | - | Multimodal encoder cache misses (multimodal models only). |
 | `inference_encoder_cache_intra_batch_deduplications_total` | counter | - | Repeated media items coalesced within one encoder batch. |

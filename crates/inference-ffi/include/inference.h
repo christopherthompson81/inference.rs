@@ -529,6 +529,27 @@ INFERENCE_API inference_status inference_transcription_session_finish(inference_
                                                                      inference_blob **out_blob);
 /* Frees a session, closing it if unfinished. */
 INFERENCE_API void inference_transcription_session_free(inference_transcription_session *session);
+/* Audio buffers: a clip pushed while it is recorded, which the model encodes as it comes, so a chat request that names
+ * it does not wait for that. Open takes {"model"?, "sample_rate"? (refused unless it is the model's own),
+ * "expires_after_seconds"? (without a push or a request; default 600, at most 3600)} and returns the buffer: {"id",
+ * "object", "url", "model", "sample_rate", "duration", "ended", "created_at", "expires_at"}, as push and get do. A chat
+ * request then gives url as an audio_url part's "url", and is answered as if it carried the clip. The first to do so
+ * ends the buffer: later requests get the same clip, and a push is refused with INFERENCE_ERR_INVALID_REQUEST, code
+ * "audio_buffer_ended".
+ * Push takes audio_len bytes of little-endian 16-bit mono PCM at the buffer's sample_rate (an even count) and returns
+ * once the blocks they complete are encoded. A buffer holds 10 minutes, and belongs to the owner of the engine handle
+ * it was opened with, who may have 16 at once; one that is gone or another owner's is INFERENCE_ERR_NOT_FOUND. A model
+ * whose audio encoder needs the whole clip refuses to open one with INFERENCE_ERR_INVALID_REQUEST, code
+ * "audio_buffers_unsupported". */
+INFERENCE_API inference_status inference_audio_buffer_open(const inference_engine *engine, const char *request,
+                                                           size_t request_len, inference_string **out_response);
+INFERENCE_API inference_status inference_audio_buffer_push(const inference_engine *engine, const char *buffer_id,
+                                                           size_t buffer_id_len, const uint8_t *audio,
+                                                           size_t audio_len, inference_string **out_response);
+INFERENCE_API inference_status inference_audio_buffer_get(const inference_engine *engine, const char *buffer_id,
+                                                          size_t buffer_id_len, inference_string **out_response);
+INFERENCE_API inference_status inference_audio_buffer_delete(const inference_engine *engine, const char *buffer_id,
+                                                             size_t buffer_id_len, inference_string **out_response);
 /* Finds the speech in audio with a voice activity model (Silero VAD). request holds the POST /v1/audio/vad form
  * fields as JSON ({"model"?, "threshold"?, "neg_threshold"?, "min_speech_duration_ms"?, "max_speech_duration_s"?,
  * "min_silence_duration_ms"?, "speech_pad_ms"?, "return_probabilities"?}, unset fields keeping the reference

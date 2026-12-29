@@ -344,6 +344,7 @@ async fn parse_request_inner(
     let stop_toks = convert_stop_tokens(oairequest.stop_seqs, oairequest.stop_token_ids);
     let mut input_files = Vec::new();
 
+    let model = (oairequest.model != DEFAULT_MODEL_ID).then(|| oairequest.model.clone());
     let messages = match oairequest.messages {
         Either::Left(req_messages) => {
             let mut messages = Vec::new();
@@ -480,7 +481,15 @@ async fn parse_request_inner(
                                 }
                             });
                         }
-                        let (parts, engine_text) = match state.get_model_category(None) {
+                        if parts
+                            .iter()
+                            .any(|part| !matches!(part, MessagePart::Text(_)))
+                        {
+                            // an unloaded model has no placeholders to give
+                            state.make_resident(model.as_deref()).await?;
+                        }
+                        let (parts, engine_text) = match state.get_model_category(model.as_deref())
+                        {
                             Ok(ModelCategory::Multimodal { prefixer, .. }) => {
                                 let placed = place_media(&*prefixer, parts);
                                 (placed.parts, placed.written)
@@ -520,7 +529,8 @@ async fn parse_request_inner(
                 }
 
                 // Parse videos
-                let (video_sampling, hears_video) = match state.get_model_category(None) {
+                let (video_sampling, hears_video) = match state.get_model_category(model.as_deref())
+                {
                     Ok(ModelCategory::Multimodal {
                         video_sampling,
                         prefixer,
