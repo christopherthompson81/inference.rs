@@ -112,6 +112,8 @@ impl Context {
             pipeline_cache_dir: Some(PIPELINE_CACHE_DIR.into()),
         };
         let device = kit::Device::open(ordinal, &options)?;
+        // probed here on a device and driver's first run: the recordings that read the limits cannot
+        let _ = device.unit_limits();
         let features = device.features();
         let cache = kit::PipelineCache::open(&device)?;
         let built = Kernels::new(&device, &cache).and_then(|kernels| {
@@ -436,6 +438,29 @@ mod pipeline_statistics {
                 println!("  {:?}: {}", stat.name, stat.value);
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // recordings read the unit's limits and cannot probe them, so a context has them from the start
+    #[test]
+    fn a_context_knows_its_units_limits() -> Result<()> {
+        let context = match Context::new() {
+            Ok(context) => context,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        let device = context.device();
+        assert_eq!(
+            device.known_unit_limits().is_some(),
+            device.compute_units().is_some()
+        );
         Ok(())
     }
 }

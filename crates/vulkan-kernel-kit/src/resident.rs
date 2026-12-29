@@ -111,7 +111,8 @@ pub(crate) fn resident(
 #[cfg(feature = "residency")]
 impl Device {
     /// The compute unit's limits, probed once per device and driver and kept in the user's cache directory; None
-    /// where the driver does not say how many units it has or the probe fails.
+    /// where the driver does not say how many units it has or the probe fails. The probe submits and waits, so not while
+    /// recording: a context asks as it opens, and recordings read [`Self::known_unit_limits`].
     pub fn unit_limits(self: &Arc<Self>) -> Option<&UnitLimits> {
         self.unit_limits
             .get_or_init(|| {
@@ -131,6 +132,11 @@ impl Device {
                 })
             })
             .as_ref()
+    }
+
+    /// [`Self::unit_limits`] where they were asked for already, never probing: safe while recording.
+    pub fn known_unit_limits(&self) -> Option<&UnitLimits> {
+        self.unit_limits.get()?.as_ref()
     }
 
     // the file the probe's result lives in: one a device and driver version
@@ -183,17 +189,16 @@ impl Pipeline {
     /// Its workgroups a compute unit holds at once on `device`, cached per pipeline, where its spec asked for the
     /// driver's statistics ([`PipelineSpec::resident`]) and the unit's limits are known. Returns `None` for specs
     /// built without `.resident()` even when profiling or `VULKAN_KIT_STATISTICS` captured statistics, so profiling
-    /// cannot silently alter dispatch behavior.
+    /// cannot silently alter dispatch behavior. It never probes, so a recording may ask: None until
+    /// [`Device::unit_limits`] has.
     pub fn workgroups_a_unit(&self, device: &Arc<Device>) -> Option<u32> {
         if !self.resident_requested {
             return None;
         }
-        *self.resident_groups.get_or_init(|| {
-            device
-                .unit_limits()?
-                .resident(&self.footprint)
-                .map(|(groups, _)| groups)
-        })
+        let limits = device.known_unit_limits()?;
+        *self
+            .resident_groups
+            .get_or_init(|| limits.resident(&self.footprint).map(|(groups, _)| groups))
     }
 }
 
@@ -321,6 +326,49 @@ mod tests {
         // SAFETY: never dispatched
         unsafe { plain.destroy(device.raw()) };
         assert_eq!(plain_groups, None);
+        Ok(())
+    }
+
+    // a card's first run has no measured residency on disk: asked while recording, the count is unknown rather than
+    // probed, since the probe submits on the stream the recording holds
+    #[test]
+    fn a_first_recording_asks_without_probing() -> Result<()> {
+        let home =
+            std::env::temp_dir().join(format!("vulkan-kit-first-run-{}", std::process::id()));
+        // SAFETY: nextest gives the test its own process, and no other thread runs yet
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &home) };
+        let device = match Device::new() {
+            Ok(device) => device,
+            Err(err) => {
+                eprintln!("skipping: {err}");
+                return Ok(());
+            }
+        };
+        let spec = PipelineSpec::new(shaders::RESIDENCY, 1, 8, "residency_first_run")
+            .constants(&[1024])
+            .resident();
+        let cache = crate::PipelineCache::open(&device)?;
+        let pipeline = cache
+            .build_all(&device, &[spec])?
+            .pop()
+            .expect("a pipeline a spec");
+        cache.finish(&device);
+        let ask = || device.record(|_| Ok(pipeline.workgroups_a_unit(&device)));
+        let before = ask()?;
+        let measured = device.unit_limits().is_some();
+        let stored = device.cached_residency().is_some();
+        let after = ask()?;
+        device.synchronize()?;
+        // SAFETY: never dispatched
+        unsafe { pipeline.destroy(device.raw()) };
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(before, None, "nothing was measured yet");
+        assert_eq!(stored, measured);
+        assert_eq!(
+            after.is_some(),
+            measured && device.executable_properties.is_some(),
+            "an unknown count is asked again once the limits are measured"
+        );
         Ok(())
     }
 }
