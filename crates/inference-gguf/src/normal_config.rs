@@ -2476,6 +2476,16 @@ fn build_apertus(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     let mut config = fields.rms_json();
     config.insert("head_dim".into(), json!(fields.head_dim));
+    if let Some(vocab_size_out) = metadata.optional_usize("vocab_size_out")? {
+        if vocab_size_out == 0 || vocab_size_out > fields.vocab_size {
+            return Err(NormalConfigSynthesisError::new(format!(
+                "GGUF metadata `{}` ({vocab_size_out}) must be in 1..={}",
+                metadata.key("vocab_size_out"),
+                fields.vocab_size
+            )));
+        }
+        config.insert("output_vocab_size".into(), json!(vocab_size_out));
+    }
     insert_xielu(&mut config, metadata.metadata)?;
     Ok(JsonValue::Object(config))
 }
@@ -10121,6 +10131,7 @@ mod tests {
         metadata.insert("apertus.attention.head_count".into(), GgufValue::U32(2));
         metadata.insert("apertus.attention.head_count_kv".into(), GgufValue::U32(1));
         metadata.insert("apertus.vocab_size".into(), GgufValue::U32(64));
+        metadata.insert("apertus.vocab_size_out".into(), GgufValue::U32(48));
         metadata.insert(
             "apertus.attention.layer_norm_rms_epsilon".into(),
             GgufValue::F32(1e-5),
@@ -10154,6 +10165,7 @@ mod tests {
         assert_eq!(cfg.xielu_alpha_p.as_deref(), Some(&[0.75, 2.0][..]));
         assert_eq!(cfg.xielu_beta.as_deref(), Some(&[0.5, 0.5][..]));
         assert_eq!(cfg.xielu_eps.as_deref().map(<[_]>::len), Some(2));
+        assert_eq!(cfg.output_vocab_size, Some(48));
     }
 
     #[test]

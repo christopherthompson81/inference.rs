@@ -109,6 +109,8 @@ fn template_reasoning(template: &ChatTemplate, prompt: &str) -> Option<TagReason
         TagReasoningContext::new_inkling()
     } else if template.uses_seed_think_tags() {
         TagReasoningContext::new_seed_think_tags(prompt)
+    } else if template.uses_apertus_inner_tags() {
+        TagReasoningContext::new_apertus_inner_tags(prompt)
     } else if template.uses_mistral_think_tags() {
         TagReasoningContext::new_mistral_think_tags(prompt)
     } else if template.uses_ifm_think_tags() {

@@ -12,7 +12,7 @@ impl NormalModelLoader for ApertusLoader {
         normal_loading_metadata: NormalLoadingMetadata,
         attention_mechanism: AttentionImplementation,
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
-        let cfg = ApertusConfig::from_json(config)?;
+        let cfg = ApertusConfig::parse_json(config)?;
         let spec = cfg.decoder_spec(&vb)?;
         Ok(Box::new(ApertusModel::new(
             &spec,
@@ -24,7 +24,7 @@ impl NormalModelLoader for ApertusLoader {
     }
 
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
-        Ok(Box::new(ApertusConfig::from_json(config)?))
+        Ok(Box::new(ApertusConfig::parse_json(config)?))
     }
 }
 
@@ -58,7 +58,7 @@ impl DeviceMappedModelLoader for ApertusLoader {
         quantization: Option<&super::AutoDeviceMapQuantization<'_>>,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<usize> {
-        let cfg = ApertusConfig::from_json(config)?;
+        let cfg = ApertusConfig::parse_json(config)?;
         standard_non_mapped_size_in_bytes(
             LanguageModelEnds {
                 hidden_size: cfg.hidden_size,
@@ -78,7 +78,7 @@ impl DeviceMappedModelLoader for ApertusLoader {
         weight_pack_factor: inference_quant::PackFactor,
         _matformer_config: Option<&MatformerSliceConfig>,
     ) -> Result<Vec<usize>> {
-        let cfg = ApertusConfig::from_json(config)?;
+        let cfg = ApertusConfig::parse_json(config)?;
         let q = cfg.num_attention_heads * cfg.head_dim();
         let kv = cfg.kv_heads() * cfg.head_dim();
         let attn = cfg.hidden_size * (q + 2 * kv) + q * cfg.hidden_size;
@@ -88,7 +88,7 @@ impl DeviceMappedModelLoader for ApertusLoader {
     }
 
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {
-        let cfg = ApertusConfig::from_json(config)?;
+        let cfg = ApertusConfig::parse_json(config)?;
         Ok(Box::new(ModelConfigMetadata {
             max_seq_len: cfg.max_position_embeddings,
             num_layers: cfg.num_hidden_layers,

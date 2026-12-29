@@ -26,6 +26,10 @@ const RESPONSE_TAGS: &str = "<response></response>";
 pub const SEED_THINK_OPEN_TAG: &str = "<seed:think>";
 pub const SEED_THINK_CLOSE_TAG: &str = "</seed:think>";
 
+/// Apertus 1.5 inner reasoning markers.
+pub const APERTUS_INNER_OPEN_TAG: &str = "<|inner_prefix|>";
+pub const APERTUS_INNER_CLOSE_TAG: &str = "<|inner_suffix|>";
+
 /// Mistral's control tokens around its reasoning.
 pub const MISTRAL_THINK_OPEN_TAG: &str = "[THINK]";
 pub const MISTRAL_THINK_CLOSE_TAG: &str = "[/THINK]";
@@ -192,6 +196,14 @@ impl TagReasoningContext {
     pub fn new_seed_think_tags(prompt: &str) -> Self {
         let mut ctx = Self::with_tags(SEED_THINK_OPEN_TAG, SEED_THINK_CLOSE_TAG);
         ctx.in_think_block = prompt.rfind(SEED_THINK_OPEN_TAG) > prompt.rfind(SEED_THINK_CLOSE_TAG);
+        ctx
+    }
+
+    /// Apertus 1.5 `<|inner_prefix|>...<|inner_suffix|>` reasoning tags.
+    pub fn new_apertus_inner_tags(prompt: &str) -> Self {
+        let mut ctx = Self::with_tags(APERTUS_INNER_OPEN_TAG, APERTUS_INNER_CLOSE_TAG);
+        ctx.in_think_block =
+            prompt.rfind(APERTUS_INNER_OPEN_TAG) > prompt.rfind(APERTUS_INNER_CLOSE_TAG);
         ctx
     }
 
@@ -685,6 +697,10 @@ pub fn is_ifm_think_template(template: &str) -> bool {
 
 pub fn is_seed_think_template(template: &str) -> bool {
     template.contains(SEED_THINK_OPEN_TAG) && template.contains(SEED_THINK_CLOSE_TAG)
+}
+
+pub fn is_apertus_inner_template(template: &str) -> bool {
+    template.contains(APERTUS_INNER_OPEN_TAG) && template.contains(APERTUS_INNER_CLOSE_TAG)
 }
 
 /// Check if a chat template uses Gemma 4 channel tags.

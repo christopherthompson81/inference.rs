@@ -3,6 +3,7 @@
 //! Each model family emits tool calls in a different format.  Parsers are
 //! registered in `PARSERS` and tried in order; the first match wins.
 
+mod apertus;
 pub(crate) mod atem;
 mod cohere;
 mod deepseek;
@@ -50,6 +51,8 @@ const REQUIRED_TOOL_CALL_CONTROL_TOKENS: &[&str] = &[
     mistral_args::ARGS,
     "<tool_calls>",
     "</tool_calls>",
+    apertus::TOOLS_OPEN,
+    apertus::TOOLS_CLOSE,
     "<|message|>",
     "<|eom|>",
     "<|start|>",
@@ -97,6 +100,8 @@ pub enum ToolCallFormat {
     MistralArgs,
     /// `<tool_calls>[{"name":"...","arguments":{...}}]</tool_calls>`
     Hunyuan,
+    /// `<|tools_prefix|>[{"function_name":{...}}]<|tools_suffix|>` (Apertus 1.5)
+    Apertus,
     /// Multi-line with ` ```json` fence and `<｜tool▁call▁end｜>` delimiter
     DeepSeek,
     /// `<|tool_call>call:NAME{key:<|"|>value<|"|>}<tool_call|>` (non-JSON)
@@ -204,6 +209,7 @@ static PARSERS: std::sync::LazyLock<Vec<Box<dyn ToolFormatParser>>> =
             Box::new(qwen::QwenParser::new(qwen::AION_WRAPPER)),
             Box::new(k2_horizon::K2HorizonParser),
             Box::new(hunyuan::HunyuanParser),
+            Box::new(apertus::ApertusParser),
             Box::new(mistral_nemo::MistralNemoParser),
             Box::new(mistral_args::MistralArgsParser),
             Box::new(deepseek::DeepSeekParser),
@@ -422,6 +428,9 @@ fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
         }
         ToolCallFormat::Hunyuan => {
             strip_delimited_segments(message, "<tool_calls>", "</tool_calls>")
+        }
+        ToolCallFormat::Apertus => {
+            strip_delimited_segments(message, apertus::TOOLS_OPEN, apertus::TOOLS_CLOSE)
         }
         ToolCallFormat::K2Horizon => {
             strip_delimited_segments(message, k2_horizon::CALLS_OPEN, k2_horizon::CALLS_CLOSE)

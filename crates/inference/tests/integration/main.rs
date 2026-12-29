@@ -4,6 +4,7 @@
 
 mod alibi_tiny;
 mod anymoe_tiny;
+mod apertus1p5_tiny;
 mod audio_clips;
 mod audio_flamingo3_tiny;
 mod batches_tiny;

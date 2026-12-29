@@ -25,6 +25,9 @@ serde_default_fn!(String, default_hidden_act, ACTIVATION.to_string());
 #[derive(Debug, Clone, Serialize, inference_json::FromJson)]
 pub struct ApertusConfig {
     pub vocab_size: usize,
+    /// Apertus 1.5 projects logits to the text subset of the vocabulary and pads the tail.
+    #[serde(default)]
+    pub output_vocab_size: Option<usize>,
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
@@ -69,6 +72,24 @@ pub struct ApertusConfig {
 }
 
 impl ApertusConfig {
+    pub fn parse_json(config: &str) -> serde_json::Result<Self> {
+        let value: serde_json::Value = serde_json::from_str(config)?;
+        if let Some(text) = value.get("text_config") {
+            let mut text_obj = text.clone();
+            if let (Some(dst), Some(src)) = (text_obj.as_object_mut(), value.as_object()) {
+                for key in ["output_vocab_size", "quantization_config"] {
+                    if !dst.contains_key(key)
+                        && let Some(v) = src.get(key)
+                    {
+                        dst.insert(key.to_string(), v.clone());
+                    }
+                }
+            }
+            return serde_json::from_value(text_obj);
+        }
+        serde_json::from_value(value)
+    }
+
     pub fn kv_heads(&self) -> usize {
         self.num_key_value_heads.unwrap_or(self.num_attention_heads)
     }
@@ -130,6 +151,7 @@ impl ApertusConfig {
             .collect::<inference_tensor::Result<Vec<_>>>()?;
         Ok(DecoderSpec {
             vocab_size: self.vocab_size,
+            output_vocab_size: self.output_vocab_size,
             hidden_size: self.hidden_size,
             intermediate_size: self.intermediate_size,
             num_heads: self.num_attention_heads,

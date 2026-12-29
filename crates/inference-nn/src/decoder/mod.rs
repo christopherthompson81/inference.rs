@@ -520,6 +520,8 @@ pub struct LayerGainsSpec {
 #[derive(Clone, Debug, Default)]
 pub struct DecoderSpec {
     pub vocab_size: usize,
+    /// When smaller than `vocab_size`, `lm_head` projects to `output_vocab_size` and pads the tail.
+    pub output_vocab_size: Option<usize>,
     pub hidden_size: usize,
     /// The token embedding's width, when not `hidden_size`: a stack fed projected embeddings (Qwen3-TTS's predictor).
     pub embed_dim: Option<usize>,
@@ -931,6 +933,7 @@ impl DecoderSpec {
     pub fn shape(&self) -> StackShape<'_> {
         StackShape {
             vocab_size: self.vocab_size,
+            output_vocab_size: self.output_vocab_size,
             hidden_size: self.hidden_size,
             embed_dim: self.embed_dim,
             rms_norm_eps: self.rms_norm_eps,
@@ -1383,6 +1386,8 @@ fn add_positions(xs: &Tensor, table: &Tensor, positions: &Tensor) -> Result<Tens
 #[derive(Clone, Copy)]
 pub struct StackShape<'a> {
     pub vocab_size: usize,
+    /// When smaller than `vocab_size`, `lm_head` projects to `output_vocab_size` and pads the tail.
+    pub output_vocab_size: Option<usize>,
     pub hidden_size: usize,
     pub embed_dim: Option<usize>,
     pub rms_norm_eps: f64,
@@ -3700,6 +3705,7 @@ pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     eagle3: Option<Box<eagle3::Eagle3Drafter>>,
     external: Option<external::DrafterSlot>,
     vocab_size: usize,
+    output_vocab_size: usize,
 }
 
 impl CausalLm {
@@ -3948,15 +3954,28 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             shape.quantization_config,
             Some(inference_quant::QuantizedConfig::Exl3 { .. })
         ) && vb_lm_head.contains_tensor(EXL3_TRELLIS);
+        let out_vocab = shape.output_vocab_size.unwrap_or(shape.vocab_size);
+        if out_vocab == 0 || out_vocab > shape.vocab_size {
+            inference_tensor::bail!(
+                "output_vocab_size {out_vocab} is invalid for vocab_size {}",
+                shape.vocab_size
+            );
+        }
         let mut row_scales = None;
         let lm_head = if shape.tie_word_embeddings && !own_head {
+            if out_vocab != shape.vocab_size {
+                inference_tensor::bail!(
+                    "tie_word_embeddings requires output_vocab_size ({out_vocab}) == vocab_size ({})",
+                    shape.vocab_size
+                );
+            }
             if shape.lm_head_bias {
                 inference_tensor::bail!("a tied lm_head with a bias is not supported");
             }
             stack.embed_tokens.clone()
         } else if let Some((root_vb, name)) = bare_head {
             let root_vb = stack.mapper.set_nm_device(root_vb, loading_isq);
-            let weight = root_vb.get((shape.vocab_size, shape.hidden_size), name)?;
+            let weight = root_vb.get((out_vocab, shape.hidden_size), name)?;
             ReplicatedLayer::from_linear(
                 Linear::new(weight, None),
                 stack.mapper.set_nm_device(vb_lm_head, loading_isq),
@@ -3966,7 +3985,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
                 rebuild.head = Some((vb_lm_head.prefix(), shape.lm_head_bias));
             }
             let vb = stack.mapper.set_nm_device(vb_lm_head, loading_isq);
-            let size = (shape.vocab_size, shape.hidden_size);
+            let size = (out_vocab, shape.hidden_size);
             // a GGUF or a UQFF holds unit columns already
             let own = vb.contains_tensor(WEIGHT) && vb.weight_source().is_none();
             match shape.head_weights {
@@ -3981,7 +4000,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
                 weights => {
                     let head = ReplicatedLayer::new(
                         shape.hidden_size,
-                        shape.vocab_size,
+                        out_vocab,
                         match weights {
                             HeadWeights::Unquantized => &None,
                             _ => shape.quantization_config,
@@ -3991,7 +4010,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
                     )?;
                     // llama.cpp's converter leaves the rows as they are; unit rows scale by one
                     if weights == HeadWeights::UnitRows {
-                        row_scales = Some(head_row_scales(&*head, shape.vocab_size)?);
+                        row_scales = Some(head_row_scales(&*head, out_vocab)?);
                     }
                     head
                 }
@@ -4027,6 +4046,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             eagle3: None,
             external: None,
             vocab_size: shape.vocab_size,
+            output_vocab_size: out_vocab,
         })
     }
 
@@ -4372,6 +4392,16 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         let logits = match self.final_logit_softcap {
             Some(cap) => inference_quant::softcap(&logits, cap)?.to_dtype(logits.dtype())?,
             None => logits,
+        };
+        let logits = if self.output_vocab_size < self.vocab_size {
+            let mut pad_dims = logits.dims().to_vec();
+            let last = pad_dims.len() - 1;
+            pad_dims[last] = self.vocab_size - self.output_vocab_size;
+            let dtype = logits.dtype();
+            let pad = (Tensor::ones(pad_dims, dtype, logits.device())? * dtype.finfo()?.min)?;
+            Tensor::cat(&[&logits, &pad], D::Minus1)?
+        } else {
+            logits
         };
         match &self.muted {
             Some(muted) => muted.apply(&logits),
