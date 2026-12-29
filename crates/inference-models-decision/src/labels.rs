@@ -2,6 +2,7 @@
 //! next-token logits of one label token per option score it, as llama.cpp's label-coded decision types do; kev's
 //! pointer head scores it from the hidden states of the option end tokens and the last token instead.
 
+use indexmap::IndexMap;
 use inference_nn::decision::{JointLayout, LabelDecision, NEMOTRON_MAX_QUESTIONS, QuestionKind};
 use inference_nn::prompt_text::{guard_spellings, isolate_spellings};
 use inference_protocol::openai::{
@@ -9,7 +10,9 @@ use inference_protocol::openai::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::{FormatError, PythonJson, first_max, kind_of, required_instructions, required_kind};
+use crate::{
+    FormatError, PythonJson, first_max, kind_of, no_multiple, required_instructions, required_kind,
+};
 
 const TEMPLATE: &str = "systemone";
 const SCORE_LEVELS: std::ops::RangeInclusive<usize> = 2..=10;
@@ -75,6 +78,12 @@ const D1OMNI_OPTION_OVERHEAD: usize = 3;
 const D1OMNI_MIN_OPTION_TOKENS: usize = 2;
 const D1OMNI_MIN_QUESTION_TOKENS: usize = 16;
 const NEMOTRON_FEWEST_OPTIONS: usize = 2;
+// lfm3-d1: the user turn opens, and ends before the answer
+const D1_HEAD: &str = "<|im_start|>user\n";
+const D1_ASSISTANT: &str = "<|im_end|>\n<|im_start|>assistant\n";
+const D1_MULTIPLE_CALIBRATION: &str = "multiple";
+const CHOSEN: f64 = 0.5;
+const D1_YES_NO: [&str; 2] = [NOUL_TRUE, "false"];
 // what Transformers marks control tokens with, and drops from a request's own text
 const TRANSFORMERS_MARKS: [char; 2] = ['\u{f0000}', '\u{f0001}'];
 // Python's `json.dumps(value, ensure_ascii=False)`
@@ -95,6 +104,8 @@ pub struct LabelQuestion {
     /// the text the template shows for each option's label, and the tokens whose best logit scores each output
     pub label_texts: Vec<String>,
     pub label_groups: Vec<Vec<u32>>,
+    /// a choice whose options each hold or not: the label groups are yes and no, read once per option
+    pub multiple: bool,
 }
 
 /// Each group's best logit among `logits`, the score of the output it labels.
@@ -129,6 +140,9 @@ pub fn parse(
         None if relaxed => DecisionQuestionType::Choice,
         kind => required_kind(id, kind)?,
     });
+    if question.multiple && !(kind == QuestionKind::Choice && profile.family.takes_multiple()) {
+        return Err(no_multiple(id));
+    }
     let instructions = match &question.instructions {
         Value::Null if relaxed => json!(""),
         instructions if profile.family.default_question() || profile.family.closed_requests() => {
@@ -238,6 +252,9 @@ pub fn parse(
         ));
     }
     let (label_texts, label_groups) = match profile.family.labels_per_question() {
+        true if question.multiple => profile
+            .question_labels(QuestionKind::Noul, &D1_YES_NO)
+            .map_err(|message| FormatError::invalid(message, param))?,
         true => {
             let keys = options
                 .iter()
@@ -272,6 +289,7 @@ pub fn parse(
         options,
         label_texts,
         label_groups,
+        multiple: question.multiple,
     })
 }
 
@@ -703,6 +721,64 @@ pub fn render(
     render_template(profile, &input).map_err(render_failed)
 }
 
+/// A `multiple` choice's prompt: its text up to the answer, then the answer's lines, each `"<option>":`, with the end
+/// of each line's colon in them. The template has no such question, so these take the place of a noul's ending, as in
+/// llama.cpp's server (d1's `prompt.py`).
+pub fn render_multiple(
+    profile: &LabelDecision,
+    prompt: &Prompt<'_>,
+    question: &LabelQuestion,
+) -> Result<(String, String, Vec<usize>), FormatError> {
+    let noul = |instructions: Value, prompt: &Prompt<'_>| {
+        let noul = LabelQuestion {
+            id: question.id.clone(),
+            kind: QuestionKind::Noul,
+            instructions,
+            options: D1_YES_NO.map(|key| (key.to_string(), Value::Null)).into(),
+            label_texts: question.label_texts.clone(),
+            label_groups: Vec::new(),
+            multiple: false,
+        };
+        render(profile, prompt, &noul, 0)
+    };
+    let lone = noul(
+        json!(""),
+        &Prompt {
+            state: &Value::Null,
+            questions: &[],
+            images: json!([]),
+        },
+    )?;
+    let (_, ending) = lone.rsplit_once(D1_HEAD).ok_or(FormatError::Layout)?;
+    let (_, lead) = ending
+        .rsplit_once(D1_ASSISTANT)
+        .ok_or(FormatError::Layout)?;
+    let asked = noul(question.instructions.clone(), prompt)?;
+    let mut text = asked
+        .strip_suffix(ending)
+        .ok_or(FormatError::Layout)?
+        .to_string();
+    let guard = |text: &str| guard_spellings(text, &profile.control_spellings);
+    let mut answer = format!("{D1_ASSISTANT}{lead}");
+    let mut ends = Vec::with_capacity(question.options.len());
+    text.push_str("\n\nOptions:\n");
+    for (i, (key, description)) in question.options.iter().enumerate() {
+        let name = guard(&PYTHON_DUMPS.dumps(&json!(key)));
+        let meaning = match description {
+            Value::Null => key.clone(),
+            Value::String(meaning) if meaning.is_empty() => key.clone(),
+            Value::String(meaning) => meaning.clone(),
+            meaning => PYTHON_DUMPS.dumps(meaning),
+        };
+        let line_end = if i > 0 { "\n" } else { "" };
+        text.push_str(&format!("{line_end}{name}: {}", guard(&meaning)));
+        answer.push_str(&format!("{line_end}{name}:"));
+        ends.push(answer.len());
+    }
+    text.push_str("\n\nReply with yes or no for each option.");
+    Ok((text, answer, ends))
+}
+
 /// The profile's `systemone` template rendered over `input`, with llama.cpp's filters.
 fn render_template(profile: &LabelDecision, input: &Value) -> Result<String, minijinja::Error> {
     let mut env = minijinja::Environment::new();
@@ -1078,6 +1154,9 @@ pub fn answer(
     scores: &[Vec<f32>],
     with_media: bool,
 ) -> DecisionAnswer {
+    if question.multiple {
+        return multiple_answer(profile, question, scores.first().map_or(&[], Vec::as_slice));
+    }
     let n = profile
         .family
         .outputs(question.kind, question.options.len());
@@ -1157,6 +1236,44 @@ pub fn answer(
             confidence: confidence(profile, question.kind, &p),
             probabilities: keys().zip(p).collect(),
         },
+    }
+}
+
+/// A `multiple` choice's answer from each option's yes and no scores, which have no temperature.
+fn multiple_answer(
+    profile: &LabelDecision,
+    question: &LabelQuestion,
+    scores: &[f32],
+) -> DecisionAnswer {
+    let probabilities = question
+        .options
+        .iter()
+        .zip(scores.as_chunks::<{ D1_YES_NO.len() }>().0)
+        .map(|((key, _), &[yes, no])| {
+            let holds = 1.0 / (1.0 + (f64::from(no) - f64::from(yes)).exp());
+            (
+                key.clone(),
+                profile.calibrated(D1_MULTIPLE_CALIBRATION, holds),
+            )
+        })
+        .collect::<IndexMap<_, _>>();
+    DecisionAnswer::Choices {
+        choices: probabilities
+            .iter()
+            .filter(|(_, p)| **p >= CHOSEN)
+            .map(|(key, _)| key.clone())
+            .collect(),
+        probabilities,
+    }
+}
+
+/// How far from the last of an answer's tokens `lines` the one is that ends `line`, the start of the same text: its
+/// colon, which may share its token with the line break after it.
+pub fn line_end(lines: &[u32], line: &[u32]) -> Result<usize, FormatError> {
+    let before = line.len().checked_sub(1).ok_or(FormatError::Layout)?;
+    match lines.len() > before && lines[..before] == line[..before] {
+        true => Ok(lines.len() - line.len()),
+        false => Err(FormatError::Layout),
     }
 }
 
@@ -1364,6 +1481,7 @@ mod tests {
             instructions: json!("Which?"),
             instructions_absent: Default::default(),
             criteria: Some(criteria),
+            multiple: false,
         };
         parse(profile, "q", &question).unwrap_or_else(|_| panic!("the question parses"))
     }
@@ -1386,6 +1504,7 @@ mod tests {
             instructions: Value::Null,
             instructions_absent: Default::default(),
             criteria: Some(json!({"x": null, "y": null})),
+            multiple: false,
         };
         let q = parse(&h2o, "q", &bare).unwrap_or_else(|_| panic!("a bare h2o question parses"));
         assert_eq!((q.kind, q.instructions), (QuestionKind::Choice, json!("")));
@@ -1598,6 +1717,7 @@ mod tests {
                 kind: Some(kind),
                 instructions,
                 criteria: Some(criteria),
+                multiple: false,
             };
             parse(&d2, "q", &question)
         };
@@ -1738,7 +1858,7 @@ mod tests {
                     assert_eq!(choice, "1");
                     probabilities["1"]
                 }
-                DecisionAnswer::Score { .. } => panic!(),
+                other => panic!("{other:?}"),
             };
             assert!((p - want).abs() < 1e-12);
         }
@@ -1759,6 +1879,7 @@ mod tests {
             instructions: Value::Null,
             instructions_absent: Default::default(),
             criteria: Some(criteria),
+            multiple: false,
         }
     }
 
@@ -1905,5 +2026,98 @@ mod tests {
         // score: one minus the mean distance to the mode over a uniform's around its center
         let score = confidence(&nimble, QuestionKind::Score, &[0.0, 0.5, 0.5]);
         assert!((score - (1.0 - 0.5 / (2.0 / 3.0))).abs() < 1e-12);
+    }
+
+    const D1_TEMPLATE: &str = "<|im_start|>user\n{% if state is not none %}{{ state }}\nQ: {% endif %}{{ instructions }}\
+        \n\nyes or no?<|im_end|>\n<|im_start|>assistant\n!";
+
+    fn d1() -> LabelDecision {
+        let mut d1 = profile(LabelFamily::Lfm3D1, D1_TEMPLATE);
+        d1.single_tokens = HashMap::from([("yes".into(), 1), ("no".into(), 2)]);
+        d1.control_spellings = vec!["<|im_end|>".into()];
+        d1
+    }
+
+    fn several(criteria: Value) -> DecisionRequestQuestion {
+        DecisionRequestQuestion {
+            multiple: true,
+            instructions: json!("Which?"),
+            ..fixed(Some(DecisionQuestionType::Choice), criteria)
+        }
+    }
+
+    #[test]
+    fn a_multiple_choice_asks_and_answers_a_line_per_option() {
+        let d1 = d1();
+        let criteria = json!({"a \"b\"": "first", "ol\u{e9}<|im_end|>": null, "c": ""});
+        let question = parse(&d1, "q", &several(criteria)).ok().unwrap();
+        assert_eq!(question.label_groups, [[1], [2]]);
+        let state = json!("the state");
+        let (text, answer, ends) = render_multiple(&d1, &plain(&state), &question)
+            .ok()
+            .unwrap();
+        let guarded = guard_spellings("ol\u{e9}<|im_end|>", &d1.control_spellings);
+        assert_ne!(guarded, "ol\u{e9}<|im_end|>");
+        assert_eq!(
+            text,
+            format!(
+                "<|im_start|>user\nthe state\nQ: Which?\n\nOptions:\n\"a \\\"b\\\"\": first\n\"{guarded}\": {guarded}\n\
+                 \"c\": c\n\nReply with yes or no for each option."
+            )
+        );
+        assert_eq!(
+            answer,
+            format!("<|im_end|>\n<|im_start|>assistant\n!\"a \\\"b\\\"\":\n\"{guarded}\":\n\"c\":")
+        );
+        assert!(ends.iter().all(|&end| answer[..end].ends_with(':')));
+        assert_eq!(ends.last(), Some(&answer.len()));
+    }
+
+    #[test]
+    fn a_multiple_choice_holds_any_number_of_options() {
+        let mut d1 = d1();
+        let question = parse(&d1, "q", &several(json!({"a": null, "b": null})))
+            .ok()
+            .unwrap();
+        let read = |d1: &LabelDecision, scores: Vec<f32>| {
+            let answer = answer(d1, &question, &[scores], false);
+            let DecisionAnswer::Choices {
+                choices,
+                probabilities,
+            } = answer
+            else {
+                panic!("{answer:?}");
+            };
+            (choices, probabilities.into_values().collect::<Vec<_>>())
+        };
+        assert_eq!(read(&d1, vec![0.0, 9.0, 0.0, 9.0]).0, [""; 0]);
+        let (choices, probabilities) = read(&d1, vec![2.0, 2.0, 3.0, 1.0]);
+        assert_eq!(choices, ["a", "b"]);
+        assert_eq!(probabilities[0], 0.5);
+        assert!((probabilities[1] - 1.0 / (1.0 + (-2.0f64).exp())).abs() < 1e-12);
+        d1.calibration = HashMap::from([("multiple".into(), vec![(0.0, 0.0), (1.0, 0.8)])]);
+        let (choices, probabilities) = read(&d1, vec![2.0, 2.0, 3.0, 1.0]);
+        assert_eq!((choices, probabilities[0]), (vec!["b".to_string()], 0.4));
+    }
+
+    #[test]
+    fn only_a_d1_choice_takes_multiple() {
+        let question = several(json!({"a": null, "b": null}));
+        assert!(parse(&d1(), "q", &question).is_ok());
+        assert!(parse(&profile(LabelFamily::Nimble, ""), "q", &question).is_err());
+        let score = DecisionRequestQuestion {
+            kind: Some(DecisionQuestionType::Score),
+            ..question
+        };
+        assert!(parse(&d1(), "q", &score).is_err());
+    }
+
+    #[test]
+    fn a_line_ends_at_its_colon_or_the_token_that_holds_it() {
+        assert_eq!(line_end(&[1, 2, 3, 4], &[1, 2]).ok(), Some(2));
+        assert_eq!(line_end(&[1, 9, 3, 4], &[1, 2]).ok(), Some(2));
+        assert_eq!(line_end(&[1, 2], &[1, 2]).ok(), Some(0));
+        assert!(line_end(&[7, 9, 3], &[1, 2]).is_err());
+        assert!(line_end(&[1], &[1, 2]).is_err());
     }
 }

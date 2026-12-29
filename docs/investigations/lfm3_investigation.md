@@ -642,3 +642,50 @@ clip where the others get a picture; then `image_sizes_tiny` on CUDA four times 
   could lower it in between. That is read from the code, not reproduced. The error is only printed, and the answer goes on wrong.
 
 **Implies:** LFM3 passes every sweep. The MXFP4 kernel's limit is a matter of its own.
+
+## Run 39 - 2026-12-29 05:34
+
+**Command:** `scripts/decision_parity.py d1-2B-Q8_0.gguf mmproj-d1-2B-Q8_0.gguf --alone --multiple --image shapes.png` (a drawn
+picture), on an RTX 3090 and an RTX 5080, against llama.cpp build 13041 (56354d960)
+
+**Question:** does a `choice` with `multiple` answer as llama.cpp's does?
+
+**Finding:** yes. Five states, four options each, one with quotes in its name, one without a description and one with an empty
+one. The same options are chosen everywhere. Largest probability difference for each state:
+
+| State | 3090 | 5080 |
+|---|---|---|
+| short | 0.0004 | 0.0002 |
+| chat | 0.0142 | 0.0049 |
+| object | 0.0013 | 0.0012 |
+| long | 0.0006 | 0.0008 |
+| picture | 0.0003 | 0.0001 |
+
+The other question types are within 0.012 on the 3090 and 0.018 on the 5080. The first two tries on the 5080 stopped with
+"inference serve exited with -6". That was llama.cpp's server: its build has no kernels for that card. The script named the
+wrong program, which is fixed, and the 5080's column is compared with llama.cpp on the 3090. The script also only printed a
+difference in the chosen options; now it fails.
+
+**Implies:** the prompt, the row each option is read at and the calibration are right. Audio clips and d1-Omni's own weights
+were not run.
+
+## Run 40 - 2026-12-29 05:53
+
+**Command:** a probe that asks d1-2B Q8_0 which numbers a sentence mentions ("We saw 7 birds and 12 cats."), one option a
+number, three times each on an RTX 5080 (dev build); the last time is given
+
+**Question:** what does `multiple` cost with many options? Each one's line is tokenized by its own call.
+
+**Finding:**
+
+| Options | `multiple` | One of them |
+|---|---|---|
+| 1 | 10 ms, 55 tokens | |
+| 2 | 11 ms, 73 tokens | 11 ms, 53 tokens |
+| 20 | 29 ms, 397 tokens | 24 ms, 215 tokens |
+| 255 | 418 ms, 4627 tokens | 194 ms, 2330 tokens |
+
+It chose 7 and 12 and nothing else, among 20 options and among 255. Two earlier tries timed out: `make docs-regen` had
+replaced the `inference` binary with one built without CUDA, so they ran on the CPU.
+
+**Implies:** the time follows the prompt's length, and the calls per option need no work of their own.

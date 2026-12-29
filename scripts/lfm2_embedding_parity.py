@@ -57,7 +57,7 @@ def wait_ready(port, server):
     deadline = time.time() + STARTUP_SECONDS
     while time.time() < deadline:
         if server.poll() is not None:
-            sys.exit(f"inference serve exited with {server.returncode}")
+            sys.exit(f"{server.args[0]} exited with {server.returncode}")
         try:
             urllib.request.urlopen(f"http://localhost:{port}/health", timeout=2)
             return

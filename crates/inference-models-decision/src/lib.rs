@@ -62,6 +62,14 @@ pub fn required_instructions(id: &str, instructions: &Value) -> Result<(), Forma
     }
 }
 
+/// The refusal of a `multiple` choice by a model that picks one option.
+pub(crate) fn no_multiple(id: &str) -> FormatError {
+    FormatError::invalid(
+        "`multiple` is for a choice question of lfm3-d1 or lfm3-d1-omni",
+        format!("questions.{id}.multiple"),
+    )
+}
+
 pub fn kind_of(kind: DecisionQuestionType) -> QuestionKind {
     match kind {
         DecisionQuestionType::Choice => QuestionKind::Choice,

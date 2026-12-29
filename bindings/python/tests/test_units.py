@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import inference_rs as ir
-from inference_rs import _callbacks, _handle, _native
+from inference_rs import _callbacks, _codec, _handle, _native
 
 
 def call_tool(user_data, arguments=b"{}", context=b'{"session_id": "s", "round": 2}'):
@@ -78,6 +78,16 @@ class Handles(unittest.TestCase):
         self.assertEqual(freed, [7, "after"])
         handle.close()
         self.assertEqual(freed, [7, "after"])
+
+
+class Decisions(unittest.TestCase):
+    def test_the_shapes_of_a_choice_answer_are_told_apart(self):
+        one = {"type": "choice", "choice": "a", "probabilities": {"a": 1.0}, "confidence": 1.0}
+        several = {"type": "choice", "choices": ["a"], "probabilities": {"a": 0.9, "b": 0.1}}
+        self.assertIsInstance(_codec.from_data(ir.types.DecisionAnswer, one), ir.types.DecisionAnswerChoice)
+        answer = _codec.from_data(ir.types.DecisionAnswer, several)
+        self.assertIsInstance(answer, ir.types.DecisionAnswerChoices)
+        self.assertEqual(answer.choices, ["a"])
 
 
 class Arguments(unittest.TestCase):

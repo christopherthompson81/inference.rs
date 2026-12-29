@@ -126,6 +126,7 @@ async fn run_decision(model: &Model) -> anyhow::Result<(Vec<f32>, usize, usize)>
     for answer in resp.answers.values() {
         match answer {
             DecisionAnswer::Choice { probabilities, .. }
+            | DecisionAnswer::Choices { probabilities, .. }
             | DecisionAnswer::Score { probabilities, .. } => {
                 vals.extend(probabilities.values().map(|&v| v as f32));
             }

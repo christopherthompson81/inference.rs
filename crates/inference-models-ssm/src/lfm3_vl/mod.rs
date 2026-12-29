@@ -11,7 +11,7 @@ use std::{
 
 use inference_nn::loaders::AUDIO_DETOKENIZER_KEY;
 use inference_quant::{PackFactor, ShardedVarBuilder};
-use inference_tensor::{DType, Device, Result, Tensor};
+use inference_tensor::{D, DType, Device, Result, Tensor};
 use tokenizers::Tokenizer;
 
 use crate::{
@@ -255,6 +255,10 @@ impl Lfm3VlModel {
 
     /// `logits` of replies in text alone, without the tokens that open speech or stand for media.
     fn without_speech(&self, logits: &Tensor, tokens: &[u32]) -> Result<Tensor> {
+        // the placeholder of rows a scorer took
+        if logits.dim(D::Minus1)? == 1 {
+            return Ok(logits.clone());
+        }
         if self.text_only.get().is_none() {
             let mask = without_tokens(tokens, self.vocab, logits.device())?;
             let _ = self.text_only.set(mask);

@@ -383,7 +383,7 @@ Legacy OpenAI compatible text completion request
 
 ## `DecisionAnswer`
 
-One of: `Union[DecisionAnswerChoice, DecisionAnswerScore, DecisionAnswerNoul]`.
+One of: `Union[DecisionAnswerChoice, DecisionAnswerChoices, DecisionAnswerScore, DecisionAnswerNoul]`.
 
 
 ## `DecisionAnswerChoice`
@@ -392,6 +392,17 @@ One of: `Union[DecisionAnswerChoice, DecisionAnswerScore, DecisionAnswerNoul]`.
 | --- | --- | --- |
 | `choice` | `str` | required |
 | `confidence` | `float` | required |
+| `probabilities` | `dict[str, Any]` | required |
+| `type` | `Literal['choice']` | `'choice'` |
+
+
+## `DecisionAnswerChoices`
+
+To a `choice` with `multiple`.
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `choices` | `list[str]` | required |
 | `probabilities` | `dict[str, Any]` | required |
 | `type` | `Literal['choice']` | `'choice'` |
 
@@ -450,6 +461,7 @@ One typed question about the request's state.
 | --- | --- | --- |
 | `criteria` | `dict[str, Any] \| None` | optional |
 | `instructions` | `dict[str, Any] \| None` | optional |
+| `multiple` | `bool \| None` | optional |
 | `type` | `DecisionQuestionType \| None` | optional |
 
 

@@ -5,7 +5,9 @@ use inference_nn::decision::{DecisionOption, DecisionQuestion, QuestionKind};
 use inference_protocol::openai::{DecisionAnswer, DecisionQuestionType, DecisionRequestQuestion};
 use serde_json::Value;
 
-use crate::{FormatError, as_text, first_max, kind_of, required_instructions, required_kind};
+use crate::{
+    FormatError, as_text, first_max, kind_of, no_multiple, required_instructions, required_kind,
+};
 
 // the option counts llama.cpp serves these models with
 const MAX_CHOICE_OPTIONS: usize = 255;
@@ -33,6 +35,9 @@ pub fn question(
     let param = format!("questions.{id}.criteria");
     let question_kind = required_kind(id, question.kind)?;
     required_instructions(id, &question.instructions)?;
+    if question.multiple {
+        return Err(no_multiple(id));
+    }
     let options = match (question_kind, &question.criteria) {
         (DecisionQuestionType::Choice, Some(Value::Object(criteria))) => criteria
             .iter()
