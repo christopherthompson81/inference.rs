@@ -1876,3 +1876,289 @@ fn metal_attends_nan_rows_as_nan() -> Result<()> {
     assert_eq!(gathered[16..], [6.0; HEAD - 16]);
     Ok(())
 }
+
+#[cfg(feature = "metal")]
+inference_tensor::gpu_cases!(
+    metal_float_cases,
+    [
+        metal_paged_attention_matches_the_cpu,
+        metal_paged_attention_keeps_a_nan,
+        metal_paged_attention_rejects_what_it_cannot_run,
+    ]
+);
+
+// A device's float cache holding `rows` (K and V) at `slots`, and NaN elsewhere.
+#[cfg(feature = "metal")]
+struct FloatCache {
+    k: Tensor,
+    v: Tensor,
+    // an FP8 cache's K and V scales
+    scales: Option<[Tensor; 2]>,
+}
+
+#[cfg(feature = "metal")]
+impl FloatCache {
+    const FP8_SCALES: [f32; 2] = [0.02, 0.01];
+
+    fn new(
+        device: &Device,
+        (blocks, block): (usize, usize),
+        (cache_dtype, row_dtype): (DType, DType),
+        rows: [&Tensor; 2],
+        slots: &Tensor,
+    ) -> Result<Self> {
+        let (_, kv_heads, head) = rows[0].dims3()?;
+        let x = 16 / cache_dtype.size_in_bytes();
+        let empty = |shape: &[usize]| {
+            Tensor::full(f32::NAN, shape, &Device::Cpu)?
+                .to_dtype(cache_dtype)?
+                .to_device(device)
+        };
+        let scale = |scale: f32| Tensor::new(&[scale], device);
+        let [k_scale, v_scale] = Self::FP8_SCALES;
+        let cache = Self {
+            k: empty(&[blocks, kv_heads, head / x, block, x])?,
+            v: empty(&[blocks, kv_heads, head, block])?,
+            scales: (cache_dtype == DType::F8E4M3)
+                .then(|| Ok::<_, inference_tensor::Error>([scale(k_scale)?, scale(v_scale)?]))
+                .transpose()?,
+        };
+        let on = |rows: &Tensor| rows.to_dtype(row_dtype)?.to_device(device);
+        let (k_scale, v_scale) = cache.scales();
+        crate::reshape_and_cache(
+            &on(rows[0])?,
+            &on(rows[1])?,
+            k_scale,
+            v_scale,
+            &cache.k,
+            &cache.v,
+            &slots.to_device(device)?,
+        )?;
+        Ok(cache)
+    }
+
+    fn scales(&self) -> (Option<&Tensor>, Option<&Tensor>) {
+        self.scales.as_ref().map(|[k, v]| (k, v)).unzip()
+    }
+}
+
+// every cache type and count of query heads a kv head, contexts beside the kernel's partitions (512 tokens), blocks
+// and runs (8), and none at all, with the scoring terms alone and together
+#[cfg(feature = "metal")]
+fn metal_paged_attention_matches_the_cpu() -> Result<()> {
+    let cpu = &Device::Cpu;
+    let metal = Device::new_metal(0)?;
+    // heads, kv heads, head size, block size
+    let shapes = [
+        (2, 2, 80, 16),
+        (4, 2, 128, 32),
+        (6, 2, 112, 8),
+        (8, 2, 96, 16),
+        (12, 2, 64, 32),
+        (8, 1, 256, 32),
+        (3, 1, 192, 32),
+        (2, 2, 512, 8),
+        // enough threadgroups for the smaller ones
+        (32, 32, 64, 32),
+    ];
+    let lens: [&[usize]; 2] = [
+        &[512, 505, 33, 32, 7, 1, 0],
+        &[1025, 1024, 513, 512, 9, 1, 0],
+    ];
+    for (heads, kv_heads, head, block) in shapes {
+        for lens in lens {
+            let tokens = lens.iter().sum::<usize>();
+            let blocks = lens.iter().map(|len| len.div_ceil(block)).sum::<usize>();
+            let mut free = (0..blocks as u32).rev();
+            let tables: Vec<Vec<u32>> = lens
+                .iter()
+                .map(|len| free.by_ref().take(len.div_ceil(block)).collect())
+                .collect();
+            let slots: Vec<i64> = tables
+                .iter()
+                .zip(lens)
+                .flat_map(|(table, &len)| {
+                    (0..len)
+                        .map(|t| i64::from(table[t / block]) * block as i64 + (t % block) as i64)
+                })
+                .collect();
+            let slots = Tensor::new(slots.as_slice(), cpu)?;
+            let table = table_tensor(&tables)?;
+            let context_lens = lens.iter().map(|&len| len as u32).collect::<Vec<_>>();
+            let context_lens = Tensor::new(context_lens.as_slice(), cpu)?;
+            let k = (rand(&[tokens, kv_heads, head], 41)? * 2.0)?;
+            let v = rand(&[tokens, kv_heads, head], 42)?;
+            let q = (rand(&[lens.len(), heads, head], 43)? * 2.0)?;
+            let per_head = |values: [f32; 5]| {
+                let values = values.into_iter().cycle().take(heads).collect::<Vec<_>>();
+                Tensor::new(values.as_slice(), cpu)
+            };
+            let slopes = per_head([0.01, 0.5, 0.0, 0.03, 0.125])?;
+            let sinks = per_head([0.5, -1.0, 5.0, 0.0, 2.0])?;
+            let scale = 1.0 / (head as f32).sqrt();
+            let on = |t: &Tensor| t.to_device(&metal);
+            for (cache_dtype, dtype) in [
+                (DType::F32, DType::F32),
+                (DType::F16, DType::F16),
+                (DType::BF16, DType::BF16),
+                (DType::F8E4M3, DType::F32),
+                (DType::F8E4M3, DType::BF16),
+            ] {
+                let cache = FloatCache::new(
+                    &metal,
+                    (blocks, block),
+                    (cache_dtype, dtype),
+                    [&k, &v],
+                    &slots,
+                )?;
+                // its values as stored, before an FP8 cache's scales
+                let stored = |t: &Tensor| t.to_device(cpu)?.to_dtype(DType::F32);
+                let (stored_k, stored_v) = (stored(&cache.k)?, stored(&cache.v)?);
+                let [k_scale, v_scale] = if cache_dtype == DType::F8E4M3 {
+                    FloatCache::FP8_SCALES
+                } else {
+                    [1.0; 2]
+                };
+                let q = q.to_dtype(dtype)?;
+                let terms = [
+                    (NO_SOFTCAP, None, None),
+                    (3.0, Some(&slopes), Some(&sinks)),
+                    (3.0, None, None),
+                    (NO_SOFTCAP, Some(&slopes), None),
+                    (NO_SOFTCAP, None, Some(&sinks)),
+                ];
+                // the terms do not depend on the types, so one tries each alone
+                let tried = if dtype == cache_dtype && dtype == DType::BF16 {
+                    5
+                } else {
+                    2
+                };
+                for (softcap, slopes, sinks) in terms.into_iter().take(tried) {
+                    let want = paged_attention(
+                        &q.to_dtype(DType::F32)?,
+                        None,
+                        None,
+                        &stored_k,
+                        &stored_v,
+                        &table,
+                        &context_lens,
+                        slopes,
+                        lens[0],
+                        scale * k_scale,
+                        softcap,
+                        sinks,
+                        None,
+                    )?;
+                    let want = (want * f64::from(v_scale))?;
+                    let got = crate::paged_attention(
+                        &on(&q)?,
+                        cache.scales().0,
+                        cache.scales().1,
+                        &cache.k,
+                        &cache.v,
+                        &on(&table)?,
+                        &on(&context_lens)?,
+                        slopes.map(on).transpose()?.as_ref(),
+                        lens[0],
+                        scale,
+                        softcap,
+                        sinks.map(on).transpose()?.as_ref(),
+                        None,
+                    )?;
+                    assert_eq!(got.dtype(), dtype);
+                    let (_, tolerance) = ROWS_TOLERANCES
+                        .into_iter()
+                        .find(|(of, _)| *of == dtype)
+                        .unwrap();
+                    let diff = max_diff(&got.to_device(cpu)?, &want)?;
+                    // a NaN fails too
+                    assert!(
+                        diff <= tolerance,
+                        "{heads}/{kv_heads} heads of {head}, blocks of {block}, contexts {lens:?}, {cache_dtype:?} \
+                         cache, {dtype:?} queries, softcap {softcap}, slopes {}, sinks {}: {diff}",
+                        slopes.is_some(),
+                        sinks.is_some()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "metal")]
+fn metal_paged_attention_keeps_a_nan() -> Result<()> {
+    const HEAD: usize = 64;
+    const BLOCK: usize = 8;
+    let metal = Device::new_metal(0)?;
+    let ones = Tensor::ones((2, 1, HEAD), DType::F32, &Device::Cpu)?;
+    let nan = Tensor::cat(&[&ones.i(..1)?, &(ones.i(..1)? * f64::NAN)?], 0)?;
+    let slots = Tensor::new(&[0i64, 1], &Device::Cpu)?;
+    let table = Tensor::new(&[[0u32]], &metal)?;
+    let len = Tensor::new(&[2u32], &metal)?;
+    for cache_dtype in [DType::F32, DType::F16, DType::BF16, DType::F8E4M3] {
+        let dtype = if cache_dtype == DType::F8E4M3 {
+            DType::F32
+        } else {
+            cache_dtype
+        };
+        for heads in [1, 4] {
+            let q = Tensor::ones((1, heads, HEAD), dtype, &metal)?;
+            for (rows, softcap) in [
+                ([&nan, &ones], NO_SOFTCAP),
+                ([&nan, &ones], 5.0),
+                ([&ones, &nan], NO_SOFTCAP),
+            ] {
+                let cache =
+                    FloatCache::new(&metal, (1, BLOCK), (cache_dtype, dtype), rows, &slots)?;
+                let out = crate::paged_attention(
+                    &q,
+                    cache.scales().0,
+                    cache.scales().1,
+                    &cache.k,
+                    &cache.v,
+                    &table,
+                    &len,
+                    None,
+                    2,
+                    1.0,
+                    softcap,
+                    None,
+                    None,
+                )?;
+                let out = out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                assert!(
+                    out.iter().all(|x| x.is_nan()),
+                    "{cache_dtype:?}, {heads} heads, softcap {softcap}: {out:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "metal")]
+fn metal_paged_attention_rejects_what_it_cannot_run() -> Result<()> {
+    let metal = Device::new_metal(0)?;
+    let table = Tensor::new(&[[0u32]], &metal)?;
+    let len = Tensor::new(&[1u32], &metal)?;
+    // query heads over 2 kv heads, head size, block size, the queries' type over an f16 cache
+    for (heads, head, block, dtype, reason) in [
+        (3, 64, 32, DType::F16, "3 query heads over 2 kv heads"),
+        (1, 64, 32, DType::F16, "1 query heads over 2 kv heads"),
+        (2, 48, 32, DType::F16, "`head_size` must be one of"),
+        (2, 64, 4, DType::F16, "block size must be one of"),
+        (2, 64, 32, DType::BF16, "BF16 queries over F16 keys"),
+    ] {
+        let k = Tensor::zeros((1, 2, head / 8, block, 8), DType::F16, &metal)?;
+        let v = Tensor::zeros((1, 2, head, block), DType::F16, &metal)?;
+        let q = Tensor::zeros((1, heads, head), dtype, &metal)?;
+        let error = crate::paged_attention(
+            &q, None, None, &k, &v, &table, &len, None, 1, 1.0, NO_SOFTCAP, None, None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+    Ok(())
+}

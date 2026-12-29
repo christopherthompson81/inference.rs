@@ -11,9 +11,8 @@ maintained in-tree lives in `kernels/`; this table records where it came from.
 | `kernels/cuda/concat_and_cache_mla_kernel.cu`, `gather_mla_cache_kernel.cu` | vLLM MLA cache kernels (unconfirmed: inferred from names) | not recorded | Apache-2.0 | adapted |
 | `kernels/cuda/flashinfer/` | [flashinfer-ai/flashinfer](https://github.com/flashinfer-ai/flashinfer) headers; `fastdiv.cuh` credits Milakov (Apache-2.0), `fp16.h` credits Marat Dukhan and AMD (MIT) | not recorded | Apache-2.0 (MIT for `fp16.h`) | unmodified as far as known |
 | `kernels/metal/utils.metal` | [ml-explore/mlx](https://github.com/ml-explore/mlx) | not recorded | MIT | adapted |
-| `kernels/metal/pagedattention.metal` | MLX and vLLM (per file header) | not recorded | MIT (MLX), Apache-2.0 (vLLM) | adapted |
 | `kernels/cuda/update_kvscales.cu` | [guoqingbao/attention.rs](https://github.com/guoqingbao/attention.rs) (reference implementation; license unconfirmed) | not recorded | unconfirmed | adapted |
 | `kernels/metal/{copy_blocks,reshape_and_cache,gather_kv_cache,kv_scale_update,float8}.metal` | Metal ports of vLLM cache kernels (unconfirmed) | not recorded | Apache-2.0 | adapted |
 
-Original to this project: `kernels/cuda/fa3/`, the FlashInfer MLA decode wrapper (`flashinfer_mla_decode.cu`) and the
-HND cache kernels (`hnd_cache_kernel.cu`).
+Original to this project: `kernels/cuda/fa3/`, the FlashInfer MLA decode wrapper (`flashinfer_mla_decode.cu`), the
+HND cache kernels (`hnd_cache_kernel.cu`) and `kernels/metal/{pagedattention,kv_rows,quant_cache}.metal`.

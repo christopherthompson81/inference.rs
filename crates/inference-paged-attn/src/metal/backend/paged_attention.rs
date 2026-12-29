@@ -1,327 +1,91 @@
-use inference_tensor::{
-    CpuStorage, DType, Layout, MetalStorage, Result, Shape, Storage, Tensor,
-    backend::BackendStorage,
-};
+use inference_tensor::{DType, MetalStorage, Result, Storage, Tensor};
 
-use crate::kv_quant::is_quant_cache;
+use crate::kv_quant::{QuantGeom, is_quant_cache};
 use crate::metal::{
-    backend::{
-        quant_cache::{self, QuantDecode},
-        validate_kv_cache_scales,
+    backend::{buffered, check_index, float_type, quant_cache, validate_kv_cache_scales},
+    kernels::{
+        self, PagedAttentionDType,
+        attention::{self, Attention, AttentionArgs, RowFormat},
+        utils::RowShape,
     },
-    kernels::{self, PagedAttentionDType},
 };
 
-struct PagedAttention {
-    softmax_scale: f32,
-    softcapping: f32,
+// `softcapping` of exactly this value means no capping
+const NO_SOFTCAP: f32 = 1.0;
+// what the kernel reads of a key at a time: the `x` of the cache's layout, in bytes
+const KEY_VECTOR_BYTES: usize = 16;
+const BLOCK_SIZES: [usize; 3] = [8, 16, 32];
 
-    key_cache: Tensor,
-    value_cache: Tensor,
-    block_tables: Tensor,
-    context_lens: Tensor,
-    alibi_slopes: Option<Tensor>,
-    max_context_len: usize,
-
-    k_scale: Option<Tensor>,
-    v_scale: Option<Tensor>,
-    sinks: Option<Tensor>,
+struct CacheRows {
+    kv_heads: usize,
+    shape: RowShape,
+    k_format: RowFormat,
+    v_format: RowFormat,
 }
 
-impl inference_tensor::CustomOp1 for PagedAttention {
-    fn name(&self) -> &'static str {
-        "paged-attention"
-    }
-
-    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
-        inference_tensor::bail!("no cpu support for paged-attention")
-    }
-
-    fn metal_fwd(&self, q: &MetalStorage, q_l: &Layout) -> Result<(MetalStorage, Shape)> {
-        validate_kv_cache_scales(
-            self.key_cache.dtype(),
-            self.k_scale.as_ref(),
-            self.v_scale.as_ref(),
-            "paged_attention",
-        )?;
-        let ty = match q.dtype() {
-            DType::F16 => PagedAttentionDType::F16,
-            DType::BF16 => PagedAttentionDType::BF16,
-            DType::F32 => PagedAttentionDType::F32,
-            dtype => inference_tensor::bail!("dtype {dtype:?} is not supported"),
-        };
-        let cache_ty = match self.key_cache.dtype() {
-            DType::F16 => PagedAttentionDType::F16,
-            DType::BF16 => PagedAttentionDType::BF16,
-            DType::F32 => PagedAttentionDType::F32,
-            DType::F8E4M3 => PagedAttentionDType::F8E4M3,
-            dtype => inference_tensor::bail!("dtype {dtype:?} is not supported"),
-        };
-
-        let dev = q.device();
-        let out_shape = q_l.shape().clone();
-
-        let (kc, kc_l) = self.key_cache.storage_and_layout();
-        let kc = match &*kc {
-            Storage::Metal(kc) => kc,
-            _ => inference_tensor::bail!("key_cache must be a metal tensor"),
-        };
-
-        let (vc, vc_l) = self.value_cache.storage_and_layout();
-        let vc = match &*vc {
-            Storage::Metal(vc) => vc,
-            _ => inference_tensor::bail!("value_cache must be a metal tensor"),
-        };
-
-        let (bt, bt_l) = self.block_tables.storage_and_layout();
-        let bt = match &*bt {
-            Storage::Metal(bt) => bt,
-            _ => inference_tensor::bail!("block_tables must be a metal tensor"),
-        };
-
-        let (cl, cl_l) = self.context_lens.storage_and_layout();
-        let cl = match &*cl {
-            Storage::Metal(cl) => cl,
-            _ => inference_tensor::bail!("context_lens must be a metal tensor"),
-        };
-
-        let q_rank = q_l.stride().len();
-        let kc_rank = kc_l.stride().len();
-        let vc_rank = vc_l.stride().len();
-
-        if q_rank != 3 {
-            inference_tensor::bail!(
-                "paged-attention expects `q` tensor to be of rank 3 \
-                (q: {q_l:?})"
-            )
+impl CacheRows {
+    fn of(key_cache: &Tensor, value_cache: &Tensor, q: &Tensor) -> Result<Self> {
+        let head_size = q.dim(2)?;
+        if !key_cache.is_contiguous() || !value_cache.is_contiguous() {
+            inference_tensor::bail!("paged_attention: the caches must be contiguous");
         }
-
-        if kc_rank != 5 {
-            inference_tensor::bail!(
-                "paged-attention expects `key_cache` tensor to be of rank 5 \
-                (key_cache: {kc_l:?})"
-            )
+        if is_quant_cache(key_cache.dtype()) {
+            if head_size > attention::MAX_HEAD_SIZE {
+                inference_tensor::bail!(
+                    "paged_attention: heads of {head_size} are over the kernel's {}",
+                    attention::MAX_HEAD_SIZE
+                );
+            }
+            let geom = QuantGeom::of(key_cache, value_cache, head_size)?;
+            return Ok(Self {
+                kv_heads: geom.kv_heads,
+                shape: RowShape::new(head_size, geom.block_size)?,
+                k_format: RowFormat(u16::try_from(geom.k_bits)?),
+                v_format: RowFormat(u16::try_from(geom.v_bits)?),
+            });
         }
-
-        if vc_rank != 4 {
-            inference_tensor::bail!(
-                "paged-attention expects `value_cache` tensor to be of rank 4 \
-                (value_cache: {vc_l:?})"
-            )
-        }
-
-        let alibi_storage_and_offset = if let Some(alibi_slopes) = self.alibi_slopes.as_ref() {
-            let (alibi_s, alibi_s_l) = alibi_slopes.storage_and_layout();
-            let alibi_s = match &*alibi_s {
-                Storage::Metal(alibi_s) => alibi_s,
-                _ => inference_tensor::bail!("context_lens must be a metal tensor"),
-            };
-            Some((
-                alibi_s.clone(),
-                alibi_s_l.start_offset() * alibi_s.dtype().size_in_bytes(),
-            ))
-        } else {
-            None
+        let format = match key_cache.dtype() {
+            DType::F16 => RowFormat::F16,
+            DType::BF16 => RowFormat::BF16,
+            DType::F32 => RowFormat::F32,
+            DType::F8E4M3 => RowFormat::E4M3,
+            other => inference_tensor::bail!("dtype {other:?} is not supported"),
         };
-
-        let (num_seqs, num_heads, head_size) = q_l.shape().dims3()?;
+        let dtypes = [q.dtype(), DType::F8E4M3];
+        if !dtypes.contains(&key_cache.dtype()) || value_cache.dtype() != key_cache.dtype() {
+            inference_tensor::bail!(
+                "paged_attention: {:?} queries over {:?} keys and {:?} values",
+                q.dtype(),
+                key_cache.dtype(),
+                value_cache.dtype()
+            );
+        }
         if !crate::METAL_PAGED_HEAD_SIZES.contains(&head_size) {
             inference_tensor::bail!(
                 "`head_size` must be one of {:?}, got {head_size}",
                 crate::METAL_PAGED_HEAD_SIZES
             );
         }
-
-        let (num_seqs_bt, max_num_blocks_per_seq) = bt_l.shape().dims2()?;
-
-        if num_seqs_bt != num_seqs {
+        let (blocks, kv_heads, _, block_size, _) = key_cache.dims5()?;
+        if !BLOCK_SIZES.contains(&block_size) {
+            inference_tensor::bail!("block size must be one of {BLOCK_SIZES:?}, got {block_size}");
+        }
+        let x = KEY_VECTOR_BYTES / key_cache.dtype().size_in_bytes();
+        let keys = (blocks, kv_heads, head_size / x, block_size, x);
+        let values = (blocks, kv_heads, head_size, block_size);
+        if key_cache.dims5()? != keys || value_cache.dims4()? != values {
             inference_tensor::bail!(
-                "shape mismatch block_tables {:?}, expected {:?}",
-                bt_l.shape(),
-                (num_seqs, max_num_blocks_per_seq)
-            )
+                "shape mismatch key_cache {:?} and value_cache {:?}, expected {keys:?} and {values:?}",
+                key_cache.shape(),
+                value_cache.shape()
+            );
         }
-
-        let (num_blocks, num_kv_heads, head_size_kc, block_size, x) = kc_l.shape().dims5()?;
-        if head_size_kc != head_size / x {
-            inference_tensor::bail!(
-                "shape mismatch value_cache {:?}, expected {:?}",
-                vc_l.shape(),
-                (num_blocks, num_kv_heads, head_size / x, block_size, x)
-            )
-        }
-
-        if (num_blocks, num_kv_heads, head_size, block_size) != vc_l.shape().dims4()? {
-            inference_tensor::bail!(
-                "shape mismatch key_cache {:?} and value_cache {:?}",
-                kc_l.shape(),
-                vc_l.shape()
-            )
-        }
-
-        if (num_seqs) != cl_l.shape().dims1()? {
-            inference_tensor::bail!(
-                "shape mismatch context_lens {:?}, expected {:?}",
-                cl_l.shape(),
-                (num_seqs)
-            )
-        }
-
-        let k_v_scale = if let (Some(k_scale), Some(v_scale)) = (&self.k_scale, &self.v_scale) {
-            if k_scale.elem_count() != 1 || v_scale.elem_count() != 1 {
-                inference_tensor::bail!("k_scale and v_scale must be scalars");
-            }
-            if k_scale.dtype() != DType::F32 || v_scale.dtype() != DType::F32 {
-                inference_tensor::bail!("k_scale and v_scale must be f32");
-            }
-
-            let (k_scale, _) = k_scale.storage_and_layout();
-            let k_scale = match &*k_scale {
-                Storage::Metal(k_scale) => k_scale,
-                _ => inference_tensor::bail!("k_scale must be a metal tensor"),
-            };
-
-            let (v_scale, _) = v_scale.storage_and_layout();
-            let v_scale = match &*v_scale {
-                Storage::Metal(v_scale) => v_scale,
-                _ => inference_tensor::bail!("v_scale must be a metal tensor"),
-            };
-
-            Some((k_scale.buffer().clone(), v_scale.buffer().clone()))
-        } else {
-            None
-        };
-
-        let sinks_storage_and_offset = if let Some(sinks) = self.sinks.as_ref() {
-            let (s, s_l) = sinks.storage_and_layout();
-            let s = match &*s {
-                Storage::Metal(s) => s,
-                _ => inference_tensor::bail!("sinks must be a metal tensor"),
-            };
-            Some((
-                s.buffer().clone(),
-                s_l.start_offset() * s.dtype().size_in_bytes(),
-            ))
-        } else {
-            None
-        };
-
-        let q_stride = q_l.stride()[0];
-        let kv_block_stride = kc_l.stride()[0];
-        let kv_head_stride = kc_l.stride()[1];
-
-        let partition_size = 512;
-        let max_num_partitions = self.max_context_len.div_ceil(partition_size);
-        let use_v1 = (max_num_partitions == 1 || num_seqs * num_heads > 512)
-            && partition_size % block_size == 0;
-
-        let elem_count = out_shape.elem_count();
-
-        let encoder = dev.command_encoder()?;
-        encoder.set_label("paged-attention");
-
-        let out = dev.new_buffer(elem_count, q.dtype(), "paged-attention-out")?;
-
-        if use_v1 {
-            kernels::call_paged_attention_v1(
-                dev.device(),
-                &encoder,
-                kernels::Kernels::shared(),
-                ty,
-                cache_ty,
-                q.buffer(),
-                q_l.start_offset() * q.dtype().size_in_bytes(),
-                kc.buffer(),
-                kc_l.start_offset() * kc.dtype().size_in_bytes(),
-                vc.buffer(),
-                vc_l.start_offset() * vc.dtype().size_in_bytes(),
-                bt.buffer(),
-                bt_l.start_offset() * bt.dtype().size_in_bytes(),
-                cl.buffer(),
-                cl_l.start_offset() * cl.dtype().size_in_bytes(),
-                k_v_scale,
-                alibi_storage_and_offset,
-                &out,
-                num_kv_heads as i32,
-                self.softmax_scale,
-                self.softcapping,
-                block_size as i32,
-                self.max_context_len as i32,
-                num_seqs as i32,
-                num_heads as i32,
-                head_size as i32,
-                max_num_blocks_per_seq as i32,
-                q_stride as i32,
-                kv_block_stride as i32,
-                kv_head_stride as i32,
-                sinks_storage_and_offset
-                    .as_ref()
-                    .map(|(b, o)| (b as &_, *o)),
-            )
-            .map_err(inference_tensor::Error::wrap)?;
-        } else {
-            let tmp_out_shape = Shape::from((num_seqs, num_heads, max_num_partitions, head_size));
-            let exp_sums_shape = Shape::from((num_seqs, num_heads, max_num_partitions));
-            let tmp_out = dev.new_buffer(
-                tmp_out_shape.elem_count(),
-                q.dtype(),
-                "paged-attention-tmpout",
-            )?;
-            let exp_sums = dev.new_buffer(
-                exp_sums_shape.elem_count(),
-                DType::F32,
-                "paged-attention-expsums",
-            )?;
-            let max_logits = dev.new_buffer(
-                exp_sums_shape.elem_count(),
-                DType::F32,
-                "paged-attention-maxlogits",
-            )?;
-
-            kernels::call_paged_attention_v2(
-                dev.device(),
-                &encoder,
-                kernels::Kernels::shared(),
-                ty,
-                cache_ty,
-                &exp_sums,
-                &max_logits,
-                q.buffer(),
-                q_l.start_offset() * q.dtype().size_in_bytes(),
-                kc.buffer(),
-                kc_l.start_offset() * kc.dtype().size_in_bytes(),
-                vc.buffer(),
-                vc_l.start_offset() * vc.dtype().size_in_bytes(),
-                bt.buffer(),
-                bt_l.start_offset() * bt.dtype().size_in_bytes(),
-                cl.buffer(),
-                cl_l.start_offset() * cl.dtype().size_in_bytes(),
-                k_v_scale,
-                alibi_storage_and_offset,
-                &tmp_out,
-                &out,
-                num_kv_heads as i32,
-                self.softmax_scale,
-                self.softcapping,
-                block_size as i32,
-                self.max_context_len as i32,
-                num_seqs as i32,
-                num_heads as i32,
-                head_size as i32,
-                max_num_blocks_per_seq as i32,
-                q_stride as i32,
-                kv_block_stride as i32,
-                kv_head_stride as i32,
-                sinks_storage_and_offset
-                    .as_ref()
-                    .map(|(b, o)| (b as &_, *o)),
-            )
-            .map_err(inference_tensor::Error::wrap)?;
-        }
-
-        let newstorage =
-            inference_tensor::MetalStorage::new(out, q.device().clone(), elem_count, q.dtype());
-        Ok((newstorage, out_shape))
+        Ok(Self {
+            kv_heads,
+            shape: RowShape::new(head_size, block_size)?,
+            k_format: format,
+            v_format: format,
+        })
     }
 }
 
@@ -329,14 +93,14 @@ impl inference_tensor::CustomOp1 for PagedAttention {
 ///
 /// This implements scaled dot-product attention, `softmax(Q @ K^T . softmax_scale) @ V`.
 /// Multi-query and grouped-query attention are supported by using tensors key_cache and value_cache
-/// with fewer heads than q, the number of heads in k and v has to be divisible by the number of heads in q.
+/// with fewer heads than q; the number of heads in q has to be divisible by the number of heads in k and v.
 ///
 /// # Arguments
 ///
 /// * `q` - Query tensor with shape `(num_sequences, num_heads_q, head_size)`.
 /// * `key_cache` - Key cache paged tensor of shape `(num_blocks, num_heads_kv, head_size / x, block_size, x)`
-///   with `x` being the size of an element in bytes.
-/// * `value_cache` - Value cache paged tensor of shape `(num_blocks, num_heads_kv, head_size, block_size)`.
+///   with `x` elements taking 16 bytes, or rows of `kv_quant`.
+/// * `value_cache` - Value cache paged tensor of shape `(num_blocks, num_heads_kv, head_size, block_size)`, or rows.
 /// * `block_tables` - Padded table associating blocks to each sequence of shape `(num_sequences, max_context_len // block_size)`
 /// * `context_lens` - Tensor associating lengths to each sequence of shape `(num_sequences)`
 /// * `max_context_len` - Max of `context_len`
@@ -365,37 +129,98 @@ pub fn paged_attention(
     if sliding_window.is_some() {
         inference_tensor::bail!("paged_attention: the Metal kernel takes no sliding window");
     }
-    if is_quant_cache(key_cache.dtype()) {
-        validate_kv_cache_scales(key_cache.dtype(), k_scale, v_scale, "paged_attention")?;
-        return quant_cache::attend(&QuantDecode {
-            q,
-            key_cache,
-            value_cache,
-            block_tables,
-            context_lens,
-            alibi_slopes,
-            max_context_len,
-            softmax_scale,
-            softcapping,
-            sinks,
-        });
+    validate_kv_cache_scales(key_cache.dtype(), k_scale, v_scale, "paged_attention")?;
+    let q = q.contiguous()?;
+    let (num_seqs, heads, head_size) = q.dims3()?;
+    let rows = CacheRows::of(key_cache, value_cache, &q)?;
+    if heads == 0 || !heads.is_multiple_of(rows.kv_heads) {
+        inference_tensor::bail!(
+            "paged_attention: {heads} query heads over {} kv heads",
+            rows.kv_heads
+        );
     }
-    let op = PagedAttention {
-        softmax_scale,
-        key_cache: key_cache.clone(),
-        value_cache: value_cache.clone(),
-        block_tables: block_tables.clone(),
-        context_lens: context_lens.clone(),
-        max_context_len,
-        softcapping,
-        alibi_slopes: alibi_slopes.cloned(),
-        k_scale: k_scale.cloned(),
-        v_scale: v_scale.cloned(),
-        sinks: sinks
-            .map(|s| s.to_dtype(inference_tensor::DType::F32))
-            .transpose()?,
+    check_index("paged_attention: block_tables", block_tables)?;
+    check_index("paged_attention: context_lens", context_lens)?;
+    let (table_rows, table_stride) = block_tables.dims2()?;
+    if table_rows != num_seqs || context_lens.dims1()? != num_seqs {
+        inference_tensor::bail!(
+            "paged_attention: {num_seqs} queries, block tables {:?}, context lens {:?}",
+            block_tables.shape(),
+            context_lens.shape()
+        );
+    }
+    let per_head = |t: Option<&Tensor>| {
+        t.map(|t| t.to_dtype(DType::F32)?.flatten_all()?.contiguous())
+            .transpose()
     };
-    q.apply_op1(op)
+    let (slopes, sinks) = (per_head(alibi_slopes)?, per_head(sinks)?);
+    let partitions = max_context_len.div_ceil(attention::PARTITION).max(1);
+
+    let device = q.device().as_metal_device()?;
+    let out = device.new_buffer(q.elem_count(), q.dtype(), "paged-attention-out")?;
+    let partials = if partitions > 1 {
+        let parts = num_seqs * heads * partitions;
+        let new = |len, name| device.new_buffer(parts * len, DType::F32, name);
+        Some((
+            new(head_size, "paged-attention-partials")?,
+            new(2, "paged-attention-stats")?,
+        ))
+    } else {
+        None
+    };
+    {
+        let (q_s, k_s, v_s, table_s, lens_s) = (
+            buffered!(&q),
+            buffered!(key_cache),
+            buffered!(value_cache),
+            buffered!(block_tables),
+            buffered!(context_lens),
+        );
+        let slopes_s = slopes.as_ref().map(|t| buffered!(t));
+        let sinks_s = sinks.as_ref().map(|t| buffered!(t));
+        let scales_s = k_scale
+            .zip(v_scale)
+            .map(|(k, v)| [buffered!(k), buffered!(v)]);
+        let scales = match &scales_s {
+            Some([k, v]) => Some([k.at()?, v.at()?]),
+            None => None,
+        };
+        let encoder = device.command_encoder()?;
+        encoder.set_label("paged-attention");
+        attention::call_attention(
+            device.device(),
+            encoder.as_ref(),
+            rows.shape,
+            &Attention {
+                q: q_s.at()?,
+                key_cache: k_s.at()?,
+                value_cache: v_s.at()?,
+                block_tables: table_s.at()?,
+                context_lens: lens_s.at()?,
+                scales,
+                alibi_slopes: slopes_s.as_ref().map(|s| s.at()).transpose()?,
+                sinks: sinks_s.as_ref().map(|s| s.at()).transpose()?,
+                partials: partials.as_ref().map(|(o, s)| [o.as_ref(), s.as_ref()]),
+                out: &out,
+                ty: float_type(q.dtype())?,
+                k_format: rows.k_format,
+                v_format: rows.v_format,
+                num_seqs,
+                use_softcap: softcapping != NO_SOFTCAP,
+                args: AttentionArgs {
+                    kv_heads: i32::try_from(rows.kv_heads)?,
+                    heads: i32::try_from(heads)?,
+                    table_stride: i32::try_from(table_stride)?,
+                    partitions: i32::try_from(partitions)?,
+                    scale: softmax_scale,
+                    softcap: softcapping,
+                },
+            },
+        )
+        .map_err(inference_tensor::Error::wrap)?;
+    }
+    let storage = MetalStorage::new(out, device.clone(), q.elem_count(), q.dtype());
+    Ok(Tensor::from((Storage::Metal(storage), q.shape().clone())))
 }
 
 /// Insert key and values at the provided slot mapping inside the key value paged cache

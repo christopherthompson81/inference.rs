@@ -6,7 +6,7 @@ pub struct KvCacheScales {
 
 pub const DEFAULT_FP8_KV_CACHE_SCALES: KvCacheScales = KvCacheScales { k: 1.0, v: 1.0 };
 
-/// Head sizes Metal's paged decode kernel is instantiated for.
+/// Head sizes Metal's paged decode takes over a float cache.
 pub const METAL_PAGED_HEAD_SIZES: [usize; 8] = [64, 80, 96, 112, 128, 192, 256, 512];
 
 pub mod cpu;
