@@ -68,6 +68,8 @@ struct Recording {
     /// how many of them the model has encoded, as far as its engine last said
     heard: usize,
     ended: bool,
+    /// deleted or expired while a push or a request waited for it, which must not have the model hear it again
+    closed: bool,
 }
 
 struct Buffer {
@@ -146,7 +148,32 @@ async fn forget(state: &SharedInferenceRsState, model: &str, clip: u64) {
     }
 }
 
+fn not_found(id: &str) -> ApiError {
+    ApiError::new(
+        ApiErrorKind::NotFound,
+        format!("Audio buffer '{id}' not found or expired."),
+        Some("audio_buffer_not_found"),
+        Some("audio_buffer_id"),
+    )
+}
+
 impl Buffer {
+    /// The recording once the pushes before are through, unless the buffer has gone meanwhile.
+    async fn open(&self) -> Result<tokio::sync::MutexGuard<'_, Recording>, ApiError> {
+        let recording = self.recording.lock().await;
+        match recording.closed {
+            true => Err(not_found(&self.id)),
+            false => Ok(recording),
+        }
+    }
+
+    // behind the push or request that has the recording, so the model hears nothing of the clip after it forgets it
+    async fn close(&self, state: &SharedInferenceRsState) {
+        let mut recording = self.recording.lock().await;
+        recording.closed = true;
+        forget(state, &self.model, self.clip).await;
+    }
+
     fn expires_in(&self) -> Duration {
         self.expiry.saturating_sub(lock(&self.last_used).elapsed())
     }
@@ -231,14 +258,7 @@ impl AudioBuffers {
             .get(id)
             .filter(|buffer| buffer.owner.as_deref() == owner && !buffer.expires_in().is_zero())
             .cloned()
-            .ok_or_else(|| {
-                ApiError::new(
-                    ApiErrorKind::NotFound,
-                    format!("Audio buffer '{id}' not found or expired."),
-                    Some("audio_buffer_not_found"),
-                    Some("audio_buffer_id"),
-                )
-            })
+            .ok_or_else(|| not_found(id))
     }
 
     // removes the buffer once it has gone unused for its expiry, without keeping the engine alive for it
@@ -253,7 +273,7 @@ impl AudioBuffers {
                         lock(&buffers.0).remove(&open.id);
                     }
                     if let Some(state) = state.upgrade() {
-                        forget(&state, &open.model, open.clip).await;
+                        open.close(&state).await;
                     }
                     return;
                 }
@@ -318,6 +338,7 @@ impl OwnedBuffers {
                 samples: Vec::new(),
                 heard: 0,
                 ended: false,
+                closed: false,
             }),
         });
         let admitted = match request.sample_rate {
@@ -343,13 +364,13 @@ impl OwnedBuffers {
 
     pub(crate) async fn describe(&self, id: &str) -> Result<AudioBufferObject, ApiError> {
         let buffer = self.find(id)?;
-        let recording = buffer.recording.lock().await;
+        let recording = buffer.open().await?;
         Ok(buffer.describe(&recording))
     }
 
     pub(crate) async fn push(&self, id: &str, pcm: &[f32]) -> Result<AudioBufferObject, ApiError> {
         let buffer = self.find(id)?;
-        let mut recording = buffer.recording.lock().await;
+        let mut recording = buffer.open().await?;
         if recording.ended {
             return Err(ApiError::new(
                 ApiErrorKind::Conflict,
@@ -386,7 +407,10 @@ impl OwnedBuffers {
     pub(crate) async fn delete(&self, id: &str) -> Result<AudioBufferDeleted, ApiError> {
         let buffer = self.find(id)?;
         lock(&self.buffers.0).remove(id);
-        forget(&self.state, &buffer.model, buffer.clip).await;
+        // finishes even when its caller goes away
+        let state = self.state.clone();
+        let closed = tokio::spawn(async move { buffer.close(&state).await });
+        closed.await.map_err(|_| ApiError::internal())?;
         Ok(AudioBufferDeleted {
             id: id.to_string(),
             object: DELETED_OBJECT,
@@ -397,7 +421,7 @@ impl OwnedBuffers {
     /// The buffer as a request's clip, which ends it.
     pub(crate) async fn clip(&self, id: &str) -> Result<AudioInput, ApiError> {
         let buffer = self.find(id)?;
-        let mut recording = buffer.recording.lock().await;
+        let mut recording = buffer.open().await?;
         if recording.samples.is_empty() {
             return Err(invalid(
                 format!("Audio buffer '{id}' holds no audio yet."),
