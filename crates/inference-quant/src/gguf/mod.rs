@@ -1403,7 +1403,18 @@ mod tests {
     }
 
     #[cfg(feature = "metal")]
-    #[test]
+    inference_tensor::gpu_cases!(
+        metal_cases,
+        [
+            capture_to_metal_preserves_packed_weight,
+            q8_1_and_q8k_edits_on_metal_match_the_cpu,
+            q8_1_and_q8k_products_on_metal_match_the_cpu,
+            q8_1_and_q8k_uqff_round_trips_on_metal,
+            q_sensitive_targets_support_metal_embedding_gather
+        ]
+    );
+
+    #[cfg(feature = "metal")]
     fn capture_to_metal_preserves_packed_weight() -> Result<()> {
         assert_cross_device_capture_preserves_packed_weight(Device::new_metal(0)?)
     }
@@ -1581,11 +1592,173 @@ mod tests {
     }
 
     #[cfg(feature = "metal")]
-    #[test]
     fn q_sensitive_targets_support_metal_embedding_gather() -> Result<()> {
         let device = Device::new_metal(0)?;
-        for dtype in [GgmlDType::Q6K, GgmlDType::Q8_0] {
+        for dtype in [GgmlDType::Q6K, GgmlDType::Q8_0, GgmlDType::Q8_1] {
             assert_embedding_matches_dequantized_gather(&device, dtype)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    const Q8_1_AND_Q8K: [IsqType; 2] = [IsqType::Q8_1, IsqType::Q8K];
+    // of the summed term sizes: the matrix kernel's weights are f16, and so is Q8K's scale
+    #[cfg(feature = "metal")]
+    const Q8_TOLERANCE: f64 = 5e-4;
+
+    #[cfg(feature = "metal")]
+    fn isq_layer(ty: IsqType, w: &Tensor, b: &Tensor, device: &Device) -> Result<GgufMatMul> {
+        let guard = QuantizeOntoGuard::new();
+        let (dtype, count) = (ty.try_into()?, AtomicUsize::new(0));
+        let q = generate_isq!(w.clone(), device, dtype, count, guard);
+        GgufMatMul::from_parts(
+            QMatMul::QTensor(q),
+            Some(b.to_device(device)?),
+            crate::ImatrixLayerStats::empty(),
+        )
+    }
+
+    #[cfg(feature = "metal")]
+    fn weight_and_bias(rows: usize, cols: usize) -> Result<(Tensor, Tensor)> {
+        let w = Tensor::randn(0f32, 0.02, (rows, cols), &Device::Cpu)?;
+        Ok((w, Tensor::randn(0f32, 1., rows, &Device::Cpu)?))
+    }
+
+    #[cfg(feature = "metal")]
+    fn q8_1_and_q8k_products_on_metal_match_the_cpu() -> Result<()> {
+        let metal = Device::new_metal(0)?;
+        // whole groups of the matvec kernel's rows, then not, then under one
+        for (rows, cols) in [(64, 512), (70, 768), (3, 256)] {
+            let (w, b) = weight_and_bias(rows, cols)?;
+            for ty in Q8_1_AND_Q8K {
+                let dense = isq_layer(ty, &w, &b, &Device::Cpu)?
+                    .get_qtensor()
+                    .unwrap()
+                    .dequantize(&Device::Cpu)?;
+                let layer = isq_layer(ty, &w, &b, &metal)?;
+                let ids = Tensor::from_vec(vec![2u32, 0, 1, 2], (2, 2), &Device::Cpu)?;
+                let gathered = layer.embedding_forward_raw(&ids.to_device(&metal)?)?;
+                let want = dense
+                    .index_select(&ids.flatten_all()?, 0)?
+                    .reshape((2, 2, cols))?;
+                let off = (gathered.to_device(&Device::Cpu)? - &want)?.abs()?;
+                let off = off.max_all()?.to_scalar::<f32>()?;
+                let most = want.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(
+                    f64::from(off) <= Q8_TOLERANCE * f64::from(most),
+                    "{ty} {rows}x{cols}: gathered rows off by {off} of {most}"
+                );
+                for x_dims in [
+                    vec![1, cols],
+                    vec![8, cols],
+                    vec![70, cols],
+                    vec![5, 1, cols],
+                    vec![2, 3, cols],
+                ] {
+                    for (dtype, rounding) in [
+                        (DType::F32, 0.0),
+                        (DType::F16, f64::from(half::f16::EPSILON)),
+                        (DType::BF16, f64::from(half::bf16::EPSILON)),
+                    ] {
+                        let x = Tensor::randn(0f32, 1., x_dims.clone(), &Device::Cpu)?;
+                        let x = x.to_dtype(dtype)?;
+                        let got = layer.forward_raw(&x.to_device(&metal)?)?;
+                        assert_eq!(got.dtype(), dtype);
+                        let got = got.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+                        let x = x.to_dtype(DType::F32)?;
+                        let want = x.broadcast_matmul(&dense.t()?)?.broadcast_add(&b)?;
+                        let terms = x.abs()?.broadcast_matmul(&dense.abs()?.t()?)?;
+                        let terms = terms.broadcast_add(&b.abs()?)?;
+                        let off = (got - want)?.abs()?.div(&terms)?.max_all()?;
+                        let off = f64::from(off.to_scalar::<f32>()?);
+                        assert!(
+                            off <= Q8_TOLERANCE + rounding,
+                            "{ty} {rows}x{cols}, {dtype:?} x {x_dims:?}: off by {off}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    fn weight_bytes(layer: &dyn QuantMethod) -> Result<Vec<u8>> {
+        Ok(layer
+            .get_qtensor()
+            .expect("a GGUF weight")
+            .data()?
+            .into_owned())
+    }
+
+    #[cfg(feature = "metal")]
+    fn q8_1_and_q8k_uqff_round_trips_on_metal() -> Result<()> {
+        const KEY: &str = "layer";
+        const DIMS: (usize, usize) = (64, 512);
+        let metal = Device::new_metal(0)?;
+        let (w, b) = weight_and_bias(DIMS.0, DIMS.1)?;
+        let x = Tensor::randn(0f32, 1., (3, DIMS.1), &metal)?;
+        for ty in Q8_1_AND_Q8K {
+            let stored = weight_bytes(&isq_layer(ty, &w, &b, &Device::Cpu)?)?;
+            let layer = isq_layer(ty, &w, &b, &metal)?;
+            let mut tensors = crate::uqff_version_tensors();
+            tensors.extend(layer.serialize_uqff(KEY, ty)?);
+            let dir = tempfile::tempdir().map_err(inference_tensor::Error::wrap)?;
+            let file = dir.path().join("layer.uqff");
+            safetensors::serialize_to_file(
+                tensors.iter().map(|tensor| (tensor.name(), tensor)),
+                None,
+                &file,
+            )
+            .map_err(inference_tensor::Error::wrap)?;
+            let reader = UqffReader::open(&[file])?;
+            assert!(reader.load_raw_u8(&format!("{KEY}.weight"))? == stored);
+            let load = |shard| -> Result<_> {
+                Ok(reader.load_linear(KEY, &metal, shard)?.expect("the layer"))
+            };
+            let loaded = load(Shard::default())?;
+            assert_eq!(loaded.uqff_type(), Some(ty));
+            assert!(weight_bytes(&*loaded)? == stored, "{ty}: the file changed");
+            let want = layer.forward_raw(&x)?.to_vec2::<f32>()?;
+            assert_eq!(loaded.forward(&x)?.to_vec2::<f32>()?, want, "{ty}");
+            let shard = load(Shard::Simple {
+                dim: 0,
+                rank: 1,
+                world_size: 2,
+            })?;
+            assert!(weight_bytes(&*shard)? == stored[stored.len() / 2..]);
+        }
+        Ok(())
+    }
+
+    // a LoRA merge requantizes, a device move copies
+    #[cfg(feature = "metal")]
+    fn q8_1_and_q8k_edits_on_metal_match_the_cpu() -> Result<()> {
+        const DIMS: (usize, usize) = (64, 512);
+        let metal = Device::new_metal(0)?;
+        let (w, b) = weight_and_bias(DIMS.0, DIMS.1)?;
+        let delta = Tensor::randn(0f32, 0.01, DIMS, &Device::Cpu)?;
+        for ty in Q8_1_AND_Q8K {
+            let host = isq_layer(ty, &w, &b, &Device::Cpu)?;
+            let layer = isq_layer(ty, &w, &b, &metal)?;
+            let merged = layer.add_delta_w(&delta.to_device(&metal)?)?;
+            assert_eq!(merged.uqff_type(), Some(ty));
+            assert!(weight_bytes(&*merged)? == weight_bytes(&*host.add_delta_w(&delta)?)?);
+
+            let (stored, count) = (weight_bytes(&host)?, AtomicUsize::new(0));
+            let moved = Arc::new(layer).apply_isq(
+                None,
+                Device::Cpu,
+                &count,
+                None,
+                QuantizeOntoGuard::new(),
+            )?;
+            assert!(moved.dtype_and_device().1.is_cpu());
+            assert_eq!(moved.uqff_type(), Some(ty));
+            assert!(
+                weight_bytes(&*moved)? == stored,
+                "{ty}: the move changed it"
+            );
         }
         Ok(())
     }

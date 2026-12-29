@@ -31,10 +31,10 @@ pub(super) fn expert_products(
     let (experts, rows, cols) = stack.shape().dims3()?;
     let (tokens, xs_per_token, x_cols) = x.dims3()?;
     let (_, per_token) = ids.dims2()?;
-    let ty = stack.dtype();
     let Some(blocks) = stack.metal_storage() else {
         return Ok(None);
     };
+    let ty = blocks.kernel_dtype();
     let count = tokens * per_token;
     if !supports_gguf_experts(ty) || count == 0 {
         return Ok(None);
@@ -134,7 +134,7 @@ mod tests {
     use super::{Kernel, expert_products};
     use crate::gguf::cpu::qtensor_indexed_moe_forward;
 
-    const TYPES: [GgmlDType; 10] = [
+    const TYPES: [GgmlDType; 12] = [
         GgmlDType::Q2K,
         GgmlDType::Q3K,
         GgmlDType::Q4K,
@@ -145,6 +145,8 @@ mod tests {
         GgmlDType::Q4_1,
         GgmlDType::Q5_0,
         GgmlDType::Q5_1,
+        GgmlDType::Q8_1,
+        GgmlDType::Q8K,
     ];
     const EXPERTS: usize = 6;
     const ROUTES: usize = 3;

@@ -1704,7 +1704,7 @@ impl QTensor {
         Ok(None)
     }
 
-    /// The blocks where they are on Metal.
+    /// The blocks where they are on Metal, held as `kernel_dtype`.
     #[cfg(feature = "metal")]
     pub fn metal_storage(&self) -> Option<&metal::QMetalStorage> {
         match &self.storage {
