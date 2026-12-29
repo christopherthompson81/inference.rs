@@ -95,3 +95,25 @@ runs (two shapes, paged and not) pick llama.cpp's tokens; the largest logit diff
 
 **Implication:** the CPU's logit tolerance goes from 2e-4 to 5e-5. CUDA keeps 1e-3 and 2e-2, its attention being in half
 precision; the committed fixture keeps the wider margin, as CUDA's tests read it, and regenerates byte for byte.
+
+## Run 7 - 2026-12-29 12:49
+
+**Command:** the shared sweeps (`batches_tiny`, `chunks_tiny`, `kept_prefix_tiny`, `isq_tiny`, `device_split_tiny`,
+`uqff_reload_tiny`, `gguf_sweep_tiny`) with the published and drafter tests, on the CPU and a 3090;
+`scripts/maion_coder_parity.py --device cuda:0`; Run 6's probe on CUDA; the new tests against broken code.
+
+**Question:** does it hold on CUDA and with its experts in host memory, and can the tests fail?
+
+**Finding:**
+
+- 70 tests pass on the CPU, 85 on CUDA, the one with two cached experts a layer among them.
+- Parity on CUDA: 16 of 16 runs pick llama.cpp's tokens; logits up to 2.0e-2 apart, which is the whole tolerance (one
+  seed; the others stay within 1.2e-2). The fixture is 8.7e-3 apart on CUDA, where seven other published models are 1.6e-3
+  to 1.0e-2.
+- CUDA moves a router's score by up to 1.9e-3, 1.2e-3 at the median: more than the 1e-3 margin that seeds have to clear.
+- Breaks: RoPE on the full layers instead of the sliding ones puts the fixture 8.07 apart; a drafter's outputs joined in
+  reverse, 6.8; the wrong number of experts a row stops the offloaded run. Router weights that are not renormalized
+  change nothing: the norm after the feed-forward takes out a token's scale.
+
+**Implication:** a CUDA run could still pick another expert than llama.cpp at a margin of 1e-3, though none did. Such a
+failure would be the margin's, to tell by the CPU's run of the same seed.

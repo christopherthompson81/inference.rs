@@ -41,7 +41,7 @@ PRE_TOKENIZER = "gpt-4o"
 REFERENCE_TOLERANCE = 5e-5
 # the CPU runs its exact path, all in f32; CUDA's attention is in half precision
 TOLERANCE = {"cpu": 5e-5, "cuda:0": 2e-2}
-# another expert is another answer: f32 moves a router's score by 3e-6 at most, CUDA's attention far more
+# another expert is another answer: f32 moves a router's score by 3e-6 at most, CUDA by 2e-3 at worst and 1e-3 at the median
 ROUTER_MARGIN = {"cpu": 2e-5, "cuda:0": 1e-3}
 MAX_SEEDS = 100
 TORCH_THREADS = 4
