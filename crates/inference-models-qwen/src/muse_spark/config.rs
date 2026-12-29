@@ -6,9 +6,9 @@ use inference_tensor::Result;
 use crate::{
     decoder::{
         BranchNames, DecoderSpec, EmbedNorm, FULL_ATTENTION, GateAct, GatedResiduals,
-        LatentExpertsSpec, ModuleNames, MoeRouting, MoeSpec, NormKind, NormNames, OutputGate,
-        QkNorm, RopeKind, RouterScore, RouterSpec, SLIDING_ATTENTION, ScoredRouting, SelectionBias,
-        windows_by_type,
+        LatentExpertsSpec, LatentNormsSpec, ModuleNames, MoeRouting, MoeSpec, NormKind, NormNames,
+        OutputGate, QkNorm, RopeKind, RouterScore, RouterSpec, SLIDING_ATTENTION, ScoredRouting,
+        SelectionBias, windows_by_type,
     },
     layers::Activation,
     moe::ExpertProjNames,
@@ -204,10 +204,12 @@ impl MuseSparkTextConfig {
             latent_experts: Some(LatentExpertsSpec {
                 width: self.moe_hidden_size,
                 down: "pre_expert_proj",
-                norm: "pre_expert_norm",
-                expert_scale: "experts.post_expert_norm",
-                expert_eps: self.post_norm_eps,
                 up: "post_expert_proj",
+                norms: Some(LatentNormsSpec {
+                    input: "pre_expert_norm",
+                    expert_scale: "experts.post_expert_norm",
+                    expert_eps: self.post_norm_eps,
+                }),
             }),
             moe: Some(MoeSpec {
                 num_experts: self.num_local_experts,

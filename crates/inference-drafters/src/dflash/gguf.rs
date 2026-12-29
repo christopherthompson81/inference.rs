@@ -9,7 +9,7 @@ use inference_quant::{
     QuantMethod, RawGgufTensor, ShardedVarBuilder,
 };
 use inference_tensor::quantized::gguf_file::Value;
-use inference_tensor::{DType, Device, Result};
+use inference_tensor::{D, DType, Device, Result, Tensor};
 
 pub(super) const ARCHITECTURE: &str = "dflash";
 // tensors only a GGUF stacks: a DSpark block's mask rows, and the taps' norms
@@ -439,6 +439,43 @@ pub(super) fn scale_ratio(archive: &GgufArchive, weight: &str, reference: &str) 
     }
 }
 
+/// Projections of one input whose outputs follow each other, in as few layers as their weight types allow.
+pub(super) struct FusedLinear(Vec<Arc<dyn QuantMethod>>);
+
+impl From<Arc<dyn QuantMethod>> for FusedLinear {
+    fn from(layer: Arc<dyn QuantMethod>) -> Self {
+        Self(vec![layer])
+    }
+}
+
+impl FusedLinear {
+    /// `names` stacked, a layer for each run of them stored in one type and scale (Q4_K_M keeps some layers' values in
+    /// Q6_K).
+    pub(super) fn open(archive: &GgufArchive, names: &[String], device: &Device) -> Result<Self> {
+        let stored = |name: &String| -> Result<_> {
+            let kind = archive.tensor_data(name)?.info().dtype().gguf_type();
+            Ok((kind, tensor_scale(archive, name)?))
+        };
+        let kinds = names.iter().map(stored).collect::<Result<Vec<_>>>()?;
+        let mut layers = Vec::new();
+        let mut start = 0;
+        for run in kinds.chunk_by(|a, b| a == b) {
+            let end = start + run.len();
+            layers.push(stacked_linear(archive, &names[start..end], 1.0, device)?);
+            start = end;
+        }
+        Ok(Self(layers))
+    }
+
+    pub(super) fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let [layer] = &self.0[..] else {
+            let outputs = self.0.iter().map(|layer| layer.forward(xs));
+            return Tensor::cat(&outputs.collect::<Result<Vec<_>>>()?, D::Minus1);
+        };
+        layer.forward(xs)
+    }
+}
+
 /// One linear over `names` stacked by rows, their blocks kept as stored; they must share a type and a width. An NVFP4
 /// stack's outputs take its first tensor's scale, times `rescale`.
 pub(super) fn stacked_linear(
@@ -486,7 +523,51 @@ pub(super) fn stacked_linear(
 
 #[cfg(test)]
 mod tests {
-    use super::lilicorr_tensor;
+    use super::{FusedLinear, lilicorr_tensor};
+    use inference_quant::GgufArchive;
+    use inference_tensor::quantized::{GgmlDType, QTensor, gguf_file};
+    use inference_tensor::{DType, Device, Result, Tensor};
+
+    // the CPU's kernels round the inputs to 8 bits; outputs in another order are over 1 apart
+    const TOLERANCE: f32 = 1e-1;
+
+    // a Q4_K_M drafter stores some layers' values wider than the queries and keys they are fused with
+    #[test]
+    fn fused_projections_of_mixed_types_keep_their_order() -> Result<()> {
+        const COLS: usize = 256;
+        let device = &Device::Cpu;
+        let stored = [
+            ("blk.0.attn_k.weight", 3, GgmlDType::Q4K),
+            ("blk.0.attn_v.weight", 2, GgmlDType::Q6K),
+            ("blk.1.attn_k.weight", 3, GgmlDType::Q4K),
+            ("blk.1.attn_v.weight", 2, GgmlDType::Q4K),
+        ];
+        let tensors = stored
+            .iter()
+            .map(|(name, rows, dtype)| {
+                let weight = Tensor::randn(0f32, 0.1, (*rows, COLS), device)?;
+                Ok((*name, QTensor::quantize(&weight, *dtype)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("drafter.gguf");
+        let entries = tensors.iter().map(|(n, t)| (*n, t)).collect::<Vec<_>>();
+        gguf_file::write(&mut std::fs::File::create(&path)?, &[], &entries)?;
+
+        let names = stored.map(|(name, ..)| name.to_string());
+        let fused = FusedLinear::open(&GgufArchive::open([&path])?, &names, device)?;
+        assert_eq!(fused.0.len(), 3);
+        let xs = Tensor::randn(0f32, 1.0, (1, 4, COLS), device)?;
+        let weights = tensors
+            .iter()
+            .map(|(_, tensor)| tensor.dequantize(device))
+            .collect::<Result<Vec<_>>>()?;
+        let expected = xs.broadcast_matmul(&Tensor::cat(&weights, 0)?.t()?)?;
+        let apart = (fused.forward(&xs)?.to_dtype(DType::F32)? - expected)?;
+        let apart = apart.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(apart < TOLERANCE, "{apart}");
+        Ok(())
+    }
 
     // the names of a published LiLiCorr GGUF: five backbone blocks, two scorer layers and the feature MLP's block
     #[test]

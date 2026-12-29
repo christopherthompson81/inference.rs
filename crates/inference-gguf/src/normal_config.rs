@@ -2,8 +2,8 @@ mod routed_decoders;
 
 use self::routed_decoders::{
     build_afmoe_family, build_aion, build_bailing_moe, build_bailing_moe_v3, build_flint,
-    build_grovemoe, build_k2_horizon, build_mellum, build_ricursive, build_smallthinker,
-    build_spark2_5,
+    build_grovemoe, build_k2_horizon, build_maion_coder, build_mellum, build_ricursive,
+    build_smallthinker, build_spark2_5,
 };
 use super::normal_registry::{
     CanonicalGgufArchitecture, GGUF_LOADER_COUNT, GgufDescriptor, schema_for,
@@ -458,6 +458,10 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     NormalConfigBuilder {
         loader: NormalLoaderType::Maincoder,
         build: build_maincoder,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::MaionCoder,
+        build: build_maion_coder,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::ChatGlm,
@@ -7807,9 +7811,9 @@ mod tests {
             afmoe, aion, arctic, baichuan, bailing_moe, beam, bigcode, bitnet, bloom, chatglm,
             cohere, dbrx, deci, ergo, ernie4_5, exaone, exaone_moe, exaone4, falcon, flint,
             gpt_neox, gpt_oss, gpt2, grok, hrm_text, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais,
-            jais2, k2_horizon, maincoder, maple, mellum, mimo_v2, minimax_01, minimax_m2,
-            minimax_m3, mpt, nemotron, olmo, openelm, plamo, plamo3, refact, ricursive, seed_oss,
-            smallthinker, spark2_5, stablelm, starcoder2, step3p5, t5, talkie, xverse,
+            jais2, k2_horizon, maincoder, maion_coder, maple, mellum, mimo_v2, minimax_01,
+            minimax_m2, minimax_m3, mpt, nemotron, olmo, openelm, plamo, plamo3, refact, ricursive,
+            seed_oss, smallthinker, spark2_5, stablelm, starcoder2, step3p5, t5, talkie, xverse,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -7923,6 +7927,7 @@ mod tests {
                 | NormalLoaderType::GroveMoe
                 | NormalLoaderType::Flint
                 | NormalLoaderType::Mellum
+                | NormalLoaderType::MaionCoder
                 | NormalLoaderType::LladaMoe
                 | NormalLoaderType::Rnd1
                 | NormalLoaderType::GptOss
@@ -8109,6 +8114,18 @@ mod tests {
                 architecture,
                 "attention.sliding_window_pattern",
                 4,
+            );
+        }
+        if matches!(loader, NormalLoaderType::MaionCoder) {
+            insert_u32(&mut metadata, architecture, "attention.sliding_window", 512);
+            insert_u32(&mut metadata, architecture, "moe_latent_size", 128);
+            insert_u32(&mut metadata, architecture, "interleave_moe_layer_step", 2);
+            metadata.insert(
+                format!("{}.attention.sliding_window_pattern", architecture.as_str()),
+                GgufValue::Array([true, true, true, false].map(GgufValue::Bool).to_vec()),
+            );
+            tensors.extend(
+                ["blk.1.ffn_latent_down.weight", "blk.1.ffn_latent_up.weight"].map(str::to_string),
             );
         }
         if matches!(loader, NormalLoaderType::Flint) {
@@ -9137,6 +9154,11 @@ mod tests {
                 loader,
                 config,
                 models::maincoder::MaincoderConfig::from_json,
+            ),
+            NormalLoaderType::MaionCoder => assert_deserializes(
+                loader,
+                config,
+                models::maion_coder::MaionCoderConfig::from_json,
             ),
             NormalLoaderType::ChatGlm => {
                 assert_deserializes(loader, config, models::chatglm::ChatGlmConfig::from_json)

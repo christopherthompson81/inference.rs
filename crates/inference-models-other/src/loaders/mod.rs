@@ -55,6 +55,7 @@ mod jais;
 mod jais2;
 mod k2_horizon;
 mod maincoder;
+mod maion_coder;
 mod maple;
 mod mellum;
 mod mimo_v2;
@@ -126,6 +127,7 @@ pub use jais::*;
 pub use jais2::*;
 pub use k2_horizon::*;
 pub use maincoder::*;
+pub use maion_coder::*;
 pub use maple::*;
 pub use mellum::*;
 pub use mimo_v2::*;
@@ -184,6 +186,7 @@ inference_nn::boxed_loaders!(
     RefactLoader,
     ChatGlmLoader,
     MaincoderLoader,
+    MaionCoderLoader,
     GrokLoader,
     NemotronLoader,
     DbrxLoader,

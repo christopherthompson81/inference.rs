@@ -1,5 +1,5 @@
-//! Configs of AFMoE, Aion, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE, Flint, Mellum 2, Spark 2.5 and Ling
-//! from their GGUFs' metadata.
+//! Configs of AFMoE, Aion, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE, Flint, MAI-Code, Mellum 2, Spark 2.5
+//! and Ling from their GGUFs' metadata.
 
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
@@ -413,6 +413,35 @@ pub(super) fn build_flint(metadata: &MetadataView<'_>) -> SynthesisResult<JsonVa
             (
                 "router_expert_bias",
                 json!(metadata.has_tensor_marker(".exp_probs_b.")),
+            ),
+        ],
+    );
+    Ok(JsonValue::Object(config))
+}
+
+pub(super) fn build_maion_coder(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    require_full_rotary(metadata, fields.head_dim)?;
+    if metadata.expert_gating()? == Some(ExpertGating::Sigmoid) {
+        return error("MAI-Code's router scores with a softmax, not a sigmoid".to_string());
+    }
+    let Some(slides) = metadata.sliding_pattern(fields.num_hidden_layers)? else {
+        return error("MAI-Code needs the sliding window pattern of its layers".to_string());
+    };
+    let mut config = fields.rms_json();
+    insert_experts(metadata, &mut config)?;
+    extend(
+        &mut config,
+        [
+            ("head_dim", json!(fields.head_dim)),
+            ("layer_types", json!(layer_type_names(slides))),
+            (
+                "moe_latent_size",
+                json!(metadata.required_usize("moe_latent_size")?),
+            ),
+            (
+                "moe_layer_step",
+                json!(metadata.required_usize("interleave_moe_layer_step")?),
             ),
         ],
     );

@@ -85,6 +85,7 @@ Fine-tunes and model sizes within a family use the same entry.
 | Flint | `flint` |
 | Mellum 2 | `mellum` |
 | Aion 1.0, Relic-Y2K | `aion` |
+| MAI-Code-1.1-Flash | `maion-coder` |
 | InternLM 2 and 2.5 | `internlm2` |
 | InternLM 3 | `llama` |
 | MiniCPM 1, 2 and 4 | `minicpm` |

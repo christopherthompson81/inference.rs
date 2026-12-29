@@ -440,6 +440,7 @@ class NormalLoaderType(str, Enum):
     PLM = "plm"
     HRM_TEXT = "hrm-text"
     MAINCODER = "maincoder"
+    MAION_CODER = "maion_coder"
     CHATGLM = "chatglm"
     BAICHUAN = "baichuan"
     GPT_NEOX = "gpt_neox"
