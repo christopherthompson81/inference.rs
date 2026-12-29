@@ -175,6 +175,12 @@ impl ChatTemplate {
             .any(|t| crate::reasoning_parsers::tag_based::is_seed_think_template(t))
     }
 
+    pub fn uses_apertus_inner_tags(&self) -> bool {
+        self.get_template_contents()
+            .iter()
+            .any(|t| crate::reasoning_parsers::tag_based::is_apertus_inner_template(t))
+    }
+
     pub fn uses_mistral_think_tags(&self) -> bool {
         self.get_template_contents()
             .iter()
@@ -518,6 +524,8 @@ pub(crate) fn template_tool_call_format(template: &str) -> Option<ToolCallFormat
         Some(ToolCallFormat::MistralNemo)
     } else if template.contains("<tool_calls>") && template.contains("</tool_calls>") {
         Some(ToolCallFormat::Hunyuan)
+    } else if template.contains("<|tools_prefix|>") && template.contains("<|tools_suffix|>") {
+        Some(ToolCallFormat::Apertus)
     } else if template.contains("<｜tool▁call▁begin｜>") {
         Some(ToolCallFormat::DeepSeek)
     } else if template.contains(SEED_TOOL_CALL_OPEN) && template.contains(SEED_TOOL_CALL_CLOSE) {

@@ -621,7 +621,7 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[ex!("arcee-ai/AFM-4.5B")],
             },
             Self::Apertus => ArchMetadata {
-                families: &["Apertus"],
+                families: &["Apertus", "Apertus 1.5"],
                 modalities: m,
                 examples: &[ex!("swiss-ai/Apertus-8B-Instruct-2509")],
             },

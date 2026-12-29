@@ -598,6 +598,7 @@ fn rope(cfg: &CogVlmConfig, device: &Device) -> Result<SectionedRotaryEmbedding>
 fn stack_shape<'a>(cfg: &'a CogVlmConfig, layer_windows: &'a [Option<usize>]) -> StackShape<'a> {
     StackShape {
         vocab_size: cfg.vocab_size,
+        output_vocab_size: None,
         hidden_size: cfg.hidden_size,
         embed_dim: None,
         rms_norm_eps: cfg.rms_norm_eps,

@@ -474,8 +474,10 @@ macro_rules! normal_loader_table {
             },
             Apertus {
                 cli: "apertus",
-                hf: "ApertusForCausalLM",
-                model_type: "apertus",
+                hf: "ApertusForCausalLM"
+                    | "Apertus1p5ForConditionalGeneration"
+                    | "Apertus1p5TextForCausalLM",
+                model_type: "apertus" | "apertus1p5" | "apertus1p5_text",
                 loader: ApertusLoader,
                 feature: "models-llama",
             },

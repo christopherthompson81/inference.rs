@@ -600,6 +600,7 @@ fn family_shape<'a, C>(
     };
     StackShape {
         vocab_size: cfg.vocab_size,
+        output_vocab_size: None,
         hidden_size: cfg.hidden_size,
         embed_dim: None,
         rms_norm_eps: cfg.rms_norm_eps,
