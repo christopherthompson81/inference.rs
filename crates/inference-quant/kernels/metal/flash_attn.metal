@@ -150,7 +150,8 @@ kernel_flash_attn_ext_blk(constant flash_attn_ext_blk_kargs &args [[buffer(0)]],
     s_any_unmasked = 0;
   simdgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (int jq = 0; jq < Q; ++jq) {
+  // a last block that runs past the mask's columns is always computed
+  for (int jq = 0; res == 0 && jq < Q; ++jq) {
     const int iq = i1 * Q + jq;
     if (iq >= args.ne31)
       break;
@@ -221,7 +222,8 @@ constant bool flash_attn_ext_has_kvpad
 #define flash_attn_ext_has_sinks false
 #define flash_attn_ext_has_bias false
 #define flash_attn_ext_has_softcap false
-#define flash_attn_ext_bc_mask false
+// the last group can hold queries past the mask's rows
+#define flash_attn_ext_bc_mask true
 
 // K/V are contiguous bf16 [batch, heads, seq, 512]: next-row stride = 512
 #define FA_NS10 512
@@ -665,14 +667,14 @@ kernel void kernel_flash_attn_ext_vec_bf16_dk512_dv512(
 
   float4 lo[DV4 / NL];
 
-  device const float4 *q4 =
-      (device const float4 *)((device const char *)q +
-                              (iq1 * args.nb01 + iq2 * args.nb02 +
-                               iq3 * args.nb03));
+  device const bfloat4 *q4 =
+      (device const bfloat4 *)((device const char *)q +
+                               (iq1 * args.nb01 + iq2 * args.nb02 +
+                                iq3 * args.nb03));
 
   for (short i = tiisg; i < DK4; i += NW) {
     if (iq1 < args.ne01) {
-      sq4[i] = bfloat4(q4[i]);
+      sq4[i] = q4[i];
     } else {
       sq4[i] = bfloat4(0);
     }
@@ -689,7 +691,8 @@ kernel void kernel_flash_attn_ext_vec_bf16_dk512_dv512(
 
   {
     float S = 0.0f;
-    float M = -INFINITY / 2.0f;
+    // finite, as two simdgroups without keys may be combined
+    float M = -FLT_MAX / 2;
 
     const short tx = tiisg % NL;
     const short ty = tiisg / NL;
@@ -699,7 +702,10 @@ kernel void kernel_flash_attn_ext_vec_bf16_dk512_dv512(
 
     const bool has_mask = mask != q;
 
-    device const half *pm = (device const half *)(mask + iq1 * args.nb31);
+    device const half *pm =
+        (device const half *)(mask + iq1 * args.nb31 +
+                              (iq2 % args.ne32) * args.nb32 +
+                              (iq3 % args.ne33) * args.nb33);
 
     for (int ic0 = 0; ic0 < args.ne11; ic0 += C * nsg) {
       const int ic = ic0 + C * sgitg;
@@ -707,11 +713,11 @@ kernel void kernel_flash_attn_ext_vec_bf16_dk512_dv512(
         break;
       }
 
-      if (has_mask) {
-        sm[tiisg] = pm[ic + tiisg];
+      // the last step's keys past K's end are masked, and read its last one
+      if (ic + tiisg >= args.ne11) {
+        sm[tiisg] = -INFINITY;
       } else {
-        // No causal mask: synthesize bounds-mask for k >= ne11.
-        sm[tiisg] = (ic + tiisg < args.ne11) ? 0.0f : -INFINITY;
+        sm[tiisg] = has_mask ? float(pm[ic + tiisg]) : 0.0f;
       }
 
       if (simd_max(sm[tiisg]) == -INFINITY) {
@@ -719,12 +725,13 @@ kernel void kernel_flash_attn_ext_vec_bf16_dk512_dv512(
       }
 
       for (short cc = 0; cc < C / NE; ++cc) {
+        const int row = min(ic + NE * cc + ty, args.ne11 - 1);
         float mqk = 0.0f;
 
         device const bfloat4 *pk =
             (device const bfloat4 *)((device const char *)k +
-                                     ((ic + NE * cc + ty) * args.nb11 +
-                                      ikv2 * args.nb12 + ikv3 * args.nb13));
+                                     (row * args.nb11 + ikv2 * args.nb12 +
+                                      ikv3 * args.nb13));
 
 #pragma unroll(DK4 / NL)
         for (short ii = 0; ii < DK4; ii += NL) {
@@ -739,8 +746,6 @@ kernel void kernel_flash_attn_ext_vec_bf16_dk512_dv512(
 
         if (tx == 0) {
           mqk *= args.scale;
-          // sm holds the actual mask (when present) or the synthesized
-          // bounds mask (0 for valid k, -INF for k >= ne11).
           mqk += sm[NE * cc + ty];
           ss[NE * cc + ty] = mqk;
         }
@@ -768,10 +773,11 @@ kernel void kernel_flash_attn_ext_vec_bf16_dk512_dv512(
       simdgroup_barrier(mem_flags::mem_threadgroup);
 
       for (short cc = 0; cc < C / NE; ++cc) {
+        const int row = min(ic + NE * cc + ty, args.ne11 - 1);
         device const bfloat4 *pv4 =
             (device const bfloat4 *)((device const char *)v +
-                                     ((ic + NE * cc + ty) * args.nb21 +
-                                      ikv2 * args.nb22 + ikv3 * args.nb23));
+                                     (row * args.nb21 + ikv2 * args.nb22 +
+                                      ikv3 * args.nb23));
 
         const float4 ms_p = float4(ss[NE * cc + ty]);
 

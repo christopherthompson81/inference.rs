@@ -125,9 +125,11 @@ impl BackendStorage for MetalStorage {
             .with_size_for(size, DType::U8)
             .with_label("try_clone")
             .build()?;
-        let mut blit = self.device.blit_command_encoder()?;
-        blit.set_label("try_clone");
-        blit.copy_from_buffer(&self.buffer, 0, &buffer, 0, size);
+        if size > 0 {
+            let mut blit = self.device.blit_command_encoder()?;
+            blit.set_label("try_clone");
+            blit.copy_from_buffer(&self.buffer, 0, &buffer, 0, size);
+        }
         Ok(Self::new(
             buffer,
             self.device.clone(),
@@ -1865,18 +1867,18 @@ impl BackendStorage for MetalStorage {
                 dst.dtype()
             )
         }
+        let el_count = d1 * d2;
+        if el_count == 0 {
+            return Ok(());
+        }
         if src_s == d2 && dst_s == d2 {
             let mut blit = self.device.blit_command_encoder()?;
             blit.set_label("copy2d_contiguous");
             let src_offset = src_o * self.dtype.size_in_bytes();
-            let length = d1 * d2 * self.dtype.size_in_bytes();
+            let length = el_count * self.dtype.size_in_bytes();
             let dst_offset = dst_o * dst.dtype().size_in_bytes();
             blit.copy_from_buffer(&self.buffer, src_offset, dst.buffer(), dst_offset, length);
         } else {
-            let el_count = d1 * d2;
-            if el_count == 0 {
-                return Ok(());
-            }
             let kernel_name = match self.dtype {
                 DType::F32 => candle_metal_kernels::copy2d::FLOAT,
                 DType::F16 => candle_metal_kernels::copy2d::HALF,
@@ -1909,19 +1911,18 @@ impl BackendStorage for MetalStorage {
     }
 
     fn copy_strided_src(&self, dst: &mut Self, dst_offset: usize, src_l: &Layout) -> Result<()> {
+        let el_count = src_l.shape().elem_count();
+        if el_count == 0 {
+            return Ok(());
+        }
         if src_l.is_contiguous() && self.dtype == dst.dtype() {
             let mut blit = self.device.blit_command_encoder()?;
             blit.set_label("copy_contiguous");
             let src_offset = src_l.start_offset() * self.dtype.size_in_bytes();
-            let length = src_l.shape().elem_count() * self.dtype.size_in_bytes();
+            let length = el_count * self.dtype.size_in_bytes();
             let dst_offset = dst_offset * dst.dtype().size_in_bytes();
             blit.copy_from_buffer(&self.buffer, src_offset, dst.buffer(), dst_offset, length);
         } else {
-            let src_shape = src_l.shape();
-            let el_count = src_shape.elem_count();
-            if el_count == 0 {
-                return Ok(());
-            }
             if self.dtype == dst.dtype() {
                 let strides = src_l.stride();
                 let ndim = strides.len();
@@ -2036,6 +2037,9 @@ impl MetalStorage {
             .with_size_for(count, self.dtype)
             .with_label(name)
             .build()?;
+        if count == 0 {
+            return Ok(Self::new(dst, self.device.clone(), count, self.dtype));
+        }
         let pipeline = kernels::pipeline(&self.device.device, name)?;
         let threads = dim
             .div_ceil(ROW_NORM_READS)
@@ -2250,6 +2254,9 @@ impl MetalStorage {
     }
 
     pub(crate) fn to_cpu<T: Clone>(&self) -> Result<Vec<T>> {
+        if self.count == 0 {
+            return Ok(vec![]);
+        }
         let size = self.count * self.dtype.size_in_bytes();
         let buffer = self
             .device

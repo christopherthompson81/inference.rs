@@ -24,6 +24,9 @@ use crate::set_params;
 type ComputeCommandEncoderRef = ComputeCommandEncoder;
 type ComputePipelineState = ComputePipeline;
 
+// Metal takes threadgroup memory in multiples of this
+const THREADGROUP_MEMORY_ALIGN: usize = 16;
+
 #[cfg(target_os = "macos")]
 const KERNELS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inference_quant.metallib"));
 #[cfg(target_os = "ios")]

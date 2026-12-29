@@ -52,7 +52,8 @@ pub fn call_softmax_with_sinks(
 
     // Shared memory: s_max(1) + s_sum(1) + warp_scratch(threads_per_group / 32)
     let num_simdgroups = threads_per_group.div_ceil(32);
-    let shared_mem_size = (2 + num_simdgroups) * std::mem::size_of::<f32>();
+    let shared_mem_size = ((2 + num_simdgroups) * std::mem::size_of::<f32>())
+        .next_multiple_of(THREADGROUP_MEMORY_ALIGN);
     encoder.set_threadgroup_memory_length(0, shared_mem_size);
 
     set_params!(

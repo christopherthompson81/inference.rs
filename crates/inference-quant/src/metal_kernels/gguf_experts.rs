@@ -10,7 +10,6 @@ const MM_ROWS: usize = 64;
 const MM_THREADS: usize = 128;
 // both operands' 32-column step, and after it the products
 const MM_THREADGROUP_BYTES: usize = 8192;
-const THREADGROUP_MEMORY_ALIGN: usize = 16;
 
 /// A stack of `experts` matrices of `rows` rows, `row_bytes` apart, as its GGUF blocks on Metal.
 pub struct GgufExperts<'a> {
