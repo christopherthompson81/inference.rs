@@ -18,6 +18,9 @@ use inference_quant::ShardedSafeTensors;
 use inference_tensor::{DType, Device, Tensor};
 use serde_json::Value;
 
+#[path = "../support/paddleocr_vl_tiny.rs"]
+#[allow(clippy::duplicate_mod)]
+mod no_audio_support;
 #[path = "../support/fish_realtime_tiny.rs"]
 mod support;
 #[path = "../support/traces.rs"]
@@ -252,5 +255,26 @@ fn a_model_that_speaks_is_refused() -> anyhow::Result<()> {
     config["audio_decoder_config"] = serde_json::json!({});
     let error = FishRealtimeConfig::parse(&config.to_string()).unwrap_err();
     assert!(error.to_string().contains("audio_decoder_config"));
+    Ok(())
+}
+
+// the placeholder is the requested model's own: here the default model hears nothing, and the model asked is unloaded
+#[tokio::test]
+async fn a_clip_is_placed_by_the_model_asked() -> anyhow::Result<()> {
+    const ASKED: &str = "listener";
+    let deaf = no_audio_support::tiny_checkpoint()?;
+    let model = inference::MultiModelBuilder::new()
+        .add_model_with_alias("reader", builder(deaf.path()).with_force_cpu())
+        .add_model_with_alias(ASKED, builder(Path::new(support::TINY)).with_force_cpu())
+        .with_default_model("reader")
+        .build()
+        .await?;
+    let clip = || request(LONG_CLIP).with_model(ASKED);
+    let (loaded, _) = traces::greedy(&model, clip(), UQFF_STEPS).await?;
+    model.unload_model(inference::ModelOperationRequest {
+        model_id: ASKED.to_string(),
+    })?;
+    let (reloaded, _) = traces::greedy(&model, clip(), UQFF_STEPS).await?;
+    anyhow::ensure!(loaded == reloaded, "{loaded:?} vs {reloaded:?}");
     Ok(())
 }
