@@ -4,11 +4,13 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures::future::BoxFuture;
 use image::DynamicImage;
 use inference_core::{AudioInput, VideoInput};
 use url::Url;
+
+use crate::audio_buffers::{BUFFER_PREFIX, OwnedBuffers};
 
 pub const MAX_MEDIA_BYTES: usize = 64 * 1024 * 1024;
 pub const SERVER_VIDEO_FRAME_LIMIT: usize = 32;
@@ -75,6 +77,7 @@ impl Media {
 pub struct MediaAttachments {
     media: Arc<Vec<Media>>,
     fetcher: Option<Arc<dyn MediaFetcher>>,
+    buffers: Option<OwnedBuffers>,
 }
 
 impl std::fmt::Debug for MediaAttachments {
@@ -95,6 +98,7 @@ impl MediaAttachments {
         Self {
             media: Arc::new(media),
             fetcher: None,
+            buffers: None,
         }
     }
 
@@ -104,6 +108,21 @@ impl MediaAttachments {
             self.fetcher = fetcher;
         }
         self
+    }
+
+    pub(crate) fn with_buffers(mut self, buffers: OwnedBuffers) -> Self {
+        self.buffers = Some(buffers);
+        self
+    }
+
+    /// The clip of the audio buffer `source` names, `None` when it names none.
+    pub(crate) async fn buffered(&self, source: &str) -> Result<Option<AudioInput>> {
+        let Some(id) = source.strip_prefix(BUFFER_PREFIX) else {
+            return Ok(None);
+        };
+        let buffers = self.buffers.as_ref();
+        let buffers = buffers.context("this request takes no audio buffers")?;
+        Ok(Some(buffers.clip(id).await?))
     }
 
     /// The attachment `source` names, `None` when it names none (a URL or path).

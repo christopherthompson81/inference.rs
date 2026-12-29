@@ -12,11 +12,12 @@ use inference_selection::quant;
 use inference_tensor::Device;
 use serde::Serialize;
 
-use crate::transcription_session::TranscriptionSession;
+use crate::transcription_session::{TranscriptionSession, pcm16_samples};
 use crate::{
     agentic::AgenticDefaults,
     agentic::{ApprovalDecisionRequest, ApprovalDecisionResponse, resolve_approval},
     api_error::{ApiError, ApiErrorKind, ModelErrorMessage},
+    audio_buffers::{AudioBufferDeleted, AudioBufferObject, AudioBuffers, OwnedBuffers},
     engine_chat::{ChatEngine, ChatStream, ChatStreamEvent, collect_chat, tokenize_chat},
     engine_completion::{CompletionStream, collect_completion, prepare_completion},
     engine_embeddings::{EmbeddingError, embed, parts_message},
@@ -48,12 +49,12 @@ use crate::{
         speculative_stats, unload_model,
     },
     openai::{
-        ChatCompletionRequest, CompletionRequest, DecisionRequest, DecisionResponse,
-        DiarizationOutput, DiarizationRequest, EmbeddingRequest, EmbeddingResponse,
-        ImageEditRequest, ImageGenerationRequest, LanguageIdRequest, LanguageIdResponse,
-        ModelObjects, OpenAiToolSurface, RerankRequest, RerankResponse, SpeechGenerationRequest,
-        TranscriptionOutput, TranscriptionRequest, TranscriptionSessionRequest,
-        VoiceActivityRequest, VoiceActivityResponse,
+        AudioBufferRequest, ChatCompletionRequest, CompletionRequest, DecisionRequest,
+        DecisionResponse, DiarizationOutput, DiarizationRequest, EmbeddingRequest,
+        EmbeddingResponse, ImageEditRequest, ImageGenerationRequest, LanguageIdRequest,
+        LanguageIdResponse, ModelObjects, OpenAiToolSurface, RerankRequest, RerankResponse,
+        SpeechGenerationRequest, TranscriptionOutput, TranscriptionRequest,
+        TranscriptionSessionRequest, VoiceActivityRequest, VoiceActivityResponse,
     },
     operations::{
         self, CalibrationApplyRequest, CalibrationTarget, DetokenizeRequest, DetokenizeResponse,
@@ -1108,6 +1109,7 @@ pub struct Engine {
     _progress: Option<Arc<inference_core::load_progress::ProgressSinkGuard>>,
     /// Resolves media sources the engine does not read itself; without one, only attachments and data: URLs work.
     media_fetcher: Option<Arc<dyn crate::media_source::MediaFetcher>>,
+    audio_buffers: Arc<AudioBuffers>,
 }
 
 impl Engine {
@@ -1119,6 +1121,7 @@ impl Engine {
             _skill_dir: None,
             _progress: None,
             media_fetcher: None,
+            audio_buffers: Arc::default(),
         }
     }
 
@@ -1230,9 +1233,19 @@ impl Engine {
         fetching
     }
 
-    // a request's attachments, with this engine's fetcher for what they do not hold
+    // a request's attachments, with this engine's fetcher and its owner's audio buffers for what they do not hold
     fn media(&self, media: MediaAttachments) -> MediaAttachments {
-        media.with_fetcher(self.media_fetcher.clone())
+        media
+            .with_fetcher(self.media_fetcher.clone())
+            .with_buffers(self.owned_audio_buffers())
+    }
+
+    fn owned_audio_buffers(&self) -> OwnedBuffers {
+        OwnedBuffers {
+            buffers: self.audio_buffers.clone(),
+            state: self.state().clone(),
+            owner: self.chat.owner.clone(),
+        }
     }
 
     /// Who this engine acts for; `None` when unscoped.
@@ -2092,6 +2105,62 @@ impl Engine {
         request: &[u8],
     ) -> Result<TranscriptionSession, ApiError> {
         self.transcription_session(parse_json(request)?).await
+    }
+
+    /// Opens a buffer that takes a clip while it is recorded and has the model encode it as it comes; a chat request
+    /// then names it by its `url` in an `audio_url` part. A model whose audio encoder needs the whole clip refuses.
+    pub async fn open_audio_buffer(
+        &self,
+        request: AudioBufferRequest,
+    ) -> Result<AudioBufferObject, ApiError> {
+        self.owned_audio_buffers().open(request).await
+    }
+
+    pub async fn open_audio_buffer_json(&self, request: &[u8]) -> Result<String, ApiError> {
+        to_json(&self.open_audio_buffer(parse_json(request)?).await?)
+    }
+
+    /// Adds mono samples at the buffer's rate, returning once the model has encoded the blocks they complete. A push
+    /// dropped before it returns may or may not have added its audio.
+    pub async fn push_audio_buffer(
+        &self,
+        id: &str,
+        pcm: &[f32],
+    ) -> Result<AudioBufferObject, ApiError> {
+        self.owned_audio_buffers().push(id, pcm).await
+    }
+
+    /// As [`Engine::push_audio_buffer`], for little-endian 16-bit PCM bytes.
+    pub async fn push_audio_buffer_pcm16(
+        &self,
+        id: &str,
+        audio: &[u8],
+    ) -> Result<AudioBufferObject, ApiError> {
+        self.push_audio_buffer(id, &pcm16_samples(audio)?).await
+    }
+
+    pub async fn push_audio_buffer_pcm16_json(
+        &self,
+        id: &str,
+        audio: &[u8],
+    ) -> Result<String, ApiError> {
+        to_json(&self.push_audio_buffer_pcm16(id, audio).await?)
+    }
+
+    pub async fn audio_buffer(&self, id: &str) -> Result<AudioBufferObject, ApiError> {
+        self.owned_audio_buffers().describe(id).await
+    }
+
+    pub async fn audio_buffer_json(&self, id: &str) -> Result<String, ApiError> {
+        to_json(&self.audio_buffer(id).await?)
+    }
+
+    pub async fn delete_audio_buffer(&self, id: &str) -> Result<AudioBufferDeleted, ApiError> {
+        self.owned_audio_buffers().delete(id).await
+    }
+
+    pub async fn delete_audio_buffer_json(&self, id: &str) -> Result<String, ApiError> {
+        to_json(&self.delete_audio_buffer(id).await?)
     }
 
     /// Answers the approval an `agentic_tool_approval_required` stream event named.

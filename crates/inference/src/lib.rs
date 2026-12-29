@@ -232,6 +232,7 @@ pub use diffusion_model::DiffusionModelBuilder;
 pub use embedding::{EmbeddingRequestBuilder, EmbeddingUrlPart};
 pub use embedding_model::{EmbeddingModelBuilder, UqffEmbeddingModelBuilder};
 pub use gguf::GgufModelBuilder;
+pub use inference_api::audio_buffers::{AudioBufferDeleted, AudioBufferObject};
 pub use inference_api::transcription_session::TranscriptionSession;
 pub use language_id_model::LanguageIdModelBuilder;
 pub use load::{IsqBits, MemoryGpuConfig, PagedAttentionMetaBuilder, ToolCallback};
@@ -278,18 +279,18 @@ pub use inference_api::{
     media_source::MediaAttachment,
     models::{ModelOperationRequest, ModelStatus},
     openai::{
-        AdapterSelection, AudioResponseFormat, ChatAudioParams, ChatCompletionRequest,
-        DecisionAnswer, DecisionQuestionType, DecisionRequest, DecisionRequestQuestion,
-        DecisionResponse, DecisionUsage, DiarizationOutput, DiarizationRequest,
-        DiarizationResponse, DiarizationResponseFormat, DiarizationSegment, EmbeddingRequest,
-        EmbeddingResponse, EmbeddingVector, Grammar, ImageEditRequest, ImageGenerationRequest,
-        ImageReference, LanguageIdRequest, LanguageIdResponse, LanguageScore, OpenAiTool,
-        ReplyAudioOrder, ReplyModality, RerankDocument, RerankRequest, RerankResponse,
-        RerankResult, SpeechGenerationRequest, SpeechSegment, StopTokens, TimestampGranularity,
-        TranscriptionDelta, TranscriptionOutput, TranscriptionRequest, TranscriptionResponse,
-        TranscriptionResponseFormat, TranscriptionSegment, TranscriptionSessionRequest,
-        TranscriptionTask, TranscriptionWord, VerboseTranscriptionResponse, VoiceActivityRequest,
-        VoiceActivityResponse,
+        AdapterSelection, AudioBufferRequest, AudioResponseFormat, ChatAudioParams,
+        ChatCompletionRequest, DecisionAnswer, DecisionQuestionType, DecisionRequest,
+        DecisionRequestQuestion, DecisionResponse, DecisionUsage, DiarizationOutput,
+        DiarizationRequest, DiarizationResponse, DiarizationResponseFormat, DiarizationSegment,
+        EmbeddingRequest, EmbeddingResponse, EmbeddingVector, Grammar, ImageEditRequest,
+        ImageGenerationRequest, ImageReference, LanguageIdRequest, LanguageIdResponse,
+        LanguageScore, OpenAiTool, ReplyAudioOrder, ReplyModality, RerankDocument, RerankRequest,
+        RerankResponse, RerankResult, SpeechGenerationRequest, SpeechSegment, StopTokens,
+        TimestampGranularity, TranscriptionDelta, TranscriptionOutput, TranscriptionRequest,
+        TranscriptionResponse, TranscriptionResponseFormat, TranscriptionSegment,
+        TranscriptionSessionRequest, TranscriptionTask, TranscriptionWord,
+        VerboseTranscriptionResponse, VoiceActivityRequest, VoiceActivityResponse,
     },
     operations::{
         ControlVectorFile, ControlVectors, ControlVectorsResponse, DerivedControlVector,

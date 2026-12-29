@@ -257,6 +257,29 @@ impl BlockingEngine {
         })
     }
 
+    pub fn open_audio_buffer_json(&self, request: &[u8]) -> Result<String, ApiError> {
+        self.call(request, |engine, request| async move {
+            engine.open_audio_buffer_json(&request).await
+        })
+    }
+
+    pub fn push_audio_buffer_pcm16_json(&self, id: &str, audio: &[u8]) -> Result<String, ApiError> {
+        let id = id.to_string();
+        self.call(audio, |engine, audio| async move {
+            engine.push_audio_buffer_pcm16_json(&id, &audio).await
+        })
+    }
+
+    pub fn audio_buffer_json(&self, id: &str) -> Result<String, ApiError> {
+        let (engine, id) = (self.engine.clone(), id.to_string());
+        run(async move { engine.audio_buffer_json(&id).await })
+    }
+
+    pub fn delete_audio_buffer_json(&self, id: &str) -> Result<String, ApiError> {
+        let (engine, id) = (self.engine.clone(), id.to_string());
+        run(async move { engine.delete_audio_buffer_json(&id).await })
+    }
+
     pub fn reload_model_json(&self, request: &[u8]) -> Result<String, ApiError> {
         self.call(request, |engine, request| async move {
             engine.reload_model_json(&request).await

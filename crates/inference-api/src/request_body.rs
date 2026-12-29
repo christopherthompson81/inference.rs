@@ -62,6 +62,7 @@ json_requests!(
     inference_protocol::openai::SpeechGenerationRequest,
     inference_protocol::openai::TranscriptionRequest,
     inference_protocol::openai::TranscriptionSessionRequest,
+    inference_protocol::openai::AudioBufferRequest,
     inference_protocol::openai::VoiceActivityRequest,
     inference_protocol::openai::LanguageIdRequest,
     inference_protocol::openai::DiarizationRequest,

@@ -27,6 +27,9 @@ pub async fn parse_audio_url(
     if let Some(Media::Audio(audio)) = attachments.attached(source, "audio")? {
         return Ok(audio.clone());
     }
+    if let Some(clip) = attachments.buffered(source).await? {
+        return Ok(clip);
+    }
     let media = attachments.load(source, "audio").await?;
     AudioInput::from_bytes(&media.bytes)
 }
