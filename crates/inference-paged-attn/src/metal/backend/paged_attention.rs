@@ -226,7 +226,7 @@ impl inference_tensor::CustomOp1 for PagedAttention {
             kernels::call_paged_attention_v1(
                 dev.device(),
                 &encoder,
-                &kernels::Kernels::new(),
+                kernels::Kernels::shared(),
                 ty,
                 cache_ty,
                 q.buffer(),
@@ -281,7 +281,7 @@ impl inference_tensor::CustomOp1 for PagedAttention {
             kernels::call_paged_attention_v2(
                 dev.device(),
                 &encoder,
-                &kernels::Kernels::new(),
+                kernels::Kernels::shared(),
                 ty,
                 cache_ty,
                 &exp_sums,
@@ -556,7 +556,7 @@ pub fn reshape_and_cache(
     kernels::call_reshape_and_cache(
         dev.device(),
         &encoder,
-        &kernels::Kernels::new(),
+        kernels::Kernels::shared(),
         kv_ty,
         cache_ty,
         k.buffer(),

@@ -43,7 +43,6 @@ pub fn copy_blocks(
         .map(|&block| i64::try_from(block))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let block_mapping = dev.new_buffer_with_data(&block_mapping)?;
-    let kernels = kernels::Kernels::new();
 
     for (key_cache, value_cache) in zip(&key_caches, &value_caches) {
         let numel_per_block_key = i32::try_from(key_cache.elem_count() / key_cache.dim(0)?)?;
@@ -66,7 +65,7 @@ pub fn copy_blocks(
         kernels::call_copy_blocks(
             dev.device(),
             &encoder,
-            &kernels,
+            kernels::Kernels::shared(),
             dtype,
             key_storage.buffer(),
             key_layout.start_offset() * dtype.size_in_bytes(),

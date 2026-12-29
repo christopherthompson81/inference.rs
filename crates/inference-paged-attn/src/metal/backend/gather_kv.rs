@@ -152,7 +152,7 @@ pub fn gather_kv_cache(
         kernels::call_gather_kv_cache(
             dev.device(),
             &encoder,
-            &kernels::Kernels::new(),
+            kernels::Kernels::shared(),
             cache_ty,
             out_ty,
             kc.buffer(),
