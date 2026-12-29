@@ -10,7 +10,7 @@ use inference::{
     AudioInput, AudioResponseFormat, SpeechGenerationRequest, SpeechLoaderType, SpeechModelBuilder,
 };
 use inference_models_speech::voxcpm2::{
-    CODEC, CONFIG, States, TOKENIZER, VoxCpm2, VoxCpm2Sampling, WEIGHTS, prepared,
+    CODEC, CONFIG, Part, States, TOKENIZER, VoxCpm2, VoxCpm2Sampling, WEIGHTS, prepared,
 };
 use inference_models_speech::{SpeechOptions, SpeechReference};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
@@ -70,9 +70,9 @@ pub struct Said {
     patches: usize,
     /// More than `patches` when the reference drew the speech again.
     drawn: usize,
-    stop: f32,
-    /// Every so many of the states, the latents and the samples are kept.
-    strides: [usize; 3],
+    stops: Vec<f32>,
+    /// Every so many of the states and of the samples are kept.
+    strides: [usize; 2],
     len: usize,
     states: Vec<f32>,
     latents: Vec<f32>,
@@ -137,8 +137,10 @@ fn values(xs: &Tensor) -> anyhow::Result<Vec<f32>> {
 pub struct Setting<'a> {
     pub clip: &'a SpeechReference,
     pub most: Option<usize>,
-    /// Patches compared; past the end, the samples are too.
-    pub opening: usize,
+    /// The patches compared, each after the package's own ones.
+    pub patches: usize,
+    /// Whether it also speaks on its own: an error fed back can cross a rounding edge, which changes the rest.
+    pub alone: bool,
     pub tol: f32,
 }
 
@@ -171,41 +173,51 @@ pub fn failures(model: &VoxCpm2, said: &Said, setting: &Setting) -> anyhow::Resu
             failures.push(format!("{what}: {part} off by {off}"));
         }
     };
-    let [of_states, of_latents, of_samples] = said.strides;
+    let [of_states, of_samples] = said.strides;
     let parts = model.prompt(&text, options.reference.as_deref())?;
-    let states = model.read(&parts, &mut model.caches())?;
+    let mut caches = model.caches();
+    let mut states = model.read(&parts, &mut caches)?;
     let both = values(&Tensor::cat(&[&states.base, &states.residual], 1)?)?;
     check("states", samples_off_by(&both, of_states, &said.states)?);
-    let stop = (model.stops(&states)? - said.stop).abs();
-    check("stop", stop / said.stop.abs().max(1.0));
+
+    let config = model.config();
+    let (patch, latent) = (config.patch_size, config.feat_dim);
+    let device = model.device();
+    let golden = Tensor::from_slice(&said.latents, (1, said.patches, patch, latent), device)?;
+    let mut previous = match parts.last() {
+        Some(Part::Speech(heard)) => heard.narrow(1, heard.dim(1)? - 1, 1)?.squeeze(1)?,
+        _ => golden.narrow(1, 0, 1)?.squeeze(1)?.zeros_like()?,
+    };
+    let times = model.times(sampling.steps)?;
+    let mut noises = normal(said.seed + (said.drawn - said.patches) as u64);
+    let (mut patches_off, mut stops_off) = (0f32, 0f32);
+    for (i, stop) in said.stops.iter().enumerate().take(setting.patches) {
+        let mut draws = vec![0f32; patch * latent];
+        noises(&mut draws);
+        let draws = Tensor::from_vec(draws, (1, latent, patch), device)?;
+        let drawn = values(&model.draw(&states, &previous, &draws, &times, &sampling)?)?;
+        let kept = &said.latents[i * drawn.len()..][..drawn.len()];
+        patches_off = patches_off.max(samples_off_by(&drawn, 1, kept)?);
+        stops_off = stops_off.max((model.stops(&states)? - stop).abs() / stop.abs().max(1.0));
+        let kept = golden.narrow(1, i, 1)?;
+        previous = kept.squeeze(1)?;
+        states = model.read(&[Part::Speech(kept)], &mut caches)?;
+    }
+    check("patches", patches_off);
+    check("stops", stops_off);
+    if !setting.alone {
+        return Ok(failures);
+    }
 
     let (mut noises, mut drawn) = (normal(said.seed), 0);
-    let speech = model.speak(&text, &options, &sampling, &mut |draws| {
+    let speech = model.speak(&said.text, &options, &sampling, &mut |draws| {
         drawn += 1;
         noises(draws);
     })?;
-    let config = model.config();
-    let patch = config.patch_size * config.feat_dim;
-    if setting.opening < said.patches {
-        // a rounded state fed back moves everything after it
-        let mut noises = normal(said.seed);
-        let few = VoxCpm2Sampling {
-            max_patches: setting.opening,
-            ..sampling
-        };
-        let opening = values(&model.spoken(&parts, usize::MAX, &few, &mut noises)?)?;
-        let kept = &said.latents[..opening.len().div_ceil(of_latents)];
-        check("opening", samples_off_by(&opening, of_latents, kept)?);
-        return Ok(failures);
-    }
     assert_eq!((speech.len(), drawn), (said.len, said.drawn), "{what}");
     check(
         "speech",
         samples_off_by(&speech, of_samples, &said.samples)?,
-    );
-    assert_eq!(
-        said.latents.len(),
-        (said.patches * patch).div_ceil(of_latents)
     );
     Ok(failures)
 }
@@ -286,16 +298,14 @@ fn each_part_and_the_whole_match_the_package() -> anyhow::Result<()> {
         for (text, ids) in &golden.ids {
             assert_eq!(&model.reader().ids(text)?, ids, "{text}");
         }
-        let (tol, opening) = if device.is_cpu() {
-            (CPU_TOL, usize::MAX)
-        } else {
-            (GPU_TOL, 1)
-        };
+        let tol = if device.is_cpu() { CPU_TOL } else { GPU_TOL };
         off.extend(parts_off(&model, &golden, tol)?);
         let setting = Setting {
             clip: &clip,
             most: Some(golden.most),
-            opening,
+            // f16 attention puts a state across a rounding edge now and then, which moves what follows by 3e-2
+            patches: if device.is_cpu() { usize::MAX } else { 1 },
+            alone: device.is_cpu(),
             tol,
         };
         for said in &golden.said {

@@ -37,6 +37,9 @@ WORD_START = "\u2581"
 WORDS = [WORD_START + word for word in ["the", "tide", "turns", "at", "noon", "boats", "slowly", "\u4f60\u597d"]] + [
     "\u4f60\u597d", "\u4e16\u754c"]
 FACTORS = [1.0, 1.1, 1.3, 1.6, 2.5, 4.0, 7.0, 9.0]
+# biases drown the latents, or they fade on the way out, unless the codec is drawn so
+CODEC_BIAS = 0.02
+CODEC_GAIN = 1.45
 LOCAL = {"hidden_dim": 32, "ffn_dim": 48, "num_heads": 2, "num_layers": 2, "kv_channels": 16}
 CONFIG = {
     "architecture": "voxcpm2",
@@ -74,7 +77,7 @@ DRAWS = 9000
 GUIDANCE = 3.0
 DECODED_STEPS = 230
 STRIDE = 97
-STRIDES = [7, 1, STRIDE]
+STRIDES = [7, STRIDE]
 # what noise of unit variance is, drawn as `noise` is
 UNIT = 3 ** 0.5
 # the least a mistake may change, as a part of the largest value
@@ -86,7 +89,7 @@ PUBLISHED = [
     {"text": "We should be back before the storm, unless the wind turns.", "clip": True},
     {"text": "We should be back before the storm, unless the wind turns.", "clip": True, "continued": True},
 ]
-PUBLISHED_STRIDES = [61, 7, 997]
+PUBLISHED_STRIDES = [61, 997]
 
 
 def tokenizer():
@@ -122,12 +125,14 @@ def tokenizer():
 
 
 def scale(name, shape):
+    if name.startswith("decoder.") and name.endswith("weight_g"):
+        return CODEC_GAIN
     if name.endswith("alpha") or "scale_embed" in name or name.endswith("weight_g"):
         return 1.0
     if name.startswith("base_lm.embed") or "special_token" in name:
         return 1.0
     if name.endswith("bias") or "bias_embed" in name:
-        return 0.2
+        return CODEC_BIAS if name.startswith(("encoder.", "decoder.")) else 0.2
     if len(shape) < 2 or name.endswith("weight_v"):
         return 1.0
     return fan_in_scale(shape, 3.0 if name.startswith("stop") else 1.6)
@@ -163,13 +168,11 @@ def checkpoint(work):
 
 
 class Reference:
-    def __init__(self, directory, device="cpu"):
+    def __init__(self, directory):
         from voxcpm.model import voxcpm2 as module
 
-        self.module, self.device = module, device
-        dtype = patched(module, "pick_runtime_dtype", lambda *_: "float32")
-        with dtype:
-            self.model = module.VoxCPM2Model.from_local(str(directory), optimize=False, device=device)
+        with patched(module, "pick_runtime_dtype", lambda *_: "float32"):
+            self.model = module.VoxCPM2Model.from_local(str(directory), optimize=False, device="cpu")
         self.model.to(torch.float32)
         self.draws = 0
 
@@ -177,7 +180,7 @@ class Reference:
         """In place of `torch.randn`: the n-th call draws from seed `first + n`."""
         shape = shape[0] if isinstance(shape[0], (tuple, list)) else shape
         self.draws += 1
-        return noise(self.draws - 1, shape, UNIT).to(self.device)
+        return noise(self.draws - 1, shape, UNIT)
 
     def text(self, script):
         """The text as `VoxCPM.generate` and its command line hand it to the model."""
@@ -192,25 +195,25 @@ class Reference:
 
     @torch.no_grad()
     def heard(self, wav, side):
-        return self.model._encode_wav(str(wav), padding_mode=side).cpu()
+        return self.model._encode_wav(str(wav), padding_mode=side)
 
     @torch.no_grad()
     def read(self, latents):
-        return self.model.enc_to_lm_proj(self.model.feat_encoder(latents.to(self.device))).cpu()
+        return self.model.enc_to_lm_proj(self.model.feat_encoder(latents))
 
     @torch.no_grad()
     def decode(self, latents):
-        return self.model.audio_vae.decode(latents.to(self.device))[0, 0].cpu()
+        return self.model.audio_vae.decode(latents)[0, 0]
 
     @torch.no_grad()
     def flow(self, states, before, seed, steps, guidance):
         """A patch after the states `(1, 2, width)`."""
         self.draws = seed
-        base, residual = states.to(self.device).unbind(1)
+        base, residual = states.unbind(1)
         mu = torch.cat([self.model.lm_to_dit_proj(base), self.model.res_to_dit_proj(residual)], -1)
         with patched(torch, "randn", self.randn):
             return self.model.feat_decoder(mu=mu, patch_size=self.model.patch_size, n_timesteps=steps, cfg_value=guidance,
-                                           cond=before.to(self.device).transpose(1, 2)).transpose(1, 2).cpu()
+                                           cond=before.transpose(1, 2)).transpose(1, 2)
 
     @torch.no_grad()
     def say(self, script, wav, text, seed, most=None):
@@ -222,7 +225,7 @@ class Reference:
 
         def keep(into, forward):
             def run(x, *args, **kwargs):
-                into.append(x.detach().cpu().clone())
+                into.append(x.detach().clone())
                 return forward(x, *args, **kwargs)
             return run
 
@@ -247,7 +250,7 @@ class Reference:
                                      cfg_value=script.get("guidance", 2.0), **({"max_len": most} if most else {}),
                                      **clipped)
         states = torch.stack([torch.cat(states[i:i + 2]) for i in range(0, len(states), 2)])
-        return {"states": states, "patches": torch.cat(patches).transpose(1, 2).cpu(), "stops": stops,
+        return {"states": states, "patches": torch.cat(patches).transpose(1, 2), "stops": stops,
                 "samples": samples.flatten(), "draws": self.draws - seed}
 
 
@@ -256,7 +259,7 @@ def moved(a, b):
 
 
 def golden(reference, wav, clip_text, scripts, first_seed, strides, most=None):
-    """The goldens both kinds of checkpoint are held to: every so many of the states, the latents and the samples."""
+    """The goldens both kinds of checkpoint are held to: every so many of the states and the samples."""
     said = []
     for i, script in enumerate(scripts):
         seed = script.get("seed", first_seed + 1000 * i)
@@ -268,10 +271,10 @@ def golden(reference, wav, clip_text, scripts, first_seed, strides, most=None):
               samples.abs().max().item(), "stops", [round(x, 1) for x in out["stops"]][-4:])
         said.append(script | {
             "seed": seed, "ids": reference.ids(reference.text(script)), "patches": patches, "drawn": out["draws"],
-            "stop": round(out["stops"][0], 5), "strides": strides, "len": len(samples),
+            "stops": [round(x, 5) for x in out["stops"][-patches:]], "strides": strides, "len": len(samples),
             "states": rounded(out["states"][0].flatten(), strides[0]),
-            "latents": rounded(out["patches"][-patches:].flatten(), strides[1]),
-            "samples": rounded(samples, strides[2])})
+            "latents": rounded(out["patches"][-patches:].flatten(), 1),
+            "samples": rounded(samples, strides[1])})
     return said
 
 
@@ -279,6 +282,10 @@ def mistakes(reference, wav, heard, states, patch, speech, latents):
     model, wrong = reference.model, {}
     script = SAID[-1]
     said = reference.say(script, wav, CLIP["text"], DRAWS, MOST)
+
+    other = reference.say(script, wav, CLIP["text"], DRAWS + 500, MOST)["samples"]
+    length = min(len(other), len(said["samples"]))
+    wrong["speech from other noise"] = moved(other[:length], said["samples"][:length])
 
     def on_states(name, *context):
         with context[0]:
@@ -319,7 +326,8 @@ def published(directory, wav, text):
     import librosa
     import soundfile
 
-    reference = Reference(directory, "cuda" if torch.cuda.is_available() else "cpu")
+    # on CUDA the codec's encoder differs from itself in f64 by 3e-3, on the CPU by 8e-6
+    reference = Reference(directory)
     samples, _ = librosa.load(wav, sr=RATE, mono=True)
     with tempfile.TemporaryDirectory() as work:
         wav = Path(work) / "clip.wav"

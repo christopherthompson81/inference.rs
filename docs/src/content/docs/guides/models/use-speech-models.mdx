@@ -1530,7 +1530,7 @@ curl http://localhost:1234/v1/audio/speech \
 
 The spec's `generation` sets `steps` (10), `cfg_scale` (2.0), `temperature` (1.0, the scale of the noise each patch
 starts from) and `max_tokens` (4096 patches of 160 ms; a request's text, clip and speech share 8192 positions).
-SPEED
+On an RTX 3090 it takes 0.16 to 0.3 seconds for each second of audio and 6 GB of memory. CPUSPEED
 
 The weights and code are licensed Apache 2.0. The authors forbid using a cloned voice to impersonate or deceive, and ask
 that generated speech be labelled as such; neither their code nor this one marks the audio.

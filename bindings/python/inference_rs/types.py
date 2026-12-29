@@ -571,6 +571,7 @@ class SpeechLoaderType(str, Enum):
     OMNIVOICE = "omnivoice"
     CHATTERBOX = "chatterbox"
     OUTETTS = "outetts"
+    VOXCPM2 = "voxcpm2"
     LFM2_AUDIO = "lfm2_audio"
 
 

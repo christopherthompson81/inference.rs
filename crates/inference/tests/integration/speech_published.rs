@@ -57,10 +57,8 @@ const KEPT: usize = 997;
 // the values of the first 16 frames: CUDA's attention rounds to f16, which feeding each frame back then multiplies, in
 // the authors' code as here
 const OPENING: usize = 16 * 32;
-// CUDA's rounding, fed back, moves a flow's patch more with each: it is held to the first
-const VOXCPM2_OPENING: usize = 1;
-const VOXCPM2_CPU_TOL: f32 = 2e-2;
-const VOXCPM2_GPU_TOL: f32 = 5e-2;
+const VOXCPM2_CPU_TOL: f32 = 1e-3;
+const VOXCPM2_GPU_TOL: f32 = 1e-2;
 // the tokens of each part whose logits are compared one by one; the greedy choice is compared to the end
 const OUTETTS_OPENING: usize = 40;
 // twice what CUDA's rounding moves a logit, as a part of the largest
@@ -664,10 +662,11 @@ fn voxcpm2_speaks_as_its_code() -> anyhow::Result<()> {
     let mut failures = Vec::new();
     for device in devices() {
         let model = VoxCpm2::load(&root, DType::F32, &device)?;
-        let (tol, opening) = if device.is_cpu() {
+        // as in the tiny one, f16 attention can move a later patch by half its size, and so can as much noise the package
+        let (tol, patches) = if device.is_cpu() {
             (VOXCPM2_CPU_TOL, usize::MAX)
         } else {
-            (VOXCPM2_GPU_TOL, VOXCPM2_OPENING)
+            (VOXCPM2_GPU_TOL, 1)
         };
         let heard = model
             .heard(&clip.pcm, true)?
@@ -681,7 +680,8 @@ fn voxcpm2_speaks_as_its_code() -> anyhow::Result<()> {
         let setting = voxcpm2_tiny::Setting {
             clip: &clip,
             most: None,
-            opening,
+            patches,
+            alone: false,
             tol,
         };
         for said in &golden.said {

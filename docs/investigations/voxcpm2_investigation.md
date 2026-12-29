@@ -54,3 +54,75 @@ Question: does the reference run in f32, and does a shrunk checkpoint exercise e
 It runs. First try: leaving out the projection of the free velocity changed the drawn patch by only 0.043 of its largest
 value at guidance 2, too little to see, so that golden is drawn at guidance 3 (0.17). The other mistakes change 0.056
 (states not rounded) to 1.4 (states not passed through the grid at all).
+
+## Run 3 - 2026-12-29 07:13
+
+Question: does each part of the tiny checkpoint match the package on the CPU?
+
+```
+scripts/local_ci.sh --lint --tests --filter='test(/^voxcpm2_tiny::/)'      # 2 passed, tolerance 1e-3 of the largest value
+```
+
+Yes, at the first try: the prompt's ids, a clip's latents, patches as the language models read them, a drawn patch, the
+decoder in three pieces, and six utterances (two of them drawn again, once and twice). Whole utterances agree to the
+last sample, so the loop, the end and the clip's context are right.
+
+A side finding: the run then deleted every artifact in this target dir (21 GiB, the kernel libraries among them), the
+ones it had just built too. `sweep_target.py` keeps `build/<pkg>/<hash>/out`, the parent of an artifact in the build
+dir's newer layout, and compares it with `build/<pkg>/<hash>`, so past its grace of a day nothing there counts as live.
+
+## Run 4 - 2026-12-29 08:01
+
+Question: does the tiny checkpoint match on the RTX 3090, and the published one on the CPU, both in f32?
+
+```
+scripts/local_ci.sh --cuda --filter='test(/^(voxcpm2|pocket_tts|omnivoice|qwen3_tts)_tiny::/)'     # 15 of 16 passed
+INFERENCE_TEST_VOXCPM2=<checkpoint> <test binary> voxcpm2_speaks --nocapture
+```
+
+- The tiny failure was the test's: where the package drew a text again, the golden is the last drawing, and the test
+  compared it with the first. Everything else on CUDA is within 1.7e-3 of the largest value.
+- Published, CPU: the clip's latents were off by 2.6e-3, the states by 1e-6. The package on CUDA was the cause: its
+  encoder differs from itself in f64 by 2.8e-3 there and by 7.8e-6 on the CPU. Goldens drawn on the CPU: ours is off by
+  1.3e-5.
+- Published, CPU, whole utterances: the Chinese one agrees to 1e-5, the first English one is off by 0.04, and the
+  described voice ends a patch later (18 for 17).
+
+Is that a mistake here? The package was run twice on the first English text, the second time with the noise scaled by
+1 + 3e-6. Its patches part by 1e-5, 1e-4, ... 9e-3 at the eleventh, and by 0.3 at the twelfth, where one of the 512
+numbers of a state was 2e-5 from a rounding edge: the grid turns a tiny difference into a ninth, and the loop feeds it
+back. So a whole utterance is no measure on a real checkpoint. The same trial on the described voice parted by at most
+6e-5, so that one is not explained by it.
+
+Next: compare each patch after the package's own patches, which leaves no error to build up, on both devices.
+
+## Run 5 - 2026-12-29 08:15
+
+Question: is the speech right to the ear of a recognizer, does it clone, and how fast is it on the 3090?
+
+`inference serve -m <checkpoint>` (dev build, bf16 as picked), each text through `/v1/audio/speech` at seed 7, then
+through Qwen3-ASR-1.7B on `/v1/audio/transcriptions`. The clip is the repository's 9 s sample.
+
+| request | audio | RTF | transcript against the text |
+|---|---|---|---|
+| English, first request | 5.8 s | 0.30 | same (harbor for harbour) |
+| Chinese | 6.4 s | 0.28 | same |
+| French | 5.3 s | 0.25 | same |
+| German | 7.0 s | 0.20 | same |
+| Spanish | 5.6 s | 0.17 | same |
+| Japanese | 5.3 s | 0.16 | same but for a homophone |
+| Korean | 5.0 s | 0.16 | same |
+| Russian | 6.1 s | 0.16 | same |
+| Hindi | 8.2 s | 0.16 | one word of eleven differs |
+| Arabic | 8.3 s | 0.16 | same |
+| described voice, English | 5.3 s | 0.16 | same |
+| clip | 4.6 s | 0.18 | same |
+| clip and its text | 3.0 s | 0.22 | same |
+| clip, Chinese text | 2.4 s | 0.20 | same |
+
+Peak memory on the card: 6.1 GB over the desktop's (5.4 GB after loading). The package, uncompiled, on the same card:
+RTF 1.6 to 2.0 and 5.7 to 6.2 GB allocated, the machine being busy with builds in both cases.
+
+Voices, by cosine similarity to the clip under WeSpeaker's ResNet34 (unrelated speakers: -0.06 to 0.07): with the clip
+0.61, with its text too 0.66, the clip in Chinese 0.39, without a clip 0.04 to 0.28. The package at two seeds: 0.54 and
+0.55, with the text 0.58 and 0.65. Cloning works, as well as the package's.
