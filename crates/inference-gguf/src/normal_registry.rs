@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 142;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 143;
 
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 140;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 141;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -94,6 +94,7 @@ pub enum CanonicalGgufArchitecture {
     Arwkv7,
     Rwkv6Qwen2,
     KimiLinear,
+    Raon1Mini,
     KimiK3,
     KimiK31,
     Llada,
@@ -241,6 +242,7 @@ impl CanonicalGgufArchitecture {
             Self::Arwkv7 => "arwkv7",
             Self::Rwkv6Qwen2 => "rwkv6qwen2",
             Self::KimiLinear => "kimi-linear",
+            Self::Raon1Mini => "raon1",
             Self::KimiK3 => "kimi-k3",
             Self::KimiK31 => "kimi-k31",
             Self::Llada => "llada",
@@ -396,6 +398,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "arwkv7" => Ok(Self::Arwkv7),
             "rwkv6qwen2" => Ok(Self::Rwkv6Qwen2),
             "kimi-linear" => Ok(Self::KimiLinear),
+            "raon1" => Ok(Self::Raon1Mini),
             "kimi-k3" => Ok(Self::KimiK3),
             "kimi-k31" => Ok(Self::KimiK31),
             "llada" => Ok(Self::Llada),
@@ -894,6 +897,7 @@ const RWKV6_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Rwkv6];
 const ARWKV7_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Arwkv];
 const RWKV6_QWEN2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Qrwkv6];
 const KIMI_LINEAR_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::KimiLinear];
+const RAON1_MINI_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Raon1Mini];
 const KIMI_K3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::KimiK3];
 // the KDA layers' decay LoRA
 const KIMI_LINEAR_TENSORS: &[&str] = &[".ssm_f_a."];
@@ -1449,6 +1453,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
     GgufSchema {
         architecture: CanonicalGgufArchitecture::KimiLinear,
         compatible_loaders: KIMI_LINEAR_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: KIMI_LINEAR_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Raon1Mini,
+        compatible_loaders: RAON1_MINI_LOADERS,
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: NO_REQUIREMENTS,
         required_tensors: KIMI_LINEAR_TENSORS,
@@ -2597,6 +2609,15 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
     NativeModelAdapter {
         loader: NormalLoaderType::KimiLinear,
         architectures: &[CanonicalGgufArchitecture::KimiLinear],
+        layouts: &[
+            GgufLayout::Direct,
+            GgufLayout::StackedExperts,
+            GgufLayout::PerLayerInventory,
+        ],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Raon1Mini,
+        architectures: &[CanonicalGgufArchitecture::Raon1Mini],
         layouts: &[
             GgufLayout::Direct,
             GgufLayout::StackedExperts,

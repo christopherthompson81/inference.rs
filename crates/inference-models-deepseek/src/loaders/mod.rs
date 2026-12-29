@@ -94,6 +94,7 @@ pub use youtu_vl::*;
 inference_nn::boxed_loaders!(
     NormalModelLoader:
     BailingMoeV3Loader,
+    Raon1MiniLoader,
     DeepSeekV2Loader,
     DeepSeekV3Loader,
     DeepSeekV32Loader,

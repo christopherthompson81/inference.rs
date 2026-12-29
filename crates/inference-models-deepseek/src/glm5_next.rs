@@ -290,7 +290,9 @@ impl Config {
             norm_eps: self.rms_norm_eps,
             full_rank_forget: false,
             full_rank_gate: false,
+            decay_rank: None,
             gate_lower_bound,
+            rda_write_gate: false,
             quantization_config: self.quantization_config.clone(),
         }
     }

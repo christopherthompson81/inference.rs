@@ -1034,7 +1034,7 @@ pub(crate) fn blockwise_fp8_module_kind(
     let prefix = vb.prefix();
     let module_path = canonical_language_model_module_path(&prefix);
     let is_excluded = modules_to_not_convert.iter().any(|module| {
-        crate::fp8_config::path_ends_with(
+        crate::fp8_config::path_matches_exclusion(
             &module_path,
             &canonical_language_model_module_path(module),
         )

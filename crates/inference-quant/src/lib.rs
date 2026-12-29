@@ -834,7 +834,7 @@ impl QuantizedConfig {
                     is_awq: m == "awq",
                 })
             }
-            Some(m) if m == "fp8" => {
+            Some(m) if m == "fp8" || m == "mxfp8" => {
                 // weight_block_size is optional - None means per-tensor quantization
                 let mut modules_to_not_convert = raw.modules_to_not_convert.unwrap_or_default();
                 for module in raw.ignored_layers.unwrap_or_default() {

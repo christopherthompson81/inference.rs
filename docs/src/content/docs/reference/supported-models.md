@@ -82,6 +82,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `HYV4ForCausalLM` | Hy4 | <details><summary><code>tencent/Hy4-preview</code></summary><code>inference run -m tencent/Hy4-preview</code></details> |
 | `HYV4FlashForCausalLM` | Hy4-flash | <details><summary><code>tencent/Hy4-flash</code>, <code>tencent/Hy4.1-flash</code></summary><code>inference run -m tencent/Hy4-flash</code><br><code>inference run -m tencent/Hy4.1-flash</code></details> |
 | `Xing4_0ForCausalLM` | Xing 4.0 | <details><summary><code>XingChen-AGI/Xing4.0-29B-A4B</code></summary><code>inference run -m XingChen-AGI/Xing4.0-29B-A4B</code></details> |
+| `Raon1MiniForCausalLM` | Raon-1 | <details><summary><code>KRAFTON/Raon-1-mini-preview</code></summary><code>inference run -m KRAFTON/Raon-1-mini-preview</code></details> |
 | `Qwen3NextForCausalLM` | Qwen3-Next, Qwen3-Coder-Next | <details><summary><code>Qwen/Qwen3-Next-80B-A3B-Instruct</code></summary><code>inference run -m Qwen/Qwen3-Next-80B-A3B-Instruct</code></details> |
 | `Qwen3_5ForCausalLM` | Qwen3.5 | No published example |
 | `Qwen3_5MoeForCausalLM` | Qwen3.5 MoE | No published example |

@@ -435,6 +435,11 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[ex!("XingChen-AGI/Xing4.0-29B-A4B")],
             },
+            Self::Raon1Mini => ArchMetadata {
+                families: &["Raon-1"],
+                modalities: m,
+                examples: &[ex!("KRAFTON/Raon-1-mini-preview")],
+            },
             Self::Qwen3Next => ArchMetadata {
                 families: &["Qwen3-Next", "Qwen3-Coder-Next"],
                 modalities: m,

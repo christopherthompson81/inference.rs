@@ -31,6 +31,7 @@ use crate::model::{
 use crate::paged_attention::{
     AttentionImplementation, HybridPagedKvCacheConfig, ModelConfigLike, ModelConfigMetadata,
 };
+use crate::raon1_mini::{RaonMhc, RaonMhcConfig};
 use crate::recurrent_pass::{RecurrentPass, RecurrentReplays};
 use crate::speculative::{
     SpeculativeAttachInfo, SpeculativeBatchPlan, SpeculativeCommitRow, SpeculativeConfig,
@@ -61,6 +62,8 @@ pub struct KdaMlaSpec {
     pub full_layers: Vec<bool>,
     /// Whether the MLA layers rotate the rope part of their keys.
     pub rotary: bool,
+    /// Optional Raon-1 mini Helmert-chart hyper-connections around attention and FFN.
+    pub raon_mhc: Option<RaonMhcConfig>,
     pub names: KdaMlaNames,
 }
 
@@ -84,6 +87,8 @@ impl KdaMlaSpec {
 struct Layer {
     input_layernorm: RmsNorm,
     post_attention_layernorm: RmsNorm,
+    attn_mhc: Option<RaonMhc>,
+    ffn_mhc: Option<RaonMhc>,
     mixer: KdaMlaMixer,
     ffn: MoeOrMlp,
     ffn_name: &'static str,
@@ -142,9 +147,26 @@ impl Layer {
             device.clone(),
             loading_isq,
         )?;
+        let (attn_mhc, ffn_mhc) = match spec.raon_mhc {
+            Some(mhc_cfg) => (
+                Some(RaonMhc::load(
+                    mhc_cfg,
+                    cfg.hidden_size,
+                    mapper.set_device(layer_idx, vb.pp("self_attn_raon_mhc"), false),
+                )?),
+                Some(RaonMhc::load(
+                    mhc_cfg,
+                    cfg.hidden_size,
+                    mapper.set_device(layer_idx, vb.pp("mlp_raon_mhc"), false),
+                )?),
+            ),
+            None => (None, None),
+        };
         Ok(Layer {
             input_layernorm: norm("input_layernorm")?,
             post_attention_layernorm: norm("post_attention_layernorm")?,
+            attn_mhc,
+            ffn_mhc,
             mixer,
             ffn,
             ffn_name,
@@ -156,6 +178,16 @@ impl Layer {
         x: &Tensor,
         mix: impl FnOnce(&KdaMlaMixer, &Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
+        if let (Some(attn_mhc), Some(ffn_mhc)) = (&self.attn_mhc, &self.ffn_mhc) {
+            let (attn_in, attn_post, attn_comb) = attn_mhc.pre(x)?;
+            let attn_out = mix(&self.mixer, &self.input_layernorm.forward(&attn_in)?)?;
+            let x = attn_mhc.post(x, &attn_out, &attn_post, &attn_comb)?;
+            let (ffn_in, ffn_post, ffn_comb) = ffn_mhc.pre(&x)?;
+            let ffn_out = self
+                .ffn
+                .forward(&self.post_attention_layernorm.forward(&ffn_in)?)?;
+            return ffn_mhc.post(&x, &ffn_out, &ffn_post, &ffn_comb);
+        }
         let x_attn = (x + mix(&self.mixer, &self.input_layernorm.forward(x)?)?)?;
         let ffn = self
             .ffn
@@ -198,6 +230,7 @@ pub struct KdaMlaModel {
     paged_layers: Vec<bool>,
     recurrent_state_bytes: usize,
     max_seq_len: usize,
+    raon_mhc_streams: Option<usize>,
     names: KdaMlaNames,
     label: &'static str,
 }
@@ -214,6 +247,7 @@ impl KdaMlaModel {
             kda,
             full_layers,
             rotary,
+            raon_mhc,
             names,
         } = spec;
         let vb_m = vb.pp("model");
@@ -309,6 +343,20 @@ impl KdaMlaModel {
         )?;
         let stream = streamed.then(|| {
             let (norm, build_spec) = (norm.clone(), spec.clone());
+            let hc = raon_mhc.map(|m| m.streams);
+            let embedded: Box<dyn Fn(Tensor) -> Result<Tensor> + Send + Sync> = match hc {
+                Some(streams) => Box::new(move |xs| {
+                    let (b, s, h) = xs.dims3()?;
+                    xs.unsqueeze(2)?
+                        .broadcast_as((b, s, streams, h))?
+                        .contiguous()
+                }),
+                None => unchanged(),
+            };
+            let norm_fn: Box<dyn Fn(Tensor) -> Result<Tensor> + Send + Sync> = match hc {
+                Some(_) => Box::new(move |xs| norm.forward(&xs.mean(2)?)),
+                None => Box::new(move |xs| norm.forward(&xs)),
+            };
             StackStream {
                 units: one_by_one(cfg.num_hidden_layers),
                 vb_l: vb_l.clone(),
@@ -323,8 +371,8 @@ impl KdaMlaModel {
                 device: real_device.clone(),
                 dtype,
                 embed_tokens: embed_tokens.clone(),
-                embedded: unchanged(),
-                norm: Box::new(move |xs| norm.forward(&xs)),
+                embedded,
+                norm: norm_fn,
                 lm_head: lm_head.clone(),
                 finish: unchanged(),
             }
@@ -347,6 +395,7 @@ impl KdaMlaModel {
             paged_layers: spec.paged_layers(),
             recurrent_state_bytes: spec.recurrent_state_bytes(dtype),
             max_seq_len: cfg.max_position_embeddings,
+            raon_mhc_streams: raon_mhc.map(|m| m.streams),
             names: *names,
             label: cfg.attn.label,
         })
@@ -399,6 +448,13 @@ impl KdaMlaModel {
             AttentionMask::None
         };
         let mask = DeviceMappedMask::new(mask, &*self.mapper)?;
+        if let Some(streams) = self.raon_mhc_streams {
+            let (b, s, h) = x.dims3()?;
+            x = x
+                .unsqueeze(2)?
+                .broadcast_as((b, s, streams, h))?
+                .contiguous()?;
+        }
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             x = self.mapper.map(x, layer_idx)?;
             x = layer.forward(&x, |mixer, xn| match mixer {
@@ -420,6 +476,9 @@ impl KdaMlaModel {
             })?;
         }
         self.kda_replays.keep(kda_pass);
+        if self.raon_mhc_streams.is_some() {
+            x = x.mean(2)?;
+        }
         let x = self.mapper.cast_nm_device(&x, false)?;
         let full = self.norm.forward(&x)?;
         let selected = ctx.logits(&full)?;
@@ -445,6 +504,12 @@ impl IsqModel for KdaMlaModel {
             uvb_l
                 .pp("post_attention_layernorm")
                 .add(&layer.post_attention_layernorm);
+            if let Some(mhc) = &layer.attn_mhc {
+                mhc.add_residual(&uvb_l.pp("self_attn_raon_mhc"));
+            }
+            if let Some(mhc) = &layer.ffn_mhc {
+                mhc.add_residual(&uvb_l.pp("mlp_raon_mhc"));
+            }
             let attn = uvb_l.pp(self.names.attention);
             layer.mixer.add_residual(&attn);
             layer.ffn.add_residual(&uvb_l.pp(layer.ffn_name));

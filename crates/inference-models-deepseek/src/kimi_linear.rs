@@ -87,7 +87,9 @@ impl Config {
             norm_eps: self.rms_norm_eps,
             full_rank_forget: false,
             full_rank_gate: false,
+            decay_rank: None,
             gate_lower_bound: None,
+            rda_write_gate: false,
             quantization_config: self.quantization_config.clone(),
         }
     }
@@ -103,6 +105,7 @@ impl Config {
                 .map(|layer| self.is_full_attention(layer))
                 .collect(),
             rotary: false,
+            raon_mhc: None,
             names: KdaMlaNames {
                 embed_tokens: "embed_tokens",
                 attention: "self_attn",

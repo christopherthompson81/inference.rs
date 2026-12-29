@@ -123,6 +123,7 @@ mod qwen3_tts_tiny;
 mod qwen4exp_text_tiny;
 mod qwen_omni_tiny;
 mod qwen_vl_tiny;
+mod raon1_mini_tiny;
 mod recipe_tiny;
 mod reply_formats_tiny;
 mod ricursive_tiny;

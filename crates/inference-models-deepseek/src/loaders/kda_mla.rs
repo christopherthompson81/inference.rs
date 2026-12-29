@@ -33,6 +33,20 @@ const MTP_PROJECTION: &str = r"layers\.(\d+)\.eh_proj\.weight$";
 pub(super) const LING_MOQE: [&str; 1] =
     [r"layers\.(\d+)\.mlp\.experts\.((\d+)\.)?(gate_proj|up_proj|down_proj)\.weight$"];
 pub(super) const LING_PROMOTED: [&str; 2] = [r"^model\.word_embeddings\.weight$", LM_HEAD];
+const RAON1_ISQ: [&str; 7] = [
+    LM_HEAD,
+    r"layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj|k_b_proj|v_b_proj)\.weight$",
+    r"layers\.(\d+)\.self_attn\.(f_a_proj|f_b_proj|g_proj|b_proj|rda_w_proj)\.weight$",
+    r"layers\.(\d+)\.moe\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$",
+    r"layers\.(\d+)\.moe\.experts\.(gate_proj|up_proj|down_proj)\.weight$",
+    r"layers\.(\d+)\.moe\.shared_experts\.(gate_proj|up_proj|down_proj)\.weight$",
+    r"layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)\.weight$",
+];
+const RAON1_MOQE: [&str; 2] = [
+    r"layers\.(\d+)\.moe\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$",
+    r"layers\.(\d+)\.moe\.experts\.(gate_proj|up_proj|down_proj)\.weight$",
+];
+const RAON1_PROMOTED: [&str; 2] = [r"^model\.embed_tokens\.weight$", LM_HEAD];
 
 pub(super) fn isq_patterns(stack: &[&'static str], spec: &KdaMlaSpec) -> Result<Vec<Regex>> {
     let head = (spec.family.mtp_layers > 0).then_some(MTP_PROJECTION);
@@ -84,9 +98,19 @@ fn family_sizing(spec: &KdaMlaSpec) -> FamilyLoaderSpec {
 fn kda_elems(spec: &KdaMlaSpec, weight_pack_factor: inference_quant::PackFactor) -> usize {
     let kda = &spec.kda;
     let (h, w, n) = (kda.hidden_size, kda.width(), kda.head_dim);
-    let gate = |full_rank: bool| if full_rank { h * w } else { h * n + n * w };
-    let gates = gate(kda.full_rank_forget) + gate(kda.full_rank_gate);
-    let projections = (4 * h * w + gates + h * kda.heads) / weight_pack_factor;
+    let decay_rank = kda.decay_rank.unwrap_or(n);
+    let forget = if kda.full_rank_forget {
+        h * w
+    } else {
+        h * decay_rank + decay_rank * w
+    };
+    let gate = if kda.full_rank_gate {
+        h * w
+    } else {
+        h * n + n * w
+    };
+    let write_gate = usize::from(kda.rda_write_gate) * h * kda.heads;
+    let projections = (4 * h * w + forget + gate + h * kda.heads + write_gate) / weight_pack_factor;
     projections + kda.conv_dim() * kda.conv_kernel + w + kda.heads + n
 }
 
@@ -106,14 +130,24 @@ pub(super) fn layer_sizes(
     weight_pack_factor: inference_quant::PackFactor,
 ) -> Vec<usize> {
     let sizing = family_sizing(spec);
-    let mla = sizing.attention_elems(0, weight_pack_factor);
+    let mla_gate = usize::from(spec.family.attn.output_gate.is_some())
+        * sizing.hidden_size
+        * sizing.num_attention_heads
+        * spec.family.attn.v_head_dim
+        / weight_pack_factor;
+    let mla = sizing.attention_elems(0, weight_pack_factor) + mla_gate;
     let kda = kda_elems(spec, weight_pack_factor);
+    let mhc = spec.raon_mhc.map_or(0, |mhc| {
+        let hc = mhc.streams;
+        let mix_dim = 2 * hc + (hc - 1) * (hc - 1);
+        2 * (hc * sizing.hidden_size * mix_dim + mix_dim + 4)
+    });
     spec.full_layers
         .iter()
         .enumerate()
         .map(|(layer, &full)| {
             let attention = if full { mla } else { kda };
-            (2 * sizing.hidden_size + attention + sizing.mlp_elems(layer, weight_pack_factor))
+            (2 * sizing.hidden_size + mhc + attention + sizing.mlp_elems(layer, weight_pack_factor))
                 * dtype.size_in_bytes()
         })
         .collect()
@@ -223,4 +257,12 @@ kda_mla_loader!(
     LING_ISQ,
     LING_MOQE,
     LING_PROMOTED
+);
+kda_mla_loader!(
+    /// `NormalLoader` for Raon-1 mini (`Raon1MiniForCausalLM`).
+    Raon1MiniLoader,
+    crate::raon1_mini::Config,
+    RAON1_ISQ,
+    RAON1_MOQE,
+    RAON1_PROMOTED
 );
