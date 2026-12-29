@@ -18,7 +18,7 @@ mod decode_graphs;
 mod support;
 #[path = "../support/traces.rs"]
 mod traces;
-use support::tiny_gemma3;
+pub(crate) use support::tiny_gemma3;
 use traces::{close, uqff_files};
 
 const PROMPT: &str = "describe";
@@ -35,6 +35,8 @@ const LOGPROB_TOLERANCE: f32 = 1e-3;
 const PIN_TOLERANCE: f32 = 1e-5;
 // Part of the engine's refusal to requantize a model with no tracked layers.
 const NOT_AN_ISQ_LOAD: &str = "loaded with ISQ";
+// Part of the loader's refusal of a dtype the model overflows.
+pub(crate) const REFUSES_F16: &str = "cannot run in F16";
 // The tower's own size, so no resize stands between ours and the reference.
 const REFERENCE_SIDE: u32 = 32;
 const REFERENCE_STEPS: usize = 4;
@@ -343,6 +345,18 @@ async fn gemma3_re_isq_without_an_isq_load_fails() -> anyhow::Result<()> {
     Ok(())
 }
 
+// The published checkpoints' activations pass F16's range, so the load fails and does not answer with broken logits.
+async fn gemma3_refuses_f16() -> anyhow::Result<()> {
+    let checkpoint = tiny_gemma3()?;
+    let f16 = builder(checkpoint.path()).with_dtype(ModelDType::F16);
+    let error = f16.build().await.err().map(|e| format!("{e:#}"));
+    anyhow::ensure!(
+        error.as_ref().is_some_and(|e| e.contains(REFUSES_F16)),
+        "an F16 load: {error:?}"
+    );
+    Ok(())
+}
+
 // Random weights settle on one token, so the pins mostly guard the graph path running at all.
 const GRAPH_IMAGE_TRACE: &[(u32, f32)] = &[
     (11, -3.6849756),
@@ -626,5 +640,6 @@ concurrent_cases!(
         gemma3_repeated_image_hits_the_encoder_cache: 348,
         gemma3_isq_load_and_a_reload_of_its_uqff_decode_alike: 348,
         gemma3_re_isq_without_an_isq_load_fails: 348,
+        gemma3_refuses_f16: 1,
     ]
 );

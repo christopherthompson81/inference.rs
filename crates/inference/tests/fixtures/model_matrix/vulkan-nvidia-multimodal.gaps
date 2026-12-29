@@ -1,5 +1,4 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-gemma3_vl f16 widened:convert_f16,widen_f16
 qwen2_vl bf16 widened:convert_bf16
 qwen2_vl f16 widened:convert_f16,widen_f16
 qwen2_5_vl bf16 widened:convert_bf16

@@ -15,7 +15,6 @@ fish_realtime bf16 4.9763e-2
 fish_realtime f16 6.2968e-3
 fish_realtime f32 6.2968e-3
 gemma3_vl bf16 1.5000e-2
-gemma3_vl f16 2.0000e-3
 gemma3_vl f32 2.0000e-3
 glm_asr bf16 5.3534e-2
 glm_asr f16 3.6485e-3

@@ -304,6 +304,11 @@ pub trait DeviceMappedModelLoader {
     fn f32_by_default(&self, _config: &str) -> bool {
         false
     }
+    /// Whether the model's residual stream is known to pass f16's largest value (65504): `auto` then never picks f16, and
+    /// asking for it fails the load.
+    fn f16_overflows(&self, _config: &str) -> bool {
+        false
+    }
     /// weight_pack_factor only applies to quantized weights.
     fn layer_sizes_in_bytes(
         &self,

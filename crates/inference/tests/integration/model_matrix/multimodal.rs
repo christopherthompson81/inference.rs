@@ -49,7 +49,9 @@ mod vibevoice_asr;
 #[path = "../../support/voxtral_tiny.rs"]
 mod voxtral;
 
-use super::{BASELINE_FACTOR, check_matrix, device_name, exact_cpu, model_dtype, runtime};
+use super::{
+    BASELINE_FACTOR, GEMMA3_DTYPES, check_matrix, device_name, exact_cpu, model_dtype, runtime,
+};
 
 const PROMPT: &str = "describe";
 // Larger than every tiny checkpoint's vocabulary so top_logprobs returns the full distribution
@@ -254,7 +256,12 @@ fn cases(rt: &Arc<tokio::runtime::Runtime>) -> Vec<Case> {
         .map(|(name, build, media)| {
             let dir = Arc::new(build().unwrap_or_else(|e| panic!("building {name}: {e:#}")));
             let rt = Arc::clone(rt);
-            Case::new(name, move |i| eval(&rt, dir.path(), media, i)).fixed_reference()
+            let mut case =
+                Case::new(name, move |i| eval(&rt, dir.path(), media, i)).fixed_reference();
+            if name == "gemma3_vl" {
+                case.dtypes = GEMMA3_DTYPES;
+            }
+            case
         })
         .collect()
 }
