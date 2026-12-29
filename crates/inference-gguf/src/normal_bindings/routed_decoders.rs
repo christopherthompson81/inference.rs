@@ -78,6 +78,7 @@ const MAION_CODER: Roles = &[
     ("ffn_latent_down", "mlp.latent_down_proj"),
     ("ffn_latent_up", "mlp.latent_up_proj"),
 ];
+
 const LING: Roles = &[
     ("attn_q", "attention.q_proj"),
     ("attn_k", "attention.k_proj"),
