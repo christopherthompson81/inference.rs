@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Deep checks on real checkpoints, run on request rather than by local_ci.sh: parity with recorded reference outputs
 # (PaddleOCR-VL against transformers, IQ4_XS against llama.cpp) and end-to-end runs on real weights (Qwen3.5 MTP
-# drafting, FLUX image generation, LFM2 encoders and speech, OmniVoice, Pocket TTS, Phonon, Chatterbox, OuteTTS, layout
-# detection through the C ABI). Each test skips unless its INFERENCE_TEST_* path is set in ~/.cargo/config.toml [env];
-# the set is the `deep` profile in .config/nextest.toml.
+# drafting, FLUX image generation, LFM2 encoders and speech, OmniVoice, Pocket TTS, Phonon, Chatterbox, OuteTTS, VoxCPM2,
+# layout detection through the C ABI). Each test skips unless its INFERENCE_TEST_* path is set in ~/.cargo/config.toml
+# [env]; the set is the `deep` profile in .config/nextest.toml.
 # --metal-bounds (macOS) needs no checkpoint: it runs the kernel crates' tests and the Metal model matrix under Metal's
 # own validation, and fails on a kernel that goes past a buffer or on a wrong use of the API (scripts/metal_bounds.py).
 # A test name after it narrows the run.

@@ -2469,7 +2469,7 @@ pub struct SpeechGenerationRequest {
     #[schema(example = "af_heart")]
     pub voice: Option<String>,
     /// How to speak: tone, emotion, pace (Qwen3-TTS 1.7B); a VoiceDesign model reads the voice itself from it, and
-    /// OmniVoice reads it as tags (`female, low pitch, british accent`).
+    /// OmniVoice reads it as tags (`female, low pitch, british accent`), VoxCPM2 as a description of either.
     /// Other models ignore it.
     #[serde(default)]
     pub instructions: Option<String>,
@@ -2478,7 +2478,7 @@ pub struct SpeechGenerationRequest {
     #[serde(default)]
     pub language: Option<String>,
     /// A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base,
-    /// OmniVoice, Chatterbox).
+    /// OmniVoice, Chatterbox, VoxCPM2).
     #[serde(default)]
     pub reference_audio: Option<String>,
     /// What `reference_audio` says. With it the model continues the clip, which copies the voice most closely;

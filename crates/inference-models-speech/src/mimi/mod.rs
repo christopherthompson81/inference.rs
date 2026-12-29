@@ -6,7 +6,9 @@ use inference_nn::attention::{FlashParams, SdpaParams};
 use inference_nn::layers::masker::{CausalMaskConfig, CausalMasker};
 use inference_nn::layers::{Activation, RotaryEmbedding, Sdpa, apply_rotary_preselected_qk};
 use inference_quant::ShardedVarBuilder;
-use inference_tensor::nn::{Embedding, LayerNorm, Linear, Module};
+use inference_tensor::nn::{
+    Conv1d, Conv1dConfig, ConvTranspose1d, Embedding, LayerNorm, Linear, Module,
+};
 use inference_tensor::{D, DType, Device, Result, Tensor};
 
 mod decoder;
@@ -109,6 +111,27 @@ impl CausalConv {
         })
     }
 
+    /// Pads `conv`, which pads nothing itself, on the left.
+    pub(crate) fn of(conv: &Conv1d) -> Result<Self> {
+        let Conv1dConfig {
+            stride,
+            dilation,
+            groups,
+            ..
+        } = *conv.config();
+        let span = (conv.weight().dim(D::Minus1)? - 1) * dilation + 1;
+        Ok(Self {
+            weight: conv.weight().clone(),
+            bias: conv.bias().cloned(),
+            stride,
+            dilation,
+            groups,
+            padding: span - stride,
+            span,
+            replicate: false,
+        })
+    }
+
     fn convolve(&self, padded: &Tensor) -> Result<Tensor> {
         let ys = padded.conv1d(&self.weight, 0, self.stride, self.dilation, self.groups)?;
         match &self.bias {
@@ -118,7 +141,7 @@ impl CausalConv {
     }
 
     /// `forward` of a zero-padded conv of stride 1 over steps that follow those `past` ends with.
-    fn step(&self, xs: &Tensor, past: &mut Option<Tensor>) -> Result<Tensor> {
+    pub(crate) fn step(&self, xs: &Tensor, past: &mut Option<Tensor>) -> Result<Tensor> {
         if self.padding == 0 {
             return self.convolve(xs);
         }
@@ -180,8 +203,22 @@ impl CausalTransConv {
         })
     }
 
+    /// Trims `conv`, which has a bias and pads nothing itself, on the right.
+    pub(crate) fn of(conv: &ConvTranspose1d) -> Result<Self> {
+        let stride = conv.config().stride;
+        let Some(bias) = conv.bias() else {
+            inference_tensor::bail!("a causal transposed conv is read with its bias")
+        };
+        Ok(Self {
+            weight: conv.weight().clone(),
+            bias: bias.clone(),
+            stride,
+            trim: conv.weight().dim(D::Minus1)? - stride,
+        })
+    }
+
     /// `forward` over steps that follow others, `past` being what those add to the first outputs of these.
-    fn step(&self, xs: &Tensor, past: &mut Option<Tensor>) -> Result<Tensor> {
+    pub(crate) fn step(&self, xs: &Tensor, past: &mut Option<Tensor>) -> Result<Tensor> {
         let ys = xs.conv_transpose1d(&self.weight, 0, 0, self.stride, 1, 1)?;
         let whole = ys.dim(D::Minus1)? - self.trim;
         let mut ready = ys.narrow(D::Minus1, 0, whole)?;

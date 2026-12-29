@@ -29,6 +29,7 @@ use inference_models_speech::omnivoice::{self, OmniVoice, OmniVoiceConfig};
 use inference_models_speech::outetts::{self, OuteTts};
 use inference_models_speech::pocket_tts::{self, PocketTts};
 use inference_models_speech::qwen3_tts::{self, Qwen3Tts, Qwen3TtsConfig};
+use inference_models_speech::voxcpm2::{self, VoxCpm2, VoxCpm2Config};
 use inference_models_speech::wavtokenizer::is_wavtokenizer_gguf;
 use inference_models_speech::{DiaConfig, DiaPipeline, SpeechOptions};
 #[cfg(feature = "models-ssm")]
@@ -81,6 +82,8 @@ pub enum SpeechLoaderType {
     Chatterbox,
     #[serde(rename = "outetts")]
     OuteTts,
+    #[serde(rename = "voxcpm2")]
+    VoxCpm2,
     /// LFM2-Audio, and LFM3-Audio and LFM3-Omni
     #[serde(rename = "lfm2_audio", alias = "lfm3_audio", alias = "lfm3_omni")]
     Lfm2Audio,
@@ -97,9 +100,10 @@ impl FromStr for SpeechLoaderType {
             "omnivoice" => Ok(Self::OmniVoice),
             "chatterbox" => Ok(Self::Chatterbox),
             "outetts" => Ok(Self::OuteTts),
+            "voxcpm2" => Ok(Self::VoxCpm2),
             "lfm2_audio" | "lfm3_audio" | "lfm3_omni" => Ok(Self::Lfm2Audio),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`, `outetts`, `lfm2_audio`."
+                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`, `outetts`, `voxcpm2`, `lfm2_audio`."
             )),
         }
     }
@@ -122,6 +126,9 @@ impl SpeechLoaderType {
         }
         if OmniVoiceConfig::from_json(config).is_ok() {
             return Some(Self::OmniVoice);
+        }
+        if VoxCpm2Config::from_json(config).is_ok() {
+            return Some(Self::VoxCpm2);
         }
         None
     }
@@ -267,6 +274,7 @@ enum SpeechModel {
     OmniVoice(Box<OmniVoice>),
     Chatterbox(Box<Chatterbox>),
     OuteTts(Box<OuteTts>),
+    VoxCpm2(Box<VoxCpm2>),
     #[cfg(feature = "models-ssm")]
     Lfm2Audio(Box<Lfm2AudioSpeaker>),
 }
@@ -333,7 +341,7 @@ fn detect_arch(config: &std::path::Path) -> Result<SpeechLoaderType> {
     }
     SpeechLoaderType::auto_detect_from_config(&json).ok_or_else(|| {
         anyhow::anyhow!(
-            "`{}` is not the config of a Dia, Kokoro, Phonon, Qwen3-TTS, OmniVoice, LFM2-Audio, LFM3-Audio or LFM3-Omni model; pass the architecture explicitly",
+            "`{}` is not the config of a Dia, Kokoro, Phonon, Qwen3-TTS, OmniVoice, VoxCPM2, LFM2-Audio, LFM3-Audio or LFM3-Omni model; pass the architecture explicitly",
             config.display()
         )
     })
@@ -465,6 +473,11 @@ impl Loader for SpeechLoader {
         }
         if arch == SpeechLoaderType::OmniVoice {
             let files = omnivoice::FILES;
+            let paths = beside_config(&self.model_id, revision, &token_source, silent, &files)?;
+            return self.load_model_from_path(&paths, options);
+        }
+        if arch == SpeechLoaderType::VoxCpm2 {
+            let files = voxcpm2::FILES;
             let paths = beside_config(&self.model_id, revision, &token_source, silent, &files)?;
             return self.load_model_from_path(&paths, options);
         }
@@ -696,6 +709,24 @@ impl Loader for SpeechLoader {
                     None => SpeechGenerationConfig::omnivoice_default(),
                     Some(cfg @ SpeechGenerationConfig::OmniVoice { .. }) => cfg,
                     Some(cfg) => anyhow::bail!("an OmniVoice model was given {cfg:?}"),
+                },
+            ))));
+        }
+
+        if arch == SpeechLoaderType::VoxCpm2 {
+            if in_situ_quant.is_some() {
+                anyhow::bail!("VoxCPM2 does not support in-situ quantization.")
+            }
+            let (dir, dtype) = paths.dir_and_dtype(dtype, device)?;
+            let model = VoxCpm2::load(dir, dtype, device)?;
+            return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
+                self.model_id.clone(),
+                SpeechModel::VoxCpm2(Box::new(model)),
+                dtype,
+                match self.cfg {
+                    None => SpeechGenerationConfig::voxcpm2_default(),
+                    Some(cfg @ SpeechGenerationConfig::VoxCpm2 { .. }) => cfg,
+                    Some(cfg) => anyhow::bail!("a VoxCPM2 model was given {cfg:?}"),
                 },
             ))));
         }
@@ -1377,6 +1408,7 @@ impl MetadataMixin for SpeechPipeline {
             SpeechModel::OmniVoice(model) => model.device().clone(),
             SpeechModel::Chatterbox(model) => model.device().clone(),
             SpeechModel::OuteTts(model) => model.device().clone(),
+            SpeechModel::VoxCpm2(model) => model.device().clone(),
             #[cfg(feature = "models-ssm")]
             SpeechModel::Lfm2Audio(model) => model.device().clone(),
         }
@@ -1484,6 +1516,19 @@ impl Pipeline for SpeechPipeline {
                 (SpeechModel::OuteTts(_), _) => {
                     inference_tensor::bail!("OuteTTS was given another model's speech config")
                 }
+                (SpeechModel::VoxCpm2(model), SpeechGenerationConfig::VoxCpm2 { sampling }) => {
+                    model
+                        .generate(
+                            prompt,
+                            options,
+                            &sampling,
+                            options.seed.unwrap_or_else(rand::random),
+                        )
+                        .map_err(inference_tensor::Error::msg)?
+                }
+                (SpeechModel::VoxCpm2(_), _) => {
+                    inference_tensor::bail!("VoxCPM2 was given another model's speech config")
+                }
                 #[cfg(feature = "models-ssm")]
                 (
                     SpeechModel::Lfm2Audio(model),
@@ -1554,6 +1599,7 @@ impl Pipeline for SpeechPipeline {
                 model.validate(options).map_err(|err| err.to_string())
             }
             SpeechModel::OuteTts(model) => model.validate(options).map_err(|err| err.to_string()),
+            SpeechModel::VoxCpm2(_) => VoxCpm2::validate(options).map_err(|err| err.to_string()),
             #[cfg(feature = "models-ssm")]
             SpeechModel::Lfm2Audio(model) => model.validate(options).map_err(|err| err.to_string()),
         }

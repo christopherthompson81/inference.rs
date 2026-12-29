@@ -1590,6 +1590,11 @@ impl SupportedArch for SpeechLoaderType {
                 modalities: &[Text, Audio],
                 examples: &[ex!("OuteAI/OuteTTS-0.3-500M")],
             },
+            Self::VoxCpm2 => ArchMetadata {
+                families: &["VoxCPM2"],
+                modalities: &[Text, Audio],
+                examples: &[ex!("openbmb/VoxCPM2")],
+            },
             Self::Lfm2Audio => ArchMetadata {
                 families: &["LFM2-Audio", "LFM2.5-Audio", "LFM3-Audio", "LFM3-Omni"],
                 modalities: &[Text, Audio],

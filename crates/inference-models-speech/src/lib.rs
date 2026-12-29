@@ -29,6 +29,7 @@ mod stack;
 mod text_decoder;
 mod transcript;
 pub mod utils;
+pub mod voxcpm2;
 pub mod voxlingua;
 pub mod wavtokenizer;
 mod weight_norm;
@@ -66,6 +67,9 @@ pub enum SpeechGenerationConfig {
     },
     OuteTts {
         sampling: outetts::OuteTtsSampling,
+    },
+    VoxCpm2 {
+        sampling: voxcpm2::VoxCpm2Sampling,
     },
     /// the model's own sampling stands for what is `None`
     Lfm2Audio {
@@ -139,6 +143,12 @@ impl SpeechGenerationConfig {
         }
     }
 
+    pub fn voxcpm2_default() -> Self {
+        Self::VoxCpm2 {
+            sampling: voxcpm2::VoxCpm2Sampling::default(),
+        }
+    }
+
     pub fn lfm2_audio_default() -> Self {
         Self::Lfm2Audio {
             temperature: None,
@@ -164,11 +174,11 @@ pub struct SpeechOptions {
     pub phonemes: Option<String>,
     /// Seeds the model's sampling noise; unset draws a fresh seed.
     pub seed: Option<u64>,
-    /// How to speak, or for a voice design model the voice itself (Qwen3-TTS, OmniVoice).
+    /// How to speak, or for a voice design model the voice itself (Qwen3-TTS, OmniVoice, VoxCPM2).
     pub instructions: Option<String>,
     /// The language to speak, by name (Qwen3-TTS, OmniVoice, multilingual Chatterbox, OuteTTS); unset lets the model pick.
     pub language: Option<String>,
-    /// A clip of the voice to speak in, for a model that clones voices (Qwen3-TTS Base, OmniVoice, Chatterbox).
+    /// A clip of the voice to speak in, for a model that clones voices (Qwen3-TTS Base, OmniVoice, Chatterbox, VoxCPM2).
     #[serde(skip)]
     pub reference: Option<Arc<SpeechReference>>,
 }
