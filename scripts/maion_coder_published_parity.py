@@ -41,6 +41,8 @@ TOP_TOKENS = 20
 CALL_TOKENS = 512
 # both sides round 2-bit weights' activations their own way
 MIN_AGREEMENT = 0.93
+# a choice of llama.cpp's this far over its second, in nats, is no near tie
+CLEAR_GAP = 0.5
 MAX_ACCEPTED_APART = 0.1
 
 TOOL = {
@@ -256,6 +258,7 @@ def check_prompts(ours, answers):
 def check_scores(ours, answers):
     """Ours reads llama.cpp's answers, so a step's scores never follow from an earlier difference."""
     agreed = rows = 0
+    largest = 0.0
     for name, answer in answers.items():
         prompt, tokens = answer["prompt"], answer["tokens"]
         scores, logits = ours.prompt_logits(
@@ -268,7 +271,16 @@ def check_scores(ours, answers):
             logprobs = torch.tensor(
                 logits[row * vocab : (row + 1) * vocab]
             ).log_softmax(-1)
-            same += logprobs.argmax().item() == max(theirs, key=theirs.get)
+            first, second = sorted(theirs, key=theirs.get, reverse=True)[:2]
+            choice = logprobs.argmax().item()
+            same += choice == first
+            if choice != first:
+                gap = theirs[first] - theirs[second]
+                largest = max(largest, gap)
+                print(
+                    f"  step {step}: llama.cpp {first}, {gap:.3f} nats over {second}; "
+                    f"ours {choice}, {(logprobs[choice] - logprobs[first]).item():.3f} over {first}"
+                )
             apart += [
                 abs(logprobs[token].item() - logprob) * math.exp(logprob)
                 for token, logprob in theirs.items()
@@ -278,8 +290,10 @@ def check_scores(ours, answers):
             f"{name}: next token {same}/{len(answer['steps'])}, "
             f"log probabilities {sum(apart) / len(answer['steps']):.3g} apart a step, weighted"
         )
-    print(f"next token agrees on {agreed}/{rows} = {agreed / rows:.3f}")
-    return agreed < MIN_AGREEMENT * rows
+    print(
+        f"next token agrees on {agreed}/{rows} = {agreed / rows:.3f}, the clearest miss {largest:.3f} nats"
+    )
+    return agreed < MIN_AGREEMENT * rows or largest > CLEAR_GAP
 
 
 def check_call(ours):
