@@ -78,6 +78,7 @@
 
 pub mod anthropic;
 pub mod approvals;
+pub mod audio_buffers;
 mod audio_codecs;
 pub use inference_http::auth;
 pub mod chat_completion;

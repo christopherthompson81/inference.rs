@@ -131,6 +131,18 @@ pub const TRANSCRIPTION_STREAM_ROUTE: RouteInfo = RouteInfo::new(
 pub const TRANSLATION_ROUTE: RouteInfo =
     RouteInfo::new("/v1/audio/translations", "POST", RouteKind::OpenAi);
 pub const REALTIME_ROUTE: RouteInfo = RouteInfo::new("/v1/realtime", "GET", RouteKind::OpenAi);
+pub const AUDIO_BUFFERS_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/audio/buffers", "POST", RouteKind::InferenceRs);
+pub const AUDIO_BUFFER_ROUTE: RouteInfo = RouteInfo::new(
+    "/v1/audio/buffers/{id}",
+    "GET, DELETE",
+    RouteKind::InferenceRs,
+);
+pub const AUDIO_BUFFER_APPEND_ROUTE: RouteInfo = RouteInfo::new(
+    "/v1/audio/buffers/{id}/append",
+    "POST",
+    RouteKind::InferenceRs,
+);
 pub const VOICE_ACTIVITY_ROUTE: RouteInfo =
     RouteInfo::new("/v1/audio/vad", "POST", RouteKind::InferenceRs);
 pub const DIARIZATION_ROUTE: RouteInfo =
@@ -230,6 +242,9 @@ pub const INFERENCE_RS_API_ROUTES: &[RouteInfo] = &[
     TRANSCRIPTION_STREAM_ROUTE,
     TRANSLATION_ROUTE,
     REALTIME_ROUTE,
+    AUDIO_BUFFERS_ROUTE,
+    AUDIO_BUFFER_ROUTE,
+    AUDIO_BUFFER_APPEND_ROUTE,
     VOICE_ACTIVITY_ROUTE,
     DIARIZATION_ROUTE,
     LANGUAGE_ID_ROUTE,
