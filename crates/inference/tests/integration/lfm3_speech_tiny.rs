@@ -25,6 +25,7 @@ use crate::{
     lfm2_bidirectional_tiny::devices,
     small_vlm_tiny::copied,
     speech_drawn::{Weight, drawn, samples_off_by},
+    speech_report::keeps_its_word,
 };
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
@@ -180,6 +181,7 @@ async fn assert_reads_aloud(name: &str) -> anyhow::Result<()> {
         off < CPU_SPEECH_TOL + 2.0 / PCM_PEAK / largest,
         "off by {off}"
     );
+    keeps_its_word(&model, request(&speech.voice)).await?;
     let refused = model.generate_speech(request("nobody")).await;
     let refused = refused.err().map(|err| err.to_string()).unwrap_or_default();
     assert!(refused.contains("female, male"), "{refused}");

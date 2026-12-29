@@ -47,7 +47,7 @@ export const SLOTS = {
     id: "speech",
     title: "Speech synthesis model",
     kinds: ["speech"],
-    hint: "Kokoro or Dia",
+    hint: "Kokoro, Qwen3-TTS, Chatterbox, VoxCPM2, ZONOS3 or another: a directory, GGUF or repo",
   },
   images: {
     id: "images",

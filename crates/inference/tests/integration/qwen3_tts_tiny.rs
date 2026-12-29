@@ -6,6 +6,8 @@ use inference::{
     SpeechLoaderType, SpeechModelBuilder,
 };
 
+use crate::speech_report::keeps_its_word;
+
 #[path = "../support/audiocpp_package.rs"]
 mod package;
 #[path = "../support/qwen3_tts_tiny.rs"]
@@ -191,6 +193,23 @@ async fn qwen3_tts_follows_instructions() -> anyhow::Result<()> {
         model.generate_speech(designed(None)).await?.bytes,
         designed_speech.bytes
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn qwen3_tts_takes_what_its_card_says() -> anyhow::Result<()> {
+    for (kind, size) in [
+        (CUSTOM_VOICE, SMALL),
+        (CUSTOM_VOICE, LARGE),
+        (VOICE_DESIGN, LARGE),
+        (BASE, SMALL),
+    ] {
+        let checkpoint = tiny_qwen3_tts_checkpoint(kind, size)?;
+        let model = load(checkpoint.path()).await?;
+        let takes = keeps_its_word(&model, request(None)).await;
+        let takes = takes.map_err(|err| err.context(format!("{kind} {size}")))?;
+        assert_eq!(takes.invents_voice, kind == VOICE_DESIGN);
+    }
     Ok(())
 }
 

@@ -1488,6 +1488,9 @@ pub struct ModelObject {
     /// From the model's `generation_config.json`; its temperature, top-k/p, min-p and repetition penalty fill unset fields
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_defaults: Option<GenerationDefaults>,
+    /// What a loaded speech synthesis model takes in a speech request
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speech: Option<SpeechCapabilities>,
     /// True on the model a request without `model`, or naming `default`, goes to
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<bool>,
@@ -1530,6 +1533,43 @@ pub enum Modality {
 pub struct ModelModalities {
     pub input: Vec<Modality>,
     pub output: Vec<Modality>,
+}
+
+/// What a model makes of one option of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, inference_json::FromJson, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechOptionUse {
+    /// Refused, or ignored
+    Unused,
+    Optional,
+    Required,
+}
+
+/// What a loaded speech model takes beyond a speech request's `input`, each field named for the request's.
+#[derive(Debug, Clone, PartialEq, Serialize, inference_json::FromJson, ToSchema)]
+pub struct SpeechCapabilities {
+    /// `required` holds for a request without `reference_audio`
+    pub voice: SpeechOptionUse,
+    /// The model's own voices, by the names `voice` takes
+    pub voices: Vec<String>,
+    /// The one of `voices` that speaks when a request names no `voice` and no `language`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_voice: Option<String>,
+    /// Several of `voices` separated by commas are blended
+    pub blends_voices: bool,
+    /// Given neither `voice` nor `reference_audio`, the model makes a voice up, another one for each request
+    pub invents_voice: bool,
+    /// The names `language` takes; empty when the model takes none
+    pub languages: Vec<String>,
+    pub reference_audio: SpeechOptionUse,
+    /// `required` holds for a request with `reference_audio`
+    pub reference_text: SpeechOptionUse,
+    pub instructions: SpeechOptionUse,
+    /// The only words `instructions` may hold, separated by commas; empty when it is free text
+    pub instruction_tags: Vec<String>,
+    pub speed: bool,
+    /// False when a request repeats exactly whatever it gives
+    pub seed: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, inference_json::FromJson, ToSchema)]
@@ -2715,7 +2755,7 @@ pub struct SpeechGenerationRequest {
     )]
     pub input: String,
     /// A voice the model ships (Kokoro: e.g. `af_heart`, several comma-separated are blended; Qwen3-TTS CustomVoice:
-    /// e.g. `ryan`). Dia ignores it.
+    /// e.g. `ryan`). A loaded model's card lists its voices, and what else it takes, under `speech`.
     #[serde(default)]
     #[schema(example = "af_heart")]
     pub voice: Option<String>,
@@ -2724,19 +2764,19 @@ pub struct SpeechGenerationRequest {
     /// Other models ignore it.
     #[serde(default)]
     pub instructions: Option<String>,
-    /// The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS, OmniVoice, multilingual Chatterbox, OuteTTS).
-    /// Unset, the model picks it.
+    /// The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS, OmniVoice, multilingual Chatterbox, OuteTTS,
+    /// LFM3). Unset, the model picks it.
     #[serde(default)]
     pub language: Option<String>,
     /// A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base,
-    /// OmniVoice, Chatterbox, VoxCPM2, ZONOS3).
+    /// OmniVoice, Chatterbox, Pocket TTS, VoxCPM2, ZONOS3).
     #[serde(default)]
     pub reference_audio: Option<String>,
-    /// What `reference_audio` says. With it the model continues the clip, which copies the voice most closely;
-    /// without it the model takes the voice alone. OmniVoice needs it.
+    /// What `reference_audio` says. With it the model continues the clip, which copies the voice most closely
+    /// (Qwen3-TTS Base, VoxCPM2); without it the model takes the voice alone. OmniVoice needs it, and others ignore it.
     #[serde(default)]
     pub reference_text: Option<String>,
-    /// Speaking rate, 1.0 being the model's own (Kokoro, OmniVoice). Other models ignore it.
+    /// Speaking rate, 1.0 being the model's own (Kokoro, OmniVoice, ZONOS3).
     #[serde(default)]
     pub speed: Option<f32>,
     /// The model's own phoneme string, spoken in place of `input` (Kokoro; without it, `input` is phonemized).

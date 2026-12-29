@@ -23,6 +23,7 @@ use crate::{
     lfm2_bidirectional_tiny::devices,
     pocket_tts_tiny::signed,
     speech_drawn::{Weight, clip, drawn, samples_off_by},
+    speech_report::keeps_its_word,
 };
 
 #[path = "../support/audiocpp_package.rs"]
@@ -517,6 +518,8 @@ async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
         assert!(!said.bytes.is_empty());
         let again = model.generate_speech(heard(spoken)).await?;
         assert_eq!(said.bytes, again.bytes);
+        let takes = keeps_its_word(&model, request(None)).await?;
+        assert_eq!(takes.languages.len() > 1, spoken == "fr");
         assert!(model.generate_speech(heard(refused)).await.is_err());
         let voiceless = model.generate_speech(request(Some(spoken))).await;
         assert_eq!(voiceless.is_ok(), own_voice);
@@ -744,5 +747,6 @@ async fn an_audiocpp_turbo_speaks_as_its_checkpoint() -> anyhow::Result<()> {
         .expect("nothing hears a clip")
         .to_string();
     assert!(why.contains("built-in voice"), "{why}");
+    keeps_its_word(&ours, asked(None, None)).await?;
     Ok(())
 }

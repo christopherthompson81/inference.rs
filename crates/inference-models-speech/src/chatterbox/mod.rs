@@ -43,7 +43,10 @@ pub use voice_encoder::VoiceEncoder;
 pub use watermark::Watermark;
 
 use crate::bpe::{self, BpeFiles};
-use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference};
+use crate::{
+    OptionUse, SpeechCapabilities, SpeechGenerationOutput, SpeechOptions, SpeechReference,
+    capabilities::names,
+};
 
 pub const SAMPLE_RATE: usize = 24_000;
 const RATE_24K: u32 = 24_000;
@@ -402,6 +405,31 @@ impl Chatterbox {
 
     pub fn watermark(&self) -> &Watermark {
         &self.watermark
+    }
+
+    /// What a request may ask of this checkpoint.
+    pub fn capabilities(&self) -> SpeechCapabilities {
+        SpeechCapabilities {
+            // its built-in voice has no name
+            voice: OptionUse::Unused,
+            voices: Vec::new(),
+            default_voice: None,
+            blends_voices: false,
+            invents_voice: false,
+            languages: match self.edition {
+                Edition::Multilingual => names(LANGUAGES.map(|(_, name)| name)),
+                _ => names(["English"]),
+            },
+            reference_audio: match self.built_in {
+                None => OptionUse::Required,
+                Some(_) => OptionUse::optional_if(self.ears.is_some()),
+            },
+            reference_text: OptionUse::Unused,
+            instructions: OptionUse::Unused,
+            instruction_tags: Vec::new(),
+            speed: false,
+            seed: true,
+        }
     }
 
     /// Checks a request's options without generating.

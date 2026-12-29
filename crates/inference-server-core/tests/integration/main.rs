@@ -40,6 +40,11 @@ mod hidream_support;
 #[allow(clippy::duplicate_mod)]
 mod fish_support;
 
+// The tiny random-weight Qwen3-TTS the speech route loads.
+#[path = "../../../inference/tests/support/qwen3_tts_tiny.rs"]
+#[allow(clippy::duplicate_mod)]
+mod qwen3_tts_support;
+
 mod audio_buffers;
 mod cancel;
 mod chat_route;
@@ -51,5 +56,6 @@ mod keyed;
 mod mcp;
 mod model_manager;
 mod realtime_route;
+mod speech_route;
 mod tool_definitions;
 mod transcription_route;

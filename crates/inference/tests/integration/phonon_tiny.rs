@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use inference::{
     AudioResponseFormat, SpeechGenerationRequest, SpeechLoaderType, SpeechModelBuilder,
+    SpeechOptionUse,
 };
 use inference_models_speech::pocket_tts::{
     PHONON_CONFIG, PHONON_TOKENIZER, PHONON_VOICE_FILE, PHONON_VOICE_LIST, PHONON_VOICES_DIR,
@@ -18,6 +19,7 @@ use crate::{
     lfm2_bidirectional_tiny::devices,
     pocket_tts_tiny::{KEPT_LATENTS, signed},
     speech_drawn::{Weight, drawn, samples_off_by},
+    speech_report::keeps_its_word,
 };
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/phonon_tiny");
@@ -175,6 +177,8 @@ async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
         let again = model.generate_speech(request(Some(voice), None)).await?;
         assert_eq!(said.bytes, again.bytes, "{voice}");
     }
+    let takes = keeps_its_word(&model, request(None, None)).await?;
+    assert_eq!(takes.reference_audio, SpeechOptionUse::Unused);
     for (request, message) in [
         (request(Some("nobody"), None), "unknown Phonon voice"),
         (request(None, Some("fr")), "speaks en, not `fr`"),

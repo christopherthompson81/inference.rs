@@ -36,7 +36,9 @@ pub use text::{Splitter, cleaned, ids, prepare};
 use crate::layers::Activation;
 use crate::mimi::linear;
 use crate::stack::StackCache;
-use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference};
+use crate::{
+    OptionUse, SpeechCapabilities, SpeechGenerationOutput, SpeechOptions, SpeechReference,
+};
 
 pub const WEIGHTS: &str = "model.safetensors";
 pub const TOKENIZER: &str = "tokenizer.json";
@@ -451,6 +453,37 @@ impl PocketTts {
                 names.join(", ")
             )
         })
+    }
+
+    /// What a request may ask of this checkpoint.
+    pub fn capabilities(&self) -> SpeechCapabilities {
+        let default = self.release.voice;
+        let default = self
+            .voices
+            .contains_key(default)
+            .then(|| default.to_string());
+        let hears = self.release.family == Family::PocketTts && self.codec.encodes();
+        SpeechCapabilities {
+            voice: match (&default, self.voices.is_empty()) {
+                (Some(_), _) => OptionUse::Optional,
+                (None, false) => OptionUse::Required,
+                (None, true) => OptionUse::Unused,
+            },
+            voices: self.voices.keys().cloned().collect(),
+            default_voice: default,
+            blends_voices: false,
+            invents_voice: false,
+            languages: self.release.languages.clone(),
+            reference_audio: match (hears, self.voices.is_empty()) {
+                (true, true) => OptionUse::Required,
+                (hears, _) => OptionUse::optional_if(hears),
+            },
+            reference_text: OptionUse::Unused,
+            instructions: OptionUse::Unused,
+            instruction_tags: Vec::new(),
+            speed: false,
+            seed: true,
+        }
     }
 
     /// Checks a request's options without generating.

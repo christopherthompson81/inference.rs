@@ -569,6 +569,14 @@ async fn each_owner_keeps_its_own_web_ui_jobs() -> anyhow::Result<()> {
         .as_str()
         .unwrap()
         .to_string();
+    // a reading saved again takes its new settings and keeps the clip it was given
+    let clip = "voice-0a1b2c3d-4.mp3";
+    let data = json!({"voice": "", "seed": 7, "clip": {"file": clip}, "clipText": "Hello."});
+    let again = json!({"id": id, "kind": "speech", "title": "hello", "data": data});
+    let (_, body) = status_and_body(&app, save(again, (clip, "ID3"), &alpha)).await?;
+    let kept: Value = serde_json::from_str(&body)?;
+    assert_eq!((&kept["id"], &kept["data"]), (&json!(id), &data), "{body}");
+    assert_eq!(kept["files"], json!(["speech.wav", clip]));
     for name in ["page.html", "page.svg", "../speech.wav"] {
         let status = status_and_body(&app, save(job.clone(), (name, "<x/>"), &alpha))
             .await?

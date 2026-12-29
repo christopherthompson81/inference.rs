@@ -31,7 +31,9 @@ pub use encoder::Encoder;
 use speaker::SpeakerEncoder;
 
 use crate::utils::{penalize, sample_token};
-use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference};
+use crate::{
+    OptionUse, SpeechCapabilities, SpeechGenerationOutput, SpeechOptions, SpeechReference,
+};
 
 pub const CONFIG: &str = "config.json";
 pub const WEIGHTS: &str = "model.safetensors";
@@ -181,6 +183,24 @@ impl Zonos3 {
 
     pub fn codec(&self) -> &Codec {
         &self.codec
+    }
+
+    /// What a request may ask of this checkpoint.
+    pub fn capabilities(&self) -> SpeechCapabilities {
+        SpeechCapabilities {
+            voice: OptionUse::optional_if(!self.voices.is_empty()),
+            voices: self.voices.keys().cloned().collect(),
+            default_voice: None,
+            blends_voices: false,
+            invents_voice: true,
+            languages: Vec::new(),
+            reference_audio: OptionUse::Optional,
+            reference_text: OptionUse::Unused,
+            instructions: OptionUse::Unused,
+            instruction_tags: Vec::new(),
+            speed: true,
+            seed: true,
+        }
     }
 
     /// Checks a request's options without generating.

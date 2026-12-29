@@ -22,7 +22,10 @@ use rand_isaac::Isaac64Rng;
 use tokenizers::Tokenizer;
 
 use crate::stack::StackCache;
-use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference, utils::sample_token};
+use crate::{
+    OptionUse, SpeechCapabilities, SpeechGenerationOutput, SpeechOptions, SpeechReference,
+    capabilities::names, utils::sample_token,
+};
 use codec::CodecDecoder;
 pub use config::CodecConfig;
 pub use config::Qwen3TtsConfig;
@@ -332,6 +335,45 @@ impl Qwen3Tts {
             instruction,
             reference,
         })
+    }
+
+    /// What a request may ask of this checkpoint.
+    pub fn capabilities(&self) -> SpeechCapabilities {
+        let kind = self.cfg.tts_model_type.as_str();
+        let clones = self.cloner.as_ref();
+        SpeechCapabilities {
+            voice: match kind {
+                CUSTOM_VOICE => OptionUse::Required,
+                _ => OptionUse::Unused,
+            },
+            voices: match kind {
+                CUSTOM_VOICE => names(self.speakers()),
+                _ => Vec::new(),
+            },
+            default_voice: None,
+            blends_voices: false,
+            invents_voice: kind == VOICE_DESIGN,
+            languages: self
+                .cfg
+                .talker_config
+                .codec_language_id
+                .keys()
+                .cloned()
+                .collect(),
+            reference_audio: match clones {
+                Some(_) => OptionUse::Required,
+                None => OptionUse::Unused,
+            },
+            reference_text: OptionUse::optional_if(clones.is_some_and(|c| c.encoder.is_some())),
+            instructions: match kind {
+                VOICE_DESIGN => OptionUse::Required,
+                CUSTOM_VOICE => OptionUse::optional_if(self.cfg.tts_model_size != SMALL_MODEL),
+                _ => OptionUse::Unused,
+            },
+            instruction_tags: Vec::new(),
+            speed: false,
+            seed: true,
+        }
     }
 
     /// Checks a request's options without generating.

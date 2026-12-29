@@ -17,6 +17,7 @@ use inference_tensor::{DType, safetensors};
 use crate::{
     lfm2_bidirectional_tiny::devices,
     speech_drawn::{Weight, clip, drawn, noise, samples_off_by, uniform},
+    speech_report::keeps_its_word,
     tiny_harness::control_tokens,
 };
 
@@ -360,6 +361,8 @@ async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
         said.content_type
     );
     assert!(!said.bytes.is_empty());
+    let takes = keeps_its_word(&model, request("English")).await?;
+    assert!(takes.languages.contains(&"english".to_string()));
     let refused = model.generate_speech(request("Tidal")).await;
     let refused = refused.err().map(|err| err.to_string()).unwrap_or_default();
     assert!(refused.contains("unknown language `Tidal`"), "{refused}");

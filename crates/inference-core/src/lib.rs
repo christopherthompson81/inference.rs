@@ -231,9 +231,9 @@ pub use inference_mcp::{
 };
 pub use inference_mcp::{McpClient, McpClientConfig, McpServerConfig, McpServerSource};
 pub use inference_models_speech::{
-    GeneratedMusic, Lfm2AudioSampling, MUSIC_STOPPED, MusicOptions, ProgressFn, ScoreMode,
-    SpeechGenerationConfig, SpeechOptions, SpeechReference, TimedText, Transcription,
-    TranscriptionOptions, TranscriptionProgress,
+    GeneratedMusic, Lfm2AudioSampling, MUSIC_STOPPED, MusicOptions, OptionUse, ProgressFn,
+    ScoreMode, SpeechCapabilities, SpeechGenerationConfig, SpeechOptions, SpeechReference,
+    TimedText, Transcription, TranscriptionOptions, TranscriptionProgress,
     diarization::{Diarization, DiarizationOptions, SpeakerSegment},
     parakeet::{PRESETS as ASR_QUANT_PRESETS, QuantPolicy as AsrQuantPolicy},
     qwen3_tts::Sampling as Qwen3TtsSampling,

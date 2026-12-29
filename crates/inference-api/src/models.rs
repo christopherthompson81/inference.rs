@@ -3,7 +3,8 @@
 use futures::future::BoxFuture;
 use inference_core::{
     InferenceRsError, ModelCategory as CoreModelCategory, ModelGenerationDefaults,
-    ModelStatus as CoreModelStatus, SupportedModality,
+    ModelStatus as CoreModelStatus, OptionUse, SpeechCapabilities as CoreSpeechCapabilities,
+    SupportedModality,
 };
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -13,6 +14,7 @@ use crate::{
     lora_routing::{DEFAULT_MODEL_ID, list_lora_adapter_models},
     openai::{
         GenerationDefaults, Modality, ModelCategory, ModelModalities, ModelObject, ModelObjects,
+        SpeechCapabilities, SpeechOptionUse,
     },
     types::SharedInferenceRsState,
 };
@@ -309,6 +311,7 @@ fn model_object(state: &SharedInferenceRsState, id: String) -> ModelObject {
         max_model_len: None,
         category: None,
         modalities: None,
+        speech: None,
         generation_defaults: None,
         default: None,
     }
@@ -329,7 +332,36 @@ fn describe_loaded(
         input: config.modalities.input.iter().map(modality).collect(),
         output: config.modalities.output.iter().map(modality).collect(),
     });
+    object.speech = config
+        .speech_capabilities
+        .as_deref()
+        .map(speech_capabilities);
     object.generation_defaults = config.generation_defaults.map(generation_defaults);
+}
+
+fn option_use(option: OptionUse) -> SpeechOptionUse {
+    match option {
+        OptionUse::Unused => SpeechOptionUse::Unused,
+        OptionUse::Optional => SpeechOptionUse::Optional,
+        OptionUse::Required => SpeechOptionUse::Required,
+    }
+}
+
+fn speech_capabilities(takes: &CoreSpeechCapabilities) -> SpeechCapabilities {
+    SpeechCapabilities {
+        voice: option_use(takes.voice),
+        voices: takes.voices.clone(),
+        default_voice: takes.default_voice.clone(),
+        blends_voices: takes.blends_voices,
+        invents_voice: takes.invents_voice,
+        languages: takes.languages.clone(),
+        reference_audio: option_use(takes.reference_audio),
+        reference_text: option_use(takes.reference_text),
+        instructions: option_use(takes.instructions),
+        instruction_tags: takes.instruction_tags.clone(),
+        speed: takes.speed,
+        seed: takes.seed,
+    }
 }
 
 fn category(category: &CoreModelCategory) -> ModelCategory {

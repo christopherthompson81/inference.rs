@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use inference_models_speech::{
-    Lfm2AudioSampling, SpeechGenerationOutput, SpeechOptions, kokoro::dsp::istft_same, mimi,
-    utils::sample_token,
+    Lfm2AudioSampling, OptionUse, SpeechCapabilities, SpeechGenerationOutput, SpeechOptions,
+    kokoro::dsp::istft_same, mimi, utils::sample_token,
 };
 use inference_nn::{
     device_map::DummyDeviceMapper,
@@ -835,6 +835,32 @@ impl Lfm2AudioSpeaker {
                     VOICES.join(", ")
                 )
             })
+    }
+
+    /// What a request may ask of this checkpoint.
+    pub fn capabilities(&self) -> SpeechCapabilities {
+        let names = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let (voices, languages) = match self.family {
+            Family::Lfm2 => (names(&VOICES), Vec::new()),
+            Family::Lfm3 { .. } => (
+                names(&lfm3_audio::script::VOICES),
+                names(&lfm3_audio::script::languages().collect::<Vec<_>>()),
+            ),
+        };
+        SpeechCapabilities {
+            voice: OptionUse::Optional,
+            default_voice: voices.first().cloned(),
+            voices,
+            blends_voices: false,
+            invents_voice: false,
+            languages,
+            reference_audio: OptionUse::Unused,
+            reference_text: OptionUse::Unused,
+            instructions: OptionUse::Unused,
+            instruction_tags: Vec::new(),
+            speed: false,
+            seed: true,
+        }
     }
 
     /// Checks a request's options without generating.

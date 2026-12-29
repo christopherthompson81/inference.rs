@@ -415,15 +415,45 @@ export async function transcribeStream(
   return reply;
 }
 
-/** Speech for `input`, as a WAV blob. */
-export async function speak(request: { model: string; input: string; voice?: string; speed?: number }): Promise<Blob> {
-  const response = await authedFetch(url("v1/audio/speech"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...request, response_format: "wav" }),
-  });
-  if (!response.ok) throw await failure(response);
-  return response.blob();
+export type OptionUse = "unused" | "optional" | "required";
+
+/** What a loaded speech model takes, each field named for the request's. */
+export interface SpeechCapabilities {
+  voice: OptionUse;
+  voices: string[];
+  /** The voice that speaks when neither a voice nor a language is asked for. */
+  default_voice?: string;
+  /** Several voices separated by commas are blended. */
+  blends_voices: boolean;
+  /** Given neither a voice nor a clip, the model makes a voice up for each request. */
+  invents_voice: boolean;
+  languages: string[];
+  reference_audio: OptionUse;
+  reference_text: OptionUse;
+  instructions: OptionUse;
+  /** The only words the instructions may hold; empty when they are free text. */
+  instruction_tags: string[];
+  speed: boolean;
+  seed: boolean;
+}
+
+/** What the speech model `id` takes; null when it is not loaded. */
+export const speechCapabilities = (id: string) =>
+  getJson<{ data: { id: string; speech?: SpeechCapabilities }[] }>("v1/models").then(
+    (reply) => reply.data.find((model) => model.id === id)?.speech ?? null,
+  );
+
+export interface SpeechRequest {
+  model: string;
+  input: string;
+  voice?: string;
+  speed?: number;
+  language?: string;
+  instructions?: string;
+  seed?: number;
+  /** A clip of the voice to clone, base64-encoded, and what it says. */
+  reference_audio?: string;
+  reference_text?: string;
 }
 
 export interface SpokenWord {
@@ -436,7 +466,7 @@ export interface SpokenWord {
 
 /** Speech for `input` as a WAV blob, with when each of its words is spoken. */
 export async function speakTimed(
-  request: { model: string; input: string; voice?: string; speed?: number },
+  request: SpeechRequest,
   signal?: AbortSignal,
 ): Promise<{ audio: Blob; duration: number; words: SpokenWord[] }> {
   const response = await authedFetch(url("v1/audio/speech"), {

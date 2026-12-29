@@ -8,6 +8,7 @@ use inference_nn::{attention, layers, ops, utils as nn_utils};
 mod bidirectional;
 mod bpe;
 mod bs1770;
+mod capabilities;
 pub mod chatterbox;
 pub mod cohere_asr;
 pub mod cohere_asr_v2;
@@ -39,6 +40,7 @@ pub mod whisper;
 pub mod yue2;
 pub mod zonos3;
 
+pub use capabilities::{OptionUse, SpeechCapabilities};
 pub use dia::{DiaConfig, DiaPipeline};
 pub use music::{GeneratedMusic, MUSIC_STOPPED, MusicOptions, Noise, ScoreMode, Stopped};
 pub use transcript::{
