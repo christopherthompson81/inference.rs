@@ -2335,10 +2335,12 @@ pub enum Norm {
     /// Equal parts of the features, each with its own norm.
     Split(Vec<Self>),
     PerHead {
+        // ones and zeros, in f32 as the affine part is, so the result rounds once
         bare: LayerNorm,
         // `(heads, 1, head_dim)`
         weight: Tensor,
         bias: Option<Tensor>,
+        stored_dtype: DType,
     },
     GroupedRms {
         // ones, `(width)`: the scale each run of features is normed with
@@ -2413,7 +2415,7 @@ impl Norm {
             } else {
                 vb.get((heads, head_dim), name)?
             };
-            table.unsqueeze(1)
+            table.unsqueeze(1)?.to_dtype(DType::F32)
         };
         Ok(Self::PerHead {
             weight: stored("weight")?,
@@ -2422,21 +2424,26 @@ impl Norm {
                 _ => Some(stored("bias")?),
             },
             bare: LayerNorm::new(
-                Tensor::ones(head_dim, vb.dtype(), vb.device())?,
-                Tensor::zeros(head_dim, vb.dtype(), vb.device())?,
+                Tensor::ones(head_dim, DType::F32, vb.device())?,
+                Tensor::zeros(head_dim, DType::F32, vb.device())?,
                 eps,
             ),
+            stored_dtype: vb.dtype(),
         })
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
-            Self::PerHead { bare, weight, bias } => {
-                let scaled = bare.forward(&xs.contiguous()?)?.broadcast_mul(weight)?;
+            Self::PerHead {
+                bare, weight, bias, ..
+            } => {
+                let wide = xs.contiguous()?.to_dtype(DType::F32)?;
+                let scaled = bare.forward(&wide)?.broadcast_mul(weight)?;
                 match bias {
-                    Some(bias) => scaled.broadcast_add(bias),
-                    None => Ok(scaled),
+                    Some(bias) => scaled.broadcast_add(bias)?,
+                    None => scaled,
                 }
+                .to_dtype(xs.dtype())
             }
             Self::GroupedRms { bare, weight, eps } => {
                 let width = bare.dim(0)?;
@@ -2570,10 +2577,16 @@ impl Norm {
             Self::Bare(_) | Self::BareRms(_) => {}
             Self::GroupedRms { weight, .. } => uvb.add_tensor("weight", weight.clone()),
             Self::Split(_) => unreachable!("each part goes under its own name"),
-            Self::PerHead { weight, bias, .. } => {
+            Self::PerHead {
+                weight,
+                bias,
+                stored_dtype,
+                ..
+            } => {
                 for (name, tensor) in [("weight", Some(weight)), ("bias", bias.as_ref())] {
                     if let Some(tensor) = tensor {
-                        uvb.add_tensor(name, tensor.squeeze(1).expect("one row a head"));
+                        let rows = tensor.squeeze(1).and_then(|t| t.to_dtype(*stored_dtype));
+                        uvb.add_tensor(name, rows.expect("one row a head"));
                     }
                 }
             }
@@ -4969,6 +4982,114 @@ mod tests {
         let xs = Tensor::new(&[[[[1f32, 3.]], [[8., 4.]]]], &device)?;
         let out = norm.forward(&xs)?.flatten_all()?.to_vec1::<f32>()?;
         assert_eq!(out, [-1., 1., 12., 17.]);
+        Ok(())
+    }
+
+    // 16-bit q/k norms stay within one rounding of the same norm in f64
+    fn check_per_head_norm_rounds_once(device: &Device) -> Result<()> {
+        const HEADS: usize = 8;
+        const TOKENS: usize = 40;
+        const HEAD_DIM: usize = 128;
+        const EPS: f64 = 1e-5;
+        const SLACK: f64 = 1.05;
+        // f32's own error, which counts where weight and bias cancel
+        const FLOOR: f64 = 2e-6;
+        let cpu = Device::Cpu;
+        let xs = Tensor::randn(0f32, 1., (1, HEADS, TOKENS, HEAD_DIM), &cpu)?;
+        let weight = Tensor::rand(0.5f32, 2., (HEADS, HEAD_DIM), &cpu)?;
+        let bias = Tensor::randn(0f32, 0.1, (HEADS, HEAD_DIM), &cpu)?;
+        for (dtype, half_ulp) in [
+            (DType::F16, f64::powi(2., -11)),
+            (DType::BF16, f64::powi(2., -8)),
+        ] {
+            let (xs, weight, bias) = (
+                xs.to_dtype(dtype)?,
+                weight.to_dtype(dtype)?,
+                bias.to_dtype(dtype)?,
+            );
+            let x = xs.to_dtype(DType::F64)?;
+            let x = x.broadcast_sub(&x.mean_keepdim(D::Minus1)?)?;
+            let std = (x.sqr()?.mean_keepdim(D::Minus1)? + EPS)?.sqrt()?;
+            let scaled = x
+                .broadcast_div(&std)?
+                .broadcast_mul(&weight.to_dtype(DType::F64)?.unsqueeze(1)?)?;
+            let biased = scaled.broadcast_add(&bias.to_dtype(DType::F64)?.unsqueeze(1)?)?;
+            for (kind, want) in [
+                (NormKind::LayerPerHead, biased),
+                (NormKind::LayerPerHeadNoBias, scaled),
+            ] {
+                let tensors = HashMap::from([
+                    ("weight".to_string(), weight.clone()),
+                    ("bias".to_string(), bias.clone()),
+                ]);
+                let vb = inference_quant::ShardedSafeTensors::wrap(tensors, dtype, device.clone());
+                let norm = Norm::per_head(kind, (HEADS, HEAD_DIM), EPS, vb)?;
+                let got = norm.forward(&xs.to_device(device)?)?;
+                assert_eq!(got.dtype(), dtype);
+                let got = got.to_device(&cpu)?.to_dtype(DType::F64)?;
+                let allowed = ((want.abs()? * (half_ulp * SLACK))? + FLOOR)?;
+                let worst = (got - &want)?.abs()?.div(&allowed)?.max_all()?;
+                let worst = worst.to_scalar::<f64>()?;
+                assert!(worst <= 1., "{kind:?} {dtype:?}: {worst} of one rounding");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn per_head_norm_rounds_once() -> Result<()> {
+        check_per_head_norm_rounds_once(&Device::Cpu)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn per_head_norm_on_cuda_rounds_once() -> Result<()> {
+        crate::skip_without_cuda!();
+        check_per_head_norm_rounds_once(&Device::new_cuda(0)?)
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn per_head_norm_on_metal_rounds_once() -> Result<()> {
+        let Ok(metal) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        check_per_head_norm_rounds_once(&metal)
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn per_head_norm_on_vulkan_rounds_once() -> Result<()> {
+        let Ok(vulkan) = Device::new_vulkan(0) else {
+            return Ok(());
+        };
+        check_per_head_norm_rounds_once(&vulkan)
+    }
+
+    // a checkpoint written from the loaded model carries the norms as they were stored
+    #[test]
+    fn a_per_head_norm_is_written_back_as_stored() -> Result<()> {
+        let device = Device::Cpu;
+        let weight = Tensor::new(&[[1.1f32, 0.3], [2.7, 3.9]], &device)?.to_dtype(DType::BF16)?;
+        let bias = Tensor::new(&[[0.7f32, 0.2], [1.3, 2.1]], &device)?.to_dtype(DType::BF16)?;
+        let tensors = HashMap::from([
+            ("weight".to_string(), weight.clone()),
+            ("bias".to_string(), bias.clone()),
+        ]);
+        let vb = inference_quant::ShardedSafeTensors::wrap(tensors, DType::BF16, device);
+        let norm = Norm::per_head(NormKind::LayerPerHead, (2, 2), 1e-5, vb)?;
+        let uvb = UnVarBuilder::new();
+        norm.add_residual(&uvb.pp("q_norm"));
+        let written: HashMap<_, _> = uvb.to_safetensors().into_iter().collect();
+        assert_eq!(written.len(), 2);
+        for (name, stored) in [("q_norm.weight", weight), ("q_norm.bias", bias)] {
+            let got = &written[name];
+            assert_eq!(got.dtype(), DType::BF16);
+            assert_eq!(
+                got.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                stored.to_dtype(DType::F32)?.to_vec2::<f32>()?
+            );
+        }
         Ok(())
     }
 
