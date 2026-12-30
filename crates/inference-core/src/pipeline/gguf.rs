@@ -2287,7 +2287,8 @@ impl Loader for GGUFLoader {
             let laid_out = match &self.mmproj_filenames {
                 Some(files) => {
                     let beside = super::paths::get_paths_gguf(request(files), None)?;
-                    let given = [&[path.clone()], beside.get_weight_filenames()].concat();
+                    let given =
+                        [std::slice::from_ref(path), beside.get_weight_filenames()].concat();
                     super::speech::given_layout(&given)
                 }
                 None => super::speech::local_layout(&path.to_string_lossy())?,

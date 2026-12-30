@@ -199,10 +199,8 @@ async fn a_kokoro_gguf_speaks_as_its_checkpoint() -> anyhow::Result<()> {
 fn off_by(ours: &[u8], theirs: &[u8]) -> (i32, i32) {
     assert_eq!(ours.len(), theirs.len());
     let read = |bytes: &[u8]| -> Vec<i32> {
-        let samples = bytes.chunks_exact(2);
-        samples
-            .map(|b| i16::from_le_bytes([b[0], b[1]]).into())
-            .collect()
+        let samples = bytes.as_chunks::<2>().0.iter();
+        samples.map(|b| i16::from_le_bytes(*b).into()).collect()
     };
     let (ours, theirs) = (read(ours), read(theirs));
     let off = ours.iter().zip(&theirs).map(|(a, b)| (a - b).abs());

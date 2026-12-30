@@ -364,10 +364,6 @@ impl File {
         self.get(key)?.to_f32()
     }
 
-    fn string(&self, key: &str) -> Result<&str> {
-        Ok(self.get(key)?.to_string()?)
-    }
-
     fn list<T>(&self, key: &str, read: fn(&Value) -> Result<T>) -> Result<Vec<T>> {
         self.get(key)?.to_vec()?.iter().map(read).collect()
     }

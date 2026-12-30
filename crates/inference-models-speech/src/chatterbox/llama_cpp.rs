@@ -110,6 +110,21 @@ const MMPROJ_RULES: [Rule; 11] = [
     named("a.cenc.", "cond_enc."),
 ];
 
+/// The edition a file is of, and the tokenizer it was converted from.
+pub fn tokenizer(
+    layout: &GgufLayout,
+    archive: &GgufArchive,
+) -> anyhow::Result<(Edition, Tokenizer)> {
+    let vocabulary = Vocabulary::read(archive)?;
+    let text = vocabulary.id(FIRST_SPEECH)?;
+    if std::ptr::eq(layout, &TURBO) {
+        let bpe = vocabulary.files(archive, text)?;
+        return Ok((Edition::Turbo, bpe.tokenizer()?));
+    }
+    let tokenizer = multilingual_tokenizer(&vocabulary, archive, text)?;
+    Ok((Edition::Multilingual, tokenizer))
+}
+
 /// What a Chatterbox is built from, out of its two files.
 pub fn parts(
     found: &Found,
@@ -135,13 +150,7 @@ pub fn parts(
             files.also(stored, published.to_string(), &rows)?;
         }
     }
-    let (edition, tokenizer) = if std::ptr::eq(found.layout, &TURBO) {
-        let bpe = vocabulary.files(&files.archive, text)?;
-        (Edition::Turbo, bpe.tokenizer()?)
-    } else {
-        let tokenizer = multilingual_tokenizer(&vocabulary, &files.archive, text)?;
-        (Edition::Multilingual, tokenizer)
-    };
+    let (edition, tokenizer) = tokenizer(found.layout, &files.archive)?;
     let s3gen = files.dense(DType::F32, device)?;
     Ok(Parts {
         edition,

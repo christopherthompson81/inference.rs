@@ -214,8 +214,8 @@ pub fn tiny_kokoro_llama_cpp(
     );
     for name in VOICES {
         let bytes = std::fs::read(checkpoint.join("voices").join(format!("{name}.bin")))?;
-        let values = bytes.chunks_exact(4);
-        let values = values.map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+        let values = bytes.as_chunks::<4>().0.iter();
+        let values = values.map(|b| f32::from_le_bytes(*b));
         let rows = Tensor::from_vec(values.collect(), (VOICE_ROWS, VOICE_DIM), &Device::Cpu)?;
         rest.insert(format!("voice.{name}"), rows);
     }

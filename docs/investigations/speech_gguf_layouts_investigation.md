@@ -29,3 +29,30 @@ served on the CPU, four requests (three voices, one at speed 1.3, one by phoneme
   original rounded to F16 in the same tensors: correlation 0.99997 to 0.99999, relative error 0.5 to 0.8%.
 
 Implication: the layout is right; the first difference is the file's F16 rounding.
+
+## Run 3 - 2026-12-30 17:12 (Chatterbox and Turbo: do the real pairs speak?)
+
+Question: do the converted token tables, heads, rebuilt tokenizer and ready-made voice give speech? Command: `serve` on
+each pair, a sentence per language, transcribed by Whisper small.
+
+| Files | Device | Voice | Heard |
+|---|---|---|---|
+| multilingual BF16 | 5080 | built in | en, fr, de, zh; one word off in fr and in de |
+| multilingual Q8_0 | 5080 | clip | en, de, zh; two words off in fr |
+| multilingual Q8_0 | 3090 | built in | en, fr, de, zh exactly |
+| multilingual Q8_0 | CPU | clip | en |
+| Turbo BF16, Q8_0 | 5080 | built in | en, exactly |
+| Turbo BF16 | 5080 | clip | en, exactly |
+
+About 0.6 s for 3 s of speech on either GPU, 15 s on the CPU. Kokoro on the 3090 is as far from the original as on the CPU
+(correlation 0.996 to 0.999). Not run on Vulkan with the real files. The authors' own Chatterbox was not run beside these:
+its weights were not downloaded, so the evidence is Run 1's tensors, the tiny pairs (the same bytes as their checkpoints)
+and this.
+
+The multilingual pair was converted with an older tokenizer file of the authors'. After our text step (lowercase, NFKD)
+only three characters differ, the signs of the rupee and the euro and the flat: they are put back at their published ids.
+With that, twelve texts in as many languages give the same ids as the published tokenizers, Turbo's too.
+
+Dead ends: the speech tables were first cut at a fixed 8,194 or 6,563 rows, which the tiny models do not have; the file's own
+vocabulary says where the speech begins. Kokoro's tiny pair is off by 2 of 32,767 at most: the converter adds the token type
+into the positions, so the three embeddings add in another order.
