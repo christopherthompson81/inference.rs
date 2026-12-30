@@ -18,7 +18,7 @@ export interface Slot {
   defaultContext?: number;
   /** Takes only models that answer decisions, or with false only ones that do not. */
   decision?: boolean;
-  /** Of the embedding models a server started with, takes only those that rerank, or with false only ones that do not. */
+  /** Takes only models that rerank, or with false only ones that do not. */
   reranks?: boolean;
   /** Offers the projector beside a GGUF, which `chat` does too. */
   projector?: boolean;
@@ -267,10 +267,8 @@ class ManagerStore {
   served = $state<ManagedModel[]>([]);
   /** The served models that answer decisions, whatever their kind. */
   deciders = $state<string[]>([]);
-  /** Whether each served embedding model asked so far reranks, by `serving`. */
-  private rerankers = $state<Record<string, boolean>>({});
-  // each is asked once, even when the answer was an error, or every poll would ask again
-  private asked = new Set<string>();
+  /** What each loaded embedding model does, by its id. */
+  private embedders = $state<Record<string, manager.EmbeddingCapabilities>>({});
   inventory = $state<Inventory | null>(null);
   inventoryError = $state<string | null>(null);
   scanning = $state(false);
@@ -299,10 +297,11 @@ class ManagerStore {
   async refresh() {
     const sent = ++this.refreshes;
     try {
-      const [served, deciders] = await Promise.all([manager.servedModels(), manager.decisionModels()]);
+      const [served, cards] = await Promise.all([manager.servedModels(), manager.modelCards()]);
       if (sent !== this.refreshes) return;
       this.served = served;
-      this.deciders = [...deciders.keys()];
+      this.deciders = cards.filter((card) => card.decision).map((card) => card.id);
+      this.embedders = Object.fromEntries(cards.flatMap((card) => (card.embedding ? [[card.id, card.embedding]] : [])));
     } catch {
       // a server without the manager serves no slots
     }
@@ -429,24 +428,14 @@ class ManagerStore {
     );
   }
 
-  /** Whether a served embedding model reranks; undefined until `learnRerankers` asked it. */
-  reranks(model: ManagedModel): boolean | undefined {
-    return this.rerankers[serving(model)];
+  /** What a loaded embedding model does, as its card says. */
+  embedding(model: ManagedModel): manager.EmbeddingCapabilities | undefined {
+    return this.embedders[model.model_id];
   }
 
-  /** Asks each loaded embedding model not asked before whether it reranks, as nothing the server lists says so. */
-  async learnRerankers() {
-    for (const model of this.served) {
-      const key = serving(model);
-      if (model.kind !== "embedding" || model.status !== "loaded" || this.deciders.includes(model.model_id)) continue;
-      if (this.asked.has(key)) continue;
-      this.asked.add(key);
-      try {
-        this.rerankers[key] = await manager.reranks(model.model_id);
-      } catch (e) {
-        console.error(`Failed to ask whether ${model.model_id} reranks:`, e);
-      }
-    }
+  /** Whether a served embedding model reranks; undefined when neither its card nor the inventory says, as when unloaded. */
+  reranks(model: ManagedModel): boolean | undefined {
+    return this.embedding(model)?.reranks ?? (model.source ? this.entry(model.source)?.reranker : undefined);
   }
 
   /** The id a request to the slot's model names. */
@@ -574,6 +563,7 @@ function steerFields(vectors: manager.ControlVectors | undefined): Partial<SlotF
 export function fits(slot: SlotId, model: InventoryModel): boolean {
   const spec: Slot = SLOTS[slot];
   if (model.kind == null || (spec.decision !== undefined && model.decision !== spec.decision)) return false;
+  if (spec.reranks !== undefined && model.reranker !== spec.reranks) return false;
   if (spec.kinds.includes(model.kind)) return true;
   return spec.visionGguf === true && model.kind === "text" && model.projectors.length > 0;
 }

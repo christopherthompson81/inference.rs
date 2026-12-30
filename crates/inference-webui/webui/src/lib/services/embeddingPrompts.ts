@@ -1,3 +1,5 @@
+import type { EmbeddingCapabilities } from "./manager";
+
 /** What goes before a text; `task` instead names a task adapter, whose instruction the server adds itself. */
 export interface Side {
   prefix: string;
@@ -139,3 +141,43 @@ export const familyOf = (names: string[]): PromptFamily | undefined => {
 };
 
 export const NO_PROMPT: PromptUse = { label: "Nothing added", query: { prefix: "" }, item: { prefix: "" } };
+
+/** What a model's own settings offer to put before a text, and the use its plainly named ones make. */
+export interface OwnPrompts {
+  choices: { name: string; side: Side }[];
+  /** Null when no name says which side it is for */
+  use: PromptUse | null;
+}
+
+// the words left of a name such as `search_query` or `retrieval.passage` once the ones for searching are taken out
+const SEARCHING = ["search", "retrieval"];
+const QUERY_NAMES = ["query", "queries"];
+const ITEM_NAMES = ["document", "documents", "passage", "passages", "corpus"];
+
+function sideNamed(names: string[]): (name: string) => boolean {
+  return (name) => {
+    const words = name.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word !== "" && !SEARCHING.includes(word));
+    return words.length === 1 && names.includes(words[0]);
+  };
+}
+
+/** The prompts and tasks the loaded model lists itself; null when it lists none, or only empty ones. */
+export function ownPrompts({ prompts, tasks }: EmbeddingCapabilities): OwnPrompts | null {
+  // a prompt that shares a task's name is the one the server adds for the task, which would then go in twice
+  const choices = [
+    ...tasks.map((task) => ({ name: task, side: { prefix: "", task } })),
+    ...Object.entries(prompts)
+      .filter(([name, prefix]) => prefix !== "" && !tasks.includes(name))
+      .map(([name, prefix]) => ({ name, side: { prefix } })),
+  ];
+  if (choices.length === 0) return null;
+  const query = choices.find(({ name }) => sideNamed(QUERY_NAMES)(name));
+  const item = choices.find(({ name }) => sideNamed(ITEM_NAMES)(name));
+  const nothing: Side = { prefix: "" };
+  const use = query || item ? { label: "Search", query: query?.side ?? nothing, item: item?.side ?? nothing } : null;
+  return { choices, use };
+}
+
+/** The name of the model's own prompt a side puts in, if it is one of them. */
+export const nameOfSide = (own: OwnPrompts, side: Side): string | undefined =>
+  own.choices.find(({ side: other }) => other.prefix === side.prefix && (other.task ?? "") === (side.task ?? ""))?.name;

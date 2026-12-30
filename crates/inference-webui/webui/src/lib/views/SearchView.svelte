@@ -6,7 +6,7 @@
   import { jobsStore } from "../stores/jobs.svelte";
   import { baseName, displayName, managerStore, serving } from "../stores/manager.svelte";
   import { embed, modelMedia, rerank, type ManagedModel } from "../services/manager";
-  import { familyOf, NO_PROMPT, PROMPT_FAMILIES, type PromptUse, type Side } from "../services/embeddingPrompts";
+  import { familyOf, nameOfSide, NO_PROMPT, ownPrompts, PROMPT_FAMILIES, type PromptUse, type Side } from "../services/embeddingPrompts";
   import {
     inputKey,
     inputOf,
@@ -105,14 +105,9 @@
   let embedder = $derived(managerStore.servedIn("embedding"));
   let reranker = $derived(managerStore.servedIn("reranker"));
   let embedderServed = $derived(embedder && embedder.status === "loaded" ? serving(embedder) : "");
-  // a model in the wrong slot, as its answer to a request said
+  // a model in the wrong slot, as one loaded from a repository may be
   let embedderReranks = $derived(embedder !== undefined && managerStore.reranks(embedder) === true);
   let rerankerRefuses = $derived(reranker !== undefined && managerStore.reranks(reranker) === false);
-
-  $effect(() => {
-    void managerStore.served;
-    void managerStore.learnRerankers();
-  });
 
   $effect(() => {
     const id = embedderServed && embedder?.model_id;
@@ -142,14 +137,19 @@
 
   let family = $derived(familyOf(namesOf(embedder)));
   let families = $derived(family ? [family, ...PROMPT_FAMILIES.filter((other) => other !== family)] : PROMPT_FAMILIES);
+  let does = $derived(embedder ? managerStore.embedding(embedder) : undefined);
+  let listed = $derived(does ? ownPrompts(does) : null);
+  // the model's own prompts go before the ones known for its family
+  let followed = $derived(form.format === null ? (listed?.use ?? null) : null);
   let chosen = $derived.by(() => {
+    if (followed) return null;
     if (form.format === null) return family ? { family, use: family.uses[0] } : null;
     const from = PROMPT_FAMILIES.find((other) => form.format!.startsWith(`${other.name}/`));
     const use = from?.uses.find((other) => form.format === `${from.name}/${other.label}`);
     return from && use ? { family: from, use } : null;
   });
-  let prompt = $derived(form.own ?? chosen?.use ?? NO_PROMPT);
-  let withTasks = $derived(form.own !== null || prompt.query.task !== undefined || prompt.item.task !== undefined);
+  let prompt = $derived(form.own ?? followed ?? chosen?.use ?? NO_PROMPT);
+  let withTasks = $derived(prompt.query.task !== undefined || prompt.item.task !== undefined);
   let formatChoice = $derived(form.own ? OWN : (form.format ?? FOLLOW));
 
   function pickFormat(value: string) {
@@ -166,6 +166,18 @@
     own[side] = { ...own[side], ...change };
     form.own = own;
   }
+
+  // which of the model's own prompts a side puts in, or that it puts in none or another
+  function pickOwn(side: "query" | "item", name: string) {
+    const picked = listed?.choices.find((choice) => choice.name === name)?.side ?? NO_PROMPT[side];
+    editPrompt(side, { prefix: picked.prefix, task: picked.task });
+  }
+  function ownOf(side: Side): string {
+    return (listed && nameOfSide(listed, side)) ?? (side.prefix === "" && !side.task ? NOTHING : OWN);
+  }
+  const usedNames = $derived(
+    (["query", "item"] as const).map((side) => ownOf(prompt[side])).filter((name) => name !== NOTHING && name !== OWN),
+  );
 
   let wrongMedia = $derived.by(() => {
     if (!takes) return "";
@@ -447,7 +459,13 @@
           <div class="flex flex-wrap items-center gap-3">
             <h3 class={heading}>Prompts</h3>
             <select class="{field} py-1 text-xs" aria-label="Prompt format" value={formatChoice} onchange={(e) => pickFormat(e.currentTarget.value)} disabled={busy}>
-              <option value={FOLLOW}>{family ? `The model's: ${family.name}, ${family.uses[0].label.toLowerCase()}` : "None known for this model"}</option>
+              <option value={FOLLOW}>{listed?.use
+                  ? "The model's own, for a search"
+                  : family
+                    ? `Known for ${family.name}: ${family.uses[0].label.toLowerCase()}`
+                    : listed
+                      ? "The model's own: pick one for each side"
+                      : "None known for this model"}</option>
               <option value={NOTHING}>Nothing added</option>
               <option value={OWN}>Your own</option>
               {#each families as other (other.name)}
@@ -456,15 +474,33 @@
                 </optgroup>
               {/each}
             </select>
-            {#if chosen && !form.own}
-              <a class="text-xs text-gray-600 underline hover:text-blue-600 dark:text-gray-300" href={chosen.family.source} target="_blank" rel="noreferrer">From its model card</a>
-            {:else if !family && !form.own && form.format === null}
+            {#if followed && !form.own}
+              <span class="text-xs text-gray-500">From the model's own files: {usedNames.join(", ")}</span>
+            {:else if chosen && !form.own}
+              <a class="text-xs text-gray-600 underline hover:text-blue-600 dark:text-gray-300" href={chosen.family.source} target="_blank" rel="noreferrer">From the card of {chosen.family.name}</a>
+            {:else if listed && !form.own && form.format === null}
+              <span class="text-xs text-gray-500">No name in the model's own list says which side it is for</span>
+            {:else if !form.own && form.format === null}
               <span class="text-xs text-gray-500">Many models rank worse without the prompts their model card gives</span>
             {/if}
           </div>
           <div class="grid gap-2 sm:grid-cols-2">
             {#each [["query", "Before the query"], ["item", "Before each item's text"]] as const as [side, label] (side)}
               <div class="flex min-w-0 flex-col gap-1">
+                {#if listed}
+                  {@const own = ownOf(prompt[side])}
+                  <select
+                    class="{field} py-1 text-xs"
+                    aria-label="The model's own prompt {side === 'query' ? 'for the query' : 'for the items'}"
+                    value={own}
+                    onchange={(e) => pickOwn(side, e.currentTarget.value)}
+                    disabled={busy}
+                  >
+                    <option value={NOTHING}>None of the model's own</option>
+                    {#if own === OWN}<option value={OWN}>As written below</option>{/if}
+                    {#each listed.choices as { name } (name)}<option value={name}>{name}</option>{/each}
+                  </select>
+                {/if}
                 <label class="flex flex-col gap-1">
                   <span class={caption}>{label}</span>
                   <textarea
