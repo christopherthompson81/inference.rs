@@ -54,6 +54,20 @@ const SPECULATIVE_LOGPROB_TOLERANCE: f32 = 0.06;
 const GPU_STEP_LOGPROB_TOLERANCE: f32 = 0.25;
 // the same on Vulkan in f32 (its caches f16)
 const VULKAN_STEP_LOGPROB_TOLERANCE: f32 = 0.02;
+// the same on the CPU, with the steps ties may move over CPU_PROMPTS: over 16 prompts on ARM they moved 2 of 192 in
+// BF16 and 7 in F16 (by up to 3.8), and the other steps reached 7e-4 in F32, 0.035 in BF16 and 0.24 in F16
+const CPU_STEP_LOGPROB_TOLERANCES: [(ModelDType, f32, usize); 3] = [
+    (ModelDType::F32, 2e-3, 0),
+    (ModelDType::BF16, 0.1, 4),
+    (ModelDType::F16, 0.25, 4),
+];
+// and on the exact CPU: ties moved 2 steps in F16 (and one the step after), and the others reached 0.036 in BF16
+const EXACT_CPU_STEP_LOGPROB_TOLERANCES: [(ModelDType, f32, usize); 3] = [
+    (ModelDType::F32, 2e-3, 0),
+    (ModelDType::BF16, 0.1, 4),
+    (ModelDType::F16, 0.1, 4),
+];
+const CPU_PROMPTS: usize = 4;
 // prefill scoring a sparse model's decode: a near tie in a row's kept blocks, broken one way by the prompt's arithmetic
 // and the other by decode's, moves that one step (a fault moves most): one such step, and one more each this many
 const MAX_TIED_STEPS: usize = 1;
@@ -279,7 +293,22 @@ fn tiny_flash_next_shaped(
 
 // the CUDA recurrence kernels take f16/bf16
 async fn paged_prefix_model(checkpoint: &tempfile::TempDir) -> anyhow::Result<Model> {
-    Ok(TextModelBuilder::new(checkpoint.path().to_string_lossy())
+    prefix_model(TextModelBuilder::new(checkpoint.path().to_string_lossy())).await
+}
+
+// On the CPU but for CUDA: Metal snapshots a prompt's end alone, which `long_prompt`'s partial last block cannot reuse
+async fn restoring_prefix_model(checkpoint: &tempfile::TempDir) -> anyhow::Result<Model> {
+    let builder = TextModelBuilder::new(checkpoint.path().to_string_lossy());
+    prefix_model(if on_cuda() {
+        builder
+    } else {
+        builder.with_force_cpu()
+    })
+    .await
+}
+
+async fn prefix_model(builder: TextModelBuilder) -> anyhow::Result<Model> {
+    Ok(builder
         .with_dtype(ModelDType::BF16)
         .with_prefix_cache_n(Some(PREFIX_CACHE_SEQS))
         .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
@@ -296,8 +325,13 @@ fn on_metal() -> bool {
 }
 
 fn gathered_prefill_prompt() -> Vec<u32> {
+    strided_prompt(0)
+}
+
+fn strided_prompt(variant: usize) -> Vec<u32> {
+    let stride = LONG_PROMPT_STRIDE + 2 * variant;
     (0..GATHERED_PREFILL_PROMPT_LEN)
-        .map(|i| (3 + i * LONG_PROMPT_STRIDE % (VOCAB - 3)) as u32)
+        .map(|i| (3 + (i * stride + variant) % (VOCAB - 3)) as u32)
         .collect()
 }
 
@@ -379,17 +413,64 @@ async fn flash_next_decode_matches_prefill_scoring() -> anyhow::Result<()> {
 // the device: both score the generated tokens alike.
 async fn flash_next_gathered_prefill_scores_as_decode() -> anyhow::Result<()> {
     let checkpoint = tiny_flash_next_shaped(SPARSE_BUDGET, false, &QWEN4_SHAPE)?;
-    let builder = TextModelBuilder::new(checkpoint.path().to_string_lossy())
-        .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?);
-    let builder = if on_cuda() || on_metal() {
-        builder.with_dtype(ModelDType::BF16)
-    } else {
-        builder.with_dtype(ModelDType::F32).with_force_cpu()
-    };
-    let model = builder.build().await?;
-    let prompt = gathered_prefill_prompt();
-    let (decoded, _) = complete(&model, &prompt, GENERATED).await?;
-    let mut tokens = prompt.clone();
+    if !(on_cuda() || on_metal()) {
+        return cpu_gathered_prefill_scores_as_decode(&checkpoint, &CPU_STEP_LOGPROB_TOLERANCES)
+            .await;
+    }
+    let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+        .with_dtype(ModelDType::BF16)
+        .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+        .build()
+        .await?;
+    let (decoded, prefilled) = decode_and_prefill(&model, &gathered_prefill_prompt()).await?;
+    prefill_tracks_decode(
+        "gathered",
+        &decoded,
+        &prefilled,
+        GPU_STEP_LOGPROB_TOLERANCE,
+        tied_steps(decoded.len()),
+    )
+}
+
+// The same on the exact CPU, whose float caches keep vLLM's layout where the default's hold whole rows.
+#[tokio::test]
+async fn flash_next_exact_cpu_gathered_prefill_scores_as_decode() -> anyhow::Result<()> {
+    crate::deepseek_v4_published_tiny::exact_cpu();
+    let checkpoint = tiny_flash_next_shaped(SPARSE_BUDGET, false, &QWEN4_SHAPE)?;
+    cpu_gathered_prefill_scores_as_decode(&checkpoint, &EXACT_CPU_STEP_LOGPROB_TOLERANCES).await
+}
+
+// Several prompts' steps together, so the few that near ties move stand apart from a fault's many.
+async fn cpu_gathered_prefill_scores_as_decode(
+    checkpoint: &tempfile::TempDir,
+    tolerances: &[(ModelDType, f32, usize)],
+) -> anyhow::Result<()> {
+    for &(dtype, tolerance, tied) in tolerances {
+        let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
+            .with_force_cpu()
+            .with_dtype(dtype)
+            .with_paged_attn(inference::PagedAttentionMetaBuilder::default().build()?)
+            .build()
+            .await?;
+        let (mut decoded, mut prefilled) = (Vec::new(), Vec::new());
+        for variant in 0..CPU_PROMPTS {
+            let (steps, scores) = decode_and_prefill(&model, &strided_prompt(variant)).await?;
+            decoded.extend(steps);
+            prefilled.extend(scores);
+        }
+        let path = format!("gathered {dtype}");
+        prefill_tracks_decode(&path, &decoded, &prefilled, tolerance, tied)?;
+    }
+    Ok(())
+}
+
+// A greedy completion's tokens as decode scored them, and as one prefill of the whole sequence does
+async fn decode_and_prefill(
+    model: &Model,
+    prompt: &[u32],
+) -> anyhow::Result<(traces::Trace, Vec<Option<f32>>)> {
+    let (decoded, _) = complete(model, prompt, GENERATED).await?;
+    let mut tokens = prompt.to_vec();
     tokens.extend(decoded.iter().map(|(token, _)| *token));
     let scored = model
         .prompt_logits(PromptLogitsRequest {
@@ -402,21 +483,22 @@ async fn flash_next_gathered_prefill_scores_as_decode() -> anyhow::Result<()> {
             audio: Vec::new(),
         })
         .await?;
-    prefill_tracks_decode(
-        "gathered",
-        &decoded,
-        &scored.token_logprobs[prompt.len()..],
-        GPU_STEP_LOGPROB_TOLERANCE,
-    )
+    Ok((decoded, scored.token_logprobs[prompt.len()..].to_vec()))
 }
 
-// Each generated token's prefill score against its decode one: within `tolerance` but for a few isolated steps
-// (MAX_TIED_STEPS, more on a long decode), and the median within it too.
+// How many of `steps` near ties may move
+fn tied_steps(steps: usize) -> usize {
+    MAX_TIED_STEPS + steps / STEPS_PER_TIE
+}
+
+// Each generated token's prefill score against its decode one: within `tolerance` but for at most `tied` steps, and
+// the median within it too.
 fn prefill_tracks_decode(
     path: &str,
     decoded: &[(u32, f32)],
     prefilled: &[Option<f32>],
     tolerance: f32,
+    tied: usize,
 ) -> anyhow::Result<()> {
     let mut gaps: Vec<f32> = decoded
         .iter()
@@ -438,7 +520,7 @@ fn prefill_tracks_decode(
     gaps.sort_by(f32::total_cmp);
     let median = gaps[gaps.len() / 2];
     anyhow::ensure!(
-        apart <= MAX_TIED_STEPS + gaps.len() / STEPS_PER_TIE && median < tolerance,
+        apart <= tied && median < tolerance,
         "{path}: {apart} steps past {tolerance}, median gap {median} (decode/prefill: {})",
         report()
     );
@@ -501,6 +583,7 @@ async fn vulkan_prefill_scores_as_decode(shape: &TinyShape) -> anyhow::Result<()
             &decoded,
             &scored.token_logprobs[prompt.len()..],
             tolerance,
+            tied_steps(decoded.len()),
         )?;
     }
     Ok(())
@@ -1787,11 +1870,8 @@ async fn flash_next_autotuned_mtp_varies_its_depth_and_keeps_greedy_output() -> 
 
 // A repeated prompt restores PLE's state with the recurrent snapshot and decodes as the cold run did.
 async fn flash_next_prefix_hit_restores_the_ple_state() -> anyhow::Result<()> {
-    if !cfg!(feature = "cuda") {
-        return Ok(());
-    }
     let checkpoint = tiny_flash_next(DENSE_BUDGET)?;
-    let model = paged_prefix_model(&checkpoint).await?;
+    let model = restoring_prefix_model(&checkpoint).await?;
     let prompt = long_prompt();
     let (first, first_cached) = complete(&model, &prompt, GENERATED).await?;
     let (second, second_cached) = complete(&model, &prompt, GENERATED).await?;
@@ -1809,14 +1889,11 @@ async fn flash_next_prefix_hit_restores_the_ple_state() -> anyhow::Result<()> {
 // Past QSA's budget a prefix hit restores the indexer's pooled keys with their pages and decodes as the cold run did,
 // and the selection changes what the dense budget decodes.
 async fn flash_next_sparse_prefix_hit_restores_the_indexer_keys() -> anyhow::Result<()> {
-    if !cfg!(feature = "cuda") {
-        return Ok(());
-    }
     let prompt = long_prompt();
     let mut traces = Vec::new();
     for budget in [SPARSE_BUDGET, DENSE_BUDGET] {
         let checkpoint = tiny_flash_next(budget)?;
-        let model = paged_prefix_model(&checkpoint).await?;
+        let model = restoring_prefix_model(&checkpoint).await?;
         let (first, first_cached) = complete(&model, &prompt, GENERATED).await?;
         let (second, second_cached) = complete(&model, &prompt, GENERATED).await?;
         anyhow::ensure!(

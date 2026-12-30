@@ -280,6 +280,7 @@ inference_tensor::gpu_cases!(
         cast_then_scale_rms_norms_on_cuda_match_the_composite,
         cuda_decode_qk_norm_rope_matches_its_verify_rows,
         cuda_add_rms_norm_matches_separate_ops,
+        cuda_afq_gathers_match_the_exact_products,
         cuda_async_top1_device_and_host_tokens_match,
         cuda_async_top1_marks_nan_token_invalid,
         cuda_async_top1_queues_two_submissions_and_reuses_slots,
@@ -1228,6 +1229,7 @@ inference_tensor::gpu_cases!(
         vulkan_fp8_checkpoint_linears_keep_e4m3,
         vulkan_isq_mxfp4_runs_on_the_device_and_round_trips_uqff,
         vulkan_afq_linears_match_the_cpu,
+        vulkan_afq_gathers_match_the_exact_products,
         vulkan_bnb_dequantization_matches_the_cpu,
         vulkan_hqq_codes_match_the_cpu,
         vulkan_fp8_kernels_decode_every_e4m3_value,
@@ -4128,4 +4130,188 @@ fn checkpoint_nvfp4_experts_case(gpu: &Device) -> inference_tensor::Result<()> {
     }
     assert!(errors.iter().all(|&(_, e)| e < TOLERANCE), "{errors:?}");
     Ok(())
+}
+
+// AFQ experts packed from known codes: `[experts, out, cols]`, a scale and an offset a group, a bias an output
+struct PackedExperts {
+    layer: inference_quant::AfqLayer,
+    // the f64 weights and biases the codes stand for
+    weights: Vec<f64>,
+    biases: Vec<f64>,
+    out: usize,
+    cols: usize,
+}
+
+const AFQ_EXPERTS: usize = 5;
+// batch, tokens, experts a token
+const AFQ_ROUTED: (usize, usize, usize) = (2, 3, 2);
+// a token that names expert 1 twice, and none that names expert 3
+const AFQ_ROUTES: [u32; 12] = [4, 0, 1, 1, 0, 2, 2, 4, 0, 1, 4, 2];
+
+// a fixed scramble of `i`
+fn scrambled(i: usize) -> u32 {
+    ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33) as u32
+}
+
+// 201 values in steps of `step`, exact in every float dtype for a power of two
+fn stepped(
+    shape: &[usize],
+    seed: usize,
+    step: f32,
+    dtype: DType,
+    device: &Device,
+) -> inference_tensor::Result<Tensor> {
+    let values = (0..shape.iter().product())
+        .map(|i| ((scrambled(i * 31 + seed) % 201) as f32 - 100.0) * step)
+        .collect::<Vec<_>>();
+    Tensor::from_vec(values, shape, device)?.to_dtype(dtype)
+}
+
+fn host_f64(t: &Tensor) -> inference_tensor::Result<Vec<f64>> {
+    let values = t.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+    let values = values.flatten_all()?.to_vec1::<f32>()?;
+    Ok(values.into_iter().map(f64::from).collect())
+}
+
+impl PackedExperts {
+    fn new(
+        (bits, group): (inference_quant::AfqBits, inference_quant::AfqGroupSize),
+        (out, cols): (usize, usize),
+        with_bias: bool,
+        dtype: DType,
+        device: &Device,
+    ) -> inference_tensor::Result<Self> {
+        const WORD: usize = u32::BITS as usize;
+        let (width, g) = (bits as usize, group as usize);
+        let rows = AFQ_EXPERTS * out;
+        let words = cols * width / WORD;
+        let codes = (0..rows * cols)
+            .map(|i| scrambled(i) & ((1 << width) - 1))
+            .collect::<Vec<_>>();
+        // a row's codes back to back, the lowest bits first
+        let mut packed = vec![0u32; rows * words];
+        for (i, code) in codes.iter().enumerate() {
+            for bit in 0..width {
+                let at = i % cols * width + bit;
+                packed[i / cols * words + at / WORD] |= ((code >> bit) & 1) << (at % WORD);
+            }
+        }
+        let groups = [AFQ_EXPERTS, out, cols / g];
+        let scales = stepped(&groups, 1, 1.0 / 1024.0, dtype, device)?;
+        let offsets = stepped(&groups, 2, 1.0 / 256.0, dtype, device)?;
+        let bias = stepped(&[AFQ_EXPERTS, out], 3, 1.0 / 64.0, dtype, device)?;
+        let (host_scales, host_offsets) = (host_f64(&scales)?, host_f64(&offsets)?);
+        Ok(Self {
+            weights: codes
+                .iter()
+                .enumerate()
+                .map(|(i, &code)| host_offsets[i / g] + f64::from(code) * host_scales[i / g])
+                .collect(),
+            biases: if with_bias {
+                host_f64(&bias)?
+            } else {
+                vec![0.0; rows]
+            },
+            layer: inference_quant::AfqLayer::from_parts(
+                Tensor::from_vec(packed, (AFQ_EXPERTS, out, words), device)?,
+                scales,
+                offsets,
+                with_bias.then_some(bias),
+                bits,
+                group,
+            ),
+            out,
+            cols,
+        })
+    }
+
+    // each route's outputs for its row of `x` (`k` rows a token, or one its experts share), with the terms' summed size
+    fn products(&self, x: &[f64]) -> Vec<(f64, f64)> {
+        let shared = AFQ_ROUTES.len() * self.cols / x.len();
+        let mut products = Vec::with_capacity(AFQ_ROUTES.len() * self.out);
+        for (slot, &expert) in AFQ_ROUTES.iter().enumerate() {
+            let x = &x[slot / shared * self.cols..][..self.cols];
+            for row in (expert as usize * self.out..).take(self.out) {
+                let terms = x.iter().zip(&self.weights[row * self.cols..]);
+                let start = (self.biases[row], self.biases[row].abs());
+                products.push(terms.fold(start, |(sum, size), (x, w)| {
+                    (sum + x * w, size + (x * w).abs())
+                }));
+            }
+        }
+        products
+    }
+}
+
+// every width, group and dtype: each token's row through the experts its ids name, in each shape callers pass
+fn afq_gathers_match_the_exact_products(device: &Device) -> inference_tensor::Result<()> {
+    use inference_quant::{AfqBits, AfqGroupSize};
+    let (b, s, k) = AFQ_ROUTED;
+    let dtypes = [
+        (DType::F32, f64::from(f32::EPSILON)),
+        (DType::BF16, half::bf16::EPSILON.to_f64()),
+        (DType::F16, half::f16::EPSILON.to_f64()),
+    ];
+    let quants = [
+        AfqBits::Two,
+        AfqBits::Three,
+        AfqBits::Four,
+        AfqBits::Six,
+        AfqBits::Eight,
+    ]
+    .into_iter()
+    .flat_map(|bits| {
+        [AfqGroupSize::Low, AfqGroupSize::Med, AfqGroupSize::High].map(|group| (bits, group))
+    });
+    for (quant, (dtype, unit)) in quants.flat_map(|quant| dtypes.map(|dtype| (quant, dtype))) {
+        for (dims, with_bias) in [
+            ((13, 3 * quant.1 as usize), true),
+            ((24, 512), false),
+            ((9, 128), true),
+        ] {
+            let experts = PackedExperts::new(quant, dims, with_bias, dtype, device)?;
+            let (out, cols) = dims;
+            for (x_dims, ids) in [
+                (vec![b * s, 1, cols], vec![b * s, k]),
+                (vec![b, s, 1, 1, cols], vec![b, s, k]),
+                (vec![b * s, k, cols], vec![b * s, k]),
+                (vec![b, s, k, cols], vec![b, s, k]),
+                (vec![b, s, k, 1, cols], vec![b, s, k]),
+            ] {
+                let case = format!("{quant:?} {dtype:?} to {out}, {x_dims:?} through {ids:?}");
+                let x = stepped(&x_dims, 4, 1.0 / 128.0, dtype, device)?;
+                let mut want_dims = ids.clone();
+                want_dims.extend((x_dims.len() == ids.len() + 2).then_some(1));
+                want_dims.push(out);
+                let ids = Tensor::from_vec(AFQ_ROUTES.to_vec(), ids, device)?;
+                let got = experts.layer.gather_forward_raw(&x, &ids)?;
+                assert_eq!((got.dims(), got.dtype()), (&want_dims[..], dtype), "{case}");
+                let want = experts.products(&host_f64(&x)?);
+                for (i, (got, (want, size))) in host_f64(&got)?.into_iter().zip(want).enumerate() {
+                    assert!(
+                        (got - want).abs() <= unit * size,
+                        "{case} at {i}: {got} for {want}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cpu_afq_gathers_match_the_exact_products() -> inference_tensor::Result<()> {
+    afq_gathers_match_the_exact_products(&Device::Cpu)
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_afq_gathers_match_the_exact_products() -> inference_tensor::Result<()> {
+    afq_gathers_match_the_exact_products(&Device::new_cuda(0)?)
+}
+
+fn vulkan_afq_gathers_match_the_exact_products() -> inference_tensor::Result<()> {
+    let Ok(vk) = Device::new_vulkan(0) else {
+        return Ok(());
+    };
+    afq_gathers_match_the_exact_products(&vk)
 }
