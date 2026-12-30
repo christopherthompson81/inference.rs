@@ -18,22 +18,33 @@ const TOKENS: [usize; 2] = [3, 40];
 // the replays and the eager gathers multiply in different shapes
 const TOLERANCE: f32 = 2e-2;
 
-fn tokens_of(seed: usize, tokens: usize, device: &Device) -> Result<(Tensor, Tensor)> {
-    let x = (0..tokens * IN).map(|i| ((i * 37 + seed * 101) % 211) as f32 / 105.0 - 1.0);
+fn tokens_of(
+    seed: usize,
+    tokens: usize,
+    width: usize,
+    device: &Device,
+) -> Result<(Tensor, Tensor)> {
+    let x = (0..tokens * width).map(|i| ((i * 37 + seed * 101) % 211) as f32 / 105.0 - 1.0);
     let ids = (0..tokens * TOP_K).map(|i| ((i * 3 + i / 7 + seed) % EXPERTS) as u32);
     Ok((
-        Tensor::from_vec(x.collect::<Vec<_>>(), (tokens, 1, IN), device)?.to_dtype(DType::BF16)?,
+        Tensor::from_vec(x.collect::<Vec<_>>(), (tokens, 1, width), device)?
+            .to_dtype(DType::BF16)?,
         Tensor::from_vec(ids.collect::<Vec<_>>(), (tokens, TOP_K), device)?,
     ))
 }
 
-fn replays_match(
+/// Rows `(tokens, 1, width)` and ids `(tokens, 2)` of five experts, each step's own, through `gather` eagerly and in one
+/// graph.
+pub(crate) fn replays_match(
     name: &str,
     device: &Device,
-    tokens: usize,
+    [tokens, width]: [usize; 2],
     gather: &dyn Fn(&Tensor, &Tensor) -> Result<Tensor>,
 ) -> Result<()> {
-    let steps = [tokens_of(1, tokens, device)?, tokens_of(2, tokens, device)?];
+    let steps = [
+        tokens_of(1, tokens, width, device)?,
+        tokens_of(2, tokens, width, device)?,
+    ];
     let eager = [0, 1].map(|i| gather(&steps[i].0, &steps[i].1));
     let (x, ids) = (steps[0].0.copy()?, steps[0].1.copy()?);
     let cuda = device.as_cuda_device()?;
@@ -90,7 +101,7 @@ fn a_captured_gather_replays_other_experts() -> Result<()> {
     let dense = QuantMethodConfig::Unquantized(Linear::new(weight.clone(), None));
     let dense = UnquantLinear::new(dense)?;
     for tokens in TOKENS {
-        replays_match("bf16", &device, tokens, &|x, ids| {
+        replays_match("bf16", &device, [tokens, IN], &|x, ids| {
             dense.gather_forward(x, ids)
         })?;
         for bits in [
@@ -102,10 +113,15 @@ fn a_captured_gather_replays_other_experts() -> Result<()> {
         ] {
             let group = AfqGroupSize::Med;
             let (w, scales, biases) = ops::afq_quantize_op(&weight, group, bits)?;
-            replays_match(&format!("{bits:?} bits"), &device, tokens, &|x, ids| {
-                let x = x.unsqueeze(1)?;
-                ops::afq_mm_op(&x, &w, &scales, &biases, Some(ids), group, bits)
-            })?;
+            replays_match(
+                &format!("{bits:?} bits"),
+                &device,
+                [tokens, IN],
+                &|x, ids| {
+                    let x = x.unsqueeze(1)?;
+                    ops::afq_mm_op(&x, &w, &scales, &biases, Some(ids), group, bits)
+                },
+            )?;
         }
     }
     Ok(())

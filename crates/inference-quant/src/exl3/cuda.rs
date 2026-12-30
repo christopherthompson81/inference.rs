@@ -1082,7 +1082,7 @@ pub struct Exl3Experts {
     dgemv_ws: Option<Tensor>,
 }
 
-// past this many slots (outside a capture) each expert multiplies its tokens' rows together (SlotGroups)
+// past this many slots (outside a graph pass) each expert multiplies its tokens' rows together (SlotGroups)
 const GROUPED_MIN_SLOTS: usize = 64;
 // exllamav3's fused decode MoE takes up to this many tokens (its MAX_BSZN) and 256 slots
 const FUSED_MAX_TOKENS: usize = 8;
@@ -1320,9 +1320,7 @@ impl Exl3Experts {
             }
         }
         if tokens > FUSED_MAX_TOKENS {
-            let capturing = dev.cuda_stream().capture_status().map_err(inference_tensor::Error::wrap)?
-                != inference_tensor::cuda::cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
-            if capturing || tokens * topk <= GROUPED_MIN_SLOTS {
+            if dev.in_cuda_graph_pass() || tokens * topk <= GROUPED_MIN_SLOTS {
                 return Ok(None);
             }
             return Self::grouped_silu_moe(gate, up, down, xs, ids, weights).map(Some);
@@ -1937,9 +1935,8 @@ impl QuantMethod for Exl3Experts {
         let Device::Cuda(dev) = a.device() else {
             inference_tensor::bail!("EXL3 experts multiply on CUDA");
         };
-        let capturing = dev.cuda_stream().capture_status().map_err(inference_tensor::Error::wrap)?
-            != inference_tensor::cuda::cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
-        let y = if tokens * per_token > GROUPED_MIN_SLOTS && !capturing {
+        // grouping reads the ids on the host, which a captured graph cannot
+        let y = if tokens * per_token > GROUPED_MIN_SLOTS && !dev.in_cuda_graph_pass() {
             self.grouped_matmul(&x, &indices.to_dtype(DType::U32)?.flatten_all()?.to_vec1()?)?
         } else {
             let ids = indices
@@ -2217,6 +2214,53 @@ mod tests {
             }
         }
         assert!(ratios.iter().all(|r| r.2 < F16_BOUND), "{ratios:?}");
+        Ok(())
+    }
+
+    // 3 tokens, and enough that experts outside of a graph multiply grouped, warmed up, captured and replayed
+    #[test]
+    fn captured_experts_replay_other_ids() -> Result<()> {
+        use crate::gather_graph_tests::replays_match;
+        let Ok(device) = Device::new_cuda(0) else {
+            eprintln!("SKIP: no CUDA device");
+            return Ok(());
+        };
+        let (experts, hidden, inter) = (5, 256, 384);
+        let projection = |k: usize, n: usize, seed: u32| -> Result<Exl3Experts> {
+            let parts = (0..experts).map(|e| {
+                let (t, u, v) = random_linear(k, n, 48, seed + 7 * e)?;
+                let [t, u, v] = [t, u, v].map(|part| part.to_device(&device));
+                Ok((t?, u?, v?, Exl3Codebook::ThreeInst))
+            });
+            Exl3Experts::new_on_device(parts.collect::<Result<Vec<_>>>()?, DType::BF16)
+        };
+        for tokens in [3, 40] {
+            // each its own, as a kernel's first launch at a size times it
+            let [gate, up] = [200, 300].map(|seed| projection(hidden, inter, seed));
+            let (gate, up, down) = (gate?, up?, projection(inter, hidden, 400)?);
+            // first, as plain gathers would upload the parameters its capture needs
+            replays_match("fused", &device, [tokens, hidden], &|x, ids| {
+                let weights = Tensor::ones(ids.dims(), DType::F32, &device)?;
+                let xs = x.squeeze(1)?;
+                match Exl3Experts::fused_silu_moe(&gate, &up, &down, &xs, ids, &weights)? {
+                    Some(ys) => ys.to_dtype(DType::F32),
+                    None => {
+                        let h = gate.gather_forward(x, ids)?.silu()?;
+                        let h = (h * up.gather_forward(x, ids)?)?;
+                        down.gather_forward(&h, ids)?
+                            .to_dtype(DType::F32)?
+                            .broadcast_mul(&weights.unsqueeze(2)?)?
+                            .sum(1)
+                    }
+                }
+            })?;
+        }
+        for tokens in [3, 48] {
+            let gate = projection(hidden, inter, 200)?;
+            replays_match("gather", &device, [tokens, hidden], &|x, ids| {
+                gate.gather_forward(x, ids)
+            })?;
+        }
         Ok(())
     }
 

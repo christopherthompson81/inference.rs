@@ -313,6 +313,15 @@ impl QuantMethod for UnquantLinear {
     fn gather_forward_raw(&self, a: &Tensor, indices: &Tensor) -> Result<Tensor> {
         // host-mapped layers run in f32 while an expert stack keeps its checkpoint's bf16 (f32 would double it)
         let a = &a.to_dtype(self.w.dtype())?;
+        // AFQ's gather gives and takes a row dim after the experts
+        if let [b, s, k, 1, in_dim] = *a.dims()
+            && k > 1
+        {
+            let routed = a.reshape((b, s, k, in_dim))?;
+            return self
+                .gather_forward_raw(&routed, indices)?
+                .unsqueeze(D::Minus2);
+        }
         if let Some(y) = self.grouped_batch_gather(a, indices)? {
             return self.add_gather_bias(y, indices);
         }
@@ -973,6 +982,28 @@ mod tests {
             output.flatten_all()?.to_vec1::<f32>()?,
             &[11., 22., 33., 46.]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn gather_forward_keeps_the_row_dim_of_routed_input() -> Result<()> {
+        let device = Device::Cpu;
+        let bias = Tensor::from_vec(vec![10f32, 20., 30., 40.], (2, 2), &device)?;
+        let shared = bias.get(0)?;
+        let input = Tensor::arange(1f32, 13., &device)?;
+        let indices = Tensor::from_vec(vec![0u32, 1, 1, 0], (1, 2, 2), &device)?;
+        for bias in [None, Some(shared), Some(bias)] {
+            let layer = test_layer_with_bias(&device, bias)?;
+            let flat = layer.gather_forward(&input.reshape((1, 2, 2, 3))?, &indices)?;
+
+            let output = layer.gather_forward(&input.reshape((1, 2, 2, 1, 3))?, &indices)?;
+
+            assert_eq!(output.dims(), &[1, 2, 2, 1, 2]);
+            assert_eq!(
+                output.flatten_all()?.to_vec1::<f32>()?,
+                flat.flatten_all()?.to_vec1::<f32>()?
+            );
+        }
         Ok(())
     }
 
