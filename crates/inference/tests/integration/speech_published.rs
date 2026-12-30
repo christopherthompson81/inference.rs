@@ -53,7 +53,7 @@ const OUTETTS_ENV: &str = "INFERENCE_TEST_OUTETTS";
 const VOXCPM2_ENV: &str = "INFERENCE_TEST_VOXCPM2";
 // `Zyphra/ZONOS3-Mini` with `Zyphra/ZAC-1` in it as `ZAC-1`
 const ZONOS3_ENV: &str = "INFERENCE_TEST_ZONOS3";
-// `fishaudio/s2-pro` with llama.cpp's F32 pair in it as `gguf`, 40 GB of memory at the peak
+// `fishaudio/s2-pro`, and llama.cpp's F32 pair in it as `gguf` when kept; 40 GB of memory at the peak
 const FISH_S2_ENV: &str = "INFERENCE_TEST_FISH_S2";
 const FISH_S2_GGUF: &str = "gguf";
 const FISH_S2_TOL: f32 = 1e-4;
@@ -795,11 +795,11 @@ fn fish_s2_speaks_as_llama_cpp_does() -> anyhow::Result<()> {
         strides: &golden.strides,
     };
     let mut failures = Vec::new();
-    for form in ["published", "GGUF"] {
-        let model = if form == "GGUF" {
-            let pair = fish_s2_gguf::files(&root.join(FISH_S2_GGUF));
-            let (text, mmproj) = pair.ok_or_else(|| anyhow::anyhow!("no GGUF pair"))?;
-            FishS2::load_gguf(&text, &mmproj, DType::F32, &Device::Cpu)?
+    let pair = fish_s2_gguf::files(&root.join(FISH_S2_GGUF));
+    for pair in std::iter::once(None).chain(pair.as_ref().map(Some)) {
+        let form = if pair.is_some() { "GGUF" } else { "published" };
+        let model = if let Some((text, mmproj)) = pair {
+            FishS2::load_gguf(text, mmproj, DType::F32, &Device::Cpu)?
         } else {
             let shards = [1, 2].map(|i| root.join(format!("model-0000{i}-of-00002.safetensors")));
             FishS2::load(&root, &shards, DType::F32, &Device::Cpu)?

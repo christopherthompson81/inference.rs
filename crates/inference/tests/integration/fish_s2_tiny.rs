@@ -46,12 +46,6 @@ const GPU_TOL: f32 = 1e-2;
 const CHECKSUM_TOL: f64 = 1e-6;
 
 #[derive(serde::Deserialize)]
-struct Loud {
-    rows: Vec<usize>,
-    by: f32,
-}
-
-#[derive(serde::Deserialize)]
 struct Clip {
     rate: u32,
     seed: u64,
@@ -93,7 +87,8 @@ struct Gguf {
 struct Golden {
     config: Value,
     weights: Vec<Weight>,
-    loud: Loud,
+    /// Rows of the embedding and what they are multiplied by.
+    loud: Vec<(usize, f32)>,
     codec_weights: Vec<Weight>,
     clip: Clip,
     strides: Strides,
@@ -176,14 +171,13 @@ struct Checkpoint {
 fn checkpoint(golden: &Golden) -> anyhow::Result<Checkpoint> {
     let mut model = drawn(&golden.weights)?;
     let table = "text_model.model.embeddings.weight";
-    let (rows, width) = model[table].dims2()?;
+    let rows = model[table].dim(0)?;
     let mut louder = vec![1f32; rows];
-    for &row in &golden.loud.rows {
-        louder[row] = golden.loud.by;
+    for &(row, by) in &golden.loud {
+        louder[row] = by;
     }
     let louder = Tensor::from_vec(louder, (rows, 1), model[table].device())?;
     let louder = model[table].broadcast_mul(&louder)?;
-    assert_eq!(louder.dims2()?, (rows, width));
     model.insert(table.to_string(), louder);
     Ok(Checkpoint {
         model,

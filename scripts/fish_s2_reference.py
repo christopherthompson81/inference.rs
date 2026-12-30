@@ -65,11 +65,12 @@ ENCODER_KERNELS = [4, 8, 16, 16]
 DECODER = [24, 12, 8, 6, 4]
 DECODER_KERNELS = [16, 16, 8, 4]
 RATE = 44100
-CLIP = {"rate": RATE, "seed": 900, "text": "the tide", "segments": [[3000, 0.4], [2500, 0.05], [3300, 0.7]]}
+# longer than the 6 s that the codec's transformers look back
+CLIP = {"rate": RATE, "seed": 900, "text": "the tide", "segments": [[150000, 0.4], [120000, 0.05], [175000, 0.7]]}
 SAID = [
-    {"text": "in the winter", "seed": 3, "frames": 7, "clip": False},
+    {"text": "in the winter", "seed": 3, "frames": 60, "clip": False},
     {"text": "<|speaker:1|>there, then", "seed": 11, "frames": 5, "clip": False},
-    {"text": "the inner thin tin", "seed": 5, "frames": 90, "clip": True},
+    {"text": "the inner thin tin", "seed": 15, "frames": 230, "clip": True},
 ]
 STRIDES = {"rows": 3, "logits": 397, "speech": 61}
 # these tokens' rows are longer, so the draws fall on a few codes, repeat them, and reach the end
@@ -81,7 +82,7 @@ PUBLISHED = [
 ]
 PUBLISHED_STRIDES = {"rows": 61, "logits": 97, "speech": 61}
 PUBLISHED_CONTEXT = 2048
-LOUD = {"rows": [2, *range(SEMANTIC + 40, SEMANTIC + 4000, 331)], "by": 3.0}
+LOUD = [[row, 3.0] for row in range(SEMANTIC + 40, SEMANTIC + 4000, 331)] + [[2, 2.0]]
 
 
 def decoder_layers(prefix, c, layers, qk_norm):
@@ -344,7 +345,8 @@ def main():
         with tempfile.TemporaryDirectory() as work:
             return published(args, llama, libs, Path(work))
     listed, tensors = draw(weights(), 1)
-    tensors["text_model.model.embeddings.weight"][LOUD["rows"]] *= LOUD["by"]
+    for row, by in LOUD:
+        tensors["text_model.model.embeddings.weight"][row] *= by
     codec_listed, codec = draw(codec_weights(), 1 + len(listed))
     with tempfile.TemporaryDirectory() as work:
         work = args.keep or Path(work)
