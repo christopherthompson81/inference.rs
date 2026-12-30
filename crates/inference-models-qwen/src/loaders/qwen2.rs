@@ -110,7 +110,7 @@ pub(super) fn decoder_shape(cfg: &crate::qwen2::Config) -> DecoderLayerShape {
         num_attention_heads: cfg.num_attention_heads,
         num_key_value_heads: cfg.num_key_value_heads,
         head_dim: cfg.hidden_size / cfg.num_attention_heads,
-        qkv_bias: true,
+        qkv_bias: cfg.has_qkv_bias(),
         o_bias: false,
         qk_norm: false,
         norms: 2,

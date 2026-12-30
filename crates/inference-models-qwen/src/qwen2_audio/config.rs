@@ -115,6 +115,7 @@ impl TextConfig {
             hidden_act: self.hidden_act,
             quantization_config,
             tie_word_embeddings: self.tie_word_embeddings.unwrap_or(false),
+            ..Default::default()
         }
     }
 }

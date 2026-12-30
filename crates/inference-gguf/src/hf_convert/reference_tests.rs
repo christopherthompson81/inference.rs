@@ -192,6 +192,7 @@ fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
             "published_tiny/rugpt3xl",
             "published_tiny/iquest_coder",
             "published_tiny/kolibri",
+            "published_tiny/kormo",
             "published_tiny/laguna",
             "published_tiny/laguna_m",
             "published_tiny/lfm3",

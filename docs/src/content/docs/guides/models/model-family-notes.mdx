@@ -251,6 +251,10 @@ IQuest-Coder V1 (`IQuestCoderForCausalLM`, e.g. `IQuestLab/IQuest-Coder-V1-14B-T
 
 - The Loop variants (`IQuestLoopCoderForCausalLM`) are another architecture and are not supported.
 
+## KORMo
+
+KORMo (`KORMoForCausalLM`, e.g. `KORMo-Team/KORMo-10B-base`) is Qwen2's decoder without biases on q, k and v. It loads through auto-detection, from safetensors or from llama.cpp's `qwen2` GGUFs. The base model has no chat template, so use `/v1/completions`.
+
 ## T5
 
 T5 v1.0 and v1.1, FLAN-T5, mT5 and UMT5 (`T5ForConditionalGeneration`, `MT5ForConditionalGeneration`, `UMT5ForConditionalGeneration`, e.g. `google/flan-t5-small`) load through auto-detection, from safetensors or a PyTorch `.bin`, with `tokenizer.json` or the `spiece.model` some of them have alone. These are encoder-decoders: the prompt goes to the encoder and the reply is the decoder's. They have no chat template, so use `/v1/completions`. The usage counts one prompt token more than the text has, the decoder's start token.

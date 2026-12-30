@@ -3455,7 +3455,29 @@ def iquest_model(checkpoint):
     return remote_model(checkpoint, rope_scaling=None, _attn_implementation="eager")
 
 
+KORMO = IDS | {
+    "architectures": ["KORMoForCausalLM"], "attention_bias": False, "attention_dropout": 0.0,
+    "auto_map": {"AutoConfig": "_configuration_kormo.KORMoConfig",
+                 "AutoModelForCausalLM": "_modeling_kormo.KORMoForCausalLM", "AutoModel": "_modeling_kormo.KORMoModel"},
+    "dtype": "bfloat16", "head_dim": 8, "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02,
+    "intermediate_size": 96, "mask_type": None, "max_position_embeddings": 512, "mlp_bias": False, "model_type": "kormo",
+    "num_attention_heads": 4, "num_hidden_layers": 2, "num_key_value_heads": 2, "pretraining_tp": 1,
+    "rms_norm_eps": 1e-05, "rope_scaling": None, "rope_theta": 8000000.0, "tie_word_embeddings": False, "use_cache": True,
+}
+KORMO_NORMS = {"input_layernorm": "pre_attention_layernorm", "post_attention_layernorm": "pre_mlp_layernorm"}
+
+
+def kormo_weights(c):
+    renamed = {}
+    for name, tensor in gated_llama_weights(c).items():
+        for llama, kormo in KORMO_NORMS.items():
+            name = name.replace(llama, kormo)
+        renamed[name] = tensor
+    return renamed
+
+
 CASES = {
+    "kormo": (KORMO, kormo_weights, list_cache_model, "llama-bpe"),
     "iquest_coder": (IQUEST, gated_llama_weights, iquest_model, "llama-bpe"),
     "plm": (PLM, plm_weights, plm_model, "qwen2"),
     "hrm_text": (HRM_TEXT, hrm_text_weights, transformers_model, "gpt-2"),

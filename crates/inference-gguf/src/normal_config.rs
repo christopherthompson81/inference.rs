@@ -30,6 +30,7 @@ const FALCON_H1_FOLDED_MULTIPLIERS: [&str; 9] = [
     "ssm_multipliers",
     "mlp_multipliers",
 ];
+const KORMO_ARCHITECTURE: &str = "KORMoForCausalLM";
 const INTERNLM_ARCHITECTURES: [&str; 2] = ["InternLM2ForCausalLM", "InternLM3ForCausalLM"];
 const DOTS3_LATENT_RESCALE_KEY: &str = "apply_mla_qkv_lora_rescale";
 const JAIS_FOLDED_MULTIPLIERS: [&str; 5] = [
@@ -754,6 +755,9 @@ pub fn normalize_external_normal_config(
             .is_some_and(|name| INTERNLM_ARCHITECTURES.contains(&name))
         {
             text_config.remove("rope_scaling");
+        }
+        if first_config_architecture(object)? == Some(KORMO_ARCHITECTURE) {
+            text_config.insert("qkv_bias".to_string(), json!(false));
         }
         text_config.insert(
             "architectures".to_string(),
@@ -1789,6 +1793,10 @@ fn build_qwen2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     config.insert("use_sliding_window".into(), json!(pattern.is_some()));
     config.insert("max_window_layers".into(), json!(fields.num_hidden_layers));
     config.insert("layer_types".into(), json!(pattern));
+    config.insert(
+        "qkv_bias".into(),
+        json!(metadata.has_tensor_marker(".attn_q.bias")),
+    );
     Ok(JsonValue::Object(config))
 }
 

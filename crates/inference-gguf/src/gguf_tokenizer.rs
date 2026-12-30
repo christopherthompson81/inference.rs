@@ -778,7 +778,7 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             ignore_merges: false,
             normalize_nfc: false,
         },
-        "qwen2" | "deepseek-r1-qwen" | "stablelm2" => BpePreTokenizerSpec {
+        "qwen2" | "deepseek-r1-qwen" | "stablelm2" | "kormo" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Qwen2,
             regexes: &[QWEN2_REGEX],
             ignore_merges: false,
@@ -2112,6 +2112,7 @@ mod tests {
             ("lfm2", BpePreTokenizerKind::Llama3, true, false, 1),
             ("dbrx", BpePreTokenizerKind::Dbrx, false, false, 1),
             ("qwen2", BpePreTokenizerKind::Qwen2, false, false, 1),
+            ("kormo", BpePreTokenizerKind::Qwen2, false, false, 1),
             ("qwen35", BpePreTokenizerKind::Qwen2, false, true, 1),
             ("qwen4", BpePreTokenizerKind::Qwen2, true, false, 1),
             ("bailingmoe", BpePreTokenizerKind::Qwen2, false, true, 1),

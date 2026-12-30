@@ -696,6 +696,7 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         }
         "SmolLM3ForCausalLM" => Some(Architecture::Text(text::TextFamily::SmolLm3)),
         "Qwen2ForCausalLM"
+        | "KORMoForCausalLM"
         | "Qwen2Model"
         | "Qwen2AudioForConditionalGeneration"
         | "AudioFlamingo3ForConditionalGeneration" => {

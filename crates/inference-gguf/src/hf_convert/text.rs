@@ -196,11 +196,13 @@ const ROOT_TENSORS: [(&str, &str); 4] = [
     ("lm_head.weight", "output.weight"),
 ];
 
-const BLOCK_TENSORS: [(&str, &str); 39] = [
+const BLOCK_TENSORS: [(&str, &str); 41] = [
     ("input_layernorm.weight", "attn_norm.weight"),
     ("input_layernorm.bias", "attn_norm.bias"),
     ("post_attention_layernorm.weight", "ffn_norm.weight"),
     ("post_attention_layernorm.bias", "ffn_norm.bias"),
+    ("pre_attention_layernorm.weight", "attn_norm.weight"),
+    ("pre_mlp_layernorm.weight", "ffn_norm.weight"),
     ("self_attn.q_proj.weight", "attn_q.weight"),
     ("self_attn.q_proj.bias", "attn_q.bias"),
     ("self_attn.k_proj.weight", "attn_k.weight"),

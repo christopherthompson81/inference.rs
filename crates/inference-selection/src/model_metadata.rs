@@ -119,11 +119,12 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[ex!("Qwen/Qwen-7B-Chat")],
             },
             Self::Qwen2 => ArchMetadata {
-                families: &["Qwen2", "Qwen2.5"],
+                families: &["Qwen2", "Qwen2.5", "KORMo"],
                 modalities: m,
                 examples: &[
                     ex!("Qwen/Qwen2.5-7B-Instruct", "2.5"),
                     ex!("Qwen/Qwen2-7B-Instruct", "2"),
+                    ex!("KORMo-Team/KORMo-10B-base", "KORMo"),
                 ],
             },
             Self::Qwen2Moe => ArchMetadata {
