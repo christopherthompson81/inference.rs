@@ -337,21 +337,13 @@ pub(super) fn take_ranges(
 pub(super) fn layer_ranges(weights: &[PathBuf]) -> Result<BTreeMap<usize, Vec<Run>>> {
     use std::io::Read;
     let mut layers: BTreeMap<usize, Vec<Run>> = BTreeMap::new();
+    let mut ggufs = Vec::new();
     for path in weights {
         let mut file = std::fs::File::open(path)?;
         let mut len = [0u8; 8];
         file.read_exact(&mut len)?;
         if len.starts_with(GGUF_MAGIC) {
-            let archive = inference_quant::GgufArchive::open_file(path)?;
-            for (name, info) in archive.tensors() {
-                if let (Some(layer), Some(range)) = (gguf_layer_of(name), info.data_range()) {
-                    layers.entry(layer).or_default().push((
-                        path.clone(),
-                        range.start as u64,
-                        range.end as u64,
-                    ));
-                }
-            }
+            ggufs.push(path);
             continue;
         }
         let len = u64::from_le_bytes(len);
@@ -371,6 +363,20 @@ pub(super) fn layer_ranges(weights: &[PathBuf]) -> Result<BTreeMap<usize, Vec<Ru
                 .entry(layer)
                 .or_default()
                 .push((path.clone(), base + start, base + end));
+        }
+    }
+    // together, since a split file's shards do not open alone
+    if !ggufs.is_empty() {
+        for archive in inference_quant::GgufArchive::open_components(ggufs)? {
+            for (name, info) in archive.tensors() {
+                if let (Some(layer), Some(range)) = (gguf_layer_of(name), info.data_range()) {
+                    layers.entry(layer).or_default().push((
+                        archive.shards()[info.shard_index()].path().to_path_buf(),
+                        range.start as u64,
+                        range.end as u64,
+                    ));
+                }
+            }
         }
     }
     for runs in layers.values_mut() {
@@ -1381,6 +1387,42 @@ mod tests {
         assert_eq!(layer_of("transformer.h.4.attn.c_attn"), Some(4));
         assert_eq!(layer_of("model.layers.2.mlp.experts.7.up_proj"), Some(2));
         assert_eq!(layer_of("lm_head"), None);
+    }
+
+    #[test]
+    fn a_split_ggufs_layers_read_ahead_from_their_own_shards() -> anyhow::Result<()> {
+        use inference_tensor::{
+            DType, Device, Tensor,
+            quantized::{GgmlDType, QTensor, gguf_file},
+        };
+        let dir = tempfile::tempdir()?;
+        let weight = Tensor::zeros((1, 32), DType::F32, &Device::Cpu)?;
+        let weight = QTensor::quantize(&weight, GgmlDType::F32)?;
+        let [split_no, split_count] = [gguf_file::Value::U16(0), gguf_file::Value::U16(2)];
+        let second = gguf_file::Value::U16(1);
+        let tensors = gguf_file::Value::I32(2);
+        let mut paths = Vec::new();
+        for (i, no) in [&split_no, &second].into_iter().enumerate() {
+            let path = dir.path().join(format!("model-{i}.gguf"));
+            let name = format!("blk.{i}.ffn_up.weight");
+            gguf_file::write(
+                &mut std::fs::File::create(&path)?,
+                &[
+                    ("split.no", no),
+                    ("split.count", &split_count),
+                    ("split.tensors.count", &tensors),
+                ],
+                &[(name.as_str(), &weight)],
+            )?;
+            paths.push(path);
+        }
+        let ranges = layer_ranges(&paths)?;
+        assert_eq!(ranges.len(), 2);
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(ranges[&i].len(), 1);
+            assert_eq!(ranges[&i][0].0, path.canonicalize()?);
+        }
+        Ok(())
     }
 
     #[test]

@@ -1295,3 +1295,157 @@ part of the mix, lost if anything. That the gain is particular to the calibratio
 
 The pass goes on refusing models with experts, and the code for them (per-expert moments, resuming by layer) is not
 kept. `quantize gguf --hessians` on files collected from a GGUF still has the `ssm_out` order of Run 39, untested.
+
+## Soft routing at the cutoff (rules written 2026-12-30 01:55, before any result)
+
+The idea: a quantized model's router sees drifted hidden states, so a token near the cutoff takes the wrong expert. Keep
+the experts on both sides of the cutoff instead, each weighted by the chance that the full-precision model would have
+taken it.
+
+**Not the model that was planned.** No file of Qwen3.6 35B A3B is on disk any more, neither the BF16 nor a recipe, and
+nothing is downloaded for this. The one mixture of experts with its full-precision weights here is OLMoE-1B-7B-0125
+(16 layers, 64 experts, 8 a token, routing weights not renormalized; Run 23 used an OLMoE too). It is small enough to
+score in seconds. A loss on it is evidence against the idea and not proof for the 35B; a win would have to be shown again
+on a 35B before anything is built.
+
+- The quantized model: the experts IQ4_KS, everything else but the F32 routers and norms Q6_K, no importance data, so its
+  drift is on the large side, which favors the idea.
+- The strongest form comes first. For each layer, 256 real drift vectors (the full-precision router's logits less the
+  quantized model's, a token at a time) are drawn from a text that is not scored. A token's weights are the mean, over
+  its own logits plus each of them, of the weights the router would give. That is the expected weight of each expert
+  given the drift, with the drift's true shape and its correlation between experts, and nothing cheaper can know more
+  from a layer's drift alone. The heaviest K experts run.
+- Arms: K = 16 at the measured drift (the one that decides); K = 8, 12 and 32, and K = 16 at half the drift, to read it by.
+- Beside them: the quantized model as it is, and on the full-precision model's routes, which is the most that routing
+  can give.
+- A win: over WikiText's test, documentation and Rust, 80 chunks of 512 each (no line of them in the drift's text), the
+  KLD is lower on all three, each by more than two standard errors of the difference paired by chunk, and by 5% or more on
+  average. That is the rule of Runs 38 to 42.
+- The stop: WikiText first. If no arm cuts its KLD by 5%, the other two texts are scored once, for the record, and it ends
+  there: no other settings.
+
+## Run 43 - 2026-12-30 02:20: soft routing on OLMoE
+
+Question: does weighting the experts near the cutoff by the chance the full-precision model takes them lower the KLD?
+
+`quantize gguf --checkpoint <OLMoE> --tensor-type '_exps=iq4_ks' --tensor-type '(attn_(q|k|v|output)|token_embd|output)\.weight=q6_k'`
+(3.8 GB); `quantize kld -m <checkpoint> --kld-base <new> --text <t> --chunks 80 --dtype f32` for the bases, with
+`INFERENCE_ROUTER_LOGITS_DUMP` and `INFERENCE_ROUTE_DUMP`; then the GGUF against each base with `INFERENCE_SOFT_ROUTES`
+(the drift draws), `_K` and `_SCALE`, or `INFERENCE_ROUTE_FORCE`. The RTX 5080, 4 s a plain run and 7 s a soft one.
+
+The drift fitted on the calibration mix (64 chunks) holds on WikiText: its sd by layer is 0.020 to 0.088 fitted and 0.020
+to 0.097 there, against a median gap between the 8th and 9th logit of 0.037 to 0.108. 15 to 33% of the tokens of a
+layer change an expert. The soft weights' squared error against the full-precision ones is 0.76 of the hard ones', near
+the issue's estimate of 0.71.
+
+```
+KLD (change, paired by chunk)     WikiText                  documentation             Rust
+quantized                         0.05821                   0.03437                   0.02271
+full-precision routes             0.03622 -37.8% (33 se)    0.02182 -36.5% (23 se)    0.01684 -25.8% (18 se)
+soft, 16 experts                  0.05226 -10.2% (19 se)    0.03077 -10.5% (14 se)    0.02114  -6.9%  (9 se)
+soft, 8                           0.05618  -3.5%  (6 se)
+soft, 12                          0.05240 -10.0% (18 se)
+soft, 32                          0.05235 -10.1% (20 se)
+soft, 16, half the drift          0.05352  -8.1% (16 se)
+no drift, 16 slots                0.05855  +0.6%  (2 se)
+```
+
+- By the rule it wins: lower on all three texts by 9 to 19 standard errors, 9.2% on average. That is about a quarter of
+  what the full-precision routes give.
+- The gain is all there by 12 experts. With 8 it is a third of that, so most of it needs more experts run.
+- With no drift and 16 slots the routes are the plain ones and 8 slots weigh nothing: +0.6% is what reordering the sums
+  does, and the size below which nothing here means anything.
+
+It is one small model, quantized without importance data, and it runs more experts a token. Two things decide whether
+that is worth anything, so they come next.
+
+## Controls and a 35B (rules written 2026-12-30 02:42, before their results)
+
+Run 44, OLMoE, all three texts:
+- What the extra experts cost against spending the same on bits: a decode step reads the experts it runs, so 12 experts at
+  IQ4_KS (4.25 bits) read as much as 8 at 6.4 bits. Beside soft 12 and soft 10 stand the experts at Q6_K (6.56 bits, 1.54
+  times the bytes) and Q5_K (5.5 bits, 1.29 times) with plain routes. If those are lower at the same bytes read, soft
+  routing is only of use where VRAM and not speed is the limit.
+- Whether the drift's shape matters: the same with independent normal draws of each layer's sd (a file could carry one
+  number a layer), and with the layers' drifts in reverse order.
+
+Run 45, Qwen4-35B-A3B (256 experts, 8 a token), the only 35B mixture here with two files: UD-IQ4_XS scored against R5
+(47 GB). R5 is not full precision (0.039 of KLD from the BF16 model in its own log), so this asks whether soft routes
+bring a quantized model nearer a finer one at that size, not what the KLD against BF16 becomes. 40 chunks a text, the
+drift from 32 chunks of the calibration mix. The same rule for 16 experts, with 12 and 10 beside and R5's routes as the
+most there is.
+- If Qwen4 fails the rule, the idea is a small model's and it stops.
+
+## Run 44 - 2026-12-30 02:42: what the gain costs, and what it needs to know (OLMoE)
+
+Question: is it the extra experts, the drift or its shape, and would the same bytes read be better spent on bits? The files
+and command of Run 43; the other two GGUFs differ only in the experts' type.
+
+```
+KLD change, paired by chunk (80 each)        expert bytes read    WikiText    docs      Rust
+soft, 9 experts                              1.125                 -9.6%       -9.7%     -6.0%
+soft, 10                                     1.25                  -9.9%      -10.7%     -6.9%
+soft, 12                                     1.5                  -10.0%      -10.3%     -6.5%
+12, independent normal draws                 1.5                   -9.5%       -9.6%     -5.8%
+12, the layers' drifts in reverse order      1.5                   -7.1%       -6.8%     -4.3%
+experts Q5_K, plain routes                   1.29                 -57.5%      -56.6%    -65.1%
+experts Q6_K, plain routes                   1.54                 -74.2%      -72.7%    -79.5%
+```
+
+- Bits are far the better use of the same bytes read, here by five times or more. Soft routing takes no VRAM for its gain,
+  and that is its only case.
+- One more expert than the model's own 8 gives nearly all of it.
+- One number a layer nearly does: normal draws at each layer's sd lose about half a point to the real ones. The wrong
+  layers' drifts lose about 3, so the size of the drift matters some, but any reasonable softening helps.
+
+## Run 45 - 2026-12-30 02:57: Qwen4-35B-A3B, UD-IQ4_XS against R5
+
+Question: does it hold at 256 experts and 35B? `quantize kld -m "<shard 1>;<shard 2>" --kld-base <R5's base>`, 40 chunks a
+text, 11 s a plain run and 16 s a soft one. The streamed scorer refused split GGUFs (it opened each shard alone to plan
+its reads, which the split check rejects); that is fixed, with a test.
+
+```
+KLD against R5 (change, paired by chunk)     WikiText                  documentation             Rust
+UD-IQ4_XS                                    0.07450                   0.03519                   0.02005
+R5's routes                                  0.02756 -63.0% (18 se)    0.01297 -63.2% (18 se)    0.00816 -59.3% (11 se)
+soft, 16 experts                             0.06025 -19.1% (13 se)    0.02881 -18.1% (11 se)    0.01702 -15.1%  (9 se)
+soft, 12                                     0.06070 -18.5% (12 se)    0.02890 -17.9% (11 se)    0.01719 -14.3%  (8 se)
+soft, 10                                     0.06270 -15.8% (11 se)    0.02946 -16.3% (10 se)    0.01757 -12.4%  (8 se)
+```
+
+- It passes the rule at 16 experts: lower on all three by 9 to 13 standard errors, 17.4% on average; 12 and 10 pass too
+  (16.9 and 14.8%). At 16 it is lower on 38 to 40 of 40 chunks of each text.
+- The gain is larger than OLMoE's. The routes matter more here (about 60% of the KLD, against 26 to 38%) and flip more:
+  22% of the tokens in the first layer change an expert and about 65% in the 31st.
+- It is above the 13% the issue took for a rough ceiling, which came from another model and from a single sd.
+- R5 is itself quantized. Against the BF16 model the gain can be smaller: the fitted drift is the drift from R5.
+
+## Run 46 - 2026-12-30 03:07: Qwen4 at 8 and 9 experts, and the next quantization up
+
+Question: how few extra experts give the gain at this size, and what do bits give for the same bytes read? The bases written
+again (UD-IQ4_XS scored the same to the last digit), then K = 8 and 9 and UD-Q5_K_S. These settings were chosen after
+Run 45 and decide nothing.
+
+```
+KLD against R5, change           bytes read    WikiText    docs      Rust
+soft, 8 experts                  1             +1.3%       +0.7%     +1.9%   (all within 1 se)
+soft, 9                          1.125 *       -12.9%      -11.6%    -8.9%   (5 to 9 se)
+soft, 10                         1.25 *        -15.8%      -16.3%    -12.4%
+soft, 12                         1.5 *         -18.5%      -17.9%    -14.3%
+UD-Q5_K_S                        1.29          -34.5%      -33.0%    -35.7%  (10 to 16 se)
+* of the experts' bytes; UD-Q5_K_S's is its whole file against UD-IQ4_XS's
+```
+
+- Nothing is free: with the model's own 8 experts the soft weights give nothing here.
+- Q5_K_S gives twice what soft routing gives at about the same bytes read, and takes 29% more memory (9.2 GB) for it.
+
+## Soft routing: where it stands
+
+It wins by the rule on both models, and it is not a way to a better model at a given speed: more bits are. It is worth
+something only where memory is full and decode speed is to spare, and then 10 experts for 8 are the setting to look at:
+-15% of KLD on the 35B for 25% more expert bytes read a token.
+
+Not measured: decode speed with more experts; the KLD against a BF16 35B; Qwen3.6 35B; a file quantized with our own
+recipe, whose drift is smaller; long contexts; experts offloaded to the host, where each extra expert is also a
+possible miss. The hook runs only in the streamed scorer, on the CPU or CUDA, for routers without a selection bias.
+It is not on master: the `INFERENCE_SOFT_ROUTES` and `INFERENCE_ROUTER_LOGITS_DUMP` settings above are an experiment's.
