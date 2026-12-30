@@ -1,4 +1,5 @@
 import { apiRoot, authedFetch } from "./auth";
+import { lineEndings } from "./lineEndings";
 
 /** How a model serves requests, as the server's model manager names it. */
 export type ModelKind =
@@ -237,11 +238,12 @@ async function postEvents(
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   // the event so far, joined only at its end: a song's is tens of MB, in pieces of a few KB
   const pieces: string[] = [];
+  const lf = lineEndings();
   let last = "";
   for (;;) {
     const { value, done } = await reader.read();
-    // a stream may end without the blank line after its last event; a proxy may rewrite line endings to CRLF
-    const piece = done ? "\n\n" : value.replace(/\r\n?/g, "\n");
+    // a stream may end without the blank line after its last event
+    const piece = done ? "\n\n" : lf(value);
     pieces.push(piece);
     const ends = (last + piece).includes("\n\n");
     last = piece.slice(-1) || last;
