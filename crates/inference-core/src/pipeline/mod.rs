@@ -7,6 +7,7 @@ pub mod chat_template;
 mod class_head;
 #[cfg(feature = "cuda")]
 pub(crate) mod cuda_graph;
+mod d1_decision;
 mod decoder;
 mod decoder_core;
 #[cfg(feature = "vulkan")]

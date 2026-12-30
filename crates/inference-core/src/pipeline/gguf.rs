@@ -567,7 +567,7 @@ fn with_architecture(config: &str, class: &str) -> Result<String> {
 }
 
 /// The config with its text model's full-attention layers reading prompts bidirectionally.
-fn bidirectional_config(config: &str) -> Result<String> {
+pub(super) fn bidirectional_config(config: &str) -> Result<String> {
     let mut config: serde_json::Value = serde_json::from_str(config)?;
     let text = match config.get_mut("text_config") {
         Some(text) => text,
@@ -922,6 +922,33 @@ pub fn gguf_answers_decisions(metadata: &HashMap<String, gguf_file::Value>) -> b
     })
 }
 
+/// Fills in what `decision` takes from the tokenizer alone: the tokens of its labels, and the spellings its texts may not
+/// carry.
+pub(super) fn read_label_tokens(decision: &mut LabelDecision, tokenizer: &tokenizers::Tokenizer) {
+    if decision.family.labels_per_question() {
+        for form in crate::decision::d1_label_forms() {
+            let encoded = tokenizer.encode_fast(form.as_str(), false);
+            if let Ok([token]) = encoded.as_ref().map(|encoded| encoded.get_ids()) {
+                decision.single_tokens.insert(form, *token);
+            }
+        }
+    }
+    if decision.family.prepares_texts() {
+        let mut spellings = tokenizer
+            .get_added_tokens_decoder()
+            .into_values()
+            .map(|token| token.content)
+            .filter(|content| !content.is_empty())
+            .collect::<Vec<_>>();
+        // longest first, so a spelling that starts another is tried after it
+        spellings.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        decision.quoted_spellings = spellings;
+    }
+    if !decision.family.escapes_texts() {
+        decision.control_spellings = inference_nn::prompt_text::control_spellings(tokenizer);
+    }
+}
+
 /// The label-coded decision profile a GGUF carries (`<arch>.decision.*` and its `systemone` template), if any.
 fn label_decision(
     metadata: &HashMap<String, inference_tensor::quantized::gguf_file::Value>,
@@ -1005,27 +1032,7 @@ fn label_decision(
             .set_labels(texts, encode)
             .map_err(anyhow::Error::msg)?;
     }
-    if family.labels_per_question() {
-        for form in crate::decision::d1_label_forms() {
-            if let Ok([token]) = encode(&form).as_deref() {
-                decision.single_tokens.insert(form, *token);
-            }
-        }
-    }
-    if family.prepares_texts() {
-        let mut spellings = tokenizer
-            .get_added_tokens_decoder()
-            .into_values()
-            .map(|token| token.content)
-            .filter(|content| !content.is_empty())
-            .collect::<Vec<_>>();
-        // longest first, so a spelling that starts another is tried after it
-        spellings.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        decision.quoted_spellings = spellings;
-    }
-    if !family.escapes_texts() {
-        decision.control_spellings = inference_nn::prompt_text::control_spellings(tokenizer);
-    }
+    read_label_tokens(&mut decision, tokenizer);
     if family.fills_mask() {
         let state_end = metadata.get(&format!("{prefix}state_end_token_id"));
         decision.state_end = state_end.map(|token| token.to_u32()).transpose()?;

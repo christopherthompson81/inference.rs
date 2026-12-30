@@ -169,6 +169,7 @@ pub(super) fn lfm3_vl_config(archive: &GgufArchive) -> Result<Json> {
         "projector_layer_norm_eps": MERGER_EPS,
         "min_pixels": vision("image_min_pixels")?,
         "max_pixels": vision("image_max_pixels")?,
+        "input_max_pixels": vision("image_input_max_pixels").ok(),
         "vision_config": {
             "hidden_size": vision("embedding_length")?,
             "intermediate_size": vision("feed_forward_length")?,

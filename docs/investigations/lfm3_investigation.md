@@ -987,3 +987,54 @@ the questions of a set not hidden from each other, the test of a set fails; with
 the scores and choices does.
 
 **Implies:** done for d1-2B. d1-Omni's weights were not run with the options, nor a set beside an audio clip.
+
+## Run 59 - 2026-12-29 23:04
+
+**Command:** `inference serve -m <d1-2B, the safetensors directory>`; its `config.json`, `calibration.json` and tokenizer against the
+metadata of its GGUF
+
+**Question:** what does the directory do today, and does it hold all that the GGUF does?
+
+**Finding:** it stops at `cannot find tensor model.embed_tokens.weight`: the class `D1Model` is unknown, so the config's text model is loaded
+alone, and that does not know the names. The temperatures, the nine calibration tables (rounded to f32), the vocabulary and the chat
+template are the GGUF's. The `systemone` template is not in the repository as a file, only built by its code.
+
+**Implies:** the engine has to bring the template. llama.cpp's converter (MIT) has the text; the repository's Python stays unread.
+
+## Run 60 - 2026-12-30 00:01
+
+**Command:** the profile built from the directory against the one read from the BF16 GGUF, field by field (a test on the real files, not
+committed)
+
+**Question:** is it the same decision model?
+
+**Finding:** every field is equal, the template to the byte, but one: the GGUF's list of control spellings has 2969 more, all of them the
+`[PAD125031]` and so on that the converter invents for ids without a token.
+
+**Implies:** the same, since those names stand for nothing.
+
+## Run 61 - 2026-12-30 00:02
+
+**Command:** eight requests over HTTP to the directory and to the BF16 GGUF on the RTX 5080: all eight types and `multiple`, over text, an
+object, a chat and two drawings (640 by 480, and 2400 by 1600, past d1's bound of 1638400 pixels). With the published Q8_0 projector,
+then with one converted to BF16
+
+**Question:** are the answers the same?
+
+**Finding:** all 366 values of the six text requests are identical. Of the 128 of the two pictures, 21 differ by up to 0.033 with the Q8_0
+projector, and none with the BF16 one.
+
+**Implies:** the difference is the projector's quantization. On the way: the GGUF names that bound (`clip.vision.image_input_max_pixels`)
+and nothing read it, so a larger picture went in at up to 16.7 million pixels. Both formats now scale it down first, as llama.cpp does.
+
+## Run 62 - 2026-12-30 00:15
+
+**Command:** Run 61 with the BF16 projector on the CPU, `INFERENCE_CPU_EXACT=1` and f32 K/V; and directories with `d1_codes` 3, over
+`lfm2_vl`, and of an unknown class
+
+**Question:** the same where the arithmetic is exact, and does what cannot load say so?
+
+**Finding:** the text is identical again. The pictures' values are within 5.1e-7, 24 of 128 not to the bit. The first two directories
+are refused by the setting that is wrong; the third warns that its class is unknown and that its text model is loaded, before the missing tensor.
+
+**Implies:** done for d1-2B. d1-Omni-2B's safetensors take the same path, and their weights were not run.

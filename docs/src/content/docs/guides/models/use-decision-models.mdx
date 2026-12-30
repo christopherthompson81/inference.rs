@@ -44,6 +44,12 @@ inference serve --format gguf -m <repo or folder> -f <file>.gguf
 
 `lfm3-d1` (LiquidAI's d1-2B, e.g. `LiquidAI/d1-2B-GGUF`) asks as `lfm2-d1` does; a `score` is its median level, not the expected one, unless the request asks otherwise (below). Its full-attention layers read the prompt both ways, so the whole prompt runs in one pass and the server keeps no prefix cache for it. It also answers a `choice` with `multiple`, where any number of the options may hold, estimates a `number` within a `range`, reads a `text`, a `number` or a `date` from the state, and finds a `box` or several `boxes` in a picture (below). `lfm3-d1-omni` (d1-Omni-2B) is the same over LFM3-Omni and also hears audio clips (below). The [LFM Open License](/guides/models/model-family-notes/#lfm3) limits the commercial use of both.
 
+d1-2B also loads from its safetensors, projector included, and answers as its GGUF does: the engine has its prompt template, and its calibration comes from the `calibration.json` beside its config, which a UQFF written from it keeps. d1-Omni-2B's safetensors load the same way, but have not been run. A picture of more than 1638400 pixels (1280 by 1280) is first scaled down to that many, from either format.
+
+```bash
+inference serve -m LiquidAI/d1-2B
+```
+
 `clef` (its own `clef` architecture over Qwen3.5) decides every question of a request together: one prompt lists them all, and a joint head scores each option from the question and option spans of that prompt. Like `kev`, it answers decisions only.
 
 `vllm-decision2` (its own architecture over Qwen3) scores each question in its own prompt with an option head at the end of each option and of the question, and checks requests as its reference does (a state, instructions and descriptions that are text, an object or an array; at least two choice options). Load it from llama.cpp's conversion of the safetensors checkpoint (`convert_hf_to_gguf.py`): the GGUFs vllm-sr publishes use another layout, which llama.cpp does not load either. Like `kev` and `clef`, it answers decisions only.
@@ -80,7 +86,7 @@ inference serve --format gguf -m ggml-org/NVIDIA-Nemotron-3.5-Decision-8B-GGUF -
 
 ### Images and audio
 
-`openjev`, `pplx-decider`, `vllm-d3`, `lfm2-d1`, `lfm3-d1`, `lfm3-d1-omni`, `h2o-lightning`, `clef` and `lfm2-d1-omni` read images when the model loads with its projector (an `mmproj*.gguf` beside the model, or `--mmproj`). Send them as data URLs in `files` (or `images`), or as `image_url` parts of a chat-message `state`, which leave the state (MiniCPM-OCR-Jev requires its two, as above):
+`openjev`, `pplx-decider`, `vllm-d3`, `lfm2-d1`, `lfm3-d1`, `lfm3-d1-omni`, `h2o-lightning`, `clef` and `lfm2-d1-omni` read images when the model loads with its projector (an `mmproj*.gguf` beside the model, or `--mmproj`; safetensors hold it already). Send them as data URLs in `files` (or `images`), or as `image_url` parts of a chat-message `state`, which leave the state (MiniCPM-OCR-Jev requires its two, as above):
 
 ```json
 {"state": "A photo from the street.",

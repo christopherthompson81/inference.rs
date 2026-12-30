@@ -19,8 +19,8 @@ use crate::{
     },
 };
 
-// the longest side ratio a published processor takes
-const MAX_ASPECT_RATIO: f64 = 200.0;
+/// The longest side ratio a published processor takes.
+pub const MAX_ASPECT_RATIO: f64 = 200.0;
 
 serde_default_fn!(usize, default_depth, 32);
 serde_default_fn!(usize, default_embed_dim, 1280);

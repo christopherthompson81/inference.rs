@@ -808,6 +808,7 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         anyhow::bail!("Expected exactly one architecture in config");
     }
     let name = &cfg.architectures[0];
+    super::d1_decision::check(config).map_err(|error| anyhow::anyhow!("`{model_id}`: {error}"))?;
     if let Ok(tp) = AutoMultimodalLoader::loader_type(config) {
         // Inkling 2, DeepSeek-V4, and Kimi-K3 share one class name across text-only and multimodal checkpoints
         if tp == MultimodalLoaderType::Inkling2Vl
@@ -848,9 +849,11 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
     match NormalLoaderType::from_causal_lm_name(name) {
         Ok(tp) => Ok(Detected::Normal(tp)),
         // a multimodal class with no multimodal loader runs its text model
-        Err(err) => text_loader_of_multimodal(config)
-            .map(Detected::Normal)
-            .ok_or(err),
+        Err(err) => {
+            let text = text_loader_of_multimodal(config).ok_or(err)?;
+            warn!("`{name}` is not a class this engine knows; loading its text model as `{text}`.");
+            Ok(Detected::Normal(text))
+        }
     }
 }
 
