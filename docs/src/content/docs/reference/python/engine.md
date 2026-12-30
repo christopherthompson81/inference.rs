@@ -436,7 +436,10 @@ music_generation_stream(
 ) -> Stream
 ```
 
-A song that `cancel` stops part way: one event, `done` (a MusicWithDetails), `canceled` or `error`.
+A song as a stream, which `cancel` stops part way.
+
+Events are `progress` (a dict: `stage` `writing` with `seconds_written`, then `rendering` with `done` and `total`)
+and last `done` (a MusicWithDetails), `canceled` or `error`.
 
 ### `Engine.transcription`
 

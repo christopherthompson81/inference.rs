@@ -648,6 +648,33 @@
         }
       }
     },
+    "/v1/audio/music/stream": {
+      "post": {
+        "tags": [
+          "inference.rs"
+        ],
+        "summary": "Music generation as server-sent events: `progress` as the song is written (`stage` `writing` and `seconds_written`; a\nsong ends itself, so there is no total) and rendered (`stage` `rendering`, `done` and `total` steps, not equally long),\nand last `done` (the song as JSON, whatever the request's `details`) or `error`. A field the model refuses is an\n`error` event. Closing the connection stops the song before its next token or step.",
+        "operationId": "music_generation_stream",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MusicGenerationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "`progress` and last `done` (a `MusicWithDetails`) or `error` events",
+            "content": {
+              "text/event-stream": {}
+            }
+          }
+        }
+      }
+    },
     "/v1/audio/speech": {
       "post": {
         "tags": [
@@ -10969,6 +10996,17 @@
               }
             ]
           },
+          "music": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/MusicCapabilities",
+                "description": "What a loaded music model takes in a music request"
+              }
+            ]
+          },
           "object": {
             "type": "string"
           },
@@ -12742,6 +12780,51 @@
           "hy_v4_flash_vl",
           "minimax_m3_vl"
         ]
+      },
+      "MusicCapabilities": {
+        "type": "object",
+        "description": "What a loaded music model takes in a music request. Every one takes `seed`, `guidance_scale` from 0 to 20 and `steps`\nfrom 1 to 1000.",
+        "required": [
+          "name",
+          "empty_lyrics",
+          "max_duration",
+          "guidance_scale",
+          "steps",
+          "score_modes"
+        ],
+        "properties": {
+          "empty_lyrics": {
+            "type": "boolean",
+            "description": "`lyrics`, which every one needs, may be an empty text"
+          },
+          "guidance_scale": {
+            "type": "number",
+            "format": "float",
+            "description": "The `guidance_scale` of a request without one, in the first of `score_modes`"
+          },
+          "max_duration": {
+            "type": "number",
+            "format": "double",
+            "description": "The longest song in seconds; a long prompt can leave room for less"
+          },
+          "name": {
+            "type": "string",
+            "description": "What its publisher calls it, to show beside its songs: MiniMax-Music3's license asks for that in a product",
+            "example": "YuE2"
+          },
+          "score_modes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MusicScoreMode"
+            },
+            "description": "The `score_mode`s it takes, the first standing for none given; empty when it writes no score, and then a request's\n`score` is an error too"
+          },
+          "steps": {
+            "type": "integer",
+            "description": "The `steps` of a request without them",
+            "minimum": 0
+          }
+        }
       },
       "MusicFinishReason": {
         "type": "string",
