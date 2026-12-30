@@ -9,13 +9,30 @@ export interface Item {
   /** Tells the form's items apart */
   key: number;
   text: string;
+  /** Goes before the text where the prompt has a place for it */
+  title: string;
   media: Media | null;
 }
 
 let keys = 0;
-export const newItem = (text: string, media: Media | null = null): Item => ({ key: ++keys, text, media });
+export const newItem = (text: string, media: Media | null = null, title = ""): Item => ({ key: ++keys, text, title, media });
 /** A job's items given new keys. */
-export const reopenedItems = (items: Omit<Item, "key">[]): Item[] => items.map((item) => newItem(item.text, item.media));
+export const reopenedItems = (items: Omit<Item, "key">[]): Item[] => items.map((item) => newItem(item.text, item.media, item.title));
+
+type Written = Pick<Item, "text" | "title">;
+type Input = Pick<Item, "text" | "title" | "media">;
+
+// EmbeddingGemma's document prompt, `title: none | text: `
+const TITLE_SLOT = /\btitle: none(?= \|)/;
+export const takesTitle = (side: Side): boolean => TITLE_SLOT.test(side.prefix);
+
+/** The title an item is sent with, empty for none. */
+export const titleSent = ({ text, title }: Written, side: Side): string => (text !== "" && takesTitle(side) ? title.trim() : "");
+
+function prefixOf(item: Written, side: Side): string {
+  const title = titleSent(item, side);
+  return title === "" ? side.prefix : side.prefix.replace(TITLE_SLOT, () => `title: ${title}`);
+}
 
 export const SPLITS = [
   { id: "lines", label: "Each line an item" },
@@ -29,19 +46,19 @@ export function split(text: string, how: Split): string[] {
   return pieces.map((piece) => piece.trim()).filter((piece) => piece !== "");
 }
 
-function textIn(value: unknown, name: string): string {
-  if (typeof value === "string") return value;
-  const text = (value as { text?: unknown } | null)?.text;
-  if (typeof text === "string") return text;
+function textIn(value: unknown, name: string): Written {
+  if (typeof value === "string") return { text: value, title: "" };
+  const { text, title } = (value ?? {}) as { text?: unknown; title?: unknown };
+  if (typeof text === "string") return { text, title: typeof title === "string" ? title.replace(/\s+/g, " ").trim() : "" };
   throw new Error(`${name} must hold a list of texts, or of objects with a \`text\``);
 }
 
-/** The texts of a file: a JSON or JSON Lines list as it is, anything else split as pasted text is. */
-export function textsOf(content: string, name: string, how: Split): string[] {
+/** The texts of a file, with their titles: a JSON or JSON Lines list as it is, anything else split as pasted text is. */
+export function textsOf(content: string, name: string, how: Split): Written[] {
   if (content.includes("\0")) throw new Error(`${name} is not a text file`);
   const body = content.replace(/^\ufeff/, "");
   if (/\.jsonl$/i.test(name)) return split(body, "lines").map((line) => textIn(JSON.parse(line), name));
-  if (!/\.json$/i.test(name)) return split(body, how);
+  if (!/\.json$/i.test(name)) return split(body, how).map((text) => ({ text, title: "" }));
   const list: unknown = JSON.parse(body);
   if (!Array.isArray(list)) throw new Error(`${name} must hold a list of texts, or of objects with a \`text\``);
   return list.map((entry) => textIn(entry, name));
@@ -51,17 +68,17 @@ export const isMedia = (file: File): boolean =>
   file.type.startsWith("image/") || keptExtension(file, "image") !== null || keptExtension(file, "audio") !== null;
 
 /** An item as an embeddings request takes it. The prefix goes before a text only: a picture or clip alone has none. */
-export function inputOf(text: string, media: Media | null, side: Side): string | EmbeddingPart[] {
-  const written = side.prefix + text;
+export function inputOf({ media, ...item }: Input, side: Side): string | EmbeddingPart[] {
+  const written = prefixOf(item, side) + item.text;
   if (!media) return written;
   const url = media.data!;
   const part: EmbeddingPart = media.kind === "image" ? { type: "image_url", image_url: { url } } : { type: "audio_url", audio_url: { url } };
-  return text === "" ? [part] : [{ type: "text", text: written }, part];
+  return item.text === "" ? [part] : [{ type: "text", text: written }, part];
 }
 
 /** What an item's vector depends on, as one string. */
-export const inputKey = (text: string, media: Media | null, side: Side, truncate: boolean): string =>
-  JSON.stringify([text === "" && media ? "" : side.prefix, side.task ?? "", text, media?.id ?? "", truncate]);
+export const inputKey = ({ media, ...item }: Input, side: Side, truncate: boolean): string =>
+  JSON.stringify([item.text === "" && media ? "" : prefixOf(item, side), side.task ?? "", item.text, media?.id ?? "", truncate]);
 
 /** The cosine similarity of every two of `vectors`. */
 export function similarities(vectors: number[][]): number[][] {
@@ -90,7 +107,8 @@ export interface Vectors {
   model: string;
   prompt: PromptUse;
   query: { text: string; vector: number[] } | null;
-  items: { text: string; media: string | null; vector: number[] }[];
+  /** Each with the title it was sent with */
+  items: { text: string; title: string; media: string | null; vector: number[] }[];
 }
 
 const DIGITS = 9; // an f32 written with this many reads back the same
@@ -101,7 +119,7 @@ export function vectorsJson({ model, prompt, query, items }: Vectors): string {
   const row = (entry: object) => `    ${JSON.stringify(entry)}`;
   const side = ({ prefix, task }: Side) => ({ prefix, ...(task ? { task } : {}) });
   const asked = query ? JSON.stringify({ text: query.text, embedding: vector(query.vector) }) : "null";
-  const rows = items.map((item) => row({ text: item.text, ...(item.media ? { media: item.media } : {}), embedding: vector(item.vector) }));
+  const rows = items.map((item) => row({ ...(item.title ? { title: item.title } : {}), text: item.text, ...(item.media ? { media: item.media } : {}), embedding: vector(item.vector) }));
   return `{
   "model": ${JSON.stringify(model)},
   "query_prompt": ${JSON.stringify(side(prompt.query))},
@@ -112,14 +130,15 @@ export function vectorsJson({ model, prompt, query, items }: Vectors): string {
 `;
 }
 
-/** A row for the query, if there is one, and for each item, with a column for each dimension. */
+/** A row for the query, if there is one, and for each item, with a column for each dimension, and for titles if any. */
 export function vectorsCsv({ query, items }: Vectors): string {
   const width = items[0]?.vector.length ?? query?.vector.length ?? 0;
-  const row = (kind: string, text: string, media: string | null, vector: number[]) =>
-    [kind, csvField(text), csvField(media ?? ""), ...vector.map(written)].join(",");
+  const titled = items.some((item) => item.title !== "");
+  const row = (kind: string, title: string, text: string, media: string | null, vector: number[]) =>
+    [kind, ...(titled ? [csvField(title)] : []), csvField(text), csvField(media ?? ""), ...vector.map(written)].join(",");
   return `${[
-    ["kind", "text", "media", ...Array.from({ length: width }, (_, i) => String(i))].join(","),
-    ...(query ? [row("query", query.text, null, query.vector)] : []),
-    ...items.map((item) => row("item", item.text, item.media, item.vector)),
+    ["kind", ...(titled ? ["title"] : []), "text", "media", ...Array.from({ length: width }, (_, i) => String(i))].join(","),
+    ...(query ? [row("query", "", query.text, null, query.vector)] : []),
+    ...items.map((item) => row("item", item.title, item.text, item.media, item.vector)),
   ].join("\n")}\n`;
 }

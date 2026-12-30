@@ -7,7 +7,10 @@
   const NUMBERED = 16;
   const DARK_CELL = 0.55;
 
-  const nameOf = (i: number) => items[i].text || items[i].media?.name || "";
+  const nameOf = (i: number) => {
+    const { title, text, media } = items[i];
+    return [title, text || media?.name].filter(Boolean).join(": ");
+  };
   // a model's similarities fill little of -1 to 1, so the colors span those between different items
   let range = $derived.by(() => {
     const values = grid.flatMap((row, i) => row.filter((_, j) => i !== j));

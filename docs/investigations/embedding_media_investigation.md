@@ -162,3 +162,97 @@ clip did not move.
 
 Implies: nothing open on NVIDIA. No AMD device was at hand, so `vulkan-amd-embeddings.gaps` has no entries for the case and
 its matrix test will ask for them there (`INFERENCE_OP_MATRIX_UPDATE=1`).
+
+## Run 10 - 2026-12-30 05:22
+
+Question: do the published EmbeddingGemma 2 weights rank texts, pictures and clips sensibly, through `/v1/embeddings` and
+the web UI's Search tab? So far both were only tried on the tiny random model.
+
+Command: `inference serve -m <checkpoint>` on an RTX 5080 (BF16, the default there), a script that ranks through the
+route, and the tab in a headless browser that records what it posts. Invented inputs: 16 texts with 18 queries (two in
+other languages); 5 drawn pictures (house, bar chart, traffic light, chessboard, shop sign); 5 clips (two synthetic
+voices, a siren, ticks, a plucked tune); 10 media queries.
+
+| Query first finds its own item | With the prompts | Without |
+|---|---|---|
+| Texts | 16 of 18, worst rank 4 | 16 of 18, worst rank 4 |
+| Pictures | 5 of 5, by 0.13 or more | 5 of 5 |
+| Clips | 4 of 5, worst rank 2 | 4 of 5 |
+| Media queries, all 26 items in one list | 8 of 10, worst rank 4 | not run |
+| Text queries, all 26 items in one list | 16 of 18 | not run |
+
+Finding: it loads, vectors have 768 dimensions and length 1. The clip missed is the ticking (0.631, behind the plucked tune at
+0.646). In the tab "How do I get my money back?" puts the return label (0.742) before the refund (0.703).
+The tab chose the model's own search prompts by itself and posted `task: search result | query: ...` and
+`title: none | text: ...`, as the README writes them; a picture or clip alone went without a prompt.
+
+A bug in the tab: it said "From the model's own files: BitextMining, Document". The checkpoint lists 20 names for 8
+prompts, and the tab showed the first name with the same text, so picking one name could also show another.
+
+Dead end: the CPU server never started (`--cpu` goes after `serve`), so there was no parity in this run.
+
+Implies: find out whether the misses are the model's or ours.
+
+## Run 11 - 2026-12-30 05:25
+
+Question: are the vectors the reference's?
+
+Command: `scripts/embedding_gemma2_parity.py` (new) with Run 10's pictures and clips, against Transformers 5.19 in F32 on
+the CPU. 31 items, each alone and then all in one request.
+
+| Server | Typical | Worst |
+|---|---|---|
+| CPU, `INFERENCE_CPU_EXACT=1`, F32 | 1e-7 to 4e-7 | 6.1e-5 (the siren) |
+| CUDA, BF16 | 1e-3 | 2.1e-3 (the ticks) |
+
+Finding: the same, with the same token counts. Three items are above 1e-6 on the CPU: the siren, the plucked tune (3.4e-5) and
+the script's item with a clip past 30 s (1.1e-5). All three hold tones, but so do two clips below 1e-6;
+the cause was not looked for.
+
+Implies: the misses of Run 10 are the model's own.
+
+## Run 12 - 2026-12-30 05:58
+
+Question: does the tab name the prompts right now that names with the same text are one choice, do all its EmbeddingGemma
+formats match the README, and does CUDA in F32 come closer? Also how a caption joins its picture, and long texts.
+
+Command: the tab in the browser as in Run 10, loading the model from the tab's own list too; the parity script with a
+1,268-token text added, past the sliding window; a script for the captions and limits.
+
+Finding:
+
+- The tab shows `Retrieval-query (also query, BitextMining, Reranking, Retrieval, SearchQuery)` and `Document (also ...)`:
+  8 choices in place of 20. Its seven EmbeddingGemma formats are the README's, character for character.
+- Parity: CPU worst 6.1e-5 as before, the long text 1.9e-7. CUDA in F32 2.1e-4, so Run 11's 2.1e-3 was BF16.
+- A text of 9,003 tokens is refused with the limit named, and cut to 8,192 with `truncate_sequence`.
+- A caption goes straight before its picture. With a space between, as in the README's example, the vector has cosine
+  0.977 to 0.984 to that one for two pictures and 0.9997 for a clip.
+- `dimensions: 256` is refused, though the README offers 512, 256 and 128.
+
+Implies: the tab's items always say `title: none`; a real title has to be written into the item prompt, for all items.
+Per-item titles and shorter vectors are features to decide on, not faults.
+
+## Run 13 - 2026-12-30 06:24
+
+Question: with a title field for each item in the tab, is the posted text exact, and does a title move the vector as in the
+reference? And should a caption join its picture with a space?
+
+Command: the tab in the browser on the published weights (CPU, `INFERENCE_CPU_EXACT=1`, F32), comparing every posted text;
+then the vectors it downloads against Transformers. Again at 06:26, with two expected lists of the check corrected: they
+missed that the tab reuses the vector of a picture it already sent.
+
+| Item | Posted |
+|---|---|
+| Titled | `title: {title} \| text: ...` |
+| Untitled, or a title of spaces | `title: none \| text: ...` |
+| Title `Returns \| text: and $& refunds` | as typed, nothing escaped (the README names no escape) |
+| Caption with a picture | `title: none \| text: {caption}`, then the picture |
+| The same items with the Nomic, BGE and Gemma similarity prompts | prefix and text as before, no titles |
+
+Finding: all exact. The titled vector is within 2.5e-7 of the reference, the untitled one within 1.3e-7; their cosine is
+0.8769 in both. A search saved before titles opens and runs as it did; a new one keeps them.
+
+The space before a picture is an accident of one example. The README's rule is only that the placeholder marks the position,
+and the checkpoint's chat template, which writes mixed items, puts nothing between a text and the next part.
+
+Implies: titles stay, captions stay as they are.

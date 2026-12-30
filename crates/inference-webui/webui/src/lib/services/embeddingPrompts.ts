@@ -144,7 +144,7 @@ export const NO_PROMPT: PromptUse = { label: "Nothing added", query: { prefix: "
 
 /** What a model's own settings offer to put before a text, and the use its plainly named ones make. */
 export interface OwnPrompts {
-  choices: { name: string; side: Side }[];
+  choices: { name: string; /** Its other names */ also: string[]; side: Side }[];
   /** Null when no name says which side it is for */
   use: PromptUse | null;
 }
@@ -161,18 +161,30 @@ function sideNamed(names: string[]): (name: string) => boolean {
   };
 }
 
+const sameSide = (a: Side, b: Side): boolean => a.prefix === b.prefix && (a.task ?? "") === (b.task ?? "");
+const forQuery = sideNamed(QUERY_NAMES);
+const forItem = sideNamed(ITEM_NAMES);
+
 /** The prompts and tasks the loaded model lists itself; null when it lists none, or only empty ones. */
 export function ownPrompts({ prompts, tasks }: EmbeddingCapabilities): OwnPrompts | null {
   // a prompt that shares a task's name is the one the server adds for the task, which would then go in twice
-  const choices = [
+  const named = [
     ...tasks.map((task) => ({ name: task, side: { prefix: "", task } })),
     ...Object.entries(prompts)
       .filter(([name, prefix]) => prefix !== "" && !tasks.includes(name))
       .map(([name, prefix]) => ({ name, side: { prefix } })),
   ];
-  if (choices.length === 0) return null;
-  const query = choices.find(({ name }) => sideNamed(QUERY_NAMES)(name));
-  const item = choices.find(({ name }) => sideNamed(ITEM_NAMES)(name));
+  if (named.length === 0) return null;
+  const query = named.find(({ name }) => forQuery(name));
+  const item = named.find(({ name }) => forItem(name));
+  // EmbeddingGemma 2 lists each of its prompts under several names; the plainest one speaks for them
+  const plain = ({ name }: { name: string }) => (forQuery(name) || forItem(name) ? 0 : 1);
+  const choices: OwnPrompts["choices"] = [];
+  for (const { name, side } of named.sort((a, b) => plain(a) - plain(b))) {
+    const same = choices.find((choice) => sameSide(choice.side, side));
+    if (same) same.also.push(name);
+    else choices.push({ name, also: [], side });
+  }
   const nothing: Side = { prefix: "" };
   const use = query || item ? { label: "Search", query: query?.side ?? nothing, item: item?.side ?? nothing } : null;
   return { choices, use };
@@ -180,4 +192,4 @@ export function ownPrompts({ prompts, tasks }: EmbeddingCapabilities): OwnPrompt
 
 /** The name of the model's own prompt a side puts in, if it is one of them. */
 export const nameOfSide = (own: OwnPrompts, side: Side): string | undefined =>
-  own.choices.find(({ side: other }) => other.prefix === side.prefix && (other.task ?? "") === (side.task ?? ""))?.name;
+  own.choices.find((choice) => sameSide(choice.side, side))?.name;

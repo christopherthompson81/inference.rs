@@ -55,6 +55,7 @@
           {#if item.media?.kind === "audio"}
             <audio class="mb-1 h-8 w-full max-w-64 dark:scheme-dark" controls preload="metadata" src={item.media.url} aria-label={item.media.name}></audio>
           {/if}
+          {#if item.title}<p class="font-medium break-words">{item.title}</p>{/if}
           <p class="line-clamp-3 break-words whitespace-pre-wrap" title={item.text}>{item.text || item.media?.name}</p>
           <div class="mt-1 flex items-center gap-2 text-[11px] text-gray-500">
             <span>Item {i + 1}</span>

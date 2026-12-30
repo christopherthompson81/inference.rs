@@ -17,7 +17,9 @@
     similarities,
     split,
     SPLITS,
+    takesTitle,
     textsOf,
+    titleSent,
     vectorsCsv,
     vectorsJson,
     type Item,
@@ -56,7 +58,8 @@
   }
 
   interface SearchJob extends Omit<Form, "items"> {
-    items: { text: string; media: KeptMedia | null }[];
+    /** Jobs of an earlier version have no titles */
+    items: { text: string; title?: string; media: KeptMedia | null }[];
     prompt: PromptUse;
     embedded: Ranking | null;
     reranked: Ranking | null;
@@ -187,19 +190,21 @@
   });
   let embeds = $derived(embedder !== undefined && !embedderReranks);
   let reranks = $derived(reranker !== undefined && !rerankerRefuses);
+  let titles = $derived(takesTitle(prompt.item));
+  let untold = $derived(form.items.filter((item) => item.title.trim() !== "" && titleSent(item, prompt.item) === "").length);
   let empty = $derived(form.items.some((item) => item.text.trim() === "" && !item.media));
   let query = $derived(form.query.trim());
   let able = $derived(form.items.length > 0 && !empty && (embeds ? wrongMedia === "" : reranks && query !== ""));
 
   // what the results on show depend on
   const formKey = (of: Form, by: PromptUse) =>
-    JSON.stringify([of.query.trim(), of.items.map((item) => [item.text, item.media?.id]), by.query, by.item, of.truncate]);
+    JSON.stringify([of.query.trim(), of.items.map((item) => [item.text, item.title.trim(), item.media?.id]), by.query, by.item, of.truncate]);
   let moved = $derived(asked !== null && formKey(form, prompt) !== formKey(asked.form, asked.prompt));
 
   const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-  function addTexts(texts: string[]) {
-    form.items.push(...texts.map((text) => newItem(text)));
+  function addTexts(texts: Pick<Item, "text" | "title">[]) {
+    form.items.push(...texts.map(({ text, title }) => newItem(text, null, title)));
   }
 
   async function addFiles(files: Iterable<File>) {
@@ -237,20 +242,20 @@
     return done;
   }
 
-  async function vectorsOf(inputs: Pick<Item, "text" | "media">[], side: Side, truncate: boolean, what: string, signal: AbortSignal) {
+  async function vectorsOf(inputs: Pick<Item, "text" | "title" | "media">[], side: Side, truncate: boolean, what: string, signal: AbortSignal) {
     const model = embedder!;
     if (knownOf !== serving(model)) {
       known = new Map();
       knownOf = serving(model);
     }
     const store = known;
-    const keyed = inputs.map((input) => ({ ...input, key: inputKey(input.text, input.media, side, truncate) }));
+    const keyed = inputs.map((input) => ({ ...input, key: inputKey(input, side, truncate) }));
     const missing = [...new Map(keyed.filter(({ key }) => !store.has(key)).map((input) => [input.key, input])).values()];
     await inBatches(missing, what, async (batch) => {
       const { vectors } = await embed(
         {
           model: model.model_id,
-          input: batch.map(({ text, media }) => inputOf(text, media, side)),
+          input: batch.map((input) => inputOf(input, side)),
           task: side.task || undefined,
           truncate_sequence: truncate,
         },
@@ -285,7 +290,7 @@
         const model = nameOf(embedder!);
         try {
           const items = await vectorsOf(sent.items, by.item, sent.truncate, "Embedding items", signal);
-          const asking = sent.query === "" ? null : (await vectorsOf([{ text: sent.query, media: null }], by.query, sent.truncate, "", signal))[0];
+          const asking = sent.query === "" ? null : (await vectorsOf([{ text: sent.query, title: "", media: null }], by.query, sent.truncate, "", signal))[0];
           next.vectors = { query: asking, items };
           next.dimensions = items[0].length;
           next.embedded = { model, scores: asking ? scoresOf(asking, items) : items.map(() => null) };
@@ -331,7 +336,7 @@
     const data: SearchJob = {
       ...sent,
       ...results,
-      items: sent.items.map(({ text, media }) => ({ text, media: media && { id: media.id, name: media.name, kind: media.kind, file: media.file } })),
+      items: sent.items.map(({ text, title, media }) => ({ text, title, media: media && { id: media.id, name: media.name, kind: media.kind, file: media.file } })),
     };
     const title = sent.query || sent.items[0].text || sent.items[0].media?.name || TITLE_UNTITLED;
     try {
@@ -359,7 +364,7 @@
     const restored: Form = {
       ...emptyForm(),
       ...fields,
-      items: reopenedItems(items.map(({ text, media }) => ({ text, media: media && (keptMedia(job, [media])[0] ?? null) }))),
+      items: reopenedItems(items.map(({ text, title = "", media }) => ({ text, title, media: media && (keptMedia(job, [media])[0] ?? null) }))),
     };
     // the prompts it was asked with, whichever model is loaded now
     if (!restored.own && restored.format === null) restored.own = by;
@@ -374,13 +379,14 @@
       model: embedded!.model,
       prompt: by,
       query: vectors!.query && { text: sent.query, vector: vectors!.query },
-      items: sent.items.map((item, i) => ({ text: item.text, media: item.media?.name ?? null, vector: vectors!.items[i] })),
+      items: sent.items.map((item, i) => ({ text: item.text, title: titleSent(item, by.item), media: item.media?.name ?? null, vector: vectors!.items[i] })),
     };
     if (format === "json") download(vectorsJson(set), "embeddings.json", "application/json");
     else download(vectorsCsv(set), "embeddings.csv", "text/csv");
   }
 
   let unranked = $derived(asked?.reranked?.scores.filter((score) => score === null).length ?? 0);
+  let titled = $derived(asked?.form.items.some((item) => item.title.trim() !== "") ?? false);
   let captioned = $derived(asked?.reranked !== null && (asked?.form.items.some((item) => item.media && item.text.trim() !== "") ?? false));
 
   const field = "rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm disabled:opacity-50 dark:border-gray-700 dark:bg-gray-950";
@@ -420,14 +426,19 @@
                 {:else if item.media}
                   <audio class="h-9 w-48 dark:scheme-dark" controls preload="metadata" src={item.media.url} aria-label={item.media.name}></audio>
                 {/if}
-                <textarea
-                  rows={item.text.includes("\n") ? 3 : 1}
-                  class="min-w-0 flex-1 resize-y {field}"
-                  aria-label="Item {i + 1}"
-                  placeholder={item.media ? `${item.media.name}: a caption, read with it as one item (optional)` : "A text"}
-                  bind:value={item.text}
-                  disabled={busy}
-                ></textarea>
+                <div class="flex min-w-0 flex-1 flex-col gap-1 sm:flex-row sm:items-center">
+                  {#if item.title !== "" || (embeds && titles && (item.text !== "" || !item.media))}
+                    <input class="min-w-0 sm:w-44 {field}" aria-label="Title of item {i + 1}" placeholder="Title (optional)" bind:value={item.title} disabled={busy} />
+                  {/if}
+                  <textarea
+                    rows={item.text.includes("\n") ? 3 : 1}
+                    class="min-w-0 flex-1 resize-y {field}"
+                    aria-label="Item {i + 1}"
+                    placeholder={item.media ? `${item.media.name}: a caption, read with it as one item (optional)` : "A text"}
+                    bind:value={item.text}
+                    disabled={busy}
+                  ></textarea>
+                </div>
                 <button class="px-1 text-gray-500 hover:text-red-600" aria-label="Remove item {i + 1}" onclick={() => form.items.splice(i, 1)} disabled={busy}>&times;</button>
               </li>
             {/each}
@@ -448,8 +459,13 @@
           <select class={field} aria-label="How a text is split into items" bind:value={how} disabled={busy}>
             {#each SPLITS as { id, label } (id)}<option value={id}>{label}</option>{/each}
           </select>
-          <button class={plain} onclick={() => (addTexts(split(pasted, how)), (pasted = ""))} disabled={busy || pasted.trim() === ""}>Add</button>
+          <button class={plain} onclick={() => (addTexts(split(pasted, how).map((text) => ({ text, title: "" }))), (pasted = ""))} disabled={busy || pasted.trim() === ""}>Add</button>
         </div>
+        {#if embeds && untold > 0}
+          <p class="text-xs text-gray-500">
+            {untold === 1 ? "1 title is" : `${untold} titles are`} not sent: a title goes before an item's text, in a prompt with <code>title: none |</code>
+          </p>
+        {/if}
         {#if wrongMedia}<p class={alarm}>{wrongMedia}</p>{/if}
         {#if empty}<p class="text-xs text-amber-700 dark:text-amber-300">An item is empty: write its text or remove it</p>{/if}
       </section>
@@ -498,7 +514,7 @@
                   >
                     <option value={NOTHING}>None of the model's own</option>
                     {#if own === OWN}<option value={OWN}>As written below</option>{/if}
-                    {#each listed.choices as { name } (name)}<option value={name}>{name}</option>{/each}
+                    {#each listed.choices as { name, also } (name)}<option value={name}>{name}{also.length > 0 ? ` (also ${also.join(", ")})` : ""}</option>{/each}
                   </select>
                 {/if}
                 <label class="flex flex-col gap-1">
@@ -573,6 +589,7 @@
                 note={[
                   "The score is the reranker's own.",
                   unranked > 0 ? `It reads text only, so ${unranked} without text ${unranked === 1 ? "is" : "are"} left out.` : "",
+                  titled ? "It is not given the titles." : "",
                   captioned ? "Of a picture or clip it reads the caption only." : "",
                 ]
                   .filter(Boolean)
