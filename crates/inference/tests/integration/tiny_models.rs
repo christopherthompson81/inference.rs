@@ -13,6 +13,7 @@ use inference::{
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinSet;
+use tracing::{Instrument, instrument::Instrumented};
 
 use crate::small_vlm_tiny::{self, picture};
 use crate::{hf_convert_tiny as converted, mamba_tiny, published_tiny, rwkv_tiny};
@@ -683,6 +684,23 @@ pub(crate) fn differing(
     Some(format!("off by {apart:.1e}, {answer:?} for {expected:?}"))
 }
 
+// the tiny checkpoints ship no chat template, which every load warns of
+const LOGGED: &str =
+    "warn,inference_core::pipeline::paths=error,inference_core::pipeline::loading=error";
+
+/// A model's sweep that prints what its engines log of a failure, since a client is told only that there was one. The
+/// request's line names the model; the engine's own lines, from its thread, do not.
+pub(crate) fn logged<F: Future>(name: &str, sweep: F) -> Instrumented<F> {
+    let failures = tracing_subscriber::fmt()
+        .with_env_filter(LOGGED)
+        .with_ansi(false)
+        .with_thread_ids(true)
+        .with_writer(std::io::stderr);
+    // every sweep of a process shares the first one's
+    let _ = failures.try_init();
+    sweep.instrument(tracing::error_span!("model", name))
+}
+
 /// Runs `faults` over every model, `at_once` of them side by side, and holds what it finds to `gaps` (case, reason).
 pub(crate) async fn assert_no_new_faults<F>(
     at_once: usize,
@@ -720,14 +738,15 @@ where
         let name = model.name.clone();
         included.insert(name.clone());
         let permits = Arc::clone(&permits);
-        let task = running.spawn(async move {
+        let task = async move {
             let _permit = permits.acquire_owned().await;
             let start = std::time::Instant::now();
             let name = model.name.clone();
             let found = faults(model).await;
             eprintln!("{name}: {} faults in {:.2?}", found.len(), start.elapsed());
             found
-        });
+        };
+        let task = running.spawn(logged(&name, task));
         names.insert(task.id(), name);
     }
     let mut found = Vec::new();

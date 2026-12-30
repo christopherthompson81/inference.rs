@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
 use crate::model_matrix::{Build, architectures};
+use crate::tiny_models::logged;
 #[cfg(feature = "vulkan")]
 use crate::tiny_models::{
     Fault, Load, Medium, TinyModel, Tolerances, VULKAN, assert_no_new_faults, differing,
@@ -267,7 +268,7 @@ async fn a_kept_prefix_changes_no_text_models_scores() -> anyhow::Result<()> {
         if running.len() == AT_ONCE {
             found.extend(running.join_next().await.expect("one runs")??);
         }
-        running.spawn(text_faults(name, dir, multimodal));
+        running.spawn(logged(&name.clone(), text_faults(name, dir, multimodal)));
     }
     while let Some(done) = running.join_next().await {
         found.extend(done??);

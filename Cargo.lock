@@ -2511,6 +2511,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokenizers",
  "tokio",
+ "tracing",
  "tracing-subscriber",
  "uuid",
 ]

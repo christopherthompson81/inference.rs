@@ -16,7 +16,7 @@ use tokio::task::JoinSet;
 use crate::kept_prefix_tiny::{self, Keeps, PROMPT_LEN, TOLERANCE};
 use crate::small_vlm_tiny::{FIXTURES, HEARS_ONLY, copied, picture};
 use crate::tiny_harness::{image_request, video_request};
-use crate::tiny_models::one_device;
+use crate::tiny_models::{logged, one_device};
 
 #[path = "../support/deepseek_ocr_tiny.rs"]
 mod deepseek_ocr;
@@ -471,7 +471,7 @@ where
         if running.len() == AT_ONCE {
             found.extend(running.join_next().await.expect("one runs")??);
         }
-        running.spawn(faults(name, dir?));
+        running.spawn(logged(&name.clone(), faults(name, dir?)));
     }
     while let Some(done) = running.join_next().await {
         found.extend(done??);
