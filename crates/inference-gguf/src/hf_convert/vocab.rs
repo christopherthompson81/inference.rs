@@ -1022,7 +1022,7 @@ pub(super) const SOLAR_OPEN_SPECIALS: &[(&str, &str)] = &[
     ("bos", "<|startoftext|>"),
 ];
 
-/// GLM-4 (`is_moe=false`, `_set_vocab_glmedge`) and GLM-4-MoE (`is_moe=true`, `_set_vocab_glm`) BPE vocabulary.
+/// The BPE vocabulary of GLM-4 (`_set_vocab_glmedge`), GLM-4 MoE (`_set_vocab_glm`) and Solar Open, by its `specials`.
 pub(super) fn write_glm_vocab(
     dir: &Path,
     vocab_size: Option<usize>,
