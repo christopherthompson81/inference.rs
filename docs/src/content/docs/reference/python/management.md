@@ -693,6 +693,7 @@ Model information metadata about an available mode
 | `speech` | `SpeechCapabilities \| None` | optional |
 | `status` | `str \| None` | optional |
 | `tools_available` | `bool \| None` | optional |
+| `transcription` | `TranscriptionCapabilities \| None` | optional |
 
 
 ## `ModelObjects`
@@ -1135,6 +1136,15 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | Field | Type |
 | --- | --- |
 | `tokens` | `list[int]` |
+
+
+## `TranscriptionCapabilities`
+
+What a loaded speech recognition model does with audio.
+
+| Field | Type |
+| --- | --- |
+| `streams` | `bool` |
 
 
 ## `TranscriptionDelta`

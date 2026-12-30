@@ -275,6 +275,8 @@ class ManagerStore {
   deciders = $state<string[]>([]);
   /** What each loaded embedding model does, by its id. */
   private embedders = $state<Record<string, manager.EmbeddingCapabilities>>({});
+  /** Whether each loaded speech recognition model transcribes live, by its id. */
+  private live = $state<Record<string, boolean>>({});
   inventory = $state<Inventory | null>(null);
   inventoryError = $state<string | null>(null);
   scanning = $state(false);
@@ -308,6 +310,7 @@ class ManagerStore {
       this.served = served;
       this.deciders = cards.filter((card) => card.decision).map((card) => card.id);
       this.embedders = Object.fromEntries(cards.flatMap((card) => (card.embedding ? [[card.id, card.embedding]] : [])));
+      this.live = Object.fromEntries(cards.flatMap((card) => (card.transcription ? [[card.id, card.transcription.streams]] : [])));
     } catch {
       // a server without the manager serves no slots
     }
@@ -442,6 +445,11 @@ class ManagerStore {
   /** Whether a served embedding model reranks; undefined when neither its card nor the inventory says, as when unloaded. */
   reranks(model: ManagedModel): boolean | undefined {
     return this.embedding(model)?.reranks ?? (model.source ? this.entry(model.source)?.reranker : undefined);
+  }
+
+  /** Whether a served speech recognition model transcribes live; undefined when its card does not say, as when unloaded. */
+  streams(model: ManagedModel): boolean | undefined {
+    return this.live[model.model_id];
   }
 
   /** The id a request to the slot's model names. */

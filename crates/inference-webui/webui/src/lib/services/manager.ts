@@ -460,6 +460,8 @@ export interface ModelCard {
   modalities?: { input: string[] };
   decision?: DecisionCapabilities;
   embedding?: EmbeddingCapabilities;
+  /** Of a speech recognition model: whether it transcribes audio as it arrives. */
+  transcription?: { streams: boolean };
 }
 
 export const modelCards = () => getJson<{ data: ModelCard[] }>("v1/models").then((reply) => reply.data);

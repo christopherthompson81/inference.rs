@@ -8,6 +8,7 @@
   import { managerStore } from "../stores/manager.svelte";
   import { transcribeStream, type TranscriptionProgress } from "../services/manager";
   import { MODEL_RATE, compactAudio } from "../services/audioUpload";
+  import { microphoneBlocked } from "../services/microphone";
   import { LiveTranscription } from "../services/realtime";
   import { jobFile, jobFileUrl, keptExtension, type Job } from "../services/jobs";
   import {
@@ -21,6 +22,7 @@
 
   const AUDIO_STEM = "audio";
   const LISTENING = "Listening...";
+  const NOT_LIVE = "This model does not transcribe live: a recording is transcribed when it stops.";
   // a word belongs to a sentence it starts within, give or take rounding in the reply's times
   const WORD_EDGE_SECONDS = 0.01;
   // a renamed speaker is saved once typing pauses this long
@@ -68,7 +70,10 @@
   let frame = 0;
   let namesTimer: ReturnType<typeof setTimeout> | null = null;
 
-  let ready = $derived(managerStore.servedIn("transcription") != null);
+  let recognizer = $derived(managerStore.servedIn("transcription"));
+  let ready = $derived(recognizer != null);
+  // a server that does not say is asked by opening the connection
+  let notLive = $derived(recognizer != null && managerStore.streams(recognizer) === false);
   let diarizer = $derived(managerStore.servedIn("diarization") != null);
   let speakers = $derived([...new Set(segments.map((segment) => segment.speaker).filter(Boolean))]);
 
@@ -120,8 +125,8 @@
   function startRecording(rate: number) {
     startNew();
     liveText = "";
-    liveNote = ready ? LISTENING : "No speech recognition model is loaded; the recording is kept and can be transcribed later.";
-    if (!ready) return;
+    liveNote = notLive ? NOT_LIVE : ready ? LISTENING : "No speech recognition model is loaded; the recording is kept and can be transcribed later.";
+    if (!ready || notLive) return;
     live = new LiveTranscription({
       model: managerStore.idIn("transcription"),
       rate,
@@ -396,6 +401,10 @@
           {ready ? [audioName, status].filter(Boolean).join(": ") : "Load a speech recognition model first"}
         </span>
       </div>
+
+      {#if notLive && !recording && !microphoneBlocked()}
+        <p class="text-xs text-gray-500">{NOT_LIVE}</p>
+      {/if}
 
       {#if recording}
         <div class="rounded-lg border border-gray-200 p-3 text-sm leading-relaxed dark:border-gray-800" aria-live="polite">

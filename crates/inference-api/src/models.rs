@@ -17,7 +17,7 @@ use crate::{
     openai::{
         EmbeddingCapabilities, GenerationDefaults, Modality, ModelCategory, ModelModalities,
         ModelObject, ModelObjects, MusicCapabilities, MusicScoreMode, SpeechCapabilities,
-        SpeechOptionUse,
+        SpeechOptionUse, TranscriptionCapabilities,
     },
     types::SharedInferenceRsState,
 };
@@ -316,6 +316,7 @@ fn model_object(state: &SharedInferenceRsState, id: String) -> ModelObject {
         modalities: None,
         speech: None,
         embedding: None,
+        transcription: None,
         decision: None,
         music: None,
         generation_defaults: None,
@@ -346,6 +347,9 @@ fn describe_loaded(
         .embedding_capabilities
         .as_deref()
         .map(embedding_capabilities);
+    object.transcription = config
+        .transcription_streams
+        .map(|streams| TranscriptionCapabilities { streams });
     object.decision = match &config.label_decision {
         Some(profile) => Some(label_capabilities(profile)),
         None => config.decision_head.then(head_capabilities),

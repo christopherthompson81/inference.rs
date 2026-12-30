@@ -414,6 +414,28 @@ impl AudioModel {
             Self::LanguageId(lid) => lid.device(),
         }
     }
+
+    // the recogniser streamed sessions run on, else why there is none
+    fn live(&self) -> std::result::Result<Live<'_>, &'static str> {
+        match self {
+            Self::Parakeet { asr, .. } if asr.can_stream() => Ok(Live::Parakeet(asr)),
+            Self::Parakeet { .. } => Err(
+                "this checkpoint transcribes whole recordings; only a cache-aware streaming one (Nemotron streaming ASR) or VibeVoice-ASR Streaming streams",
+            ),
+            Self::Whisper(_) => Err("Whisper transcribes whole recordings; it does not stream"),
+            Self::CohereAsr(_) => {
+                Err("Cohere Transcribe transcribes whole recordings; it does not stream")
+            }
+            Self::CohereAsrV2(_) => {
+                Err("Cohere Transcribe 2 transcribes whole recordings; it does not stream")
+            }
+            #[cfg(feature = "models-qwen")]
+            Self::VibeVoiceStreaming(asr) => Ok(Live::VibeVoice(asr)),
+            Self::Silero(_) | Self::Diarizer(_) | Self::LanguageId(_) => {
+                Err(super::NOT_A_RECOGNISER)
+            }
+        }
+    }
 }
 
 pub struct TranscriptionPipeline {
@@ -460,10 +482,6 @@ impl Live<'_> {
         options: &inference_models_speech::TranscriptionOptions,
     ) -> std::result::Result<StreamState, String> {
         match self {
-            Self::Parakeet(asr) if !asr.can_stream() => Err(
-                "this checkpoint transcribes whole recordings; only a cache-aware streaming one (Nemotron streaming ASR) or VibeVoice-ASR Streaming streams"
-                    .into(),
-            ),
             Self::Parakeet(asr) => Ok(StreamState::Parakeet(Box::new(
                 asr.stream(options).map_err(|e| e.to_string())?,
             ))),
@@ -1355,12 +1373,13 @@ impl TranscriptionPipeline {
     }
 }
 
-// one op of a streamed session on recogniser `asr`; a session whose push fails is dropped, as its state may have moved
+// one op of a streamed session on `model`; a session whose push fails is dropped, as its state may have moved
 fn stream_step(
-    asr: Live<'_>,
+    model: &AudioModel,
     sessions: &mut HashMap<u64, StreamSession>,
     request: &TranscriptionStreamRequest,
 ) -> std::result::Result<TranscriptionStreamUpdate, String> {
+    let asr = model.live()?;
     // a client that vanished without closing its session releases it after a while
     sessions.retain(|_, s| s.last_used.elapsed() < STREAM_SESSION_IDLE);
     let update = |delta, transcription| TranscriptionStreamUpdate {
@@ -1497,6 +1516,10 @@ impl Pipeline for TranscriptionPipeline {
         let Self {
             model, sessions, ..
         } = self;
+        let model = &*model;
+        let mut stream_step = |stream: &TranscriptionStreamRequest| {
+            stream_step(model, sessions, stream).map(TranscriptionOutcome::Stream)
+        };
         Ok(match model {
             AudioModel::Parakeet { asr, vad } => ForwardInputsResult::Transcription {
                 transcripts: audios
@@ -1504,10 +1527,7 @@ impl Pipeline for TranscriptionPipeline {
                     .zip(&transcription)
                     .zip(&progress)
                     .map(|((input, request), progress)| match input {
-                        AudioRequest::Stream(stream) => {
-                            stream_step(Live::Parakeet(asr), sessions, stream)
-                                .map(TranscriptionOutcome::Stream)
-                        }
+                        AudioRequest::Stream(stream) => stream_step(stream),
                         AudioRequest::Audio(_) if request.translate => {
                             Err("Parakeet transcribes; it does not translate".to_string())
                         }
@@ -1529,10 +1549,7 @@ impl Pipeline for TranscriptionPipeline {
                     .iter()
                     .zip(&transcription)
                     .map(|(input, request)| match input {
-                        AudioRequest::Stream(_) => {
-                            Err("Whisper transcribes whole recordings; it does not stream"
-                                .to_string())
-                        }
+                        AudioRequest::Stream(stream) => stream_step(stream),
                         AudioRequest::Audio(audio) => asr
                             .transcribe(&audio.mono(), audio.sample_rate, request)
                             .map(TranscriptionOutcome::Whole)
@@ -1545,10 +1562,7 @@ impl Pipeline for TranscriptionPipeline {
                     .iter()
                     .zip(&transcription)
                     .map(|(input, request)| match input {
-                        AudioRequest::Stream(_) => Err(
-                            "Cohere Transcribe transcribes whole recordings; it does not stream"
-                                .to_string(),
-                        ),
+                        AudioRequest::Stream(stream) => stream_step(stream),
                         AudioRequest::Audio(audio) => asr
                             .transcribe(&audio.mono(), audio.sample_rate, request)
                             .map(TranscriptionOutcome::Whole)
@@ -1561,10 +1575,7 @@ impl Pipeline for TranscriptionPipeline {
                     .iter()
                     .zip(&transcription)
                     .map(|(input, request)| match input {
-                        AudioRequest::Stream(_) => Err(
-                            "Cohere Transcribe 2 transcribes whole recordings; it does not stream"
-                                .to_string(),
-                        ),
+                        AudioRequest::Stream(stream) => stream_step(stream),
                         AudioRequest::Audio(audio) => asr
                             .transcribe(&audio.mono(), audio.sample_rate, request)
                             .map(TranscriptionOutcome::Whole)
@@ -1578,10 +1589,7 @@ impl Pipeline for TranscriptionPipeline {
                     .iter()
                     .zip(&transcription)
                     .map(|(input, request)| match input {
-                        AudioRequest::Stream(stream) => {
-                            stream_step(Live::VibeVoice(asr), sessions, stream)
-                                .map(TranscriptionOutcome::Stream)
-                        }
+                        AudioRequest::Stream(stream) => stream_step(stream),
                         AudioRequest::Audio(_) if request.translate => {
                             Err("VibeVoice-ASR Streaming transcribes; it does not translate"
                                 .to_string())
@@ -1674,6 +1682,10 @@ impl Pipeline for TranscriptionPipeline {
                 })
                 .collect()
         }))
+    }
+
+    fn transcribes_live(&self) -> std::result::Result<(), &'static str> {
+        self.model.live().map(|_| ())
     }
 
     fn category(&self) -> ModelCategory {

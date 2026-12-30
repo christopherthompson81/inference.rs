@@ -2475,6 +2475,7 @@ class ModelObject:
     speech: SpeechCapabilities | None = None
     status: str | None = None
     tools_available: bool | None = None
+    transcription: TranscriptionCapabilities | None = None
 
 
 @dataclass(kw_only=True)
@@ -4123,6 +4124,13 @@ class ToolCall:
     id: str | None = None
     namespace: str | None = None
     type: ToolType = "function"
+
+
+@dataclass(kw_only=True)
+class TranscriptionCapabilities:
+    """What a loaded speech recognition model does with audio."""
+
+    streams: bool
 
 
 @dataclass(kw_only=True)

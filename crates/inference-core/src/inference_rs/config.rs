@@ -120,6 +120,8 @@ pub struct InferenceRsConfig {
     pub speech_capabilities: Option<Arc<crate::SpeechCapabilities>>,
     /// What an embedding model does with a text; unset on one that only answers decisions.
     pub embedding_capabilities: Option<Arc<crate::EmbeddingCapabilities>>,
+    /// Whether a speech recognition model opens streamed transcriptions; unset on any other model.
+    pub transcription_streams: Option<bool>,
     /// What a music model takes in a request.
     pub music_capabilities: Option<Arc<crate::MusicCapabilities>>,
 }
