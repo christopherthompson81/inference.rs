@@ -21,13 +21,18 @@ const DECODED: usize = 100;
 
 // what each convolution keeps of the steps before the next ones
 #[derive(Default)]
-struct Pasts {
+pub(crate) struct Pasts {
     kept: Vec<Option<Tensor>>,
     at: usize,
 }
 
 impl Pasts {
-    fn next(&mut self) -> &mut Option<Tensor> {
+    /// Before the layers run again, over the steps after.
+    pub(crate) fn rewind(&mut self) {
+        self.at = 0;
+    }
+
+    pub(crate) fn next(&mut self) -> &mut Option<Tensor> {
         if self.at == self.kept.len() {
             self.kept.push(None);
         }
@@ -50,11 +55,11 @@ fn plain(in_c: usize, out_c: usize, kernel: usize, vb: VarBuilder) -> Result<Cau
     conv(in_c, out_c, kernel, Conv1dConfig::default(), vb)
 }
 
-struct Unit {
-    act1: Snake1d,
-    conv1: CausalConv,
-    act2: Snake1d,
-    conv2: CausalConv,
+pub(crate) struct Unit {
+    pub(crate) act1: Snake1d,
+    pub(crate) conv1: CausalConv,
+    pub(crate) act2: Snake1d,
+    pub(crate) conv2: CausalConv,
 }
 
 impl Unit {
@@ -72,7 +77,7 @@ impl Unit {
         })
     }
 
-    fn step(&self, xs: &Tensor, pasts: &mut Pasts) -> Result<Tensor> {
+    pub(crate) fn step(&self, xs: &Tensor, pasts: &mut Pasts) -> Result<Tensor> {
         let ys = self.conv1.step(&self.act1.forward(xs)?, pasts.next())?;
         xs + self.conv2.step(&self.act2.forward(&ys)?, pasts.next())?
     }
@@ -201,7 +206,7 @@ impl Decoder {
     }
 
     fn step(&self, latents: &Tensor, pasts: &mut Pasts) -> Result<Tensor> {
-        pasts.at = 0;
+        pasts.rewind();
         let mut xs = latents.clone();
         for conv in &self.first {
             xs = conv.step(&xs, pasts.next())?;

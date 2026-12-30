@@ -4,7 +4,9 @@
 
 use inference_nn::attention::{FlashParams, SdpaParams};
 use inference_nn::layers::masker::{CausalMaskConfig, CausalMasker};
-use inference_nn::layers::{Activation, RotaryEmbedding, Sdpa, apply_rotary_preselected_qk};
+use inference_nn::layers::{
+    Activation, RmsNorm, RotaryEmbedding, Sdpa, apply_rotary_preselected_qk,
+};
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::nn::{
     Conv1d, Conv1dConfig, ConvTranspose1d, Embedding, LayerNorm, Linear, Module,
@@ -37,19 +39,21 @@ pub(crate) enum Names {
     Kyutai,
     /// The codec's own file, as Moshi and the models beside it ship it.
     Moshi,
+    /// Fish Audio's, whose layers are always gated.
+    Fish,
 }
 
 impl Names {
     fn conv(self) -> &'static str {
         match self {
-            Self::Transformers | Self::Kyutai => "conv",
+            Self::Transformers | Self::Kyutai | Self::Fish => "conv",
             Self::Moshi => "conv.conv",
         }
     }
 
     fn convtr(self) -> &'static str {
         match self {
-            Self::Transformers | Self::Kyutai => "convtr",
+            Self::Transformers | Self::Kyutai | Self::Fish => "convtr",
             Self::Moshi => "convtr.convtr",
         }
     }
@@ -458,11 +462,26 @@ enum Projections {
     Fused(Linear),
 }
 
+enum StepNorm {
+    Layer(LayerNorm),
+    Rms(RmsNorm),
+}
+
+impl Module for StepNorm {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Layer(norm) => norm.forward(xs),
+            Self::Rms(norm) => norm.forward(xs),
+        }
+    }
+}
+
 struct TransformerLayer {
-    input_norm: LayerNorm,
-    post_norm: LayerNorm,
+    input_norm: StepNorm,
+    post_norm: StepNorm,
     qkv: Projections,
     o: Linear,
+    gate: Option<Linear>,
     fc1: Linear,
     fc2: Linear,
     attn_scale: Tensor,
@@ -477,6 +496,8 @@ pub(crate) struct TransformerShape {
     pub kv_heads: usize,
     pub head_dim: usize,
     pub act: Activation,
+    /// Llama's layer: RMS norms and a gated MLP.
+    pub gated: bool,
     pub eps: f64,
     pub theta: f64,
     pub max_positions: usize,
@@ -514,16 +535,20 @@ impl Transformer {
         let hidden = shape.hidden;
         let inner = shape.heads * shape.head_dim;
         let kv = shape.kv_heads * shape.head_dim;
-        let norm = |vb: ShardedVarBuilder| -> Result<LayerNorm> {
-            Ok(LayerNorm::new(
+        let gated = shape.gated;
+        let norm = |vb: ShardedVarBuilder| -> Result<StepNorm> {
+            if gated {
+                return Ok(StepNorm::Rms(RmsNorm::new(hidden, shape.eps, vb)?));
+            }
+            Ok(StepNorm::Layer(LayerNorm::new(
                 vb.get(hidden, "weight")?,
                 vb.get(hidden, "bias")?,
                 shape.eps,
-            ))
+            )))
         };
         let in_proj = match names {
             Names::Moshi => "in_proj_weight",
-            Names::Transformers | Names::Kyutai => "in_proj.weight",
+            _ => "in_proj.weight",
         };
         let layers = (0..shape.layers)
             .map(|i| {
@@ -541,8 +566,11 @@ impl Transformer {
                             v: linear(hidden, kv, false, &attn.pp("v_proj"))?,
                         },
                         o: linear(inner, hidden, false, &attn.pp("o_proj"))?,
-                        fc1: up(vb.pp("mlp").pp("fc1"))?,
-                        fc2: down(vb.pp("mlp").pp("fc2"))?,
+                        gate: gated
+                            .then(|| up(vb.pp("mlp").pp("gate_proj")))
+                            .transpose()?,
+                        fc1: up(vb.pp("mlp").pp(if gated { "up_proj" } else { "fc1" }))?,
+                        fc2: down(vb.pp("mlp").pp(if gated { "down_proj" } else { "fc2" }))?,
                         attn_scale: vb.pp("self_attn_layer_scale").get(hidden, "scale")?,
                         mlp_scale: vb.pp("mlp_layer_scale").get(hidden, "scale")?,
                     },
@@ -554,11 +582,31 @@ impl Transformer {
                             None,
                         )),
                         o: linear(inner, hidden, false, &attn.pp("out_proj"))?,
+                        gate: None,
                         fc1: up(vb.pp("linear1"))?,
                         fc2: down(vb.pp("linear2"))?,
                         attn_scale: vb.pp("layer_scale_1").get(hidden, "scale")?,
                         mlp_scale: vb.pp("layer_scale_2").get(hidden, "scale")?,
                     },
+                    Names::Fish => {
+                        let (attn, mlp) = (vb.pp("attention"), vb.pp("feed_forward"));
+                        TransformerLayer {
+                            input_norm: norm(vb.pp("attention_norm"))?,
+                            post_norm: norm(vb.pp("ffn_norm"))?,
+                            qkv: Projections::Fused(linear(
+                                hidden,
+                                inner + 2 * kv,
+                                false,
+                                &attn.pp("wqkv"),
+                            )?),
+                            o: linear(inner, hidden, false, &attn.pp("wo"))?,
+                            gate: Some(up(mlp.pp("w1"))?),
+                            fc1: up(mlp.pp("w3"))?,
+                            fc2: down(mlp.pp("w2"))?,
+                            attn_scale: vb.pp("attention_layer_scale").get(hidden, "gamma")?,
+                            mlp_scale: vb.pp("ffn_layer_scale").get(hidden, "gamma")?,
+                        }
+                    }
                 })
             })
             .collect::<Result<_>>()?;
@@ -667,9 +715,11 @@ impl Transformer {
                 .reshape((b, seq, self.heads * self.head_dim))?;
             xs = (xs + layer.o.forward(&attn)?.broadcast_mul(&layer.attn_scale)?)?;
             let h = layer.post_norm.forward(&xs)?;
-            let h = layer
-                .fc2
-                .forward(&self.act.forward(&layer.fc1.forward(&h)?)?)?;
+            let h = match &layer.gate {
+                Some(gate) => (self.act.forward(&gate.forward(&h)?)? * layer.fc1.forward(&h)?)?,
+                None => self.act.forward(&layer.fc1.forward(&h)?)?,
+            };
+            let h = layer.fc2.forward(&h)?;
             xs = (xs + h.broadcast_mul(&layer.mlp_scale)?)?;
         }
         Ok(xs)

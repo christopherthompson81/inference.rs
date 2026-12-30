@@ -68,6 +68,7 @@ impl Decoder {
                     kv_heads: HEADS,
                     head_dim: hidden / HEADS,
                     act: Activation::Gelu,
+                    gated: false,
                     eps: EPS,
                     theta: THETA,
                     max_positions: MAX_FRAMES * STEPS,

@@ -11,7 +11,6 @@ use std::sync::Arc;
 use inference_quant::{
     GgufArchive, GgufBindingMap, GgufTensorBinding, GgufWeightSource, ShardedVarBuilder,
 };
-use inference_tensor::quantized::gguf_file::{Value, peek_architecture};
 use inference_tensor::{DType, Device};
 use tokenizers::Tokenizer;
 
@@ -20,16 +19,12 @@ use super::config::{
     TalkerConfig,
 };
 use crate::layers::Activation;
+use crate::llama_cpp::{
+    self, GEN_LAYER_NAMES, LAYER_NAMES, Vocabulary, count, f64_of, has_architecture, shape,
+    usize_of,
+};
 
 pub const ARCHITECTURE: &str = "qwen3tts";
-const GGUF_EXTENSION: &str = "gguf";
-const MMPROJ_PREFIX: &str = "mmproj-";
-const TOKENS: &str = "tokenizer.ggml.tokens";
-const TOKEN_TYPES: &str = "tokenizer.ggml.token_type";
-const MERGES: &str = "tokenizer.ggml.merges";
-// llama.cpp's control and user-defined token types: added tokens, matched whole before BPE (special or not)
-const CONTROL: u32 = 3;
-const USER_DEFINED: u32 = 4;
 // the codec rows llama.cpp appends to the text vocabulary, named by their config keys
 const FIRST_CODEC_TOKEN: &str = "<|codec_0|>";
 const LANGUAGE_TOKEN: &str = "<|codec_language_";
@@ -50,110 +45,13 @@ const SMALL_HIDDEN: usize = 1024;
 
 /// Whether `path` is a Qwen3-TTS talker GGUF.
 pub fn is_qwen3_tts_gguf(path: &Path) -> bool {
-    let read = || -> inference_tensor::Result<bool> {
-        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
-        Ok(peek_architecture(&mut file)?.is_some_and(|a| a == ARCHITECTURE))
-    };
-    path.extension().is_some_and(|e| e == GGUF_EXTENSION)
-        && path.is_file()
-        && read().unwrap_or(false)
+    has_architecture(path, ARCHITECTURE)
 }
 
-/// The talker GGUF `model_id` names (the file, or a directory holding one) and the mmproj beside it: the one llama.cpp
-/// names after it (`mmproj-<talker file>`), else the directory's only mmproj.
+/// The talker GGUF `model_id` names (the file, or a directory holding one) and the mmproj beside it.
 pub fn files(model_id: &Path) -> Option<(PathBuf, PathBuf)> {
-    let ggufs = |dir: &Path| -> Vec<PathBuf> {
-        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|e| e == GGUF_EXTENSION))
-            .collect();
-        found.sort();
-        found
-    };
-    let is_mmproj = |p: &Path| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(MMPROJ_PREFIX))
-    };
-    let talker = if model_id.is_dir() {
-        let mut talkers = ggufs(model_id)
-            .into_iter()
-            .filter(|p| !is_mmproj(p) && is_qwen3_tts_gguf(p));
-        match (talkers.next(), talkers.next()) {
-            (Some(only), None) => only,
-            _ => return None,
-        }
-    } else if is_qwen3_tts_gguf(model_id) {
-        model_id.to_path_buf()
-    } else {
-        return None;
-    };
-    let dir = talker.parent()?;
-    let named = dir.join(format!("{MMPROJ_PREFIX}{}", talker.file_name()?.to_str()?));
-    if named.is_file() {
-        return Some((talker, named));
-    }
-    let mut mmprojs = ggufs(dir).into_iter().filter(|p| is_mmproj(p));
-    match (mmprojs.next(), mmprojs.next()) {
-        (Some(only), None) => Some((talker, only)),
-        _ => None,
-    }
+    llama_cpp::pair(model_id, is_qwen3_tts_gguf)
 }
-
-fn value<'a>(archive: &'a GgufArchive, key: &str) -> anyhow::Result<&'a Value> {
-    archive
-        .metadata_value(key)
-        .ok_or_else(|| anyhow::anyhow!("the Qwen3-TTS GGUF has no `{key}`"))
-}
-
-fn usize_of(archive: &GgufArchive, key: &str) -> anyhow::Result<usize> {
-    Ok(usize::try_from(value(archive, key)?.to_u32()?)?)
-}
-
-fn f64_of(archive: &GgufArchive, key: &str) -> anyhow::Result<f64> {
-    Ok(f64::from(value(archive, key)?.to_f32()?))
-}
-
-// a tensor's shape, outermost first as PyTorch has it
-fn shape(archive: &GgufArchive, name: &str) -> anyhow::Result<Vec<usize>> {
-    Ok(archive.tensor_info(name)?.shape().to_vec())
-}
-
-fn count(archive: &GgufArchive, prefix: &str, suffix: &str) -> usize {
-    (0..)
-        .take_while(|i| archive.contains_tensor(&format!("{prefix}{i}{suffix}")))
-        .count()
-}
-
-const LAYER_NAMES: [(&str, &str); 11] = [
-    ("attn_norm", "input_layernorm"),
-    ("attn_q", "self_attn.q_proj"),
-    ("attn_k", "self_attn.k_proj"),
-    ("attn_v", "self_attn.v_proj"),
-    ("attn_output", "self_attn.o_proj"),
-    ("attn_q_norm", "self_attn.q_norm"),
-    ("attn_k_norm", "self_attn.k_norm"),
-    ("ffn_norm", "post_attention_layernorm"),
-    ("ffn_gate", "mlp.gate_proj"),
-    ("ffn_up", "mlp.up_proj"),
-    ("ffn_down", "mlp.down_proj"),
-];
-// the mmproj's code predictor and codec transformer layers name their norms and output otherwise
-const GEN_LAYER_NAMES: [(&str, &str); 11] = [
-    ("ln1", "input_layernorm"),
-    ("attn_q", "self_attn.q_proj"),
-    ("attn_k", "self_attn.k_proj"),
-    ("attn_v", "self_attn.v_proj"),
-    ("attn_out", "self_attn.o_proj"),
-    ("attn_q_norm", "self_attn.q_norm"),
-    ("attn_k_norm", "self_attn.k_norm"),
-    ("ln2", "post_attention_layernorm"),
-    ("ffn_gate", "mlp.gate_proj"),
-    ("ffn_up", "mlp.up_proj"),
-    ("ffn_down", "mlp.down_proj"),
-];
 
 struct Bindings<'a> {
     archive: &'a GgufArchive,
@@ -257,16 +155,8 @@ pub fn read(
     archive.merge_component(GgufArchive::open_file(mmproj)?)?;
     let a = |key: &str| format!("{ARCHITECTURE}.{key}");
 
-    let tokens: Vec<String> = value(&archive, TOKENS)?
-        .to_vec()?
-        .iter()
-        .map(|t| t.to_string().cloned())
-        .collect::<inference_tensor::Result<_>>()?;
-    let types: Vec<u32> = value(&archive, TOKEN_TYPES)?
-        .to_vec()?
-        .iter()
-        .map(|t| t.to_i32().map(|t| u32::try_from(t).unwrap_or(0)))
-        .collect::<inference_tensor::Result<_>>()?;
+    let vocabulary = Vocabulary::read(&archive)?;
+    let tokens = &vocabulary.tokens;
     let text_vocab = tokens
         .iter()
         .position(|t| t == FIRST_CODEC_TOKEN)
@@ -292,37 +182,7 @@ pub fn read(
             .collect::<Result<_, _>>()
             .map_err(Into::into)
     };
-    // a vocabulary of bytes alone has no merges, and llama.cpp then writes none
-    let no_merges = Vec::new();
-    let merges = match archive.metadata_value(MERGES) {
-        Some(merges) => merges.to_vec()?,
-        None => &no_merges,
-    }
-    .iter()
-    .map(|m| {
-        let m = m.to_string()?;
-        m.split_once(' ')
-            .map(|(l, r)| (l.to_string(), r.to_string()))
-            .ok_or_else(|| inference_tensor::Error::Msg(format!("bad merge `{m}`")))
-    })
-    .collect::<inference_tensor::Result<_>>()?;
-    let vocab = tokens[..text_vocab]
-        .iter()
-        .enumerate()
-        .map(|(i, t)| Ok((t.clone(), u32::try_from(i)?)))
-        .collect::<anyhow::Result<_>>()?;
-    let added = tokens[..text_vocab]
-        .iter()
-        .zip(&types)
-        .enumerate()
-        .filter(|(_, (_, ty))| **ty == CONTROL || **ty == USER_DEFINED)
-        .map(|(i, (t, ty))| Ok((u32::try_from(i)?, t.clone(), *ty == CONTROL)))
-        .collect::<anyhow::Result<_>>()?;
-    let tokenizer = super::tokenizer::bpe(crate::bpe::BpeFiles {
-        vocab,
-        merges,
-        added,
-    })?;
+    let tokenizer = super::tokenizer::bpe(vocabulary.files(&archive, text_vocab)?)?;
 
     let hidden = usize_of(&archive, &a("embedding_length"))?;
     let layers = usize_of(&archive, &a("block_count"))?;

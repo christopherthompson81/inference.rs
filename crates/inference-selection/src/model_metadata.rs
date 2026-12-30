@@ -1605,6 +1605,11 @@ impl SupportedArch for SpeechLoaderType {
                 modalities: &[Text, Audio],
                 examples: &[ex!("Zyphra/ZONOS3-Mini")],
             },
+            Self::FishS2 => ArchMetadata {
+                families: &["Fish Audio S2 Pro"],
+                modalities: &[Text, Audio],
+                examples: &[ex!("fishaudio/s2-pro")],
+            },
             Self::Yue2 => ArchMetadata {
                 families: &["YuE2"],
                 modalities: &[Text, Audio],

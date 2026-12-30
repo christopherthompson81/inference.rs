@@ -1,6 +1,6 @@
 ---
 title: Speech models
-description: Parakeet, Whisper, Cohere Transcribe 1 and 2, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, Phonon, OuteTTS, Qwen3-TTS, OmniVoice, Chatterbox, VoxCPM2 and ZONOS3-Mini (the last five with voice cloning) for text-to-speech.
+description: Parakeet, Whisper, Cohere Transcribe 1 and 2, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, Phonon, OuteTTS, Qwen3-TTS, OmniVoice, Chatterbox, VoxCPM2, ZONOS3-Mini and Fish Audio S2 Pro (the last six with voice cloning) for text-to-speech.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
@@ -64,11 +64,13 @@ inference.rs supports these speech-related model families:
   also served via `/v1/audio/speech`.
 - **ZONOS3-Mini**: Zyphra's small 44.1 kHz text-to-speech in 43 languages, in one of 27 voices or cloned from a clip,
   also served via `/v1/audio/speech`.
+- **Fish Audio S2 Pro**: Fish Audio's 44.1 kHz text-to-speech in over 80 languages, directed by notes in the text and
+  cloned from a clip, from the release or llama.cpp's GGUFs, also served via `/v1/audio/speech` (noncommercial licence).
 - **OuteTTS**: OuteAI's text-to-speech in English, German and French over the WavTokenizer codec, also served via
   `/v1/audio/speech`.
 
 VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime are classified as multimodal models because audio is an input modality. Parakeet,
-Whisper and Cohere Transcribe (1 and 2) are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Phonon, Qwen3-TTS, OmniVoice, Chatterbox, VoxCPM2, ZONOS3-Mini and OuteTTS are dedicated speech models.
+Whisper and Cohere Transcribe (1 and 2) are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Phonon, Qwen3-TTS, OmniVoice, Chatterbox, VoxCPM2, ZONOS3-Mini, Fish Audio S2 Pro and OuteTTS are dedicated speech models.
 
 ## Parakeet: speech recognition
 
@@ -1640,6 +1642,59 @@ On an RTX 3090 it speaks in 0.13 to 0.24 of real time, in 2.7 GB of VRAM for a s
 half of speech. An i7-10700K takes about half of real time and 4.4 GB of memory.
 
 The weights are licensed Apache 2.0. The audio is not watermarked.
+
+## Fish Audio S2 Pro: text to speech with voice cloning
+
+:::caution[Licence]
+The weights are under the [Fish Audio Research License](https://huggingface.co/fishaudio/s2-pro/blob/main/LICENSE.md),
+not an open-source licence. Research and non-commercial use are free; any commercial use needs a separate licence from
+Fish Audio. Who offers others the weights, or a product or service that uses them, must include the licence and its
+notice and prominently show "Built with Fish Audio". Speech from the model may not be used to train another foundation
+model. Read the licence before you use it.
+:::
+
+```bash
+inference serve -m fishaudio/s2-pro
+```
+
+S2 Pro loads from its release (11 GB): `config.json`, the two safetensors shards, `tokenizer.json` and the codec,
+`codec.pth`. A language model of Qwen3's shape says the first of ten codes for each 46 ms, a small one the other nine, and
+the codec turns them into 44.1 kHz audio.
+
+It speaks over 80 languages and tells which from the text. The publisher counts Japanese, English and Chinese as the
+best, then Korean, Spanish, Portuguese, Arabic, Russian, French and German.
+
+Notes in square brackets direct it, in any words: `[whisper]`, `[laughing]`, `[professional broadcast tone]`. For several
+speakers, begin each turn with `<|speaker:0|>`, `<|speaker:1|>` and so on.
+
+Request fields S2 Pro reads:
+
+- `reference_audio`: a clip of the voice to clone; the first 30 seconds are heard.
+- `reference_text`: what the clip says. The clip works without it, but the model was trained with it.
+- `seed`: repeats a request's audio.
+
+Without a clip each seed speaks in a voice of its own. `language`, `instructions`, `speed` and `phonemes` are refused.
+
+```bash
+curl http://localhost:1234/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"model\": \"default\",
+    \"input\": \"[softly] The quick brown fox jumps over the lazy dog.\",
+    \"reference_audio\": \"$(base64 -w0 voice.wav)\",
+    \"reference_text\": \"What the clip says.\",
+    \"response_format\": \"wav\"
+  }" \
+  --output out.wav
+```
+
+It also loads from the two GGUFs llama.cpp's converter writes, a `qwen3` text model and its `mmproj`, in one directory:
+`inference serve -m <directory>`. The text model may be quantized.
+
+The spec's `generation` sets `temperature` (0.8), `top_k` (30), `top_p` (0.8) and `max_tokens` (the frames of 46 ms; text,
+clip and speech share 32768 positions).
+
+@@SPEED@@
 
 ## OuteTTS: text to speech
 

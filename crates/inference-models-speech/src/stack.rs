@@ -84,7 +84,7 @@ pub(crate) fn load(
         spec,
         vb,
         None,
-        true,
+        !spec.adjacent_rope,
         NormalLoadingMetadata::single_device(device),
         &AttentionImplementation::Eager,
     )
