@@ -233,6 +233,7 @@ async fn questions_are_answered_in_chunks() -> anyhow::Result<()> {
                 // a lone prompt's chunk is bounded by the step alone
                 .with_max_prefill_chunk_tokens(SHORT_CHUNK)
                 .with_max_num_batched_tokens(SHORT_CHUNK)
+                .with_logging()
                 .build()
                 .await?;
             let what = format!("in chunks {device}");
