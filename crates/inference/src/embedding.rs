@@ -77,7 +77,7 @@ impl EmbeddingRequestBuilder {
         self
     }
 
-    /// Truncates each embedding to `dimensions`, for models trained to allow it.
+    /// Keeps the first `dimensions` values of each embedding, scaled to length 1; refused by a model not trained for it.
     pub fn with_dimensions(mut self, dimensions: usize) -> Self {
         self.dimensions = Some(dimensions);
         self

@@ -12,6 +12,7 @@
     )),
     allow(dead_code, unused_imports, unused_macros)
 )]
+pub use embedding_models::dimensions::EmbeddingDimensions;
 pub use engine::{
     AgentRunner, DEFAULT_MAX_TOOL_ROUNDS, ENGINE_INSTRUCTIONS, Engine, EngineInstruction,
     IntervalLogger, SearchEmbeddingModel, SpeculativeStats, TERMINATE_ALL_NEXT_STEP, agent,

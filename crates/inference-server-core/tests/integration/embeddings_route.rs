@@ -237,3 +237,39 @@ async fn a_text_model_refuses_media_by_name() -> anyhow::Result<()> {
     assert_eq!(parts["data"], plain["data"]);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shorter_vector_is_asked_in_dimensions() -> anyhow::Result<()> {
+    const LENGTH: usize = 8;
+    let dir = tempfile::tempdir()?;
+    let model = text_model(dir.path())?;
+    let ask = async |app: &axum::Router, dimensions: usize| -> anyhow::Result<_> {
+        let body = json!({"model": "default", "input": "the cat", "dimensions": dimensions});
+        let request = Request::post("/v1/embeddings").header("content-type", "application/json");
+        let request = request.body(Body::from(body.to_string()))?;
+        let response = app.clone().oneshot(request).await?;
+        let status = response.status();
+        let reply: Value = serde_json::from_str(&body_text(response).await?)?;
+        Ok((status, reply))
+    };
+
+    let (status, reply) = ask(&router(&model).await?, LENGTH).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply["error"]["param"], "dimensions");
+    assert_eq!(reply["error"]["code"], "invalid_dimensions");
+
+    let path = model.join("config.json");
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    config["matryoshka_dimensions"] = json!([LENGTH]);
+    std::fs::write(path, config.to_string())?;
+    let app = router(&model).await?;
+    let full = embedded(&app, &json!("the cat")).await?;
+    let full: Vec<f64> = serde_json::from_value(full["data"][0]["embedding"].clone())?;
+    let norm = full[..LENGTH].iter().map(|v| v * v).sum::<f64>().sqrt();
+    let expected: Vec<_> = full[..LENGTH].iter().map(|v| v / norm).collect();
+    let (status, reply) = ask(&app, LENGTH).await?;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let off = difference(&reply["data"][0]["embedding"], &json!(expected));
+    assert!(off < TOL, "off by {off}");
+    Ok(())
+}

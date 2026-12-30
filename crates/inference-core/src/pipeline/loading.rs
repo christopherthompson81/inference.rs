@@ -301,6 +301,8 @@ pub(crate) fn load_matformer_slice(
 
 /// A checkpoint already in memory (a GGUF translated to Hugging Face names), loaded without fetching its files.
 pub(crate) struct PreparedSource {
+    /// A GGUF's `general.name`
+    pub general_name: Option<String>,
     pub config: String,
     pub weights: inference_quant::ShardedVarBuilder,
     pub tokenizer: tokenizers::Tokenizer,

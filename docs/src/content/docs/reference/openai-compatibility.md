@@ -151,7 +151,7 @@ Poll with `curl http://localhost:1234/v1/responses/<id>`, cancel with `curl -X P
 
 - `input` accepts a string or a list of strings.
 - `encoding_format`: `"float"` (default) or `"base64"`.
-- `dimensions`: passing any value returns an error. Custom dimensions are not supported.
+- `dimensions`: shorter vectors, for [models trained for them](/guides/models/use-embeddings/#shorter-vectors) and in the lengths they were trained for. Any other length, and any other model, is an error that names the lengths the model takes.
 - `user`: accepted but not used.
 
 Extensions:
