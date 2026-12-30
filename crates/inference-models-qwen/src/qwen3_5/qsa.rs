@@ -428,7 +428,9 @@ impl QsaIndexer {
                 None => (key_cache, value_cache, table),
             };
             let (_, q_heads, _, q_dim) = query.dims4()?;
-            let pages = qsa_cells_width(k, ratio).div_ceil(key_cache.dim(2)?);
+            // `(pages, heads, block_size, row)`, or vLLM's `(pages, heads, parts, block_size, run)`
+            let block_size = key_cache.dim(if key_cache.rank() == 5 { 3 } else { 2 })?;
+            let pages = qsa_cells_width(k, ratio).div_ceil(block_size);
             // Vulkan's matrix cores read each row's kept cells in place: no compact cache, so larger slices
             let rows_kernel = device.is_vulkan()
                 && sdpa_params.sinks.is_none()
