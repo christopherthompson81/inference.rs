@@ -1594,6 +1594,7 @@ class DiarizationSegment:
 class EmbeddingCapabilities:
     """What a loaded embedding model or reranker does with a text."""
 
+    dimensions: EmbeddingDimensions | None = None
     prompts: dict[str, str]
     reranks: bool
     tasks: list[str]
@@ -1604,6 +1605,23 @@ class EmbeddingData:
     embedding: EmbeddingVector
     index: int
     object: str
+
+
+@dataclass(kw_only=True)
+class EmbeddingDimensionsList:
+    """Only the sizes listed"""
+
+    sizes: list[int]
+    type: Literal["list"] = "list"
+
+
+@dataclass(kw_only=True)
+class EmbeddingDimensionsRange:
+    """Any whole number from `min` to `max`"""
+
+    max: int
+    min: int
+    type: Literal["range"] = "range"
 
 
 @dataclass(kw_only=True)
@@ -4344,6 +4362,7 @@ AnthropicSystem = Union[str, list[AnthropicContentBlock]]
 AnyMoeExpertType = Union[Literal["fine_tuned"], AnyMoeExpertTypeLoraAdapter]
 CompletionPrompt = Union[str, list[int]]
 DecisionAnswer = Union[DecisionAnswerChoice, DecisionAnswerChoices, DecisionAnswerScore, DecisionAnswerNoul, DecisionAnswerEstimate, DecisionAnswerNumber, DecisionAnswerText, DecisionAnswerDate, DecisionAnswerBox, DecisionAnswerBoxes]
+EmbeddingDimensions = Union[EmbeddingDimensionsList, EmbeddingDimensionsRange]
 MessageInnerContent = Union[str, dict[str, str]]
 EmbeddingInput = Union[str, list[str], list[int], list[list[int]], list[Union[str, list[dict[str, MessageInnerContent]]]]]
 EmbeddingVector = Union[list[float], str]

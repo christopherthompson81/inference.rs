@@ -1,6 +1,7 @@
 //! The lengths an embedding model was trained to have its vectors cut to (Matryoshka representation learning).
 
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 /// The key sentence-transformers' trainer and Jina's configs list the lengths under.
@@ -162,19 +163,21 @@ impl ModelNames<'_> {
     }
 }
 
+/// The lengths a model trained for shorter vectors gives, its full one included.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Lengths {
-    OnlyFull,
-    /// The shorter ones in order
-    These(Vec<usize>),
-    From(usize),
+pub enum EmbeddingLengths {
+    /// In order, so the full one is last
+    List(Vec<usize>),
+    /// Any from the least to the full one
+    Range(RangeInclusive<usize>),
 }
 
 /// The lengths a request may ask a model's vectors in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmbeddingDimensions {
     full: usize,
-    lengths: Lengths,
+    /// None when the model is not known to be trained for shorter vectors
+    lengths: Option<EmbeddingLengths>,
     centered: bool,
 }
 
@@ -192,11 +195,12 @@ impl EmbeddingDimensions {
         stated.sort_unstable();
         stated.dedup();
         let known = names.published(full);
+        let list = |shorter: &[usize]| EmbeddingLengths::List([shorter, &[full]].concat());
         let lengths = match known.map(|model| model.shorter) {
-            _ if !stated.is_empty() => Lengths::These(stated),
-            Some(Shorter::These(lengths)) => Lengths::These(lengths.to_vec()),
-            Some(Shorter::From(least)) => Lengths::From(least),
-            None => Lengths::OnlyFull,
+            _ if !stated.is_empty() => Some(list(&stated)),
+            Some(Shorter::These(shorter)) => Some(list(shorter)),
+            Some(Shorter::From(least)) => Some(EmbeddingLengths::Range(least..=full)),
+            None => None,
         };
         Self {
             full,
@@ -205,16 +209,16 @@ impl EmbeddingDimensions {
         }
     }
 
-    /// Whether the model is known to be trained for shorter vectors.
-    pub fn trained_shorter(&self) -> bool {
-        self.lengths != Lengths::OnlyFull
+    /// What [`Self::takes`] accepts; none for a model not known to be trained for shorter vectors.
+    pub fn lengths(&self) -> Option<&EmbeddingLengths> {
+        self.lengths.as_ref()
     }
 
     pub fn takes(&self, length: usize) -> bool {
         match &self.lengths {
-            Lengths::OnlyFull => false,
-            Lengths::These(shorter) => length == self.full || shorter.contains(&length),
-            Lengths::From(least) => (*least..=self.full).contains(&length),
+            None => false,
+            Some(EmbeddingLengths::List(lengths)) => lengths.contains(&length),
+            Some(EmbeddingLengths::Range(lengths)) => lengths.contains(&length),
         }
     }
 
@@ -243,14 +247,14 @@ impl EmbeddingDimensions {
 impl fmt::Display for EmbeddingDimensions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.lengths {
-            Lengths::OnlyFull => write!(f, "{}", self.full),
-            Lengths::These(shorter) => {
-                for length in shorter {
-                    write!(f, "{length}, ")?;
-                }
-                write!(f, "{}", self.full)
+            None => write!(f, "{}", self.full),
+            Some(EmbeddingLengths::List(lengths)) => {
+                let lengths: Vec<_> = lengths.iter().map(usize::to_string).collect();
+                f.write_str(&lengths.join(", "))
             }
-            Lengths::From(least) => write!(f, "{least} to {}", self.full),
+            Some(EmbeddingLengths::Range(lengths)) => {
+                write!(f, "{} to {}", lengths.start(), lengths.end())
+            }
         }
     }
 }
@@ -298,7 +302,7 @@ mod tests {
         ] {
             let known = dimensions(model_id, full, "{}");
             assert_eq!(known.to_string(), expected, "{model_id}");
-            assert!(known.trained_shorter() && known.takes(full));
+            assert!(known.lengths().is_some() && known.takes(full));
         }
         let cached = format!("/hub/models--google--embeddinggemma-2/snapshots/{REVISION}");
         assert_eq!(dimensions(&cached, 768, "{}").to_string(), gemma);
@@ -318,7 +322,7 @@ mod tests {
                 file: Some(Path::new(file)),
             };
             let found = EmbeddingDimensions::new(1024, "{}", &names);
-            assert_eq!(found.trained_shorter(), known, "{general_name:?} {file}");
+            assert_eq!(found.lengths().is_some(), known, "{general_name:?} {file}");
         }
     }
 
@@ -334,7 +338,7 @@ mod tests {
             ("/models/embeddinggemma-2/recipes", 768),
         ] {
             let unknown = dimensions(model_id, full, "{}");
-            assert!(!unknown.trained_shorter(), "{model_id}");
+            assert!(unknown.lengths().is_none(), "{model_id}");
             assert!(!unknown.takes(full) && !unknown.takes(256), "{model_id}");
         }
     }
@@ -346,7 +350,7 @@ mod tests {
         assert_eq!(stated.to_string(), "64, 256, 1024");
         assert!(!stated.takes(128));
         let nothing = dimensions("someone/embedder", 64, r#"{"matryoshka_dimensions": null}"#);
-        assert!(!nothing.trained_shorter());
+        assert!(nothing.lengths().is_none());
     }
 
     #[test]

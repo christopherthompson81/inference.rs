@@ -1,4 +1,4 @@
-import type { EmbeddingPart } from "./manager";
+import type { EmbeddingDimensions, EmbeddingPart } from "./manager";
 import type { PromptUse, Side } from "./embeddingPrompts";
 import { keptExtension } from "./jobs";
 import type { Media } from "./media";
@@ -76,9 +76,21 @@ export function inputOf({ media, ...item }: Input, side: Side): string | Embeddi
   return item.text === "" ? [part] : [{ type: "text", text: written }, part];
 }
 
+export const fullSize = (sizes: EmbeddingDimensions): number => (sizes.type === "list" ? Math.max(...sizes.sizes) : sizes.max);
+export const takesSize = (sizes: EmbeddingDimensions, size: number): boolean =>
+  sizes.type === "list" ? sizes.sizes.includes(size) : Number.isInteger(size) && size >= sizes.min && size <= sizes.max;
+
+/** How a side's inputs are embedded. */
+export interface Embedding {
+  side: Side;
+  truncate: boolean;
+  /** Null for the full size, which is not asked for */
+  size: number | null;
+}
+
 /** What an item's vector depends on, as one string. */
-export const inputKey = ({ media, ...item }: Input, side: Side, truncate: boolean): string =>
-  JSON.stringify([item.text === "" && media ? "" : prefixOf(item, side), side.task ?? "", item.text, media?.id ?? "", truncate]);
+export const inputKey = ({ media, ...item }: Input, { side, truncate, size }: Embedding): string =>
+  JSON.stringify([item.text === "" && media ? "" : prefixOf(item, side), side.task ?? "", item.text, media?.id ?? "", truncate, size]);
 
 /** The cosine similarity of every two of `vectors`. */
 export function similarities(vectors: number[][]): number[][] {
@@ -105,6 +117,7 @@ export const ranked = (scores: (number | null)[]): number[] =>
 /** What a set of vectors was made from. */
 export interface Vectors {
   model: string;
+  dimensions: number;
   prompt: PromptUse;
   query: { text: string; vector: number[] } | null;
   /** Each with the title it was sent with */
@@ -114,7 +127,7 @@ export interface Vectors {
 const DIGITS = 9; // an f32 written with this many reads back the same
 const written = (value: number) => String(Number(value.toPrecision(DIGITS)));
 
-export function vectorsJson({ model, prompt, query, items }: Vectors): string {
+export function vectorsJson({ model, dimensions, prompt, query, items }: Vectors): string {
   const vector = (values: number[]) => values.map((value) => Number(written(value)));
   const row = (entry: object) => `    ${JSON.stringify(entry)}`;
   const side = ({ prefix, task }: Side) => ({ prefix, ...(task ? { task } : {}) });
@@ -122,6 +135,7 @@ export function vectorsJson({ model, prompt, query, items }: Vectors): string {
   const rows = items.map((item) => row({ ...(item.title ? { title: item.title } : {}), text: item.text, ...(item.media ? { media: item.media } : {}), embedding: vector(item.vector) }));
   return `{
   "model": ${JSON.stringify(model)},
+  "dimensions": ${dimensions},
   "query_prompt": ${JSON.stringify(side(prompt.query))},
   "item_prompt": ${JSON.stringify(side(prompt.item))},
   "query": ${asked},

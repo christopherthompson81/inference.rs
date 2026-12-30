@@ -446,6 +446,9 @@ export interface DecisionCapabilities {
 export const decisionModels = () =>
   modelCards().then((cards) => new Map(cards.flatMap((card) => (card.decision ? [[card.id, card.decision] as const] : []))));
 
+/** The sizes a model's vectors come in; the greatest is the full one, which it gives unasked. */
+export type EmbeddingDimensions = { type: "list"; sizes: number[] } | { type: "range"; min: number; max: number };
+
 /** What a loaded embedding model or reranker does with a text. */
 export interface EmbeddingCapabilities {
   reranks: boolean;
@@ -453,6 +456,8 @@ export interface EmbeddingCapabilities {
   prompts: Record<string, string>;
   /** The tasks an embeddings request may name; the server adds a task's own prompt. */
   tasks: string[];
+  /** Absent when the model takes no `dimensions` */
+  dimensions?: EmbeddingDimensions;
 }
 
 export interface ModelCard {
@@ -536,9 +541,9 @@ export type EmbeddingPart =
   | { type: "image_url"; image_url: { url: string } }
   | { type: "audio_url"; audio_url: { url: string } };
 
-/** A vector for each of `input`, in its order; `task` names one of the model's task adapters. */
+/** A vector for each of `input`, in its order; `task` names one of the model's task adapters, `dimensions` one of its sizes. */
 export async function embed(
-  request: { model: string; input: (string | EmbeddingPart[])[]; task?: string; truncate_sequence?: boolean },
+  request: { model: string; input: (string | EmbeddingPart[])[]; task?: string; dimensions?: number; truncate_sequence?: boolean },
   signal?: AbortSignal,
 ): Promise<{ vectors: number[][]; tokens: number }> {
   const reply = await postJson<{ data: { embedding: number[]; index: number }[]; usage: { total_tokens: number } }>(
