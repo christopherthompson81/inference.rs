@@ -715,13 +715,30 @@ impl ExpertCachePlan<'_> {
     }
 
     // The bytes left on the primary GPU after what `fits` counts; `None` when that does not fit
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     fn spare(
         &self,
         slots: Option<usize>,
         params: &AutoDeviceMapParams,
         activations: usize,
     ) -> Result<Option<usize>> {
+        let primary = &self.devices[0];
+        let cap = crate::paged_attention::device_memory_cap(
+            crate::MemoryUsage.query_for_load(primary)?.available(),
+            primary,
+        );
+        let (taken, offloaded) = self.taken(slots, params, activations, cap)?;
+        Ok(spare_beside(cap, taken, offloaded))
+    }
+
+    // What `spare` counts against `cap`, and what offloaded experts take of the device themselves
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    fn taken(
+        &self,
+        slots: Option<usize>,
+        params: &AutoDeviceMapParams,
+        activations: usize,
+        cap: usize,
+    ) -> Result<(usize, Option<usize>)> {
         let (loader, config) = (self.sizing.loader, self.sizing.config);
         let sizes = super::isq_flow::auto_device_map_sizes(
             super::isq_flow::AutoDeviceMapSizingInputs {
@@ -736,10 +753,6 @@ impl ExpertCachePlan<'_> {
             primary,
             self.paged_attn_config.as_ref().map(|cfg| cfg.kv_layout()),
         )?;
-        let cap = crate::paged_attention::device_memory_cap(
-            crate::MemoryUsage.query_for_load(primary)?.available(),
-            primary,
-        );
         let tokens = params.max_seq_len() * params.max_batch_size();
         let (cache, reserved) = match self.paged_attn_config {
             Some(cfg) => {
@@ -774,7 +787,7 @@ impl ExpertCachePlan<'_> {
             None => None,
         };
         let taken = sizes.total_model_size_in_bytes + reserved + cache;
-        Ok(spare_beside(cap, taken, offloaded))
+        Ok((taken, offloaded))
     }
 
     // What offloaded experts take of a Vulkan device beside their cache: the page tables mapping the host experts, and a
@@ -1641,6 +1654,8 @@ pub(crate) struct LoadSessionInputs<'a> {
     pub weight_target: &'static str,
     pub embeddings_on_host: bool,
     pub moe_expert_cache: Option<usize>,
+    /// What the caller takes of the primary device after this load, which the plan leaves free.
+    pub beside_bytes: usize,
 }
 
 /// Devices, weight sources, device mappers and the installed ISQ plan for one load.
@@ -1722,6 +1737,7 @@ pub(crate) fn open_load_session(
         weight_target,
         embeddings_on_host,
         moe_expert_cache,
+        beside_bytes,
     } = inputs;
     let prepared_weight_source =
         prepared.and_then(|source| source.weights.weight_source().cloned());
@@ -1795,6 +1811,7 @@ pub(crate) fn open_load_session(
         moe_expert_cache,
         vulkan: available_devices.first().is_some_and(Device::is_vulkan),
         cuda: available_devices.first().is_some_and(Device::is_cuda),
+        beside_bytes,
     };
     let num_layers = sizing.num_layers()?;
     let ResolvedMapSetting {
@@ -2210,6 +2227,7 @@ mod tests {
             embeddings_on_host: false,
             vulkan: false,
             cuda: false,
+            beside_bytes: 0,
         }
     }
 
@@ -2264,6 +2282,7 @@ mod tests {
                 embeddings_on_host: false,
                 vulkan: false,
                 cuda: false,
+                beside_bytes: 0,
             };
             assert_eq!(sizing.num_layers()?, layers);
             let room = crate::MemoryGpuConfig::ContextSize(TOKENS);
@@ -2348,6 +2367,113 @@ mod tests {
         let mib = |bytes: usize| Some(bytes.div_ceil(crate::pipeline::BYTES_PER_MIB));
         assert_eq!(floor(false)?, mib(VALUES * 2));
         assert_eq!(floor(true)?, mib(VALUES * 17 / 16));
+        Ok(())
+    }
+
+    // 4 layers of 128 experts of 1 MiB each
+    #[cfg(feature = "models-qwen")]
+    struct Experts;
+
+    #[cfg(feature = "models-qwen")]
+    impl Experts {
+        const LAYERS: usize = 4;
+        const PER_LAYER: usize = 128;
+        const BYTES: usize = 1 << 20;
+    }
+
+    #[cfg(feature = "models-qwen")]
+    impl QuantizedWeightSource for Experts {
+        fn contains(&self, _: &str) -> bool {
+            false
+        }
+
+        fn load_linear(
+            &self,
+            _: &str,
+            _: &Device,
+            _: inference_quant::Shard,
+        ) -> inference_tensor::Result<Option<Arc<dyn inference_quant::QuantMethod>>> {
+            Ok(None)
+        }
+
+        fn load_optional_tensor(
+            &self,
+            _: &str,
+            _: &Device,
+        ) -> inference_tensor::Result<Option<inference_tensor::Tensor>> {
+            Ok(None)
+        }
+
+        fn shard_alignment(&self, _: &str) -> inference_tensor::Result<usize> {
+            Ok(1)
+        }
+
+        fn pack_factor(&self, _: DType) -> inference_tensor::Result<inference_quant::PackFactor> {
+            Ok(inference_quant::PackFactor::ONE)
+        }
+
+        fn pack_factor_for(
+            &self,
+            _: &str,
+            _: DType,
+        ) -> inference_tensor::Result<Option<inference_quant::PackFactor>> {
+            Ok(None)
+        }
+
+        fn layer_resident_bytes(&self, _: DType) -> inference_tensor::Result<Option<Vec<usize>>> {
+            Ok(Some(vec![Self::PER_LAYER * Self::BYTES; Self::LAYERS]))
+        }
+
+        fn layer_expert_bytes(&self) -> inference_tensor::Result<Option<(Vec<usize>, Vec<usize>)>> {
+            let bytes = vec![Self::PER_LAYER * Self::BYTES; Self::LAYERS];
+            Ok(Some((bytes, vec![Self::PER_LAYER; Self::LAYERS])))
+        }
+    }
+
+    #[cfg(feature = "models-qwen")]
+    #[test]
+    fn what_comes_beside_a_model_takes_the_place_of_its_cached_experts() -> Result<()> {
+        const SLOTS: usize = 64;
+        let config = dense_attention_moe(128);
+        let source: Arc<dyn QuantizedWeightSource> = Arc::new(Experts);
+        let devices = [Device::Cpu];
+        let params = AutoDeviceMapParams::Text {
+            max_seq_len: 4096,
+            max_batch_size: 1,
+        };
+        let taken = |slots, beside_bytes| {
+            let sizing = super::super::isq_flow::AutoDeviceMapSizingInputs {
+                weight_source: Some(&source),
+                beside_bytes,
+                ..moe_sizing(&config)
+            };
+            let probe = ExpertCachePlan {
+                sizing,
+                devices: &devices,
+                dtype: DType::BF16,
+                paged_attn_config: &None,
+            };
+            probe.taken(slots, &params, 0, usize::MAX)
+        };
+        let planned = |cap, beside| {
+            let fits = |slots: Option<usize>, ()| {
+                let (taken, _) = taken(slots, beside)?;
+                Ok(spare_beside(cap, taken, slots.map(|_| 0)).is_some())
+            };
+            let plan = plan_expert_slots(Experts::PER_LAYER, [(), ()], fits)?;
+            anyhow::Ok(plan.map(|(slots, ())| slots))
+        };
+        // to the byte what 64 cached experts a layer take
+        let cap = taken(Some(SLOTS), 0)?.0 + OFFLOAD_LOAD_OVERHEAD_BYTES;
+        assert_eq!(planned(cap, 0)?, Some(SLOTS));
+        let fewer = 20;
+        let beside = fewer * Experts::LAYERS * Experts::BYTES;
+        assert_eq!(planned(cap, beside)?, Some(SLOTS - fewer));
+        // a resident model keeps the room too, or its experts leave
+        let resident = taken(None, 0)?.0;
+        assert_eq!(planned(resident, 0)?, None);
+        assert_eq!(planned(resident + beside, beside)?, None);
+        assert!(planned(resident + beside - 1, beside)?.is_some());
         Ok(())
     }
 

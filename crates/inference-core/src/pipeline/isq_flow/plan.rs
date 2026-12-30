@@ -124,6 +124,8 @@ pub(crate) struct AutoDeviceMapSizingInputs<'a> {
     pub vulkan: bool,
     // CUDA keeps FP8 checkpoint linears as their E4M3 bytes
     pub cuda: bool,
+    /// What the caller takes of the primary device after this load, counted with the parts no layer holds.
+    pub beside_bytes: usize,
 }
 
 impl AutoDeviceMapSizingInputs<'_> {
@@ -425,6 +427,13 @@ pub(crate) fn auto_device_map_sizes(
     inputs: AutoDeviceMapSizingInputs<'_>,
     dtype: DType,
 ) -> Result<AutoDeviceMapSizes> {
+    let mut sizes = model_sizes(inputs, dtype)?;
+    sizes.non_mapped_size_in_bytes += inputs.beside_bytes;
+    sizes.total_model_size_in_bytes += inputs.beside_bytes;
+    Ok(sizes)
+}
+
+fn model_sizes(inputs: AutoDeviceMapSizingInputs<'_>, dtype: DType) -> Result<AutoDeviceMapSizes> {
     match inputs.sizing {
         sizing @ (AutoDeviceMapSizing::Uqff | AutoDeviceMapSizing::PreparedWeightSource) => {
             let source = inputs

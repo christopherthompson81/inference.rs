@@ -324,6 +324,7 @@ impl NormalLoader {
                 weight_target: "model",
                 embeddings_on_host,
                 moe_expert_cache,
+                beside_bytes: 0,
             },
             &mut paged_attn_config,
         )?;
