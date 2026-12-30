@@ -458,6 +458,14 @@ impl StoredPart {
         }
     }
 
+    /// The name this part of the tensor `stored` goes by, where that is of the module it is within.
+    pub fn of_tensor(self, stored: &str) -> Option<String> {
+        let (path, kind) = stored.rsplit_once('.')?;
+        let parent = path.strip_suffix(self.within)?;
+        (parent.is_empty() || parent.ends_with('.'))
+            .then(|| format!("{parent}{}.{kind}", self.module))
+    }
+
     fn read(self, stored: &Tensor) -> Result<Tensor> {
         let rows = stored.dim(0)?;
         if !rows.is_multiple_of(self.of) {

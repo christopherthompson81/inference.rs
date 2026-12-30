@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use inference_tensor::{Device, Tensor};
+use inference_tensor::{DType, Device, Tensor};
 
 /// A weight the fixture names and the script drew.
 #[derive(serde::Deserialize)]
@@ -70,4 +70,46 @@ pub fn samples_off_by(samples: &[f32], stride: usize, expected: &[f32]) -> anyho
     let largest = expected.iter().fold(0f32, |max, x| max.max(x.abs()));
     let apart = ours.iter().zip(expected).map(|(a, b)| (a - b).abs());
     Ok(apart.fold(0f32, f32::max) / largest)
+}
+
+pub fn values(xs: &Tensor) -> anyhow::Result<Vec<f32>> {
+    Ok(xs.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?)
+}
+
+/// Collects what is off by more than a tolerance.
+pub struct Checks {
+    pub device: String,
+    pub tol: f32,
+    pub failures: Vec<String>,
+}
+
+impl Checks {
+    pub fn off(&mut self, part: &str, off: f32, tol: f32) {
+        let line = format!("{}: {part} off by {off}", self.device);
+        eprintln!("{line}");
+        if off > tol {
+            self.failures.push(line);
+        }
+    }
+
+    pub fn values(
+        &mut self,
+        part: &str,
+        ours: &[f32],
+        stride: usize,
+        kept: &[f32],
+    ) -> anyhow::Result<()> {
+        self.off(part, samples_off_by(ours, stride, kept)?, self.tol);
+        Ok(())
+    }
+
+    pub fn chances(&mut self, part: &str, ours: &[(u32, f32)], kept: &[(u32, f32)]) {
+        let of = |id: u32, chances: &[(u32, f32)]| {
+            let found = chances.iter().find(|(other, _)| *other == id);
+            found.map_or(0.0, |(_, chance)| *chance)
+        };
+        let ids = ours.iter().chain(kept).map(|(id, _)| *id);
+        let off = ids.map(|id| (of(id, ours) - of(id, kept)).abs());
+        self.off(part, off.fold(0.0, f32::max), self.tol);
+    }
 }

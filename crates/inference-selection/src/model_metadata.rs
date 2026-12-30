@@ -1610,6 +1610,11 @@ impl SupportedArch for SpeechLoaderType {
                 modalities: &[Text, Audio],
                 examples: &[ex!("m-a-p/YuE2-3B")],
             },
+            Self::MiniMaxMusic3 => ArchMetadata {
+                families: &["MiniMax-Music3"],
+                modalities: &[Text, Audio],
+                examples: &[ex!("MiniMaxAI/MiniMax-Music3")],
+            },
             Self::Lfm2Audio => ArchMetadata {
                 families: &["LFM2-Audio", "LFM2.5-Audio", "LFM3-Audio", "LFM3-Omni"],
                 modalities: &[Text, Audio],

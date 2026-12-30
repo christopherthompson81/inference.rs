@@ -14,8 +14,6 @@ use inference_nn::decoder::DecoderStack;
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
 use inference_tensor::nn::{Linear, Module};
 use inference_tensor::{DType, Device, Result, Tensor};
-use rand::SeedableRng;
-use rand_distr::{Distribution, StandardNormal};
 use rand_isaac::Isaac64Rng;
 
 pub use config::{Draw, MODEL_TYPE, VaeConfig, Yue2Config, Yue2Sampling};
@@ -24,9 +22,10 @@ use prompt::{CODES, FIRST_CODE, SCORE_END, SONG_END, TEXT_IDS, default_guidance}
 pub use prompt::{Song, TextReader};
 pub use vae::AudioVae;
 
+use crate::music::unless;
 use crate::stack::{self, StackCache};
 use crate::utils::{likeliest, penalize, sample_among};
-use crate::{GeneratedMusic, MUSIC_STOPPED, MusicOptions, ScoreMode, Stopped};
+use crate::{GeneratedMusic, MusicOptions, Noise, ScoreMode, Stopped};
 
 pub const CONFIG: &str = "config.json";
 pub const WEIGHTS: &str = "model.safetensors";
@@ -38,15 +37,6 @@ pub const VAE_REPO: &str = "m-a-p/YuE2-Vae";
 pub const CODES_PER_SECOND: usize = 25;
 /// The folder of a local checkpoint the audio decoder can be in.
 pub const VAE_DIR: &str = "YuE2-Vae";
-const MAX_GUIDANCE: f32 = 20.0;
-
-/// Fills latents with standard normal draws.
-pub type Noise<'a> = &'a mut dyn FnMut(&mut [f32]);
-
-fn unless(stopped: Stopped) -> anyhow::Result<()> {
-    anyhow::ensure!(!stopped(), MUSIC_STOPPED);
-    Ok(())
-}
 
 /// The kinds of token there are to write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -396,30 +386,12 @@ impl Yue2 {
             anyhow::ensure!(!score.trim().is_empty(), "`score` is empty");
         }
         let mut sampling = *sampling;
-        if let Some(seconds) = options.max_duration {
-            #[allow(clippy::cast_precision_loss)]
-            let longest = sampling.codes.max_tokens as f64 / CODES_PER_SECOND as f64;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let codes = (seconds * CODES_PER_SECOND as f64) as usize;
-            anyhow::ensure!(
-                codes > 0 && seconds <= longest,
-                "`max_duration` must be from {} to {longest} seconds",
-                1.0 / CODES_PER_SECOND as f64
-            );
+        if let Some(codes) = options.most_codes(CODES_PER_SECOND, sampling.codes.max_tokens)? {
             sampling.codes.max_tokens = codes;
             sampling.codes.min_tokens = sampling.codes.min_tokens.min(codes);
         }
-        if let Some(guidance) = options.guidance_scale {
-            anyhow::ensure!(
-                (0.0..=MAX_GUIDANCE).contains(&guidance),
-                "`guidance_scale` must be from 0 to {MAX_GUIDANCE}"
-            );
-            sampling.guidance_scale = Some(guidance);
-        }
-        if let Some(steps) = options.steps {
-            anyhow::ensure!(steps > 0, "`steps` must be at least 1");
-            sampling.steps = steps;
-        }
+        sampling.guidance_scale = options.guidance()?.or(sampling.guidance_scale);
+        sampling.steps = options.steps()?.unwrap_or(sampling.steps);
         Ok(sampling)
     }
 
@@ -439,18 +411,8 @@ impl Yue2 {
         };
         let given = options.score.as_deref();
         let given = given.map(|abc| self.reader.ids(abc)).transpose()?;
-        let seed = options.seed.unwrap_or_else(rand::random);
-        let mut rng = Isaac64Rng::seed_from_u64(seed);
-        // a stream of its own, for the same noise whatever was written
-        let mut noise = Isaac64Rng::seed_from_u64(!seed);
-        let composed = self.compose(
-            &song,
-            given,
-            &sampling,
-            &mut rng,
-            &mut |draws| draws.fill_with(|| StandardNormal.sample(&mut noise)),
-            stopped,
-        )?;
+        let (mut rng, mut noise) = options.streams();
+        let composed = self.compose(&song, given, &sampling, &mut rng, &mut noise, stopped)?;
         let score = match (&options.score, song.mode) {
             (_, ScoreMode::Off) => None,
             (Some(given), _) => Some(given.clone()),

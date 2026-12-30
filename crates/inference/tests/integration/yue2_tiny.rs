@@ -25,7 +25,7 @@ use rand_isaac::Isaac64Rng;
 
 use crate::{
     lfm2_bidirectional_tiny::devices,
-    speech_drawn::{Weight, drawn, noise, samples_off_by},
+    speech_drawn::{Checks, Weight, drawn, noise, values},
 };
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/yue2_tiny");
@@ -205,48 +205,6 @@ fn mode_of(name: &str) -> ScoreMode {
 /// The script's `randn`.
 fn normal(seed: u64) -> impl FnMut(&mut [f32]) {
     move |draws| draws.copy_from_slice(&noise(seed, draws.len(), 3f32.sqrt()))
-}
-
-pub fn values(xs: &Tensor) -> anyhow::Result<Vec<f32>> {
-    Ok(xs.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?)
-}
-
-/// Collects what is off by more than a tolerance.
-pub struct Checks {
-    pub device: String,
-    pub tol: f32,
-    pub failures: Vec<String>,
-}
-
-impl Checks {
-    pub fn off(&mut self, part: &str, off: f32, tol: f32) {
-        let line = format!("{}: {part} off by {off}", self.device);
-        eprintln!("{line}");
-        if off > tol {
-            self.failures.push(line);
-        }
-    }
-
-    pub fn values(
-        &mut self,
-        part: &str,
-        ours: &[f32],
-        stride: usize,
-        kept: &[f32],
-    ) -> anyhow::Result<()> {
-        self.off(part, samples_off_by(ours, stride, kept)?, self.tol);
-        Ok(())
-    }
-
-    pub fn chances(&mut self, part: &str, ours: &[(u32, f32)], kept: &[(u32, f32)]) {
-        let of = |id: u32, chances: &[(u32, f32)]| {
-            let found = chances.iter().find(|(other, _)| *other == id);
-            found.map_or(0.0, |(_, chance)| *chance)
-        };
-        let ids = ours.iter().chain(kept).map(|(id, _)| *id);
-        let off = ids.map(|id| (of(id, ours) - of(id, kept)).abs());
-        self.off(part, off.fold(0.0, f32::max), self.tol);
-    }
 }
 
 pub fn written(

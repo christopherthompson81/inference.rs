@@ -1,8 +1,8 @@
 # Music generation: YuE2-3B and MiniMax-Music3
 
-Songs from lyrics and a description (#1713). YuE2-3B is ported, behind `/v1/audio/music`; MiniMax-Music3 waits. Runs 1 to 5
-chose between them (licenses, architecture, fit, API and order) without weights, with sizes from configs, file lists and
-safetensors headers read by range request. The rest is YuE2.
+Songs from lyrics and a description (#1713). YuE2-3B came first, behind `/v1/audio/music`, then MiniMax-Music3 on the same
+route. Runs 1 to 5 chose between them (licenses, architecture, fit, API and order) without weights, with sizes from configs,
+file lists and safetensors headers read by range request. Runs 6 to 17 are YuE2, the later ones MiniMax-Music3.
 
 ## Run 1 - 2026-12-29 15:27
 
@@ -381,3 +381,36 @@ which a release build wraps around and gets right. With both fixed, the longest 
 each of 1 to 6 tokens more is refused as the request's error, and the engine answers after each.
 
 The places of the latents hold for the published config: a part has at most (24576 - 3) / 2 latents, and there are 24576.
+
+## Run 18 - 2026-12-29 18:46
+
+Command: `scripts/minimax_music3_reference.py --diffusers DIR` (diffusers `a3159a156`, Apache-2.0), then `minimax_music3_tiny`
+with `INFERENCE_CPU_EXACT=1` on the CPU and the RTX 5080.
+
+Question: does each stage of our MiniMax-Music3 give what diffusers gives, on a tiny checkpoint of random weights?
+
+Read: diffusers' `minimax_music3` pipeline, transformer and autoencoder, and llama.cpp's `music3-gen.cpp` (MIT) beside it.
+Nothing of the publisher's repository, which has no license.
+
+Finding, as a part of the largest value:
+
+| Stage | CPU | CUDA |
+|---|---|---|
+| texts, prompt ids, the row that asks nothing | equal | equal |
+| logits of both decoders, three given frames | 1.3e-6 | 5.7e-4 |
+| states | 4.9e-7 | 2.6e-4 |
+| condition of the flow | 3.2e-7 | 2.2e-7 |
+| one evaluation of the flow, three times | 7.9e-7 | 2.9e-4 |
+| decoder of the latents | 4.1e-6 | 4.2e-6 |
+| latents of four songs, up to three windows | 9.5e-7 | 8.1e-4 |
+| sound of the four songs | 2.8e-6 | 2.3e-4 |
+
+The songs' codes are equal on the CPU. On CUDA one song of 205 frames parted from it: two codes all but tie there (1.5e-6 of
+the logit). So the CUDA check gives it the reference's codes and asks that each is the likeliest, within the tolerance.
+The smallest mistake the script tried moves a value by 9.4e-2, and the CUDA tolerance is 5e-3.
+
+A prompt of 115 tokens with 330 frames asked for was refused by ours (the tiny context has 400 positions) where diffusers
+goes past it, as it checks no such thing; the fixture asks for 280.
+
+audio.cpp's package of the same weights loads from its five GGUFs. In F32 its song is 2.3e-4 off the checkpoint's in 16 bits
+(another matrix product), in Q8_0 0.64: with random weights the rounding changes the codes.

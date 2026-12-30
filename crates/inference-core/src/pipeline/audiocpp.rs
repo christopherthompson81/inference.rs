@@ -10,6 +10,9 @@ use inference_models_speech::chatterbox::{
     CANGJIE_TABLE, EarWeights, Edition, Parts, TURBO_T3, Voice,
 };
 use inference_models_speech::kokoro::GGUF_EXTENSION;
+use inference_models_speech::minimax_music3::{
+    self, Configs, DEPTH_PARTS, FLOW_PARTS, MiniMaxMusic3, Weights,
+};
 use inference_tensor::quantized::gguf_file::peek_architecture;
 use inference_tensor::{DType, Device};
 
@@ -225,9 +228,99 @@ pub(super) fn chatterbox_parts(
     }))
 }
 
+/// Where a package of a GGUF for each part keeps a part's config.
+pub(super) fn part_config(part: &str) -> String {
+    format!("config/{part}.json")
+}
+
+/// The GGUF of each of `parts` among the `files` of a package that has one for each (`<part>.gguf` or
+/// `<part>_<quantization>.gguf`), or none when it has no part's.
+pub(super) fn package_parts(
+    package: &str,
+    files: &[String],
+    parts: &[&str],
+) -> Result<Option<Vec<String>>> {
+    let of = |part: &str| {
+        let is = |file: &&String| {
+            let rest = file
+                .strip_suffix(".gguf")
+                .and_then(|f| f.strip_prefix(part));
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+        };
+        files.iter().filter(is).cloned().collect::<Vec<_>>()
+    };
+    let found = parts.iter().map(|part| of(part)).collect::<Vec<_>>();
+    if found.iter().all(Vec::is_empty) {
+        return Ok(None);
+    }
+    let one = |(part, mut files): (&&str, Vec<String>)| {
+        anyhow::ensure!(
+            files.len() == 1,
+            "`{package}` needs one GGUF of its `{part}` to load, and has {files:?}: put the one to use of each part in a \
+             folder with its `config` and `tokenizer`"
+        );
+        Ok(files.swap_remove(0))
+    };
+    let parts = parts.iter().zip(found).map(one);
+    Ok(Some(parts.collect::<Result<_>>()?))
+}
+
+/// MiniMax-Music3 from a package's `ggufs`, in the order of its parts.
+pub(super) fn minimax_music3(
+    dir: &Path,
+    ggufs: &[PathBuf],
+    dtype: DType,
+    device: &Device,
+) -> Result<MiniMaxMusic3> {
+    let ggufs = ggufs.iter().map(|gguf| AudioCppGguf::open(gguf));
+    let [writer, depth, condition, flow, vocoder]: [AudioCppGguf; 5] = ggufs
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("MiniMax-Music3 has a GGUF for each of its five parts"))?;
+    let weights = Weights {
+        writer: writer.var_builder(None, dtype, device)?,
+        depth: depth.parts_var_builder(dtype, device, &DEPTH_PARTS)?,
+        condition: condition.dense_var_builder(None, DType::F32, device, None)?,
+        flow: flow.parts_var_builder(dtype, device, &FLOW_PARTS)?,
+        vocoder: vocoder.dense_var_builder(None, DType::F32, device, None)?,
+    };
+    let configs = Configs::read(|part| dir.join(part_config(part)))?;
+    MiniMaxMusic3::new(
+        configs,
+        weights,
+        &dir.join(minimax_music3::TOKENIZER),
+        device,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_package_has_one_gguf_of_each_part() -> Result<()> {
+        let files = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let parts = ["flow", "head"];
+        assert_eq!(package_parts("p", &files(&["config.json"]), &parts)?, None);
+        let one = files(&["head_q8_0.gguf", "flow.gguf", "flower.gguf"]);
+        assert_eq!(
+            package_parts("p", &one, &parts)?,
+            Some(files(&["flow.gguf", "head_q8_0.gguf"]))
+        );
+        for unclear in [
+            files(&["flow.gguf"]),
+            files(&["flow.gguf", "head_q8_0.gguf", "head_q4_k.gguf"]),
+        ] {
+            let refused = package_parts("p", &unclear, &parts).expect_err("a part without one");
+            assert!(refused.to_string().contains("`head`"), "{refused}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_model_id_names_a_gguf_of_a_repository_and_a_t3_in_it() {

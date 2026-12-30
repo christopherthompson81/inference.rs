@@ -10,6 +10,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use inference_quant::{
     GgufArchive, GgufTensorBackend, GgufTensorBinding, GgufWeightSource, ShardedVarBuilder,
+    StoredPart,
 };
 use inference_tensor::nn::VarBuilder;
 use inference_tensor::quantized::gguf_file::{self, Header, ReadSeek, Value, peek_architecture};
@@ -302,7 +303,20 @@ impl AudioCppGguf {
         rename: Option<fn(&str) -> String>,
     ) -> Result<ShardedVarBuilder> {
         Ok(self
-            .weight_source(source, dtype, rename)?
+            .weight_source(source, dtype, rename, &[])?
+            .sharded_var_builder(device.clone()))
+    }
+
+    /// The tensors of a single-source file, with `parts` read out of the modules that hold them as the file quantizes
+    /// those.
+    pub fn parts_var_builder(
+        &self,
+        dtype: DType,
+        device: &Device,
+        parts: &[StoredPart],
+    ) -> Result<ShardedVarBuilder> {
+        Ok(self
+            .weight_source(None, dtype, None, parts)?
             .sharded_var_builder(device.clone()))
     }
 
@@ -343,7 +357,7 @@ impl AudioCppGguf {
         device: &Device,
         rename: Option<fn(&str) -> String>,
     ) -> Result<VarBuilder<'static>> {
-        let backend = GgufTensorBackend::new(self.weight_source(source, dtype, rename)?);
+        let backend = GgufTensorBackend::new(self.weight_source(source, dtype, rename, &[])?);
         Ok(VarBuilder::from_backend(
             Box::new(backend),
             dtype,
@@ -356,6 +370,7 @@ impl AudioCppGguf {
         source: Option<&str>,
         dtype: DType,
         rename: Option<fn(&str) -> String>,
+        parts: &[StoredPart],
     ) -> Result<Arc<GgufWeightSource>> {
         let archive = Arc::new(GgufArchive::open([&self.path])?);
         let prefix = source.map(|s| format!("{s}{SOURCE_SEPARATOR}"));
@@ -382,6 +397,17 @@ impl AudioCppGguf {
                     dims: tensor.shape.clone(),
                 }
             };
+            for part in parts {
+                let Some(module) = part.of_tensor(name) else {
+                    continue;
+                };
+                let mut of_part = binding.clone();
+                if part.of > 1 {
+                    let rows = tensor.shape[0] / part.of;
+                    of_part = of_part.slice(0, part.index * rows, rows);
+                }
+                bindings.insert(module, of_part);
+            }
             bindings.insert(
                 rename.map_or_else(|| name.to_string(), |r| r(name)),
                 binding,
@@ -559,6 +585,64 @@ mod tests {
             b"tokens"
         );
         assert_eq!(unpack(&path)?.map(|p| p.dir), Some(unpacked));
+        Ok(())
+    }
+
+    #[test]
+    fn parts_of_a_module_keep_its_quantization() -> Result<()> {
+        const PARTS: [StoredPart; 3] = [
+            StoredPart::whole("q_proj", "to_q"),
+            StoredPart {
+                module: "up",
+                within: "both",
+                index: 0,
+                of: 2,
+            },
+            StoredPart {
+                module: "gate",
+                within: "both",
+                index: 1,
+                of: 2,
+            },
+        ];
+        let dir = tempfile::tempdir()?;
+        let device = Device::Cpu;
+        let (width, rows) = (256, 4);
+        let matrix =
+            Tensor::arange(0f32, (rows * width) as f32, &device)?.reshape((rows, width))?;
+        let bias = Tensor::arange(0f32, rows as f32, &device)?;
+        for dtype in [GgmlDType::Q8_0, GgmlDType::Q4K] {
+            let path = dir.path().join(format!("{dtype:?}.gguf"));
+            let tensors = [
+                ("layers.0.to_q.weight", &matrix, dtype),
+                ("layers.0.both.weight", &matrix, dtype),
+                ("layers.0.both.bias", &bias, GgmlDType::F32),
+            ];
+            write_package(&path, "tiny_family", &tensors, &[])?;
+            let vb = AudioCppGguf::open(&path)?.parts_var_builder(DType::F32, &device, &PARTS)?;
+            let layer = vb.pp("layers.0");
+            let whole = layer.get((rows, width), "both.weight")?;
+            let same = |a: &Tensor, b: &Tensor| -> Result<()> {
+                assert_eq!(a.to_vec2::<f32>()?, b.to_vec2::<f32>()?, "{dtype:?}");
+                Ok(())
+            };
+            same(&layer.get((rows, width), "q_proj.weight")?, &whole)?;
+            for (at, module) in [(0, "up"), (2, "gate")] {
+                let half = layer.pp(module).get((2, width), "weight")?;
+                same(&half, &whole.narrow(0, at, 2)?)?;
+                let half = layer.pp(module).get(2, "bias")?;
+                assert_eq!(half.to_vec1::<f32>()?, [at as f32, at as f32 + 1.0]);
+                // still quantized as a layer reads it
+                let xs = Tensor::ones((1, width), DType::F32, &device)?;
+                let config = &None;
+                let linear = inference_quant::linear_no_bias(width, 2, config, layer.pp(module))?;
+                assert_eq!(linear.name(), "gguf", "{dtype:?} {module}");
+                let theirs = xs.matmul(&whole.narrow(0, at, 2)?.t()?)?;
+                let off = (linear.forward(&xs)? - &theirs)?.abs()?.max_all()?;
+                let most = theirs.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(off.to_scalar::<f32>()? < 0.02 * most, "{dtype:?} {module}");
+            }
+        }
         Ok(())
     }
 

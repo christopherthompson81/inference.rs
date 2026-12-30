@@ -6,8 +6,10 @@ use inference_tensor::nn::{Module, VarBuilder};
 use inference_tensor::{DType, Device, Tensor};
 
 use super::config::VaeConfig;
-use super::{CONFIG, Stopped, WEIGHTS, unless};
+use super::{CONFIG, WEIGHTS};
+use crate::Stopped;
 use crate::dac::{Decoder, DecoderShape, Layout};
+use crate::music::unless;
 
 // latents decoded at once
 const TILE: usize = 256;

@@ -2821,12 +2821,12 @@ pub struct MusicGenerationRequest {
     /// The style: genre, mood, instruments, voice, tempo.
     #[schema(example = "indie folk, warm female voice, acoustic guitar, 92 bpm")]
     pub prompt: String,
-    /// What to sing, with its sections marked (`[Verse]`, `[Chorus]`). YuE2 needs it.
+    /// What to sing, with its sections marked (`[Verse]`, `[Chorus]`). YuE2 and MiniMax-Music3 need it.
     #[serde(default)]
     #[schema(example = "[Verse]\nThe tide turns at noon\nThe boats turn with it\n")]
     pub lyrics: Option<String>,
-    /// The most seconds of audio, up to the model's limit (YuE2: 360), which it is when unset. The model ends a song
-    /// itself; one that reaches this first is cut there, and its finish reason is `length`.
+    /// The most seconds of audio, up to the model's limit, which it is when unset (YuE2: 360; MiniMax-Music3: 360, or
+    /// less after a long prompt). The model ends a song itself; one that reaches this first is cut there, and its finish reason is `length`.
     #[serde(default)]
     pub max_duration: Option<f64>,
     /// Seeds the model's sampling, so a request repeats exactly.
@@ -2836,13 +2836,14 @@ pub struct MusicGenerationRequest {
     #[schema(example = "wav")]
     #[serde(default)]
     pub response_format: AudioResponseFormat,
-    /// Classifier-free guidance strength, 1 having none (YuE2: 0 to 20). Any but 1 takes twice the work.
+    /// Classifier-free guidance strength from 0 to 20, 1 having none (MiniMax-Music3: 1.7 when unset). Any but 1 takes
+    /// twice the work.
     #[serde(default)]
     pub guidance_scale: Option<f32>,
-    /// The steps from noise to sound (YuE2: 32 when unset).
+    /// The steps from noise to sound (YuE2: 32 when unset; MiniMax-Music3: 30).
     #[serde(default)]
     pub steps: Option<usize>,
-    /// The score the model writes first, `full` when unset.
+    /// The score the model writes first, `full` when unset. MiniMax-Music3 writes none.
     #[serde(default)]
     pub score_mode: Option<MusicScoreMode>,
     /// A score to sing in ABC notation, in place of one of the model's own.

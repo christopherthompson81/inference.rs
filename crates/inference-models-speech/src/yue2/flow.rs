@@ -6,8 +6,9 @@ use inference_tensor::nn::{Linear, Module};
 use inference_tensor::{DType, Device, Result, Tensor};
 
 use super::config::Yue2Config;
-use super::{Stopped, unless};
+use crate::Stopped;
 use crate::mimi::linear;
+use crate::music::unless;
 use crate::stack::{self, StackCache};
 
 const TIME_WIDTH: usize = 256;

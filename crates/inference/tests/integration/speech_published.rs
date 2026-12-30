@@ -8,6 +8,7 @@ use inference_models_speech::SpeechReference;
 use inference_models_speech::chatterbox::{
     Chatterbox, ENGLISH_T3, Edition, FLASH_T3, MULTILINGUAL_T3, NANO_T3, STOP_SPEECH, TURBO_T3,
 };
+use inference_models_speech::minimax_music3::{MiniMaxMusic3, Solve};
 use inference_models_speech::omnivoice::{
     Codes, OmniVoice, OmniVoiceSampling, Utterance, language, voice_design,
 };
@@ -26,11 +27,12 @@ use serde::de::DeserializeOwned;
 use crate::{
     chatterbox_tiny::{Heard, Said, draws, files, tokens_off_by, values},
     lfm2_bidirectional_tiny::devices,
+    minimax_music3_tiny::{self, FrameLogits},
     omnivoice_tiny::differing,
     outetts_tiny::{self, greedy, in_voice},
     phonon_tiny,
     pocket_tts_tiny::{KEPT_LATENTS, signed},
-    speech_drawn::{noise, samples_off_by, uniform},
+    speech_drawn::{self, noise, samples_off_by, uniform},
     voxcpm2_tiny, yue2_tiny, zonos3_tiny,
 };
 
@@ -51,6 +53,8 @@ const VOXCPM2_ENV: &str = "INFERENCE_TEST_VOXCPM2";
 const ZONOS3_ENV: &str = "INFERENCE_TEST_ZONOS3";
 // `m-a-p/YuE2-3B` with `m-a-p/YuE2-Vae` in it as `YuE2-Vae`
 const YUE2_ENV: &str = "INFERENCE_TEST_YUE2";
+// `MiniMaxAI/MiniMax-Music3`, 57 GB of memory in f32
+const MINIMAX_MUSIC3_ENV: &str = "INFERENCE_TEST_MINIMAX_MUSIC3";
 const GOLDENS: &str = "speech.json";
 // of the largest sample
 const SAMPLES_TOL: f32 = 1e-2;
@@ -70,6 +74,7 @@ const ZONOS3_HEARD_TOL: f32 = 5e-3;
 const YUE2_CPU_TOL: f32 = 1e-4;
 // on CUDA the weights are bf16 to fit 16 GB, against goldens in f32
 const YUE2_GPU_TOL: f32 = 5e-2;
+const MINIMAX_MUSIC3_TOL: f32 = 1e-3;
 const VOXCPM2_CPU_TOL: f32 = 1e-3;
 const VOXCPM2_GPU_TOL: f32 = 1e-2;
 // the tokens of each part whose logits are compared one by one; the greedy choice is compared to the end
@@ -794,7 +799,7 @@ fn yue2_sings_as_its_package() -> anyhow::Result<()> {
             (DType::BF16, YUE2_GPU_TOL)
         };
         let model = Yue2::load(&root, &root.join(VAE_DIR), dtype, &device)?;
-        let mut checks = yue2_tiny::Checks {
+        let mut checks = speech_drawn::Checks {
             device: format!("{device:?}"),
             tol,
             failures: Vec::new(),
@@ -819,7 +824,7 @@ fn yue2_sings_as_its_package() -> anyhow::Result<()> {
         let xs = noise(golden.seed, codes.len() * yue2_tiny::LATENT, 3f32.sqrt());
         let xs = Tensor::from_vec(xs, shape, &device)?;
         for (&time, kept) in golden.times.iter().zip(&golden.velocities) {
-            let velocity = yue2_tiny::values(&model.velocity(prompt, codes, &xs, time)?)?;
+            let velocity = speech_drawn::values(&model.velocity(prompt, codes, &xs, time)?)?;
             checks.values(
                 &format!("velocity at {time}"),
                 &velocity,
@@ -828,12 +833,97 @@ fn yue2_sings_as_its_package() -> anyhow::Result<()> {
             )?;
         }
         let latents = model.latents(prompt, codes, &xs, sampling.steps, &|| false)?;
-        checks.values("latents", &yue2_tiny::values(&latents)?, 1, &golden.latents)?;
+        checks.values(
+            "latents",
+            &speech_drawn::values(&latents)?,
+            1,
+            &golden.latents,
+        )?;
         let latents = Tensor::from_vec(golden.latents.clone(), shape, &device)?;
         let samples = model.vae().decode(&latents, &|| false)?;
         checks.values("samples", &samples, golden.strides.samples, &golden.samples)?;
         failures.extend(checks.failures);
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct MiniMaxMusic3Golden {
+    asked: Vec<(String, String)>,
+    prompts: Vec<Vec<u32>>,
+    frames: Vec<Vec<u32>>,
+    logits: Vec<FrameLogits>,
+    states: Vec<f32>,
+    condition: Vec<f32>,
+    seed: u64,
+    steps: usize,
+    times: Vec<f64>,
+    velocities: Vec<Vec<f32>>,
+    latents: Vec<f32>,
+    samples: Vec<f32>,
+    strides: Yue2Strides,
+}
+
+// on the CPU alone: f32 fits no GPU this runs on
+#[test]
+fn minimax_music3_sings_as_in_diffusers() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Some((root, golden)) = goldens::<MiniMaxMusic3Golden>(MINIMAX_MUSIC3_ENV)? else {
+        return Ok(());
+    };
+    let device = Device::Cpu;
+    let model = MiniMaxMusic3::load(&root, DType::F32, &device)?;
+    let mut checks = speech_drawn::Checks {
+        device: format!("{device:?}"),
+        tol: MINIMAX_MUSIC3_TOL,
+        failures: Vec::new(),
+    };
+    for ((caption, lyrics), ids) in golden.asked.iter().zip(&golden.prompts) {
+        assert_eq!(&model.reader().asked(caption, lyrics)?, ids, "{caption}");
+    }
+    let states = minimax_music3_tiny::written(
+        &model,
+        &golden.prompts[0],
+        &golden.frames,
+        &golden.logits,
+        golden.strides.logits,
+        &mut checks,
+    )?;
+    let stride = golden.strides.latents;
+    checks.values(
+        "states",
+        &speech_drawn::values(&states)?,
+        stride,
+        &golden.states,
+    )?;
+    let [mixed, condition] = minimax_music3_tiny::condition(&model, &states)?;
+    checks.values(
+        "condition",
+        &speech_drawn::values(&condition)?,
+        stride,
+        &golden.condition,
+    )?;
+    let latents = condition.dim(1)?;
+    let xs = minimax_music3_tiny::channels_first(golden.seed, latents, 3f32.sqrt(), &device)?;
+    let conditions = Tensor::cat(&[&condition, &condition.zeros_like()?], 0)?;
+    for (&time, kept) in golden.times.iter().zip(&golden.velocities) {
+        let there = model.flow().velocities(&xs, &conditions, time)?;
+        let there = speech_drawn::values(&there)?;
+        checks.values(&format!("velocities at {time}"), &there, stride, kept)?;
+    }
+    let how = Solve {
+        steps: golden.steps,
+        guidance: 1.7,
+        stopped: &|| false,
+    };
+    let noise = &mut minimax_music3_tiny::normal(golden.seed);
+    let windows = model.latents(&mixed, noise, &how)?;
+    let drawn = speech_drawn::values(&windows[0])?;
+    checks.values("latents", &drawn, 1, &golden.latents)?;
+    let given = Tensor::from_vec(golden.latents.clone(), windows[0].shape(), &device)?;
+    let samples = model.play(&[given], &|| false)?;
+    checks.values("samples", &samples, golden.strides.samples, &golden.samples)?;
+    anyhow::ensure!(checks.failures.is_empty(), "{}", checks.failures.join("\n"));
     Ok(())
 }

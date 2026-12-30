@@ -31,7 +31,7 @@
 //! | GGUF quantized models | [`GgufModelBuilder`] | `examples/rust/getting_started/gguf/` |
 //! | Image generation | [`DiffusionModelBuilder`] | `examples/rust/models/diffusion/` |
 //! | Speech synthesis | [`SpeechModelBuilder`] | `examples/rust/models/speech/` |
-//! | Songs from a style and lyrics | [`SpeechModelBuilder`] with [`SpeechLoaderType::Yue2`] | [`Model::generate_music`] |
+//! | Songs from a style and lyrics | [`SpeechModelBuilder`] with [`SpeechLoaderType::Yue2`] or [`SpeechLoaderType::MiniMaxMusic3`] | [`Model::generate_music`] |
 //! | Speech recognition | [`TranscriptionModelBuilder`] | `examples/rust/models/transcription/` |
 //! | Voice activity detection | [`VoiceActivityModelBuilder`] | `examples/rust/models/voice_activity/` |
 //! | Speaker diarization | [`DiarizationModelBuilder`] | `examples/rust/models/diarization/` |
