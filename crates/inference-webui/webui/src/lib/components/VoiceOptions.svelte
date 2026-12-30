@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
+  import Recorder from "./Recorder.svelte";
   import { managerStore } from "../stores/manager.svelte";
   import { transcribeStream, type SpeechCapabilities } from "../services/manager";
   import { label, type SpeechSettings } from "../services/speech";
@@ -13,9 +15,15 @@
   }: { settings: SpeechSettings; takes: SpeechCapabilities; disabled: boolean; onChange: () => void } = $props();
 
   const BLEND = "blend";
+  // above every speech model's own rate
+  const CLIP_RATE = 48_000;
   let blending = $state(false);
   let clipError = $state("");
   let hearing = $state(false);
+  let recording = $state(false);
+  let gone = false;
+
+  onDestroy(() => (gone = true));
 
   let recognizer = $derived(managerStore.servedIn("transcription"));
   let cloning = $derived(takes.reference_audio !== "unused" && settings.clip !== null);
@@ -35,10 +43,13 @@
     onChange();
   }
 
-  async function chooseClip(input: HTMLInputElement) {
+  function chooseClip(input: HTMLInputElement) {
     const file = input.files?.[0];
     input.value = "";
-    if (!file) return;
+    if (file) void useClip(file);
+  }
+
+  async function useClip(file: File) {
     clipError = "";
     try {
       const clip = await clipOf(file);
@@ -147,14 +158,22 @@
 {#if takes.reference_audio !== "unused"}
   <div class="flex flex-col gap-2 rounded-lg border border-gray-200 p-3 dark:border-gray-800" role="group" aria-label="Voice to clone">
     <div class="flex flex-wrap items-center gap-2">
-      <label class="cursor-pointer {plain}" class:opacity-50={disabled}>
+      <label class="cursor-pointer {plain}" class:opacity-50={disabled || recording}>
         {settings.clip ? "Another clip..." : "Clone a voice..."}
-        <input type="file" accept="audio/*,.wav,.mp3,.flac,.ogg" class="hidden" {disabled} onchange={(e) => chooseClip(e.currentTarget)} />
+        <input type="file" accept="audio/*,.wav,.mp3,.flac,.ogg" class="hidden" disabled={disabled || recording} onchange={(e) => chooseClip(e.currentTarget)} />
       </label>
+      <Recorder
+        rate={CLIP_RATE}
+        label="Record a clip"
+        unprocessed
+        {disabled}
+        bind:recording
+        onStop={(file) => file && !gone && void useClip(file)}
+      />
       {#if settings.clip}
         <audio class="h-9 w-full max-w-72 dark:scheme-dark" controls preload="metadata" src={settings.clip.url} aria-label="The clip of the voice"></audio>
         <span class="min-w-0 truncate text-xs text-gray-500">{settings.clip.name}</span>
-        <button class={plain} onclick={dropClip} {disabled}>Remove</button>
+        <button class={plain} onclick={dropClip} disabled={disabled || recording}>Remove</button>
       {/if}
     </div>
     {#if settings.clip && takes.reference_text !== "unused"}

@@ -13,8 +13,8 @@
     recording?: boolean;
     onStart?: (rate: number) => void;
     onChunk?: (pcm: Int16Array<ArrayBuffer>) => void;
-    /** The recording, once stopped; null when nothing was recorded. */
-    onStop: (recording: File | null) => void;
+    /** The recording, once stopped. Leaving the page's tab stops it too, and this is still called. */
+    onStop: (recording: File | null, seconds: number) => void;
   }
 
   let { rate, label, disabled = false, unprocessed, recording = $bindable(false), onStart, onChunk, onStop }: Props = $props();
@@ -28,11 +28,14 @@
   let seconds = $state(0);
   let error = $state("");
   let microphone: Microphone | null = null;
+  let stopping: Microphone | null = null;
   let gone = false;
+  // props cannot be read once the component is gone
+  let handOver: Props["onStop"] = () => {};
 
   onDestroy(() => {
     gone = true;
-    microphone?.close();
+    void stop();
   });
 
   async function start() {
@@ -42,6 +45,7 @@
       const opened = await Microphone.open({ rate, unprocessed, onChunk: heard, onLost: () => void stop("The microphone was disconnected.") });
       if (gone) return opened.close();
       microphone = opened;
+      handOver = onStop;
       level = seconds = 0;
       recording = true;
       onStart?.(opened.rate);
@@ -61,12 +65,13 @@
 
   async function stop(why = "") {
     const open = microphone;
-    if (!open || !recording) return;
+    if (!open || open === stopping) return;
+    stopping = open;
     recording = false;
     const wav = await open.stop();
     microphone = null;
     error = why || (wav ? "" : "Nothing was recorded.");
-    if (!gone) onStop(wav && new File([wav], `${stamp(new Date())}.wav`, { type: "audio/wav" }));
+    handOver(wav && new File([wav], `${stamp(new Date())}.wav`, { type: "audio/wav" }), open.samples / open.rate);
   }
 
   const two = (value: number) => String(value).padStart(2, "0");
@@ -74,6 +79,8 @@
     `Recording ${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}.${two(at.getMinutes())}.${two(at.getSeconds())}`;
   const clock = (total: number) => `${Math.floor(total / 60)}:${two(Math.floor(total) % 60)}`;
 </script>
+
+<svelte:window onbeforeunload={(e) => recording && e.preventDefault()} />
 
 {#if blocked}
   <span class="max-w-xl text-xs text-gray-500" role="note">Recording is off: {blocked}</span>

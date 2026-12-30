@@ -1,7 +1,7 @@
 import { pcm16, pcmWav } from "./wav";
 
-// the rate the speech models run at, which the server would resample to anyway
-const MODEL_RATE = 16_000;
+/** The rate the speech models run at, which the server would resample to anyway. */
+export const MODEL_RATE = 16_000;
 // a RIFF header's fields: channels at 22, sample rate at 24, bits per sample at 34
 const FORMAT_PROBE_BYTES = 36;
 // the EBML magic that opens a Matroska or WebM file

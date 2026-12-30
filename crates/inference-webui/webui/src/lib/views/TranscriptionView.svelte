@@ -1,12 +1,14 @@
 <script lang="ts">
   import { onDestroy, tick } from "svelte";
   import AudioTransport from "../components/AudioTransport.svelte";
+  import Recorder from "../components/Recorder.svelte";
   import JobHistory from "../components/JobHistory.svelte";
   import SlotBar from "../components/SlotBar.svelte";
   import { jobsStore } from "../stores/jobs.svelte";
   import { managerStore } from "../stores/manager.svelte";
   import { transcribeStream, type TranscriptionProgress } from "../services/manager";
-  import { compactAudio } from "../services/audioUpload";
+  import { MODEL_RATE, compactAudio } from "../services/audioUpload";
+  import { LiveTranscription } from "../services/realtime";
   import { jobFile, jobFileUrl, keptExtension, type Job } from "../services/jobs";
   import {
     EXPORT_FORMATS,
@@ -18,6 +20,7 @@
   } from "../services/transcriptExport";
 
   const AUDIO_STEM = "audio";
+  const LISTENING = "Listening...";
   // a word belongs to a sentence it starts within, give or take rounding in the reply's times
   const WORD_EDGE_SECONDS = 0.01;
   // a renamed speaker is saved once typing pauses this long
@@ -48,6 +51,11 @@
   let status = $state("");
   let progress = $state<Progress | null>(null);
   let controller: AbortController | null = null;
+  let recording = $state(false);
+  let live: LiveTranscription | null = null;
+  let liveText = $state("");
+  let liveNote = $state("");
+  let gone = false;
   let segments = $state<TranscriptSegment[]>([]);
   let names = $state<Record<string, string>>({});
 
@@ -65,6 +73,7 @@
   let speakers = $derived([...new Set(segments.map((segment) => segment.speaker).filter(Boolean))]);
 
   onDestroy(() => {
+    gone = true;
     show(null);
     cancelAnimationFrame(frame);
     controller?.abort();
@@ -106,6 +115,44 @@
     show(URL.createObjectURL(file));
     reset();
     status = "";
+  }
+
+  function startRecording(rate: number) {
+    startNew();
+    liveText = "";
+    liveNote = ready ? LISTENING : "No speech recognition model is loaded; the recording is kept and can be transcribed later.";
+    if (!ready) return;
+    live = new LiveTranscription({
+      model: managerStore.idIn("transcription"),
+      rate,
+      language: language.trim() || undefined,
+      onText: (text) => (liveText = text),
+      onFailure: (reason) => (liveNote = `No live text (${reason}). The recording is transcribed when it stops.`),
+    });
+  }
+
+  // kept before it is transcribed, since a recording is nowhere else
+  async function recorded(file: File | null, duration: number) {
+    const session = live;
+    live = null;
+    if (!file) return session?.close();
+    busy = true;
+    // canceling here takes the live text as it is and leaves the recording untranscribed
+    const saving = (controller = new AbortController());
+    saving.signal.onabort = () => session?.close();
+    progress = { stage: "Finishing the live text", done: 0, total: 0 };
+    if (gone) session?.close();
+    const text = gone ? liveText : ((await session?.finish()) ?? "");
+    audio = file;
+    audioName = file.name.replace(/\.wav$/, "");
+    segments = text ? [{ start: 0, end: duration, speaker: "", text, words: [] }] : [];
+    if (!gone) show(URL.createObjectURL(file));
+    await keep(file, null);
+    progress = null;
+    busy = false;
+    controller = null;
+    if (saving.signal.aborted) status = `Canceled${status}`;
+    else if (ready && !gone) await run();
   }
 
   // an entry deleted while it is shown can no longer be read back
@@ -166,7 +213,8 @@
     const signal = controller.signal;
     const started = performance.now();
     const again = restored;
-    // a speaker's name outlives transcribing again; the segments don't
+    // a speaker's name outlives transcribing again; the segments do only when it fails
+    const before = segments;
     segments = [];
     activeSegment = -1;
     activeWord = -1;
@@ -205,6 +253,7 @@
       if (speakersFailed) status += `; no speakers: ${speakersFailed}`;
       await keep(upload, again);
     } catch (e) {
+      segments = before;
       status = signal.aborted ? "Canceled" : e instanceof Error ? e.message : String(e);
     } finally {
       progress = null;
@@ -319,7 +368,7 @@
 </script>
 
 <div class="flex min-h-0 w-full flex-1 flex-col md:flex-row">
-  <JobHistory kind="transcription" newLabel="New transcription" onOpen={open} onNew={startNew} {busy} />
+  <JobHistory kind="transcription" newLabel="New transcription" onOpen={open} onNew={startNew} busy={busy || recording} />
   <div class="min-h-0 flex-1 overflow-y-auto">
     <div class="mx-auto flex w-full max-w-5xl flex-col gap-3 p-4">
       <SlotBar slot="transcription" />
@@ -328,16 +377,17 @@
       <div class="flex flex-wrap items-center gap-2">
         <label class="cursor-pointer {plain}">
           Choose audio...
-          <input type="file" accept="audio/*,.wav,.mp3,.flac,.ogg,.m4a,.mka,.mkv,.webm,video/x-matroska,video/webm,video/mp4" class="hidden" disabled={busy} onchange={(e) => choose(e.currentTarget)} />
+          <input type="file" accept="audio/*,.wav,.mp3,.flac,.ogg,.m4a,.mka,.mkv,.webm,video/x-matroska,video/webm,video/mp4" class="hidden" disabled={busy || recording} onchange={(e) => choose(e.currentTarget)} />
         </label>
-        <input class="w-36 {field}" placeholder="Language (auto)" aria-label="Language" bind:value={language} disabled={busy} />
+        <Recorder rate={MODEL_RATE} label="Record" disabled={busy} bind:recording onStart={startRecording} onChunk={(pcm) => live?.push(pcm)} onStop={recorded} />
+        <input class="w-36 {field}" placeholder="Language (auto)" aria-label="Language" bind:value={language} disabled={busy || recording} />
         {#if busy}
           <button class={plain} onclick={() => controller?.abort()}>Cancel</button>
         {:else}
           <button
             class="rounded-md bg-blue-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
             onclick={run}
-            disabled={!ready || !(audio || restored)}
+            disabled={!ready || recording || !(audio || restored)}
           >
             Transcribe
           </button>
@@ -346,6 +396,13 @@
           {ready ? [audioName, status].filter(Boolean).join(": ") : "Load a speech recognition model first"}
         </span>
       </div>
+
+      {#if recording}
+        <div class="rounded-lg border border-gray-200 p-3 text-sm leading-relaxed dark:border-gray-800" aria-live="polite">
+          {#if liveText}<p>{liveText}</p>{/if}
+          {#if !liveText || liveNote !== LISTENING}<p class="text-xs text-gray-500">{liveNote}</p>{/if}
+        </div>
+      {/if}
 
       {#if progress}
         <div
