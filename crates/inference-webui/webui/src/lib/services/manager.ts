@@ -42,6 +42,8 @@ export interface InventoryModel {
   loop_passes: number | null;
   /** A looped model trained over several pass counts (TML's varloop), so a load may run more than `loop_passes`. */
   loop_varying: boolean;
+  /** It answers decisions, beside what its kind does or in place of it. */
+  decision: boolean;
   error: string | null;
 }
 
@@ -160,6 +162,7 @@ export class ApiError extends Error {
     message: string,
     readonly status: number,
     readonly code: string | null = null,
+    readonly param: string | null = null,
   ) {
     super(message);
   }
@@ -173,7 +176,7 @@ async function failure(response: Response): Promise<ApiError> {
   try {
     const body = await response.json();
     const error = body?.error ?? body;
-    return new ApiError(error?.message ?? response.statusText, response.status, error?.code ?? null);
+    return new ApiError(error?.message ?? response.statusText, response.status, error?.code ?? null, error?.param ?? null);
   } catch {
     return new ApiError(response.statusText || `HTTP ${response.status}`, response.status);
   }
@@ -413,6 +416,78 @@ export async function transcribeStream(
   if (failed) throw new Error(failed);
   if (!reply) throw new Error("the transcription ended without a transcript");
   return reply;
+}
+
+export type QuestionType = "choice" | "score" | "noul" | "number" | "text" | "date" | "box" | "boxes";
+
+/** What a loaded model takes in a decision request, each option named for the request's. */
+export interface DecisionCapabilities {
+  types: QuestionType[];
+  multiple: boolean;
+  score_readout: boolean;
+  abstain_below: boolean;
+  set_size: boolean;
+  images: boolean;
+  audio: boolean;
+}
+
+/** What each loaded model that answers decisions takes, by its id. */
+export const decisionModels = () =>
+  getJson<{ data: { id: string; decision?: DecisionCapabilities }[] }>("v1/models").then(
+    (reply) => new Map(reply.data.flatMap((model) => (model.decision ? [[model.id, model.decision] as const] : []))),
+  );
+
+/** The edges of a box, as fractions of the picture's height and width from its top left corner. */
+export interface DecisionBox {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
+/** What an answer read from the state has: its passage, where that is, and the probability that there is one. */
+interface ReadAnswer {
+  text: string | null;
+  span: [number, number] | null;
+  found: number;
+  /** The JSON pointer of the string of the state that holds it */
+  path?: string;
+}
+
+export type DecisionAnswer =
+  | { type: "choice"; choice: string; probabilities: Record<string, number>; confidence: number }
+  | { type: "choice"; choices: string[]; probabilities: Record<string, number> }
+  | { type: "score"; score: number; legend: Record<string, unknown>; probabilities: Record<string, number>; confidence: number }
+  | { type: "noul"; noul: number }
+  | { type: "number"; number: number; interval: [number, number]; unit: string | null }
+  | ({ type: "number"; number: number | null; unit: string | null } & ReadAnswer)
+  | ({ type: "text" } & ReadAnswer)
+  | ({ type: "date"; date: string | null } & ReadAnswer)
+  | { type: "box"; box: DecisionBox | null; found: number; confidence: number }
+  | {
+      type: "boxes";
+      boxes: { box: DecisionBox; found: number; confidence: number }[];
+      count: number;
+      at_least: boolean;
+      presence: number[];
+    };
+
+export interface DecisionReply {
+  model: string;
+  answers: Record<string, DecisionAnswer>;
+  usage: { input_tokens: number; output_tokens: number };
+}
+
+/** Asks a decision model; `body` is the request as JSON text, whose order it reads. */
+export async function decide(body: string, signal?: AbortSignal): Promise<DecisionReply> {
+  const response = await authedFetch(url("v1/decisions"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body,
+    signal,
+  });
+  if (!response.ok) throw await failure(response);
+  return response.json();
 }
 
 export type OptionUse = "unused" | "optional" | "required";

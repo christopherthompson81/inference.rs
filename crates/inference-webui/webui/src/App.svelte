@@ -12,6 +12,7 @@
   import SpeechView from "./lib/views/SpeechView.svelte";
   import ImagesView from "./lib/views/ImagesView.svelte";
   import DocumentsView from "./lib/views/DocumentsView.svelte";
+  import DecisionsView from "./lib/views/DecisionsView.svelte";
   import ModelsView from "./lib/views/ModelsView.svelte";
   import SceneView from "./lib/views/SceneView.svelte";
   import CodeView from "./lib/views/CodeView.svelte";
@@ -30,6 +31,7 @@
     { id: "speech", label: "Text to speech" },
     { id: "images", label: "Images" },
     { id: "documents", label: "Documents" },
+    { id: "decisions", label: "Decisions" },
     { id: "3d", label: "3D" },
     { id: "models", label: "Models" },
   ] as const;
@@ -44,6 +46,7 @@
     images: "images",
     layout: "documents",
     ocr: "documents",
+    decisions: "decisions",
   };
 
   function storedTab(): Tab {
@@ -196,6 +199,8 @@
         <ImagesView />
       {:else if tab === "documents"}
         <DocumentsView />
+      {:else if tab === "decisions"}
+        <DecisionsView />
       {:else if tab === "3d"}
         <SceneView />
       {:else if tab === "code"}
