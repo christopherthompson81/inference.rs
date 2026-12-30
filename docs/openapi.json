@@ -7431,7 +7431,7 @@
               "integer",
               "null"
             ],
-            "description": "Truncate embeddings to this dimensionality, if the model supports it.",
+            "description": "Keep this many leading values of each embedding, scaled to length 1. Only for a model trained for shorter\nembeddings, in the lengths it was trained for or its full one; anything else is an error that names them.",
             "example": null,
             "minimum": 0
           },

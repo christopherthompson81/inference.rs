@@ -445,7 +445,7 @@
 
   // a page read and kept shows from its job file, so its rendered image needn't stay in the browser; the page on
   // screen keeps its own until it's left
-  function releaseKept(job: Job) {
+  function releaseKept(job: Job<unknown>) {
     for (const [index, p] of pages.entries()) {
       if (index === current || p.status !== "read" || !p.file || !p.blob) continue;
       if (p.url?.startsWith("blob:")) URL.revokeObjectURL(p.url);

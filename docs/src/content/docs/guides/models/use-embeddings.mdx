@@ -243,15 +243,48 @@ In Rust, `EmbeddingRequestBuilder::add_parts` takes texts and URLs, and `model.e
 Beyond `model` and `input`:
 
 - `encoding_format`: `"float"` (default) returns float arrays. `"base64"` returns each vector as base64-encoded little-endian f32 bytes. This matches OpenAI's compact form.
-- `dimensions`: not supported. Passing it returns a validation error rather than silently truncating.
+- `dimensions`: the length of the vectors, for a model trained for [shorter ones](#shorter-vectors).
 - `task`: inference.rs extension, as Jina's API takes it. Picks one of the model's task adapters and prepends its instruction or prefix to text inputs; a model without adapters, or an unknown task, is a validation error that names the model's tasks.
 - `truncate_sequence`: inference.rs extension. `true` truncates inputs that exceed the model's context length (or a sentence-transformers `max_seq_length`) to their start instead of erroring.
 
 `GET /v1/models` lists under `embedding` the tasks a loaded model takes, whether it reranks, and the prompts its own `config_sentence_transformers.json` names. The server does not add those prompts: put the one you want before each text.
 
+## Shorter vectors
+
+Some models are trained so that the start of a vector works on its own (Matryoshka representation learning). For those, `dimensions` keeps the first values of each vector and scales the result to length 1, also when the model leaves its full vectors unscaled. It works with float and base64 output alike.
+
+```bash
+curl http://localhost:1234/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -d '{"model": "default", "input": "title: none | text: The cat sat on the mat.", "dimensions": 256}'
+```
+
+The lengths come from `matryoshka_dimensions` in the model's `config.json` when it has one (Jina v3 and Snowflake's Arctic do). For the others below they come from the model's card:
+
+| Model | `dimensions` |
+|---|---|
+| `google/embeddinggemma-300m`, `google/embeddinggemma-2` | 128, 256, 512, 768 |
+| `Qwen/Qwen3-Embedding-0.6B`, `-4B`, `-8B` | any from 32 to 1024, 2560, 4096 |
+| `jinaai/jina-embeddings-v3` | 32, 64, 128, 256, 512, 768, 1024 |
+| `jinaai/jina-embeddings-v5-text-small` and its per-task repositories | 32, 64, 128, 256, 512, 768, 1024 |
+| `jinaai/jina-embeddings-v5-text-nano` and its per-task repositories | 32, 64, 128, 256, 512, 768 |
+| `nomic-ai/nomic-embed-text-v1.5` | 64, 128, 256, 512, 768 |
+| `nomic-ai/nomic-embed-text-v2-moe` | any from 256 to 768 |
+| `nomic-ai/modernbert-embed-base` | 256, 768 |
+| `ibm-granite/granite-embedding-311m-multilingual-r2` | 128, 256, 384, 512, 768 |
+| `nvidia/llama-nemotron-embed-1b-v2` | 384, 512, 768, 1024, 2048 |
+| `Snowflake/snowflake-arctic-embed-m-v1.5` | 256, 768 |
+| `Snowflake/snowflake-arctic-embed-l-v2.0` | 256, 1024 |
+| `mixedbread-ai/mxbai-embed-large-v1` | 512, 1024 |
+
+- Any other length is a validation error that names the ones the model takes, and any other model refuses `dimensions` whatever its value: a vector cut from a model not trained for it ranks poorly without a sign of it.
+- A model from the table is known by its name: that of its repository, its directory, or a GGUF's file or `general.name`, with a format or quantization after it (`Qwen3-Embedding-0.6B-GGUF`). A fine-tune, or a copy under another name, is refused unless its `config.json` has `matryoshka_dimensions`.
+- `nomic-embed-text-v1.5` vectors are layer-normalized before the cut, as its card does, so 768 differs from its vector without `dimensions`.
+- Compare only vectors of the same length.
+
 ## Normalization
 
-Whether vectors are L2-normalized is model-dependent: inference.rs applies the modules the model ships in `modules.json`. EmbeddingGemma includes a `Normalize` module, so its output is already unit-norm; Qwen3-Embedding does not, so its vectors are returned unnormalized. If you compute cosine similarity as a raw dot product and your model does not normalize, normalize on the client first.
+Whether vectors are L2-normalized is model-dependent: inference.rs applies the modules the model ships in `modules.json`. EmbeddingGemma and Qwen3-Embedding include a `Normalize` module, so their output is already unit-norm; `nomic-ai/nomic-embed-text-v1.5` does not, so its vectors are returned unnormalized unless `dimensions` is set. If you compute cosine similarity as a raw dot product and your model does not normalize, normalize on the client first.
 
 To normalize in Python:
 

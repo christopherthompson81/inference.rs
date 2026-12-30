@@ -86,7 +86,7 @@ Most OpenAI-compatible fields work, but a few common ones have limitations:
 - Responses `web_search` does not support image search or `external_web_access: false`.
 - Responses `shell` supports `environment.type = "container_auto"` and uploaded `skill_reference` entries; local environments, container references, and inline container-created skills are not implemented. Anthropic Messages uses the same store through `container.skills` with `type = "custom"`.
 - File inputs support uploaded ids, inline base64/Data URLs, and Responses `file_url`, but binary formats are not converted with OpenAI's private PDF/image/spreadsheet extraction pipeline.
-- `dimensions` (embeddings) - errors rather than truncating.
+- `dimensions` (embeddings) - only for [models trained for shorter vectors](/guides/models/use-embeddings/#shorter-vectors); an error for the rest.
 
 Full list in [OpenAI compatibility](/reference/openai-compatibility/).
 :::

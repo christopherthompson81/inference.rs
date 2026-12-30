@@ -8,6 +8,7 @@ use crate::Modalities;
 use crate::SupportedModality;
 use crate::attention::ATTENTION_CHUNK_SIZE;
 use crate::device_map::DeviceMapper;
+use crate::embedding_models::dimensions::{EmbeddingDimensions, ModelNames};
 use crate::embedding_models::inputs_processor::{EmbeddingProcessor, ModelInputs};
 use crate::embedding_models::{Dense, DenseActivation, Normalize, Pooling};
 use crate::pipeline::EmbeddingLoaderType;
@@ -81,6 +82,8 @@ pub struct EmbeddingCapabilities {
     pub prompts: BTreeMap<String, String>,
     /// The tasks a request may name.
     pub tasks: Vec<String>,
+    /// The lengths its vectors may be asked in; unset on a model that gives scores or a vector a token.
+    pub dimensions: Option<EmbeddingDimensions>,
 }
 
 pub struct EmbeddingPipeline {
@@ -373,7 +376,7 @@ impl EmbeddingLoader {
                 self.inner.model_config(&config)?.hidden_size(),
             )));
         }
-        let mut vector_width = self.inner.model_config(&config)?.hidden_size();
+        let mut vector_width = self.inner.state_width(&config)?;
         for module in &modules_config {
             match module {
                 EmbeddingModulePaths::Transformer { .. } => (),
@@ -520,6 +523,15 @@ impl EmbeddingLoader {
                     .iter()
                     .flat_map(|tasks| tasks.names.iter().cloned())
                     .collect(),
+                dimensions: (!is_classifier && !gives_token_vectors).then(|| {
+                    let names = ModelNames {
+                        model_id: &self.model_id,
+                        general_name: prepared.and_then(|source| source.general_name.as_deref()),
+                        file: prepared
+                            .and_then(|source| Some(source.source_weight_files.first()?.as_path())),
+                    };
+                    EmbeddingDimensions::new(vector_width, &config, &names)
+                }),
             })),
             false => None,
         };

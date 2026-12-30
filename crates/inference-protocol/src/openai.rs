@@ -2017,7 +2017,8 @@ pub struct EmbeddingRequest {
     #[schema(example = "float")]
     #[serde(default)]
     pub encoding_format: Option<EmbeddingEncodingFormat>,
-    /// Truncate embeddings to this dimensionality, if the model supports it.
+    /// Keep this many leading values of each embedding, scaled to length 1. Only for a model trained for shorter
+    /// embeddings, in the lengths it was trained for or its full one; anything else is an error that names them.
     #[schema(example = json!(Option::None::<usize>))]
     pub dimensions: Option<usize>,
     #[schema(example = json!(Option::None::<String>))]

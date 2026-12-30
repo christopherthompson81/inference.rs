@@ -1144,6 +1144,12 @@ impl GGUFLoader {
             None
         };
         Ok(PreparedSource {
+            general_name: match archive.metadata().get("general.name") {
+                Some(inference_tensor::quantized::gguf_file::Value::String(name)) => {
+                    Some(name.clone())
+                }
+                _ => None,
+            },
             config,
             weights: source.sharded_var_builder(Device::Cpu),
             tokenizer: tokenizer.conversion.tokenizer,

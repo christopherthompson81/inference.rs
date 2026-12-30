@@ -6,7 +6,8 @@ use anyhow::{Context, Error as AnyhowError, Result, anyhow};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use futures::future::{BoxFuture, join_all};
 use inference_core::{
-    EmbeddingPart, InferenceRs, NormalRequest, Request, RequestMessage, Response, SamplingParams,
+    EmbeddingDimensions, EmbeddingPart, InferenceRs, NormalRequest, Request, RequestMessage,
+    Response, SamplingParams,
 };
 use tokio::sync::mpsc::Receiver;
 
@@ -60,14 +61,19 @@ async fn embed_inner(
         return validation_error(e);
     }
 
-    if let Some(dimensions) = oairequest.dimensions {
-        return validation_error(AnyhowError::new(ApiError::new(
-            ApiErrorKind::InvalidRequest,
-            format!("Custom embedding dimensions ({dimensions}) are not supported."),
-            Some("invalid_dimensions"),
-            Some("dimensions"),
-        )));
-    }
+    let model_override = if oairequest.model == "default" {
+        None
+    } else {
+        Some(oairequest.model.clone())
+    };
+
+    let cut = match oairequest.dimensions {
+        Some(length) => Some((
+            length,
+            taken_dimensions(&state, model_override.as_deref(), length).await?,
+        )),
+        None => None,
+    };
 
     let truncate = oairequest.truncate_sequence.unwrap_or(false);
     let messages = match messages(oairequest.input, oairequest.task, &media).await {
@@ -78,12 +84,6 @@ async fn embed_inner(
     if messages.is_empty() {
         return validation_error(invalid_input("input must contain at least one entry."));
     }
-
-    let model_override = if oairequest.model == "default" {
-        None
-    } else {
-        Some(oairequest.model.clone())
-    };
 
     let encoding = oairequest.encoding_format.unwrap_or_default();
     let return_base64 = matches!(encoding, EmbeddingEncodingFormat::Base64);
@@ -97,7 +97,13 @@ async fn embed_inner(
         .into_iter()
         .map(|message| fetch(state.clone(), message, model, truncate));
     for (index, result) in join_all(futures).await.into_iter().enumerate() {
-        let item = match result {
+        let shortened = result.and_then(|mut item| {
+            if let Some((length, dimensions)) = &cut {
+                item.embedding = dimensions.shorten(item.embedding, *length)?;
+            }
+            Ok(item)
+        });
+        let item = match shortened {
             Ok(item) => item,
             Err(e) => {
                 InferenceRs::maybe_log_error(state.clone(), e.as_ref());
@@ -133,6 +139,36 @@ async fn embed_inner(
     InferenceRs::maybe_log_response(state.clone(), &response);
 
     Ok(response)
+}
+
+/// The lengths the model's vectors come in, once `length` is one of them.
+async fn taken_dimensions(
+    state: &SharedInferenceRsState,
+    model: Option<&str>,
+    length: usize,
+) -> Result<EmbeddingDimensions, EmbeddingError> {
+    let resident = state.make_resident(model).await;
+    resident.map_err(|e| EmbeddingError::Internal(e.into()))?;
+    let config = state.config(model);
+    let config = config.map_err(|e| EmbeddingError::Internal(anyhow!(e)))?;
+    let capabilities = config.embedding_capabilities.as_deref();
+    let message = match capabilities.and_then(|does| does.dimensions.as_ref()) {
+        Some(dimensions) if dimensions.takes(length) => return Ok(dimensions.clone()),
+        Some(dimensions) if dimensions.trained_shorter() => {
+            format!("This model's vectors come in {dimensions} dimensions, not {length}.")
+        }
+        Some(dimensions) => format!(
+            "This model is not known to be trained for shorter vectors, so it takes no `dimensions`: \
+             its vectors have {dimensions}."
+        ),
+        None => "This model gives no embeddings to shorten.".to_string(),
+    };
+    Err(EmbeddingError::Validation(AnyhowError::new(ApiError::new(
+        ApiErrorKind::InvalidRequest,
+        message,
+        Some("invalid_dimensions"),
+        Some("dimensions"),
+    ))))
 }
 
 fn invalid_input(message: impl Into<String>) -> ApiError {

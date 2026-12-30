@@ -2,8 +2,8 @@
 """EmbeddingGemma 2's vectors from running servers' /v1/embeddings against transformers' (5.18 or newer) in F32 on the CPU.
 
 The items: a text after each prompt of the checkpoint's config_sentence_transformers.json, generated pictures and clips,
-items that mix them, and any picture or 16 kHz mono WAV named on the command line. Each server is asked for them one
-by one and then all in one request. For the closest numbers run it as
+items that mix them, and any picture or 16 kHz mono WAV named on the command line. Each server is asked for them one by
+one, then all in one request, then so in each shorter length (`dimensions`). For the closest numbers run it as
 
     INFERENCE_CPU_EXACT=1 inference serve --cpu -m <checkpoint> --dtype f32
 
@@ -25,6 +25,7 @@ import torch
 from transformers import EmbeddingGemma2Model
 
 TEXT = "A kettle of 1.7 liters: it boils in 3 minutes, then switches itself off."
+DIMENSIONS = (512, 256, 128)
 LONG = "title: none | text: " + " ".join([TEXT] * 60)  # past the sliding window
 CLIP_SUFFIX = ".wav"
 MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", CLIP_SUFFIX: "audio/wav"}
@@ -46,8 +47,8 @@ def content(part, media):
     return {"type": f"{kind}_url", f"{kind}_url": {"url": url}}
 
 
-def embed(server, inputs):
-    body = json.dumps({"model": "default", "input": inputs}).encode()
+def embed(server, inputs, dimensions=None):
+    body = json.dumps({"model": "default", "input": inputs, "dimensions": dimensions}).encode()
     request = urllib.request.Request(f"{server}/v1/embeddings", body, {"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=600) as answer:
         answer = json.load(answer)
@@ -68,6 +69,11 @@ def agrees(server, tolerance, cases, inputs):
         counted &= same
         print(f"{case['tokens']:5} tokens  alone {one:.1e}  together {many:.1e}  {named}{'' if same else f'  ours {tokens}'}")
     worst = max(alone.max(), together.max())
+    for length in DIMENSIONS:
+        cut = torch.nn.functional.normalize(torch.tensor(theirs[:, :length], dtype=torch.float32), dim=1).numpy()
+        off = np.abs(embed(server, inputs, length)[0] - cut).max()
+        print(f"{length} dimensions: worst {off:.1e}")
+        worst = max(worst, off)
     print(f"worst {worst:.1e}{'' if counted else ', token counts differ'}")
     return worst <= tolerance and counted
 

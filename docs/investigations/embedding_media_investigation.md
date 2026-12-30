@@ -256,3 +256,25 @@ The space before a picture is an accident of one example. The README's rule is o
 and the checkpoint's chat template, which writes mixed items, puts nothing between a text and the next part.
 
 Implies: titles stay, captions stay as they are.
+
+## Run 14 - 2026-12-30 06:55
+
+Question: are the shorter vectors of `dimensions` the reference's on the published weights, and are real files recognized?
+
+Command: `scripts/embedding_gemma2_parity.py` with its own items (CPU, `INFERENCE_CPU_EXACT=1`, F32), the reference cut and
+normalized by torch; then a few requests to a Q8_0 GGUF of Qwen3-Embedding-0.6B given by its file in a plain directory.
+
+| EmbeddingGemma 2 | Worst difference |
+|---|---|
+| 512 | 1.2e-5 |
+| 256 | 1.5e-5 |
+| 128 | 1.8e-5 |
+
+Finding: as the reference. Shorter vectors are off by a little more, since scaling to length 1 enlarges what is left. 300 is
+refused with "128, 256, 512, 768". The checkpoint was known from its cache path, the GGUF from its name: 32, 100 and 1024 give vectors of length 1, 31 and 1025 are refused with "32 to 1024".
+
+A mistake on the way: the width was first taken from the hidden size, and every cut on EmbeddingGemma 2 failed, because its
+vectors (768) are wider than its layers (512). The tiny fixture has that shape and its test caught it.
+
+Implies: nothing open for this model. No weights of a model from the table that leaves its vectors unscaled were at hand, so
+nomic-embed-text-v1.5's layer norm before the cut is tested on its arithmetic only.

@@ -1,3 +1,4 @@
+pub mod dimensions;
 pub(crate) mod inputs_processor;
 mod layers;
 
