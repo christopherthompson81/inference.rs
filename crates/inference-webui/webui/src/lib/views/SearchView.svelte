@@ -1,0 +1,566 @@
+<script lang="ts">
+  import JobHistory from "../components/JobHistory.svelte";
+  import RankList from "../components/RankList.svelte";
+  import SimilarityGrid from "../components/SimilarityGrid.svelte";
+  import SlotBar from "../components/SlotBar.svelte";
+  import { jobsStore } from "../stores/jobs.svelte";
+  import { baseName, displayName, managerStore, serving } from "../stores/manager.svelte";
+  import { embed, modelMedia, rerank, type ManagedModel } from "../services/manager";
+  import { familyOf, NO_PROMPT, PROMPT_FAMILIES, type PromptUse, type Side } from "../services/embeddingPrompts";
+  import {
+    inputKey,
+    inputOf,
+    isMedia,
+    newItem,
+    reopenedItems,
+    scoresOf,
+    similarities,
+    split,
+    SPLITS,
+    textsOf,
+    vectorsCsv,
+    vectorsJson,
+    type Item,
+    type Split,
+  } from "../services/search";
+  import type { Job } from "../services/jobs";
+  import { keptMedia, mediaFiles, mediaOf, withBytes, type KeptMedia } from "../services/media";
+  import { download } from "../services/transcriptExport";
+
+  interface Form {
+    query: string;
+    items: Item[];
+    /** The chosen use of a model family, as `family/use`; null follows the loaded model */
+    format: string | null;
+    /** The prompts as the user wrote them, in place of a format's */
+    own: PromptUse | null;
+    truncate: boolean;
+  }
+
+  interface Ranking {
+    model: string;
+    scores: (number | null)[];
+  }
+
+  /** A finished run: what was asked, and what came back. */
+  interface Asked {
+    form: Form;
+    prompt: PromptUse;
+    embedded: Ranking | null;
+    reranked: Ranking | null;
+    /** The similarities of the first items; null without an embedding model */
+    grid: number[][] | null;
+    dimensions: number;
+    /** The vectors themselves, which the history does not keep */
+    vectors: { query: number[] | null; items: number[][] } | null;
+  }
+
+  interface SearchJob extends Omit<Form, "items"> {
+    items: { text: string; media: KeptMedia | null }[];
+    prompt: PromptUse;
+    embedded: Ranking | null;
+    reranked: Ranking | null;
+    grid: number[][] | null;
+    dimensions: number;
+  }
+
+  // inputs a request, so a large set shows its progress and can be canceled
+  const BATCH = 32;
+  const GRID_ITEMS = 50;
+  const GRID_DECIMALS = 4;
+  // rows of the form drawn at once
+  const LISTED = 100;
+  const TITLE_UNTITLED = "Search";
+  const FOLLOW = "";
+  const NOTHING = "none";
+  const OWN = "own";
+
+  const emptyForm = (): Form => ({ query: "", items: [], format: null, own: null, truncate: false });
+  const sampleForm = (): Form => ({
+    ...emptyForm(),
+    query: "How do I get my money back?",
+    items: [
+      "Refunds are paid to the original card within five days of a return.",
+      "Parcels leave the warehouse every weekday at noon.",
+      "To send an item back, print the label from your order page.",
+      "Your money is safe with us: every payment is encrypted.",
+      "The kettle holds 1.7 liters and switches itself off.",
+      "Orders above fifty dollars ship for free.",
+    ].map((text) => newItem(text)),
+  });
+
+  let form = $state<Form>(sampleForm());
+  let asked = $state.raw<Asked | null>(null);
+  let takes = $state<{ images: boolean; audio: boolean } | null>(null);
+  let pasted = $state("");
+  let how = $state<Split>("lines");
+  let busy = $state(false);
+  let status = $state("");
+  let failures = $state<string[]>([]);
+  let controller: AbortController | null = null;
+  // vectors already made by the served model, so a new query embeds only itself
+  let known = new Map<string, number[]>();
+  let knownOf = "";
+
+  let embedder = $derived(managerStore.servedIn("embedding"));
+  let reranker = $derived(managerStore.servedIn("reranker"));
+  let embedderServed = $derived(embedder && embedder.status === "loaded" ? serving(embedder) : "");
+  // a model in the wrong slot, as its answer to a request said
+  let embedderReranks = $derived(embedder !== undefined && managerStore.reranks(embedder) === true);
+  let rerankerRefuses = $derived(reranker !== undefined && managerStore.reranks(reranker) === false);
+
+  $effect(() => {
+    void managerStore.served;
+    void managerStore.learnRerankers();
+  });
+
+  $effect(() => {
+    const id = embedderServed && embedder?.model_id;
+    void embedderServed;
+    let stale = false;
+    takes = null;
+    if (id) {
+      modelMedia()
+        .then((models) => {
+          if (!stale) takes = models.get(id) ?? null;
+        })
+        .catch((e) => console.error("Failed to read which media the embedding model takes:", e));
+    }
+    return () => (stale = true);
+  });
+
+  // the file, folder and repository a model goes by; not a GGUF's own title, which a reranker may share with an embedder
+  function namesOf(model: ManagedModel | undefined): string[] {
+    if (!model?.source) return model ? [model.model_id] : [];
+    const entry = managerStore.entry(model.source);
+    return [baseName(model.source), ...(entry ? [displayName(entry), entry.repo_id ?? ""] : [model.source])];
+  }
+  const nameOf = (model: ManagedModel) => {
+    const entry = model.source ? managerStore.entry(model.source) : undefined;
+    return entry ? displayName(entry) : baseName(model.source ?? model.model_id);
+  };
+
+  let family = $derived(familyOf(namesOf(embedder)));
+  let families = $derived(family ? [family, ...PROMPT_FAMILIES.filter((other) => other !== family)] : PROMPT_FAMILIES);
+  let chosen = $derived.by(() => {
+    if (form.format === null) return family ? { family, use: family.uses[0] } : null;
+    const from = PROMPT_FAMILIES.find((other) => form.format!.startsWith(`${other.name}/`));
+    const use = from?.uses.find((other) => form.format === `${from.name}/${other.label}`);
+    return from && use ? { family: from, use } : null;
+  });
+  let prompt = $derived(form.own ?? chosen?.use ?? NO_PROMPT);
+  let withTasks = $derived(form.own !== null || prompt.query.task !== undefined || prompt.item.task !== undefined);
+  let formatChoice = $derived(form.own ? OWN : (form.format ?? FOLLOW));
+
+  function pickFormat(value: string) {
+    if (value === OWN) form.own = structuredClone($state.snapshot(prompt));
+    else {
+      form.own = null;
+      form.format = value === FOLLOW ? null : value;
+    }
+  }
+
+  function editPrompt(side: "query" | "item", change: Partial<Side>) {
+    const own = structuredClone($state.snapshot(prompt));
+    own.label = "Your own";
+    own[side] = { ...own[side], ...change };
+    form.own = own;
+  }
+
+  let wrongMedia = $derived.by(() => {
+    if (!takes) return "";
+    if (!takes.images && form.items.some((item) => item.media?.kind === "image")) return "The loaded embedding model takes no pictures";
+    if (!takes.audio && form.items.some((item) => item.media?.kind === "audio")) return "The loaded embedding model takes no audio clips";
+    return "";
+  });
+  let embeds = $derived(embedder !== undefined && !embedderReranks);
+  let reranks = $derived(reranker !== undefined && !rerankerRefuses);
+  let empty = $derived(form.items.some((item) => item.text.trim() === "" && !item.media));
+  let query = $derived(form.query.trim());
+  let able = $derived(form.items.length > 0 && !empty && (embeds ? wrongMedia === "" : reranks && query !== ""));
+
+  // what the results on show depend on
+  const formKey = (of: Form, by: PromptUse) =>
+    JSON.stringify([of.query.trim(), of.items.map((item) => [item.text, item.media?.id]), by.query, by.item, of.truncate]);
+  let moved = $derived(asked !== null && formKey(form, prompt) !== formKey(asked.form, asked.prompt));
+
+  const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+  function addTexts(texts: string[]) {
+    form.items.push(...texts.map((text) => newItem(text)));
+  }
+
+  async function addFiles(files: Iterable<File>) {
+    failures = [];
+    for (const file of files) {
+      try {
+        if (isMedia(file)) form.items.push(newItem("", await mediaOf(file)));
+        else addTexts(textsOf(await file.text(), file.name, how));
+      } catch (e) {
+        failures.push(`${file.name}: ${message(e)}`);
+      }
+    }
+  }
+
+  async function chooseFiles(input: HTMLInputElement) {
+    const files = [...(input.files ?? [])];
+    input.value = "";
+    await addFiles(files);
+  }
+
+  function pasteFiles(event: ClipboardEvent) {
+    const files = [...(event.clipboardData?.files ?? [])];
+    if (files.length === 0 || busy) return;
+    event.preventDefault();
+    void addFiles(files);
+  }
+
+  /** Runs `run` over `list` a batch at a time, naming the items of one that failed. */
+  async function inBatches<T, R>(list: T[], what: string, run: (batch: T[]) => Promise<R[]>): Promise<R[]> {
+    const done: R[] = [];
+    for (let i = 0; i < list.length; i += BATCH) {
+      if (list.length > BATCH) status = `${what} ${i + 1} to ${Math.min(i + BATCH, list.length)} of ${list.length}`;
+      done.push(...(await run(list.slice(i, i + BATCH))));
+    }
+    return done;
+  }
+
+  async function vectorsOf(inputs: Pick<Item, "text" | "media">[], side: Side, truncate: boolean, what: string, signal: AbortSignal) {
+    const model = embedder!;
+    if (knownOf !== serving(model)) {
+      known = new Map();
+      knownOf = serving(model);
+    }
+    const store = known;
+    const keyed = inputs.map((input) => ({ ...input, key: inputKey(input.text, input.media, side, truncate) }));
+    const missing = [...new Map(keyed.filter(({ key }) => !store.has(key)).map((input) => [input.key, input])).values()];
+    await inBatches(missing, what, async (batch) => {
+      const { vectors } = await embed(
+        {
+          model: model.model_id,
+          input: batch.map(({ text, media }) => inputOf(text, media, side)),
+          task: side.task || undefined,
+          truncate_sequence: truncate,
+        },
+        signal,
+      );
+      batch.forEach(({ key }, i) => store.set(key, vectors[i]));
+      return [];
+    });
+    return keyed.map(({ key }) => store.get(key)!);
+  }
+
+  const currentJob = () => jobsStore.lists.search.find((entry) => entry.id === jobsStore.current.search);
+
+  async function run() {
+    if (!able) return;
+    busy = true;
+    status = "Working...";
+    failures = [];
+    controller = new AbortController();
+    const signal = controller.signal;
+    const started = performance.now();
+    try {
+      const job = currentJob();
+      form.items = await Promise.all(
+        $state.snapshot(form.items).map(async (item) => ({ ...item, media: item.media && (await withBytes(item.media, job)) })),
+      );
+      const sent = $state.snapshot(form) as Form;
+      sent.query = sent.query.trim();
+      const by = $state.snapshot(prompt) as PromptUse;
+      const next: Asked = { form: sent, prompt: by, embedded: null, reranked: null, grid: null, dimensions: 0, vectors: null };
+      if (embeds) {
+        const model = nameOf(embedder!);
+        try {
+          const items = await vectorsOf(sent.items, by.item, sent.truncate, "Embedding items", signal);
+          const asking = sent.query === "" ? null : (await vectorsOf([{ text: sent.query, media: null }], by.query, sent.truncate, "", signal))[0];
+          next.vectors = { query: asking, items };
+          next.dimensions = items[0].length;
+          next.embedded = { model, scores: asking ? scoresOf(asking, items) : items.map(() => null) };
+          next.grid = similarities(items.slice(0, GRID_ITEMS)).map((row) => row.map((value) => Number(value.toFixed(GRID_DECIMALS))));
+        } catch (e) {
+          if (signal.aborted) throw e;
+          failures.push(`${model}: ${message(e)}`);
+        }
+      }
+      const texts = sent.items.flatMap((item, i) => (item.text.trim() === "" ? [] : [i]));
+      if (reranks && sent.query !== "" && texts.length > 0) {
+        const model = nameOf(reranker!);
+        const id = reranker!.model_id;
+        try {
+          const found = await inBatches(texts, "Reranking items", async (batch) => {
+            const documents = batch.map((i) => sent.items[i].text);
+            return (await rerank({ model: id, query: sent.query, documents, truncate_sequence: sent.truncate }, signal)).scores;
+          });
+          const scores: (number | null)[] = sent.items.map(() => null);
+          texts.forEach((i, n) => (scores[i] = found[n]));
+          next.reranked = { model, scores };
+        } catch (e) {
+          if (signal.aborted) throw e;
+          failures.push(`${model}: ${message(e)}`);
+        }
+      }
+      status = "";
+      if (!next.embedded && !next.reranked) return;
+      asked = next;
+      status = `Done in ${((performance.now() - started) / 1000).toFixed(2)} s`;
+      await keep(next);
+    } catch (e) {
+      status = signal.aborted ? "Canceled" : "";
+      if (!signal.aborted) failures.push(message(e));
+    } finally {
+      busy = false;
+      controller = null;
+    }
+  }
+
+  async function keep({ form: sent, vectors: _, ...results }: Asked) {
+    const media = sent.items.flatMap((item) => item.media ?? []);
+    const data: SearchJob = {
+      ...sent,
+      ...results,
+      items: sent.items.map(({ text, media }) => ({ text, media: media && { id: media.id, name: media.name, kind: media.kind, file: media.file } })),
+    };
+    const title = sent.query || sent.items[0].text || sent.items[0].media?.name || TITLE_UNTITLED;
+    try {
+      await jobsStore.save({ kind: "search", title, slot: results.embedded ? "embedding" : "reranker", data }, await mediaFiles(media));
+    } catch (e) {
+      status += `; not kept: ${message(e)}`;
+    }
+  }
+
+  function clear() {
+    asked = null;
+    status = "";
+    failures = [];
+  }
+
+  function startNew() {
+    clear();
+    form = emptyForm();
+    jobsStore.current.search = null;
+  }
+
+  function open(job: Job) {
+    const { prompt: by, embedded, reranked, grid, dimensions, items, ...fields } = $state.snapshot(job.data) as unknown as SearchJob;
+    clear();
+    const restored: Form = {
+      ...emptyForm(),
+      ...fields,
+      items: reopenedItems(items.map(({ text, media }) => ({ text, media: media && (keptMedia(job, [media])[0] ?? null) }))),
+    };
+    // the prompts it was asked with, whichever model is loaded now
+    if (!restored.own && restored.format === null) restored.own = by;
+    form = restored;
+    asked = { form: structuredClone(restored), prompt: by, embedded, reranked, grid, dimensions, vectors: null };
+    jobsStore.current.search = job.id;
+  }
+
+  function saveVectors(format: "json" | "csv") {
+    const { vectors, embedded, prompt: by, form: sent } = asked!;
+    const set = {
+      model: embedded!.model,
+      prompt: by,
+      query: vectors!.query && { text: sent.query, vector: vectors!.query },
+      items: sent.items.map((item, i) => ({ text: item.text, media: item.media?.name ?? null, vector: vectors!.items[i] })),
+    };
+    if (format === "json") download(vectorsJson(set), "embeddings.json", "application/json");
+    else download(vectorsCsv(set), "embeddings.csv", "text/csv");
+  }
+
+  let unranked = $derived(asked?.reranked?.scores.filter((score) => score === null).length ?? 0);
+  let captioned = $derived(asked?.reranked !== null && (asked?.form.items.some((item) => item.media && item.text.trim() !== "") ?? false));
+
+  const field = "rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm disabled:opacity-50 dark:border-gray-700 dark:bg-gray-950";
+  const plain = "rounded-md border border-gray-300 px-3 py-1.5 text-sm hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:hover:bg-gray-800";
+  const caption = "text-[11px] text-gray-500";
+  const heading = "text-xs font-semibold tracking-wider text-gray-500 uppercase dark:text-gray-400";
+  const alarm = "text-xs text-red-700 dark:text-red-300";
+</script>
+
+<div class="flex min-h-0 w-full flex-1 flex-col md:flex-row">
+  <JobHistory kind="search" newLabel="New search" onOpen={open} onNew={startNew} {busy} />
+  <div class="min-h-0 min-w-0 flex-1 overflow-y-auto">
+    <div class="mx-auto flex w-full max-w-5xl flex-col gap-4 p-4">
+      <SlotBar slot="embedding" />
+      {#if embedderReranks}<p class={alarm}>This model scores a query and a text together and writes no vector for each. Load it as the reranker below.</p>{/if}
+      <SlotBar slot="reranker" />
+      {#if rerankerRefuses}<p class={alarm}>This model does not rerank. Load it as the embedding model above.</p>{/if}
+
+      <section class="flex flex-col gap-2" aria-label="Items">
+        <div class="flex flex-wrap items-center gap-3">
+          <h3 class={heading}>Items{form.items.length > 0 ? ` (${form.items.length})` : ""}</h3>
+          <label class="cursor-pointer text-xs text-gray-600 underline hover:text-blue-600 dark:text-gray-300" title="Text files, JSON or JSON Lines lists{takes?.images ? ', pictures' : ''}{takes?.audio ? ', audio clips' : ''}">
+            Open files...
+            <input type="file" multiple class="hidden" disabled={busy} onchange={(e) => chooseFiles(e.currentTarget)} />
+          </label>
+          {#if form.items.length > 0}
+            <button class="text-xs text-gray-500 hover:text-red-600" onclick={() => (form.items = [])} disabled={busy}>Remove all</button>
+          {/if}
+        </div>
+        {#if form.items.length > 0}
+          <ul class="flex max-h-96 flex-col gap-1.5 overflow-y-auto">
+            {#each form.items.slice(0, LISTED) as item, i (item.key)}
+              <li class="flex items-center gap-2">
+                <span class="w-7 shrink-0 text-right text-xs text-gray-500">{i + 1}</span>
+                {#if item.media?.kind === "image"}
+                  <img src={item.media.url} alt={item.media.name} class="h-12 max-w-24 rounded object-contain" />
+                {:else if item.media}
+                  <audio class="h-9 w-48 dark:scheme-dark" controls preload="metadata" src={item.media.url} aria-label={item.media.name}></audio>
+                {/if}
+                <textarea
+                  rows={item.text.includes("\n") ? 3 : 1}
+                  class="min-w-0 flex-1 resize-y {field}"
+                  aria-label="Item {i + 1}"
+                  placeholder={item.media ? `${item.media.name}: a caption, read with it as one item (optional)` : "A text"}
+                  bind:value={item.text}
+                  disabled={busy}
+                ></textarea>
+                <button class="px-1 text-gray-500 hover:text-red-600" aria-label="Remove item {i + 1}" onclick={() => form.items.splice(i, 1)} disabled={busy}>&times;</button>
+              </li>
+            {/each}
+          </ul>
+          {#if form.items.length > LISTED}<p class="text-xs text-gray-500">And {form.items.length - LISTED} more, which are searched too.</p>{/if}
+        {/if}
+        <div class="flex flex-wrap items-end gap-2">
+          <textarea
+            spellcheck="false"
+            class="max-h-60 min-h-9 min-w-0 flex-1 basis-64 resize-y {field}"
+            rows="2"
+            aria-label="Texts to add"
+            placeholder="Paste texts to add"
+            bind:value={pasted}
+            onpaste={pasteFiles}
+            disabled={busy}
+          ></textarea>
+          <select class={field} aria-label="How a text is split into items" bind:value={how} disabled={busy}>
+            {#each SPLITS as { id, label } (id)}<option value={id}>{label}</option>{/each}
+          </select>
+          <button class={plain} onclick={() => (addTexts(split(pasted, how)), (pasted = ""))} disabled={busy || pasted.trim() === ""}>Add</button>
+        </div>
+        {#if wrongMedia}<p class={alarm}>{wrongMedia}</p>{/if}
+        {#if empty}<p class="text-xs text-amber-700 dark:text-amber-300">An item is empty: write its text or remove it</p>{/if}
+      </section>
+
+      {#if embeds}
+        <section class="flex flex-col gap-2" aria-label="Prompts">
+          <div class="flex flex-wrap items-center gap-3">
+            <h3 class={heading}>Prompts</h3>
+            <select class="{field} py-1 text-xs" aria-label="Prompt format" value={formatChoice} onchange={(e) => pickFormat(e.currentTarget.value)} disabled={busy}>
+              <option value={FOLLOW}>{family ? `The model's: ${family.name}, ${family.uses[0].label.toLowerCase()}` : "None known for this model"}</option>
+              <option value={NOTHING}>Nothing added</option>
+              <option value={OWN}>Your own</option>
+              {#each families as other (other.name)}
+                <optgroup label={other.name}>
+                  {#each other.uses as use (use.label)}<option value="{other.name}/{use.label}">{other.name}: {use.label.toLowerCase()}</option>{/each}
+                </optgroup>
+              {/each}
+            </select>
+            {#if chosen && !form.own}
+              <a class="text-xs text-gray-600 underline hover:text-blue-600 dark:text-gray-300" href={chosen.family.source} target="_blank" rel="noreferrer">From its model card</a>
+            {:else if !family && !form.own && form.format === null}
+              <span class="text-xs text-gray-500">Many models rank worse without the prompts their model card gives</span>
+            {/if}
+          </div>
+          <div class="grid gap-2 sm:grid-cols-2">
+            {#each [["query", "Before the query"], ["item", "Before each item's text"]] as const as [side, label] (side)}
+              <div class="flex min-w-0 flex-col gap-1">
+                <label class="flex flex-col gap-1">
+                  <span class={caption}>{label}</span>
+                  <textarea
+                    rows={Math.max(1, prompt[side].prefix.split("\n").length)}
+                    class="field-sizing-content resize-y font-mono text-xs {field}"
+                    placeholder="nothing"
+                    value={prompt[side].prefix}
+                    oninput={(e) => editPrompt(side, { prefix: e.currentTarget.value })}
+                    disabled={busy}
+                  ></textarea>
+                </label>
+                {#if withTasks}
+                  <label class="flex items-center gap-2" title="For models with an adapter for each task (Jina); the server adds the task's own prompt">
+                    <span class={caption}>Task adapter</span>
+                    <input
+                      class="min-w-0 flex-1 py-1 font-mono text-xs {field}"
+                      placeholder="none"
+                      value={prompt[side].task ?? ""}
+                      oninput={(e) => editPrompt(side, { task: e.currentTarget.value })}
+                      disabled={busy}
+                    />
+                  </label>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
+      <form
+        class="flex flex-wrap items-end gap-2"
+        onsubmit={(e) => {
+          e.preventDefault();
+          void run();
+        }}
+      >
+        <label class="flex min-w-0 flex-1 basis-64 flex-col gap-1">
+          <span class={caption}>Query{embeds ? " (empty: only compare the items with each other)" : ""}</span>
+          <input class={field} bind:value={form.query} placeholder="What to look for" disabled={busy} />
+        </label>
+        {#if busy}
+          <button type="button" class={plain} onclick={() => controller?.abort()}>Cancel</button>
+        {:else}
+          <button class="rounded-md bg-blue-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50" disabled={!able}>
+            {query === "" && embeds ? "Compare" : "Search"}
+          </button>
+        {/if}
+        <label class="flex items-center gap-1.5 pb-2 text-xs" title="Cut a text longer than the model reads, rather than refuse it">
+          <input type="checkbox" class="accent-blue-600" bind:checked={form.truncate} disabled={busy} />
+          Cut long texts
+        </label>
+        <span class="pb-2 text-xs text-gray-500" role="status">{!embeds && !reranks ? "Load an embedding model or a reranker first" : status}</span>
+      </form>
+      {#each failures as failure, i (i)}<p class={alarm} role="alert">{failure}</p>{/each}
+
+      {#if asked}
+        {#if moved}<p class="text-xs text-amber-700 dark:text-amber-300">Changed since these results</p>{/if}
+        {#if asked.form.query !== ""}
+          <div class="grid gap-4 {asked.embedded && asked.reranked ? 'lg:grid-cols-2' : ''} {moved ? 'opacity-60' : ''}">
+            {#if asked.embedded}
+              <RankList title="By embedding" model={asked.embedded.model} items={asked.form.items} scores={asked.embedded.scores} note="The score is the cosine similarity to the query." />
+            {/if}
+            {#if asked.reranked}
+              <RankList
+                title="By reranker"
+                model={asked.reranked.model}
+                items={asked.form.items}
+                scores={asked.reranked.scores}
+                before={asked.embedded?.scores}
+                note={[
+                  "The score is the reranker's own.",
+                  unranked > 0 ? `It reads text only, so ${unranked} without text ${unranked === 1 ? "is" : "are"} left out.` : "",
+                  captioned ? "Of a picture or clip it reads the caption only." : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+              />
+            {/if}
+          </div>
+        {/if}
+        {#if asked.grid && asked.grid.length > 1}
+          <section class="flex flex-col gap-2 {moved ? 'opacity-60' : ''}" aria-label="Similarity of the items">
+            <h3 class={heading}>Items against each other{asked.form.items.length > asked.grid.length ? `, the first ${asked.grid.length}` : ""}</h3>
+            <SimilarityGrid grid={asked.grid} items={asked.form.items} />
+          </section>
+        {/if}
+        {#if asked.embedded}
+          <section class="flex flex-wrap items-center gap-2" aria-label="Vectors">
+            <h3 class={heading}>Vectors</h3>
+            <span class="text-xs text-gray-500">{asked.dimensions.toLocaleString("en")} dimensions</span>
+            <button class="{plain} px-2 py-1 text-xs" onclick={() => saveVectors("json")} disabled={!asked.vectors}>Download JSON</button>
+            <button class="{plain} px-2 py-1 text-xs" onclick={() => saveVectors("csv")} disabled={!asked.vectors}>Download CSV</button>
+            {#if !asked.vectors}<span class="text-xs text-gray-500">The history keeps no vectors: search again to download them.</span>{/if}
+          </section>
+        {/if}
+      {/if}
+    </div>
+  </div>
+</div>

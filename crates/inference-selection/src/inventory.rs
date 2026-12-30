@@ -14,7 +14,7 @@ use inference_core::{
     gguf_answers_decisions,
 };
 use inference_gguf::base_model::source_hf_base_model_id;
-use inference_gguf::embedding_gguf::EmbeddingGgufArchitecture;
+use inference_gguf::embedding_gguf::{DecoderEmbeddingGguf, EmbeddingGgufArchitecture};
 use inference_nn::paged_attention::{KvFingerprint, kv_profile_name};
 use inference_quant::GgufDType;
 use inference_tensor::quantized::gguf_file::{self, Value};
@@ -487,6 +487,8 @@ struct GgufFacts {
     loop_passes: Option<u64>,
     loop_varying: bool,
     decision: bool,
+    embedder: bool,
+    takes_projector: bool,
 }
 
 // a GGUF's shape as the loaded model reports it: block_count counts the MTP layers, a hybrid may list KV heads per
@@ -581,6 +583,11 @@ fn gguf_facts(shards: &[PathBuf]) -> Result<GgufFacts> {
             .as_deref()
             .and_then(|arch| metadata.get(&format!("{arch}.{key}")))
     };
+    let encoder = architecture
+        .as_deref()
+        .and_then(EmbeddingGgufArchitecture::from_architecture);
+    // a decision model on an encoder (laya) loads through the same GGUF embedding path
+    let embedder = encoder.is_some() || DecoderEmbeddingGguf::from_metadata(metadata).is_some();
     let loop_passes = arch_key("loop.count").and_then(|value| value.to_u64().ok());
     let loop_varying =
         arch_key("loop.varying").is_some_and(|value| value.to_bool().unwrap_or(false));
@@ -597,6 +604,8 @@ fn gguf_facts(shards: &[PathBuf]) -> Result<GgufFacts> {
         loop_passes,
         loop_varying,
         decision: gguf_answers_decisions(metadata),
+        embedder,
+        takes_projector: !embedder || encoder.is_some_and(|encoder| encoder.takes_projector()),
     })
 }
 
@@ -669,13 +678,7 @@ fn gguf_models_in(
                 .is_some_and(|arch| LAYOUT_ARCHITECTURES.contains(&arch))
             {
                 model.kind = Some(InventoryKind::Layout);
-            } else if facts
-                .architecture
-                .as_deref()
-                .and_then(EmbeddingGgufArchitecture::from_architecture)
-                .is_some()
-            {
-                // a decision model on an encoder (laya) loads through the same GGUF embedding path
+            } else if facts.embedder {
                 model.kind = Some(InventoryKind::Embedding);
             } else {
                 // a HiDream GGUF names its Qwen3-VL backbone's text architecture: detection routes it to diffusion
@@ -700,6 +703,12 @@ fn gguf_models_in(
                         None => "no `general.architecture`".to_string(),
                     });
                 }
+            }
+            let owns_projector = !matches!(
+                model.kind,
+                Some(InventoryKind::Projector | InventoryKind::Layout)
+            );
+            if owns_projector && facts.takes_projector {
                 // the loader's own rule, so what this reports is what a load beside them picks from
                 let model_base = facts.base_model.as_deref();
                 let any_match = sibling_projectors.iter().any(|(_, base)| {
@@ -1186,6 +1195,41 @@ mod tests {
             assert_eq!(model.kind, Some(InventoryKind::Embedding), "{model:?}");
             assert_eq!(model.error, None);
             assert_eq!(model.decision, name.starts_with("Decider"));
+        }
+    }
+
+    #[test]
+    fn decoder_layout_embedders_are_embedding_models() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, arch, pooling, kind) in [
+            ("embedder.gguf", "qwen3", Some(3), InventoryKind::Embedding),
+            ("chat.gguf", "qwen3", None, InventoryKind::Text),
+            ("euro.gguf", "eurobert", Some(1), InventoryKind::Embedding),
+            ("llama.gguf", "llama-embed", None, InventoryKind::Embedding),
+        ] {
+            let key = format!("{arch}.pooling_type");
+            let mut metadata = vec![("general.architecture", text(arch))];
+            metadata.extend(pooling.map(|pooling| (key.as_str(), Value::U32(pooling))));
+            write_gguf(&dir.path().join(name), &metadata);
+            let model = inspect_model(&dir.path().join(name)).unwrap();
+            assert_eq!(model.kind, Some(kind), "{model:?}");
+            assert_eq!(model.error, None);
+        }
+    }
+
+    #[test]
+    fn only_an_embedder_with_towers_lists_the_projector_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let projector = dir.path().join("mmproj-F16.gguf");
+        write_gguf(&projector, &[("general.architecture", text("clip"))]);
+        for (name, arch, projectors) in [
+            ("gemma.gguf", "gemma-embedding2", 1),
+            ("bert.gguf", "bert", 0),
+        ] {
+            let path = dir.path().join(name);
+            write_gguf(&path, &[("general.architecture", text(arch))]);
+            let model = inspect_model(&path).unwrap();
+            assert_eq!(model.projectors.len(), projectors, "{model:?}");
         }
     }
 
