@@ -1420,7 +1420,7 @@ mod tests {
         assert_eq!(ranges.len(), 2);
         for (i, path) in paths.iter().enumerate() {
             assert_eq!(ranges[&i].len(), 1);
-            assert_eq!(ranges[&i][0].0, path.canonicalize()?);
+            assert_eq!(ranges[&i][0].0.canonicalize()?, path.canonicalize()?);
         }
         Ok(())
     }
