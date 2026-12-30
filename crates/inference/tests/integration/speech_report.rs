@@ -169,20 +169,22 @@ pub async fn keeps_its_word_after(
         }
     }
     if takes.reference_audio != Unused {
-        let with_words = cloned(Some(CLIP_TEXT));
+        // the words count against the clip alone, not against the voice of a request without one
+        let wordless = model.generate_speech(cloned(None)).await;
+        let worded = model.generate_speech(cloned(Some(CLIP_TEXT))).await;
         match takes.reference_text {
-            Unused if takes.reference_audio == Required => {
-                asked.ignores("the clip's words", with_words).await?;
+            Unused => {
+                let wordless = wordless?;
+                let same = worded.is_ok_and(|said| said.bytes == wordless.bytes);
+                anyhow::ensure!(same, "the clip's words changed the speech");
             }
-            Unused => {}
             Optional => {
-                asked.speaks("the clip without words", cloned(None)).await?;
-                let changed = asked.speaks("the clip's words", with_words).await?;
-                anyhow::ensure!(changed, "the clip's words were not read");
+                let read = worded?.bytes != wordless?.bytes;
+                anyhow::ensure!(read, "the clip's words were not read");
             }
             Required => {
-                asked.speaks("the clip's words", with_words).await?;
-                asked.refuses("a clip without words", cloned(None)).await?;
+                worded?;
+                anyhow::ensure!(wordless.is_err(), "the clip's words were not missed");
             }
         }
     }
