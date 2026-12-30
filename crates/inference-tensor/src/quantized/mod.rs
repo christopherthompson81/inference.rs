@@ -79,6 +79,8 @@ fn as_t_slice<T>(data: &[u8]) -> &[T] {
 
 // Blocks one quantization task takes: a few hundred thousand values, enough to outweigh scheduling it
 const QUANTIZE_BLOCKS_PER_TASK: usize = 1024;
+// values decoded by one parallel task: small weights stay on one thread
+const DEQUANTIZE_VALUES_PER_TASK: usize = 1 << 16;
 const QUANTIZE_TASKS_PER_THREAD: usize = 4;
 
 // whole rows per quantize task: QUANTIZE_BLOCKS_PER_TASK blocks, fewer when a call is too small to fill every thread
@@ -967,8 +969,13 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for $ty {
     }
 
     fn dequantize(&self, elem_count: usize) -> Result<CpuStorage> {
+        use rayon::prelude::*;
         let mut ys = vec![0.0f32; elem_count];
-        T::to_float(self.$blocks(), &mut ys);
+        let blocks = (DEQUANTIZE_VALUES_PER_TASK / T::BLCK_SIZE).max(1);
+        self.$blocks()
+            .par_chunks(blocks)
+            .zip(ys.par_chunks_mut(blocks * T::BLCK_SIZE))
+            .for_each(|(xs, ys)| T::to_float(xs, ys));
         Ok(CpuStorage::F32(ys))
     }
 
@@ -1950,7 +1957,7 @@ mod quantize_block32_tests {
 
 #[cfg(test)]
 mod parallel_quantize_tests {
-    use super::{GgmlDType, QTensor};
+    use super::{GgmlDType, QStorage, QTensor};
     use crate::{DType, Device, Tensor};
 
     // a slice of a larger tensor (first row at offset 0, the last at an offset) quantizes as its own copy does
@@ -1974,6 +1981,48 @@ mod parallel_quantize_tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    // Many tasks' worth of rows and a part of one, decoded at once, give the bits each row gives alone
+    #[test]
+    fn a_tensor_decodes_to_its_rows_decoded_alone() -> crate::Result<()> {
+        const COLS: usize = 2048;
+        const ROWS: usize = 3 * super::DEQUANTIZE_VALUES_PER_TASK / COLS + 5;
+        let dev = Device::Cpu;
+        let src = Tensor::randn(0f32, 1., (ROWS, COLS), &dev)?;
+        let bits = |t: Tensor| -> crate::Result<Vec<u32>> {
+            let values = t.flatten_all()?.to_vec1::<f32>()?;
+            Ok(values.into_iter().map(f32::to_bits).collect())
+        };
+        for dtype in [
+            GgmlDType::F32,
+            GgmlDType::F16,
+            GgmlDType::BF16,
+            GgmlDType::Q4_0,
+            GgmlDType::Q4_1,
+            GgmlDType::Q5_0,
+            GgmlDType::Q5_1,
+            GgmlDType::Q8_0,
+            GgmlDType::Q2K,
+            GgmlDType::Q3K,
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+            GgmlDType::Q8K,
+        ] {
+            let whole = QTensor::quantize(&src, dtype)?;
+            let data = whole.data()?;
+            let mut rows = Vec::with_capacity(ROWS * COLS);
+            for row in data.chunks(data.len() / ROWS) {
+                let row = QStorage::from_data(row.into(), &dev, dtype)?;
+                rows.extend(bits(QTensor::new(row, (1, COLS))?.dequantize(&dev)?)?);
+            }
+            assert!(
+                bits(whole.dequantize(&dev)?)? == rows,
+                "{dtype:?} differs from its rows decoded alone"
+            );
         }
         Ok(())
     }
