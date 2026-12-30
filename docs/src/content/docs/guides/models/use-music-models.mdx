@@ -168,15 +168,21 @@ In C these are `inference_music_generation` and `inference_music_generation_stre
 
 ## Speed and memory
 
-Measured on an RTX 5080 (16 GB), one song each at the defaults:
+Measured on an RTX 5080 (16 GB), one song each at the defaults, MiniMax-Music3 from its 4-bit GGUFs:
 
-| Song | Took | Peak GPU memory |
-|---|---|---|
-| 38 s | 10 s | 11.4 GiB |
-| 56 s | 15 s | 10.8 GiB |
-| 213 s | 76 s | 11.1 GiB |
+| Model | Song | Took | Peak GPU memory |
+|---|---|---|---|
+| YuE2 | 38 s | 10 s | 11.4 GiB |
+| YuE2 | 56 s | 15 s | 10.8 GiB |
+| YuE2 | 213 s | 76 s | 11.1 GiB |
+| MiniMax-Music3 | 35 s | 30 s | 13.3 GiB |
+| MiniMax-Music3 | 74 s | 66 s | 13.1 GiB |
+| MiniMax-Music3 | 211 s | 197 s | 13.0 GiB |
 
-The loaded model alone takes 8.0 GiB. A `guidance_scale` other than 1 takes more of both, and was not measured. On a CPU
-a song takes over a minute per second of audio, so use a GPU.
+The loaded models alone take 8.0 GiB and 9.3 GiB. With YuE2, a `guidance_scale` other than 1 takes more of both, and was
+not measured. MiniMax-Music3 spends about half its time on the steps to sound, so fewer `steps` are quicker, at a cost in
+sound that was not measured either. On a CPU a song of YuE2 takes over a minute per second of audio, and MiniMax-Music3 is
+the larger model, so use a GPU.
 
-There is no quantized form yet, and a GGUF does not load.
+YuE2 has no quantized form yet, and a GGUF of it does not load. MiniMax-Music3 loads from audio.cpp's GGUFs;
+of the published ones, the `q4_k` were tried.

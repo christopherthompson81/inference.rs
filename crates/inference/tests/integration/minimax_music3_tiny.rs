@@ -686,8 +686,10 @@ async fn audio_cpps_package_sings_as_the_checkpoint() -> anyhow::Result<()> {
     let off = |other: &[u8]| {
         let samples = |song: &[u8]| {
             let samples = song
-                .chunks_exact(2)
-                .map(|x| i16::from_le_bytes([x[0], x[1]]));
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|x| i16::from_le_bytes(*x));
             samples.map(i32::from).collect::<Vec<_>>()
         };
         let (a, b) = (samples(&song), samples(other));

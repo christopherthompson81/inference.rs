@@ -439,3 +439,57 @@ The reference took 100 s and 51 GB (its parts loaded in turn), ours 105 s and 74
 
 Implication: whatever a song sounds like is the weights' and the sampling's doing, not the port's. Eight frames are a third
 of a second in one window; the joins of windows are checked on the tiny checkpoint only.
+
+## Run 20 - 2026-12-29 19:25 and 19:41
+
+Command: a CUDA build of the server on the RTX 5080 with audio.cpp's `q4_k` package (revision `46fe77f8`, checksums as
+published; the condition encoder and the vocoder are F32), `POST /v1/audio/music` with the lyrics and styles of run 14, then
+YuE2's example lyrics with no limit given.
+
+Question: does our reader take the package, and does it write songs, in what time and memory?
+
+Finding: it loads as it is, in 9,554 MiB.
+
+| Song | Length | Took | Per second of audio | Peak memory | RMS | Samples at full scale | Half seconds under -50 dB |
+|---|---|---|---|---|---|---|---|
+| folk | 73.7 s | 65.8 s | 0.89 s | 13,464 MiB | -16.3 dB | none | 1.4% |
+| pop | 35.0 s | 29.8 s | 0.85 s | 13,656 MiB | -15.6 dB | 6 | none |
+| the example | 211.3 s | 196.9 s | 0.93 s | 13,336 MiB | -16.9 dB | 11 | none |
+
+All three ended themselves; one asked for at most 10 s ended with `length`. The channels differ (side level -15 to -20 dB).
+The pop song in one step instead of 30 took 14.1 s, so writing it is 47% of its time. After a client left 3 s and 12 s into a
+song, the next, of a second, was answered in 0.39 s and 0.36 s.
+
+audio.cpp's README gives 1.35 times real time on an RTX 5090; ours is 1.07 to 1.17 times on the 5080. Not the same card,
+and theirs was not run.
+
+## Run 21 - 2026-12-29 19:57
+
+Command: Qwen3-ASR-1.7B and Parakeet TDT 0.6B v3 over the three songs.
+
+Question: are the lyrics sung?
+
+Finding, in words off of 56:
+
+| Song | Qwen3-ASR | Parakeet |
+|---|---|---|
+| folk | 3 | 17 (it stops before the last two lines, which Qwen3-ASR hears) |
+| pop | 1 | 3 |
+
+The example is in Chinese, which Parakeet does not read; Qwen3-ASR is 55 characters off of 391, and heard 424: the
+chorus seven times where six are written. Nobody has listened: how it sounds is not known.
+
+## Run 22 - 2026-12-29 20:01
+
+Command: `minimax_music3_tiny` on the CPU and CUDA, with the code broken one way at a time.
+
+Question: do the tests see it?
+
+| Broken | Tests that fail |
+|---|---|
+| the room is one frame too many | the longest prompts |
+| the flow never asks whether to stop | both tests of stopping |
+| the gate and the values are the same half | the comparison with diffusers |
+| a window's first latents are not led to the last one's | the comparison with diffusers |
+| the leading frame is sung | the comparison, and stopping anywhere |
+| both halves of a package's tensor are the first | the package against the checkpoint |
