@@ -7287,6 +7287,42 @@
           "hidream-o1-dev"
         ]
       },
+      "EmbeddingCapabilities": {
+        "type": "object",
+        "description": "What a loaded embedding model or reranker does with a text.",
+        "required": [
+          "reranks",
+          "prompts",
+          "tasks"
+        ],
+        "properties": {
+          "prompts": {
+            "type": "object",
+            "description": "The texts the model expects before an input, by the names its `config_sentence_transformers.json` gives them;\nempty when it has none, as in a GGUF. The server adds none of them itself",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "example": {
+              "query": "query: ",
+              "passage": "passage: "
+            }
+          },
+          "reranks": {
+            "type": "boolean",
+            "description": "It ranks documents (`/v1/rerank`): a cross-encoder, or a late-interaction (ColBERT) model"
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The tasks an embeddings request may name in `task`; the server adds a task's own prompt"
+          }
+        }
+      },
       "EmbeddingData": {
         "type": "object",
         "required": [
@@ -10930,6 +10966,17 @@
               "null"
             ],
             "description": "True on the model a request without `model`, or naming `default`, goes to"
+          },
+          "embedding": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EmbeddingCapabilities",
+                "description": "What a loaded embedding model or reranker does with a text"
+              }
+            ]
           },
           "generation_defaults": {
             "oneOf": [

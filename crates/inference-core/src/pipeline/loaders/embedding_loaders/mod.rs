@@ -1,7 +1,7 @@
 pub use crate::model::EmbeddingModel;
 use std::{
     fmt::{self, Debug, Display},
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::FromStr,
 };
 
@@ -24,6 +24,9 @@ use serde::{Deserializer, Serialize, de::Visitor};
 use super::{AutoDeviceMapParams, DeviceMappedModelLoader};
 
 pub use inference_nn::loaders::EmbeddingModelLoader;
+
+/// The sentence-transformers modules a checkpoint runs, beside its config.
+pub(crate) const MODULES: &str = "modules.json";
 
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Clone, Debug, inference_json::FromJson, serde::Serialize, PartialEq, strum::EnumIter)]
@@ -297,7 +300,59 @@ pub enum EmbeddingModulePaths {
     },
 }
 
+/// Whether the model gives each token a vector (ColBERT): its modules list no pooling, and its own code does none.
+pub(crate) fn gives_token_vectors(
+    loader: &dyn EmbeddingModelLoader,
+    config: &str,
+    modules: &[EmbeddingModuleType],
+) -> Result<bool> {
+    Ok(!modules.is_empty()
+        && !modules.contains(&EmbeddingModuleType::Pooling)
+        && !loader.is_classifier(config)?
+        && !loader.pools_last_token(config)?)
+}
+
+/// Whether the model ranks documents against a query, as a cross-encoder or by its tokens' vectors.
+pub(crate) fn reranks(
+    loader: &dyn EmbeddingModelLoader,
+    config: &str,
+    modules: &[EmbeddingModuleType],
+) -> Result<bool> {
+    Ok(loader.scores_pairs(config)? || gives_token_vectors(loader, config, modules)?)
+}
+
+/// Whether the checkpoint directory `dir` ranks documents (`/v1/rerank`) once loaded.
+pub fn checkpoint_reranks(dir: &Path) -> bool {
+    let rule = || -> Result<bool> {
+        let config = crate::pipeline::loading::prepare_model_config(
+            None,
+            &dir.join(super::CONFIG),
+            false,
+            None,
+            false,
+            None,
+        )?;
+        let modules = match std::fs::read_to_string(dir.join(MODULES)) {
+            Ok(modules) => serde_json::from_str::<Vec<EmbeddingModule>>(&modules)?,
+            Err(_) => Vec::new(),
+        };
+        let types = modules.iter().map(|module| module.ty).collect::<Vec<_>>();
+        reranks(&AutoEmbeddingLoader, &config, &types)
+    };
+    // anything but an embedding checkpoint has no loader here
+    rule().unwrap_or(false)
+}
+
 impl EmbeddingModulePaths {
+    pub fn module_type(&self) -> EmbeddingModuleType {
+        match self {
+            Self::Transformer { .. } => EmbeddingModuleType::Transformer,
+            Self::Pooling { .. } => EmbeddingModuleType::Pooling,
+            Self::Dense { .. } => EmbeddingModuleType::Dense,
+            Self::Normalize { .. } => EmbeddingModuleType::Normalize,
+        }
+    }
+
     pub fn serialize_modules(modules: &[EmbeddingModulePaths]) -> String {
         #[derive(Serialize)]
         struct OutputModule {
@@ -449,6 +504,9 @@ impl EmbeddingModelLoader for AutoEmbeddingLoader {
     }
     fn is_classifier(&self, config: &str) -> Result<bool> {
         Self::get_loader(config)?.is_classifier(config)
+    }
+    fn scores_pairs(&self, config: &str) -> Result<bool> {
+        Self::get_loader(config)?.scores_pairs(config)
     }
     fn embedding_tasks(
         &self,

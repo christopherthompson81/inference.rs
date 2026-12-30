@@ -44,6 +44,8 @@ export interface InventoryModel {
   loop_varying: boolean;
   /** It answers decisions, beside what its kind does or in place of it. */
   decision: boolean;
+  /** Whether it ranks documents rather than embedding them. */
+  reranker: boolean;
   error: string | null;
 }
 
@@ -433,9 +435,25 @@ export interface DecisionCapabilities {
 
 /** What each loaded model that answers decisions takes, by its id. */
 export const decisionModels = () =>
-  getJson<{ data: { id: string; decision?: DecisionCapabilities }[] }>("v1/models").then(
-    (reply) => new Map(reply.data.flatMap((model) => (model.decision ? [[model.id, model.decision] as const] : []))),
-  );
+  modelCards().then((cards) => new Map(cards.flatMap((card) => (card.decision ? [[card.id, card.decision] as const] : []))));
+
+/** What a loaded embedding model or reranker does with a text. */
+export interface EmbeddingCapabilities {
+  reranks: boolean;
+  /** The texts its own settings put before an input, by their names there; empty when it has none, as a GGUF. */
+  prompts: Record<string, string>;
+  /** The tasks an embeddings request may name; the server adds a task's own prompt. */
+  tasks: string[];
+}
+
+export interface ModelCard {
+  id: string;
+  modalities?: { input: string[] };
+  decision?: DecisionCapabilities;
+  embedding?: EmbeddingCapabilities;
+}
+
+export const modelCards = () => getJson<{ data: ModelCard[] }>("v1/models").then((reply) => reply.data);
 
 /** The edges of a box, as fractions of the picture's height and width from its top left corner. */
 export interface DecisionBox {
@@ -492,10 +510,10 @@ export async function decide(body: string, signal?: AbortSignal): Promise<Decisi
 
 /** Which media an embeddings request to each loaded model may hold, by its id. */
 export const modelMedia = () =>
-  getJson<{ data: { id: string; modalities?: { input: string[] } }[] }>("v1/models").then(
-    (reply) =>
+  modelCards().then(
+    (cards) =>
       new Map(
-        reply.data.map(({ id, modalities }) => [
+        cards.map(({ id, modalities }) => [
           id,
           { images: modalities?.input.includes("vision") ?? false, audio: modalities?.input.includes("audio") ?? false },
         ]),
@@ -535,19 +553,6 @@ export async function rerank(
   const scores: number[] = [];
   for (const { relevance_score, index } of reply.results) scores[index] = relevance_score;
   return { scores, tokens: reply.usage.total_tokens };
-}
-
-const NOT_A_RERANKER = "model_not_a_reranker";
-
-/** Whether a loaded embedding model reranks, which only its answer to a request tells. */
-export async function reranks(model: string): Promise<boolean> {
-  try {
-    await rerank({ model, query: "a", documents: ["a"] });
-    return true;
-  } catch (e) {
-    if (e instanceof ApiError && e.code === NOT_A_RERANKER) return false;
-    throw e;
-  }
 }
 
 export type OptionUse = "unused" | "optional" | "required";

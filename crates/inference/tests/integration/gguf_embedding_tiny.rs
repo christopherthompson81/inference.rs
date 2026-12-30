@@ -20,7 +20,7 @@ mod qwen3;
 mod rope;
 
 const PROMPT: &str = "hello there, how are you";
-const GGUF_FILE: &str = "tiny.gguf";
+pub(crate) const GGUF_FILE: &str = "tiny.gguf";
 // the GGUF path L2-normalizes, as llama.cpp does, so F32 is compared by direction
 const F32_MIN_COSINE: f32 = 0.99999;
 // Q8_0 on 32-wide layers keeps the embedding close, not equal
@@ -355,7 +355,7 @@ async fn safetensors_embedding(checkpoint: &Path) -> anyhow::Result<Vec<f32>> {
     Ok(model.generate_embedding(PROMPT).await?)
 }
 
-async fn gguf_model(checkpoint: &Path, dir: &Path) -> anyhow::Result<Model> {
+pub(crate) async fn gguf_model(checkpoint: &Path, dir: &Path) -> anyhow::Result<Model> {
     // the tokenizer comes from the checkpoint; the GGUF vocabularies have their own conversion tests
     Ok(
         GgufModelBuilder::new(dir.to_string_lossy(), vec![GGUF_FILE])
@@ -737,14 +737,13 @@ fn add_tensors(
     Ok(())
 }
 
-// an older XLM-R reranker conversion: `cls` / `cls.output` with the one-label projection as a bare vector, no labels
-async fn a_reranker_gguf_with_a_bare_one_label_projection_scores_as_its_source()
--> anyhow::Result<()> {
+/// An older XLM-R reranker conversion, and its source: `cls` / `cls.output` with the one-label projection as a bare
+/// vector, and no labels.
+pub(crate) fn bare_label_reranker() -> anyhow::Result<(tempfile::TempDir, tempfile::TempDir)> {
     let checkpoint = bert::tiny_bert_checkpoint(|config| {
         config["architectures"] = serde_json::json!(["BertForSequenceClassification"]);
         config["id2label"] = serde_json::json!({"0": "LABEL_0"});
     })?;
-    let expected = safetensors_embedding(checkpoint.path()).await?;
     let weights = inference_tensor::safetensors::load(
         checkpoint.path().join("model.safetensors"),
         &Device::Cpu,
@@ -777,6 +776,13 @@ async fn a_reranker_gguf_with_a_bare_one_label_projection_scores_as_its_source()
             metadata.remove("bert.pooling_type");
         },
     )?;
+    Ok((checkpoint, dir))
+}
+
+async fn a_reranker_gguf_with_a_bare_one_label_projection_scores_as_its_source()
+-> anyhow::Result<()> {
+    let (checkpoint, dir) = bare_label_reranker()?;
+    let expected = safetensors_embedding(checkpoint.path()).await?;
     let logit = gguf_model(checkpoint.path(), dir.path())
         .await?
         .generate_embedding(PROMPT)

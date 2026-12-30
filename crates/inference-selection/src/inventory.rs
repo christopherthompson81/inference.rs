@@ -10,8 +10,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use inference_core::{
-    DetectedModelKind, checkpoint_answers_decisions, default_hf_cache_dir, detect_local_model,
-    gguf_answers_decisions,
+    DetectedModelKind, checkpoint_answers_decisions, checkpoint_reranks, default_hf_cache_dir,
+    detect_local_model, gguf_answers_decisions, gguf_reranks,
 };
 use inference_gguf::base_model::source_hf_base_model_id;
 use inference_gguf::embedding_gguf::{DecoderEmbeddingGguf, EmbeddingGgufArchitecture};
@@ -139,6 +139,8 @@ pub struct InventoryModel {
     pub loop_varying: bool,
     /// Whether it answers decisions (`/v1/decisions`), beside what its `kind` does or in place of it.
     pub decision: bool,
+    /// Whether it ranks documents (`/v1/rerank`), as an `embedding` model that scores rather than embeds.
+    pub reranker: bool,
     /// Why it could not be fully inspected.
     pub error: Option<String>,
 }
@@ -487,6 +489,7 @@ struct GgufFacts {
     loop_passes: Option<u64>,
     loop_varying: bool,
     decision: bool,
+    reranker: bool,
     embedder: bool,
     takes_projector: bool,
 }
@@ -604,6 +607,7 @@ fn gguf_facts(shards: &[PathBuf]) -> Result<GgufFacts> {
         loop_passes,
         loop_varying,
         decision: gguf_answers_decisions(metadata),
+        reranker: gguf_reranks(&headers),
         embedder,
         takes_projector: !embedder || encoder.is_some_and(|encoder| encoder.takes_projector()),
     })
@@ -732,6 +736,7 @@ fn gguf_models_in(
             model.loop_passes = facts.loop_passes;
             model.loop_varying = facts.loop_varying;
             model.decision = facts.decision;
+            model.reranker = facts.reranker;
             model
         })
         .collect()
@@ -818,6 +823,7 @@ fn dir_model(dir: &Path, origin: Origin<'_>) -> InventoryModel {
         }
     }
     model.decision = checkpoint_answers_decisions(dir);
+    model.reranker = checkpoint_reranks(dir);
     apply_detection(&mut model, dir);
     if model.kind.is_none()
         && let Some(arch) = &model.architecture
@@ -861,6 +867,7 @@ fn base_model_entry(path: PathBuf, format: ModelFormat, origin: Origin<'_>) -> I
         loop_passes: None,
         loop_varying: false,
         decision: false,
+        reranker: false,
         error: None,
     }
 }

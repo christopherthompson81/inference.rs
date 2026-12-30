@@ -30,6 +30,7 @@ mod detected_tiny;
 mod device_split_tiny;
 mod dots3_note_published;
 mod eagle3_tiny;
+mod embedding_card_tiny;
 mod embedding_gemma2_tiny;
 mod embedding_tiny;
 mod encoder_attention_tiny;

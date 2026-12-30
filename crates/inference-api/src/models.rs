@@ -2,9 +2,10 @@
 
 use futures::future::BoxFuture;
 use inference_core::{
-    InferenceRsError, ModelCategory as CoreModelCategory, ModelGenerationDefaults,
-    ModelStatus as CoreModelStatus, MusicCapabilities as CoreMusicCapabilities, OptionUse,
-    ScoreMode, SpeechCapabilities as CoreSpeechCapabilities, SupportedModality,
+    EmbeddingCapabilities as CoreEmbeddingCapabilities, InferenceRsError,
+    ModelCategory as CoreModelCategory, ModelGenerationDefaults, ModelStatus as CoreModelStatus,
+    MusicCapabilities as CoreMusicCapabilities, OptionUse, ScoreMode,
+    SpeechCapabilities as CoreSpeechCapabilities, SupportedModality,
 };
 use inference_models_decision::{head_capabilities, label_capabilities};
 use serde::Serialize;
@@ -14,8 +15,9 @@ use crate::{
     api_error::{ApiError, ApiErrorKind},
     lora_routing::{DEFAULT_MODEL_ID, list_lora_adapter_models},
     openai::{
-        GenerationDefaults, Modality, ModelCategory, ModelModalities, ModelObject, ModelObjects,
-        MusicCapabilities, MusicScoreMode, SpeechCapabilities, SpeechOptionUse,
+        EmbeddingCapabilities, GenerationDefaults, Modality, ModelCategory, ModelModalities,
+        ModelObject, ModelObjects, MusicCapabilities, MusicScoreMode, SpeechCapabilities,
+        SpeechOptionUse,
     },
     types::SharedInferenceRsState,
 };
@@ -313,6 +315,7 @@ fn model_object(state: &SharedInferenceRsState, id: String) -> ModelObject {
         category: None,
         modalities: None,
         speech: None,
+        embedding: None,
         decision: None,
         music: None,
         generation_defaults: None,
@@ -339,12 +342,24 @@ fn describe_loaded(
         .speech_capabilities
         .as_deref()
         .map(speech_capabilities);
+    object.embedding = config
+        .embedding_capabilities
+        .as_deref()
+        .map(embedding_capabilities);
     object.decision = match &config.label_decision {
         Some(profile) => Some(label_capabilities(profile)),
         None => config.decision_head.then(head_capabilities),
     };
     object.music = config.music_capabilities.as_deref().map(music_capabilities);
     object.generation_defaults = config.generation_defaults.map(generation_defaults);
+}
+
+fn embedding_capabilities(does: &CoreEmbeddingCapabilities) -> EmbeddingCapabilities {
+    EmbeddingCapabilities {
+        reranks: does.reranks,
+        prompts: does.prompts.clone(),
+        tasks: does.tasks.clone(),
+    }
 }
 
 fn option_use(option: OptionUse) -> SpeechOptionUse {

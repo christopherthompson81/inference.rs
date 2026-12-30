@@ -2,7 +2,8 @@ use super::{Loader, ModelKind, ModelPaths, QuantizationKind, TokenSource};
 use crate::decision::{KEV_OPTION_END, LabelDecision, LabelFamily};
 use crate::gguf::embedding_gguf::{
     DecoderEmbeddingGguf, EmbeddingGgufArchitecture, EmbeddingGgufPooling, add_encoder_specials,
-    build_embedding_bindings, embedding_pooling, synthesize_embedding_config, task_adapter_prefix,
+    build_embedding_bindings, classifier_labels, embedding_pooling, synthesize_embedding_config,
+    task_adapter_prefix,
 };
 use crate::gguf::{
     GgufTokenizerConversion,
@@ -54,6 +55,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use hf_hub::{Repo, RepoType};
 use inference_models_speech::cohere_asr_v2::is_cohere_asr_v2_gguf;
+use inference_nn::embedding::RERANKER_LABELS;
 use inference_nn::loaders::DeviceMappedModelLoader;
 use inference_nn::utils::normal::{ModelAutoDType, TryIntoDType};
 use inference_tensor::{DType, Device, quantized::gguf_file};
@@ -947,6 +949,19 @@ pub(super) fn read_label_tokens(decision: &mut LabelDecision, tokenizer: &tokeni
     if !decision.family.escapes_texts() {
         decision.control_spellings = inference_nn::prompt_text::control_spellings(tokenizer);
     }
+}
+
+/// Whether a GGUF whose files have these headers ranks documents (`/v1/rerank`) once loaded.
+pub fn gguf_reranks(headers: &[gguf_file::Header]) -> bool {
+    let Some(first) = headers.first() else {
+        return false;
+    };
+    !gguf_answers_decisions(&first.metadata)
+        && classifier_labels(&first.metadata, |name| {
+            let tensor = headers.iter().find_map(|h| h.tensor_infos.get(name))?;
+            Some(tensor.shape.dims().to_vec())
+        })
+        .is_ok_and(|labels| labels.is_some_and(|labels| labels.len() == RERANKER_LABELS))
 }
 
 /// The label-coded decision profile a GGUF carries (`<arch>.decision.*` and its `systemone` template), if any.

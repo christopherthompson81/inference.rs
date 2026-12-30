@@ -27,6 +27,9 @@ impl EmbeddingModelLoader for ModernBertLoader {
     fn is_classifier(&self, config: &str) -> Result<bool> {
         Ok(ModernBertConfig::from_json(config)?.is_classifier())
     }
+    fn scores_pairs(&self, config: &str) -> Result<bool> {
+        Ok(ModernBertConfig::from_json(config)?.scores_pairs())
+    }
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
         Ok(Box::new(ModernBertConfig::from_json(config)?))
     }

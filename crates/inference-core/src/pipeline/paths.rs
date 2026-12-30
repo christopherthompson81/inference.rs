@@ -900,9 +900,9 @@ pub(crate) fn get_embedding_paths(
     }
     // a cross-encoder ships no modules.json
     let modules_path = if repo.model_id.exists() {
-        Some(repo.model_id.join("modules.json")).filter(|path| path.exists())
+        Some(repo.model_id.join(crate::pipeline::loaders::MODULES)).filter(|path| path.exists())
     } else {
-        repo.get_listed("modules.json")?
+        repo.get_listed(crate::pipeline::loaders::MODULES)?
     };
     let mut modules = Vec::new();
     if let Some(modules_path) = modules_path {

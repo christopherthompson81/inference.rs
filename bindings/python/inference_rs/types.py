@@ -1591,6 +1591,15 @@ class DiarizationSegment:
 
 
 @dataclass(kw_only=True)
+class EmbeddingCapabilities:
+    """What a loaded embedding model or reranker does with a text."""
+
+    prompts: dict[str, str]
+    reranks: bool
+    tasks: list[str]
+
+
+@dataclass(kw_only=True)
 class EmbeddingData:
     embedding: EmbeddingVector
     index: int
@@ -2449,6 +2458,7 @@ class ModelObject:
     created: int
     decision: DecisionCapabilities | None = None
     default: bool | None = None
+    embedding: EmbeddingCapabilities | None = None
     generation_defaults: GenerationDefaults | None = None
     id: str
     max_model_len: int | None = None

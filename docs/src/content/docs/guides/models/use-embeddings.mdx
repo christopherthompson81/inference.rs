@@ -247,6 +247,8 @@ Beyond `model` and `input`:
 - `task`: inference.rs extension, as Jina's API takes it. Picks one of the model's task adapters and prepends its instruction or prefix to text inputs; a model without adapters, or an unknown task, is a validation error that names the model's tasks.
 - `truncate_sequence`: inference.rs extension. `true` truncates inputs that exceed the model's context length (or a sentence-transformers `max_seq_length`) to their start instead of erroring.
 
+`GET /v1/models` lists under `embedding` the tasks a loaded model takes, whether it reranks, and the prompts its own `config_sentence_transformers.json` names. The server does not add those prompts: put the one you want before each text.
+
 ## Normalization
 
 Whether vectors are L2-normalized is model-dependent: inference.rs applies the modules the model ships in `modules.json`. EmbeddingGemma includes a `Normalize` module, so its output is already unit-norm; Qwen3-Embedding does not, so its vectors are returned unnormalized. If you compute cosine similarity as a raw dot product and your model does not normalize, normalize on the client first.
