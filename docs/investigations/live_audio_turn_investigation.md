@@ -36,7 +36,65 @@ of a live turn is not cheap either. What it costs is in no log, and it decides t
 **Implies.** One short run on the 5080: clips of 1, 2, 5, 30 and 180 s, and 30 words more on a cached prefix. It is queued
 behind two suites; its numbers go in the next run.
 
-## Design so far
+## Run 2 - 2026-12-29 21:37
+
+**Command.** The 4-bit GGUF served on the RTX 5080 with an expert cache of 100 per layer and a context of 4,096, as in Run 5
+of the audio buffers; seven requests each, of one token. Whole clips without a prefix cache, then text of 30 words added
+to a prompt whose start is cached.
+
+**Question.** With the experts in host memory, what does the short last step of a live turn cost?
+
+**Finding.** Median, and the range:
+
+| Whole clip | First token |
+|---|---|
+| 1 s | 605 ms (598 to 617) |
+| 2 s | 786 ms (777 to 801) |
+| 5 s | 1,144 ms (1,136 to 1,160) |
+| 30 s | 1,800 ms (1,778 to 1,808) |
+| 180 s | 2,533 ms (2,526 to 2,650) |
+
+| Tokens left after the cached ones | First token |
+|---|---|
+| 58 (of 154) | 1,198 ms (1,188 to 1,277) |
+| 35 (of 547) | 527 ms (420 to 683) |
+| 3 to 10 (of 2,570) | 44 ms (17 to 219) |
+
+The last step of a live turn is 25 to 45 tokens, and up to 32 more for the block: 0.5 to 1.2 s here. That leaves:
+
+| Clip | Prefill | A live turn would save, offloaded | All experts on the GPU, from Run 1 |
+|---|---|---|---|
+| 5 s | 1.1 s | nothing to 0.6 s | under 50 ms |
+| 30 s | 1.8 s | 0.6 to 1.3 s | about 0.1 s |
+| 180 s | 2.5 s | 1.3 to 2.0 s | about 0.6 s |
+
+The savings are differences of medians, not a live turn measured. The added words repeat ones of the prompt, whose
+experts may still be cached, so real ones may cost more. The third row is of steps too short to copy experts for
+(8 tokens at most, but for the first tries), so it says nothing of a turn's end.
+
+**Finding: the cost.** Reading a second or two of new audio takes 0.6 to 0.8 s on this card. Following a talker second by
+second would keep it busy for over half of the time, and hold up other requests by as much each time.
+
+**Implies.** The gain is in clips of half a minute and more on a card that cannot hold the experts, the one place where
+following along costs the most. The step of a few dozen tokens is slow by itself, for every short follow-up in any chat.
+
+## Conclusion: do not build it now
+
+- Where the model fits on the GPU, a live turn saves what nobody notices in conversation: under 50 ms at 5 s, about 0.1 s
+  at 30 s. On clips of minutes it is half a second to a second, but those are dictation rather than turns.
+- Where it does not, prefill is nearly all of the wait: the buffers save 9 ms of 1,238 at 5 s and 479 of 2,819 at 180 s
+  (audio buffers, Run 5). Yet a live turn would keep its slow last step. Of a 5 s turn it saves 0.6 s at best and maybe
+  nothing; of 30 s, 0.6 to 1.3 s. For that it keeps the card busy while the user talks.
+
+The better target on the offloaded card is that last step, which also ends every short follow-up in any chat: 35 tokens
+take 0.5 s and 58 take 1.2 s. Up to 8 tokens the missing experts run on the CPU; past that they are all copied. Whether
+the limit of 8 is right is a measurement of its own, and was not made here. If the step gets much cheaper, a live turn
+would save more on that card, and this conclusion should be looked at again.
+
+So it should if clips of minutes become ordinary turns, or a model that reads several times slower
+comes to use the buffers.
+
+## If it is built
 
 Two ways to read ahead:
 
@@ -60,4 +118,17 @@ Public surface: opening a buffer would take one optional field, the conversation
 a chat request that names the buffer, so the C ABI needs no new function. If the request differs from what was announced,
 its prompt is read as today.
 
-Open: the run above, then whether to build any of it, its size and its steps.
+Size and order, estimated from the code read, not from a trial:
+
+| Step | Lines, without tests and docs | Useful alone |
+|---|---|---|
+| 1. Each second of a buffer's clip a span of its own to the prefix cache, its embeddings sliced for a step | 250 to 350 | Yes: a clip asked about again after it grew reads only the new part, and long clips could be read in chunks |
+| 2. Warm-ups that follow a buffer, each replacing the last one's recurrent state | 200 to 300 | No |
+| 3. The conversation as a field on opening a buffer, through HTTP, the C ABI and the SDKs | about 100 | No |
+
+A sequence held open instead would take 1,500 to 2,500 lines, most of them in the scheduler and its preemption.
+
+An idle turn costs others no slot and no time limit is needed: its K/V are prefix-cache entries and go first under
+pressure, and the buffer ends by its own limit. It belongs to the buffer's owner, as the cache entries do. Without paged
+attention there is no gain, since a recurrent model's state is then not kept at a prefix. Only one model encodes a clip
+as it comes (`CausalAudio`), so only it would have live turns.
