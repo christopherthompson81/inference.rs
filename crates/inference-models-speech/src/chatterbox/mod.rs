@@ -7,6 +7,7 @@ mod campplus;
 mod cangjie;
 mod flow;
 mod kana;
+pub mod llama_cpp;
 mod loudness;
 mod numbers;
 mod s3_tokenizer;
@@ -207,12 +208,20 @@ impl Default for ChatterboxSampling {
     }
 }
 
+/// A voice as T3 reads it.
+#[derive(Clone)]
+pub enum Heard {
+    /// The speaker embedding `(1, width)` and the speech tokens it hears.
+    Clip { speaker: Tensor, prompt: Vec<u32> },
+    /// What T3 makes of those, a row each: the speaker, what it heard, and for the Llama its feeling, which is made again
+    /// for each request.
+    Rows(Tensor),
+}
+
 /// A voice as each half of the model reads it.
 #[derive(Clone)]
 pub struct Voice {
-    /// T3's speaker embedding `(1, width)` and the speech tokens it hears.
-    pub speaker: Tensor,
-    pub prompt: Vec<u32>,
+    pub heard: Heard,
     /// The tokens and mels `(frames, mels)` S3Gen continues, and its x-vector `(1, width)`.
     pub tokens: Vec<u32>,
     pub mel: Tensor,
@@ -302,8 +311,10 @@ impl Voice {
         let floats = |xs: Tensor| xs.to_dtype(DType::F32)?.to_device(device);
         let (t3, flow) = (part("t3")?, part("gen")?);
         Ok(Self {
-            speaker: floats(t3("speaker_emb")?)?,
-            prompt: ids(t3("cond_prompt_speech_tokens")?)?,
+            heard: Heard::Clip {
+                speaker: floats(t3("speaker_emb")?)?,
+                prompt: ids(t3("cond_prompt_speech_tokens")?)?,
+            },
             tokens: ids(flow("prompt_token")?)?,
             mel: floats(flow("prompt_feat")?)?.squeeze(0)?,
             xvector: floats(flow("embedding")?)?,
@@ -529,10 +540,12 @@ impl Chatterbox {
         tokens.truncate(mels.len() / flow::FRAMES_PER_TOKEN);
         let shape = (mels.len(), MEL.n_mels);
         Ok(Voice {
-            speaker: speaker.to_device(&self.device)?,
-            prompt: ears
-                .s3_tokenizer
-                .encode(prompt, Some(hearing.prompt_tokens))?,
+            heard: Heard::Clip {
+                speaker: speaker.to_device(&self.device)?,
+                prompt: ears
+                    .s3_tokenizer
+                    .encode(prompt, Some(hearing.prompt_tokens))?,
+            },
             tokens,
             mel: Tensor::from_vec(mels.concat(), shape, &self.device)?,
             xvector: ears.speaker_encoder.embed(&narrow)?,

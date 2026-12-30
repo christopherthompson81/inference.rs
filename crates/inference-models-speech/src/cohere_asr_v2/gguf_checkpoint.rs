@@ -1,15 +1,12 @@
 //! Cohere Transcribe 2 from GGUF: transcribe.cpp's single file (`cohere_v2`, with the config, tokenizers and alignment
 //! heads), or llama.cpp's pair of a text model (`cohere_asr_v2`) and an audio projector, which leaves the heads out.
 
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 
-use inference_quant::{
-    GgufArchive, GgufTensorBackend, GgufTensorBinding, GgufWeightSource, ShardedVarBuilder,
-};
-use inference_tensor::nn::VarBuilder;
-use inference_tensor::quantized::gguf_file::{Value, peek_architecture};
+use inference_quant::GgufArchive;
+use inference_tensor::quantized::gguf_file::Value;
 use inference_tensor::{DType, Device, Result};
 use tokenizers::models::bpe::{BPE, Merges, Vocab};
 use tokenizers::normalizers::precompiled::Precompiled;
@@ -21,15 +18,14 @@ use super::{
     AlignmentConfig, CohereAsrV2, Config, DecoderConfig, EncoderConfig, FeatureConfig, Parts,
     ProcessorConfig, PromptSlot, PromptSlots, RopeParameters, WORD_START, msg,
 };
+use crate::gguf_layout::{
+    Family, FileLayout, Found, GgufLayout, Opened, Rule, Step, Told, made, named,
+};
 
-/// `general.architecture` of transcribe.cpp's file.
-const SINGLE_FILE: &str = "cohere_v2";
+// transcribe.cpp's timing head, of the one layer its metadata names
+const TIMING_HEAD: &str = "ts.ctc.";
 /// `general.architecture` of llama.cpp's text model, and the projector type of the file beside it.
 const TEXT_MODEL: &str = "cohere_asr_v2";
-const PROJECTOR: &str = "clip";
-const PROJECTOR_KEY: &str = "clip.projector_type";
-const ARCHITECTURE_KEY: &str = "general.architecture";
-const GGUF_EXTENSION: &str = "gguf";
 const UNKNOWN: &str = "<unk>";
 // GGUF's token type of a control token, which the release's tokenizer lists as special
 const CONTROL_TOKEN: i64 = 3;
@@ -62,205 +58,302 @@ const LABEL_REPLACEMENTS: [(&str, &str); 3] = [
     ),
 ];
 
-// each file's names against the release's, a layer's number being kept: `(prefix, prefix, [(name, name)])`
-type LayerNames = (
-    &'static str,
-    &'static str,
-    &'static [(&'static str, &'static str)],
-);
-type Names = (
-    &'static [LayerNames],
-    &'static [(&'static str, &'static str)],
-);
+// files drop a kernel axis of 1
+const POINTWISE: [Step; 1] = [Step::Shaped(|shape| match *shape {
+    [output, input] => vec![output, input, 1],
+    _ => shape.to_vec(),
+})];
+const DEPTHWISE: [Step; 1] = [Step::Shaped(|shape| match *shape {
+    [channels, kernel] => vec![channels, 1, kernel],
+    _ => shape.to_vec(),
+})];
+// llama.cpp's converter shapes these to add to an image
+const FLAT: [Step; 1] = [Step::Shaped(|shape| vec![shape.iter().product()])];
 
-const SINGLE_FILE_NAMES: Names = (
-    &[
-        (
-            "enc.blocks.",
-            "encoder.layers.",
-            &[
-                ("norm_ff1", "norm_feed_forward1"),
-                ("norm_ff2", "norm_feed_forward2"),
-                ("norm_attn", "norm_self_att"),
-                ("norm_conv", "norm_conv"),
-                ("ff1.", "feed_forward1."),
-                ("ff2.", "feed_forward2."),
-                ("attn.", "self_attn."),
-                ("conv.pointwise1", "conv.pointwise_conv1"),
-                ("conv.pointwise2", "conv.pointwise_conv2"),
-                ("conv.depthwise", "conv.depthwise_conv"),
-                ("conv.bn", "conv.batch_norm"),
-            ],
-        ),
-        (
-            "dec.blocks.",
-            "transf_decoder._decoder.layers.",
-            &[
-                ("norm_self", "self_norm"),
-                ("norm_cross", "cross_norm"),
-                ("norm_ff", "ffn_norm"),
-                ("self_attn.q.", "self_attention.q_proj."),
-                ("self_attn.k.", "self_attention.k_proj."),
-                ("self_attn.v.", "self_attention.v_proj."),
-                ("self_attn.out.", "self_attention.o_proj."),
-                ("self_attn.", "self_attention."),
-                ("cross_attn.q.", "cross_attention.q_proj."),
-                ("cross_attn.k.", "cross_attention.k_proj."),
-                ("cross_attn.v.", "cross_attention.v_proj."),
-                ("cross_attn.out.", "cross_attention.o_proj."),
-                ("cross_attn.", "cross_attention."),
-                ("ffn.", "ffn."),
-            ],
-        ),
+/// transcribe.cpp's.
+pub static SINGLE_FILE: GgufLayout = GgufLayout {
+    name: "transcribe.cpp's Cohere Transcribe 2",
+    family: Family::CohereAsrV2,
+    files: &[FileLayout {
+        architecture: "cohere_v2",
+        told: Told::Architecture,
+        rules: &SINGLE_FILE_RULES,
+        aside: &[TIMING_HEAD],
+    }],
+};
+pub static LLAMA_CPP: GgufLayout = GgufLayout {
+    name: "llama.cpp's Cohere Transcribe 2",
+    family: Family::CohereAsrV2,
+    files: &[
+        FileLayout {
+            architecture: TEXT_MODEL,
+            told: Told::Architecture,
+            rules: &TEXT_RULES,
+            aside: &[],
+        },
+        FileLayout {
+            architecture: "clip",
+            told: Told::Key("clip.projector_type", TEXT_MODEL),
+            rules: &AUDIO_RULES,
+            aside: &["a.mel_filters", "a.window"],
+        },
     ],
-    &[
-        ("enc.pre_encode.", "encoder.pre_encode."),
-        ("enc.final_norm.", "encoder.final_norm."),
-        ("enc_dec_proj.", "transf_decoder._decoder.encoder_bridge."),
-        (
-            "dec.embed.token.",
-            "transf_decoder._decoder.embedding.token_embedding.",
-        ),
-        ("dec.final_norm.", "transf_decoder._decoder.final_norm."),
-        ("ts.boundary.subframe_emb", "aux_ctc.boundary_head.sub"),
-        ("ts.boundary.classifier.", "aux_ctc.boundary_head.out."),
-        ("ts.boundary.", "aux_ctc.boundary_head."),
-    ],
-);
+};
 
-const LLAMA_CPP_NAMES: Names = (
-    &[
-        (
-            "a.blk.",
-            "encoder.layers.",
-            &[
-                ("ffn_norm.", "norm_feed_forward1."),
-                ("ffn_norm_1.", "norm_feed_forward2."),
-                ("ffn_gate.", "feed_forward1.gate_proj."),
-                ("ffn_up.", "feed_forward1.up_proj."),
-                ("ffn_down.", "feed_forward1.down_proj."),
-                ("ffn_gate_1.", "feed_forward2.gate_proj."),
-                ("ffn_up_1.", "feed_forward2.up_proj."),
-                ("ffn_down_1.", "feed_forward2.down_proj."),
-                ("ln1.", "norm_self_att."),
-                ("norm_conv.", "norm_conv."),
-                ("attn_q.", "self_attn.linear_q."),
-                ("attn_k.", "self_attn.linear_k."),
-                ("attn_v.", "self_attn.linear_v."),
-                ("attn_out.", "self_attn.linear_out."),
-                ("attn_q_norm.", "self_attn.q_norm."),
-                ("attn_k_norm.", "self_attn.k_norm."),
-                ("conv_pw1.", "conv.pointwise_conv1."),
-                ("conv_pw2.", "conv.pointwise_conv2."),
-                ("conv_dw.", "conv.depthwise_conv."),
-                ("conv_norm.", "conv.batch_norm."),
-            ],
-        ),
-        (
-            "dec.blk.",
-            "transf_decoder._decoder.layers.",
-            &[
-                ("cross_attn_norm.", "cross_norm."),
-                ("cross_attn_q.", "cross_attention.q_proj."),
-                ("cross_attn_k.", "cross_attention.k_proj."),
-                ("cross_attn_v.", "cross_attention.v_proj."),
-                ("cross_attn_o.", "cross_attention.o_proj."),
-                ("cross_attn_q_norm.", "cross_attention.q_norm."),
-                ("cross_attn_k_norm.", "cross_attention.k_norm."),
-            ],
-        ),
-        (
-            "blk.",
-            "transf_decoder._decoder.layers.",
-            &[
-                ("attn_norm.", "self_norm."),
-                ("attn_q.", "self_attention.q_proj."),
-                ("attn_k.", "self_attention.k_proj."),
-                ("attn_v.", "self_attention.v_proj."),
-                ("attn_output.", "self_attention.o_proj."),
-                ("attn_q_norm.", "self_attention.q_norm."),
-                ("attn_k_norm.", "self_attention.k_norm."),
-                ("ffn_norm.", "ffn_norm."),
-                ("ffn_gate.", "ffn.gate_proj."),
-                ("ffn_up.", "ffn.up_proj."),
-                ("ffn_down.", "ffn.down_proj."),
-            ],
-        ),
-    ],
-    &[
-        ("a.conv1d.", "encoder.pre_encode.conv."),
-        ("a.pre_encode.out.", "encoder.pre_encode.out."),
-        ("a.post_ln.", "encoder.final_norm."),
-        ("mm.a.fc.", "transf_decoder._decoder.encoder_bridge."),
-        (
-            "token_embd.",
-            "transf_decoder._decoder.embedding.token_embedding.",
-        ),
-        ("output_norm.", "transf_decoder._decoder.final_norm."),
-    ],
-);
+const SINGLE_FILE_RULES: [Rule; 36] = [
+    named("enc.pre_encode.", "encoder.pre_encode."),
+    named("enc.final_norm.", "encoder.final_norm."),
+    named("enc_dec_proj.", "transf_decoder._decoder.encoder_bridge."),
+    named(
+        "dec.embed.token.",
+        "transf_decoder._decoder.embedding.token_embedding.",
+    ),
+    named("dec.final_norm.", "transf_decoder._decoder.final_norm."),
+    named("ts.boundary.subframe_emb", "aux_ctc.boundary_head.sub"),
+    made(
+        "ts.boundary.classifier.weight",
+        "aux_ctc.boundary_head.out.weight",
+        &POINTWISE,
+    ),
+    named("ts.boundary.classifier.", "aux_ctc.boundary_head.out."),
+    made(
+        "ts.boundary.blocks.*.pw.weight",
+        "aux_ctc.boundary_head.blocks.*.pw.weight",
+        &POINTWISE,
+    ),
+    named("ts.boundary.", "aux_ctc.boundary_head."),
+    named(
+        "enc.blocks.*.norm_ff1",
+        "encoder.layers.*.norm_feed_forward1",
+    ),
+    named(
+        "enc.blocks.*.norm_ff2",
+        "encoder.layers.*.norm_feed_forward2",
+    ),
+    named("enc.blocks.*.norm_attn", "encoder.layers.*.norm_self_att"),
+    named("enc.blocks.*.norm_conv", "encoder.layers.*.norm_conv"),
+    named("enc.blocks.*.ff1.", "encoder.layers.*.feed_forward1."),
+    named("enc.blocks.*.ff2.", "encoder.layers.*.feed_forward2."),
+    named("enc.blocks.*.attn.", "encoder.layers.*.self_attn."),
+    named(
+        "enc.blocks.*.conv.pointwise1",
+        "encoder.layers.*.conv.pointwise_conv1",
+    ),
+    named(
+        "enc.blocks.*.conv.pointwise2",
+        "encoder.layers.*.conv.pointwise_conv2",
+    ),
+    made(
+        "enc.blocks.*.conv.depthwise.weight",
+        "encoder.layers.*.conv.depthwise_conv.weight",
+        &DEPTHWISE,
+    ),
+    named(
+        "enc.blocks.*.conv.depthwise",
+        "encoder.layers.*.conv.depthwise_conv",
+    ),
+    named("enc.blocks.*.conv.bn", "encoder.layers.*.conv.batch_norm"),
+    named(
+        "dec.blocks.*.norm_self",
+        "transf_decoder._decoder.layers.*.self_norm",
+    ),
+    named(
+        "dec.blocks.*.norm_cross",
+        "transf_decoder._decoder.layers.*.cross_norm",
+    ),
+    named(
+        "dec.blocks.*.norm_ff",
+        "transf_decoder._decoder.layers.*.ffn_norm",
+    ),
+    named(
+        "dec.blocks.*.self_attn.q.",
+        "transf_decoder._decoder.layers.*.self_attention.q_proj.",
+    ),
+    named(
+        "dec.blocks.*.self_attn.k.",
+        "transf_decoder._decoder.layers.*.self_attention.k_proj.",
+    ),
+    named(
+        "dec.blocks.*.self_attn.v.",
+        "transf_decoder._decoder.layers.*.self_attention.v_proj.",
+    ),
+    named(
+        "dec.blocks.*.self_attn.out.",
+        "transf_decoder._decoder.layers.*.self_attention.o_proj.",
+    ),
+    named(
+        "dec.blocks.*.self_attn.",
+        "transf_decoder._decoder.layers.*.self_attention.",
+    ),
+    named(
+        "dec.blocks.*.cross_attn.q.",
+        "transf_decoder._decoder.layers.*.cross_attention.q_proj.",
+    ),
+    named(
+        "dec.blocks.*.cross_attn.k.",
+        "transf_decoder._decoder.layers.*.cross_attention.k_proj.",
+    ),
+    named(
+        "dec.blocks.*.cross_attn.v.",
+        "transf_decoder._decoder.layers.*.cross_attention.v_proj.",
+    ),
+    named(
+        "dec.blocks.*.cross_attn.out.",
+        "transf_decoder._decoder.layers.*.cross_attention.o_proj.",
+    ),
+    named(
+        "dec.blocks.*.cross_attn.",
+        "transf_decoder._decoder.layers.*.cross_attention.",
+    ),
+    named("dec.blocks.*.ffn.", "transf_decoder._decoder.layers.*.ffn."),
+];
 
-fn renamed(name: &str, names: &[(&str, &str)]) -> Option<String> {
-    names
-        .iter()
-        .find_map(|(from, to)| Some(format!("{to}{}", name.strip_prefix(from)?)))
-}
+const TEXT_RULES: [Rule; 20] = [
+    named(
+        "token_embd.",
+        "transf_decoder._decoder.embedding.token_embedding.",
+    ),
+    named("output_norm.", "transf_decoder._decoder.final_norm."),
+    named(
+        "dec.blk.*.cross_attn_norm.",
+        "transf_decoder._decoder.layers.*.cross_norm.",
+    ),
+    named(
+        "dec.blk.*.cross_attn_q.",
+        "transf_decoder._decoder.layers.*.cross_attention.q_proj.",
+    ),
+    named(
+        "dec.blk.*.cross_attn_k.",
+        "transf_decoder._decoder.layers.*.cross_attention.k_proj.",
+    ),
+    named(
+        "dec.blk.*.cross_attn_v.",
+        "transf_decoder._decoder.layers.*.cross_attention.v_proj.",
+    ),
+    named(
+        "dec.blk.*.cross_attn_o.",
+        "transf_decoder._decoder.layers.*.cross_attention.o_proj.",
+    ),
+    named(
+        "dec.blk.*.cross_attn_q_norm.",
+        "transf_decoder._decoder.layers.*.cross_attention.q_norm.",
+    ),
+    named(
+        "dec.blk.*.cross_attn_k_norm.",
+        "transf_decoder._decoder.layers.*.cross_attention.k_norm.",
+    ),
+    named(
+        "blk.*.attn_norm.",
+        "transf_decoder._decoder.layers.*.self_norm.",
+    ),
+    named(
+        "blk.*.attn_q.",
+        "transf_decoder._decoder.layers.*.self_attention.q_proj.",
+    ),
+    named(
+        "blk.*.attn_k.",
+        "transf_decoder._decoder.layers.*.self_attention.k_proj.",
+    ),
+    named(
+        "blk.*.attn_v.",
+        "transf_decoder._decoder.layers.*.self_attention.v_proj.",
+    ),
+    named(
+        "blk.*.attn_output.",
+        "transf_decoder._decoder.layers.*.self_attention.o_proj.",
+    ),
+    named(
+        "blk.*.attn_q_norm.",
+        "transf_decoder._decoder.layers.*.self_attention.q_norm.",
+    ),
+    named(
+        "blk.*.attn_k_norm.",
+        "transf_decoder._decoder.layers.*.self_attention.k_norm.",
+    ),
+    named(
+        "blk.*.ffn_norm.",
+        "transf_decoder._decoder.layers.*.ffn_norm.",
+    ),
+    named(
+        "blk.*.ffn_gate.",
+        "transf_decoder._decoder.layers.*.ffn.gate_proj.",
+    ),
+    named(
+        "blk.*.ffn_up.",
+        "transf_decoder._decoder.layers.*.ffn.up_proj.",
+    ),
+    named(
+        "blk.*.ffn_down.",
+        "transf_decoder._decoder.layers.*.ffn.down_proj.",
+    ),
+];
 
-/// The release's name of a file's tensor; none for one the model does not read, as the mel filters.
-fn release_name(name: &str, (layers, others): &Names) -> Option<String> {
-    for (from, to, inner) in *layers {
-        if let Some((layer, rest)) = name.strip_prefix(from).and_then(|r| r.split_once('.')) {
-            return Some(format!("{to}{layer}.{}", renamed(rest, inner)?));
-        }
-    }
-    renamed(name, others)
-}
+const AUDIO_RULES: [Rule; 26] = [
+    made("a.conv1d.*.bias", "encoder.pre_encode.conv.*.bias", &FLAT),
+    named("a.conv1d.", "encoder.pre_encode.conv."),
+    named("a.pre_encode.out.", "encoder.pre_encode.out."),
+    named("a.post_ln.", "encoder.final_norm."),
+    named("mm.a.fc.", "transf_decoder._decoder.encoder_bridge."),
+    named("a.blk.*.ffn_norm.", "encoder.layers.*.norm_feed_forward1."),
+    named(
+        "a.blk.*.ffn_norm_1.",
+        "encoder.layers.*.norm_feed_forward2.",
+    ),
+    named(
+        "a.blk.*.ffn_gate.",
+        "encoder.layers.*.feed_forward1.gate_proj.",
+    ),
+    named("a.blk.*.ffn_up.", "encoder.layers.*.feed_forward1.up_proj."),
+    named(
+        "a.blk.*.ffn_down.",
+        "encoder.layers.*.feed_forward1.down_proj.",
+    ),
+    named(
+        "a.blk.*.ffn_gate_1.",
+        "encoder.layers.*.feed_forward2.gate_proj.",
+    ),
+    named(
+        "a.blk.*.ffn_up_1.",
+        "encoder.layers.*.feed_forward2.up_proj.",
+    ),
+    named(
+        "a.blk.*.ffn_down_1.",
+        "encoder.layers.*.feed_forward2.down_proj.",
+    ),
+    named("a.blk.*.ln1.", "encoder.layers.*.norm_self_att."),
+    named("a.blk.*.norm_conv.", "encoder.layers.*.norm_conv."),
+    named("a.blk.*.attn_q.", "encoder.layers.*.self_attn.linear_q."),
+    named("a.blk.*.attn_k.", "encoder.layers.*.self_attn.linear_k."),
+    named("a.blk.*.attn_v.", "encoder.layers.*.self_attn.linear_v."),
+    named(
+        "a.blk.*.attn_out.",
+        "encoder.layers.*.self_attn.linear_out.",
+    ),
+    named("a.blk.*.attn_q_norm.", "encoder.layers.*.self_attn.q_norm."),
+    named("a.blk.*.attn_k_norm.", "encoder.layers.*.self_attn.k_norm."),
+    named(
+        "a.blk.*.conv_pw1.",
+        "encoder.layers.*.conv.pointwise_conv1.",
+    ),
+    named(
+        "a.blk.*.conv_pw2.",
+        "encoder.layers.*.conv.pointwise_conv2.",
+    ),
+    made(
+        "a.blk.*.conv_dw.weight",
+        "encoder.layers.*.conv.depthwise_conv.weight",
+        &DEPTHWISE,
+    ),
+    named("a.blk.*.conv_dw.", "encoder.layers.*.conv.depthwise_conv."),
+    named("a.blk.*.conv_norm.", "encoder.layers.*.conv.batch_norm."),
+];
 
-// the shape the release gives `name`, the 1x1 convolutions run as linears aside: files drop a kernel axis of 1
-fn release_shape(name: &str, stored: &[usize]) -> Vec<usize> {
-    // llama.cpp's converter shapes these to add to an image
-    if name.starts_with("encoder.pre_encode.conv.") && name.ends_with(".bias") {
-        return vec![stored.iter().product()];
-    }
-    let conv = [
-        ".pw.weight",
-        "boundary_head.out.weight",
-        ".net.1.weight",
-        ".depthwise_conv.weight",
-    ];
-    if let [output, input] = *stored
-        && conv.iter().any(|c| name.ends_with(c))
-    {
-        return match name.ends_with(".depthwise_conv.weight") {
-            true => vec![output, 1, input],
-            false => vec![output, input, 1],
-        };
-    }
-    stored.to_vec()
-}
-
-struct Weights {
-    linears: ShardedVarBuilder,
-    dense: VarBuilder<'static>,
-}
-
-struct File {
-    path: PathBuf,
-    archive: Arc<GgufArchive>,
-}
+struct File(Arc<GgufArchive>);
 
 impl File {
-    fn open(path: &Path) -> Result<Self> {
-        Ok(Self {
-            path: path.to_path_buf(),
-            archive: Arc::new(GgufArchive::open([path])?),
-        })
-    }
-
     fn get(&self, key: &str) -> Result<&Value> {
-        self.archive
-            .metadata_value(key)
-            .ok_or_else(|| msg(format!("{} has no `{key}`", self.path.display())))
+        let value = self.0.metadata_value(key);
+        value.ok_or_else(|| msg(format!("the GGUF has no `{key}`")))
     }
 
     fn usize(&self, key: &str) -> Result<usize> {
@@ -281,47 +374,6 @@ impl File {
 
     fn strings(&self, key: &str) -> Result<Vec<String>> {
         self.list(key, |v| v.to_string().cloned())
-    }
-
-    /// The tensors under the release's names; `ctc` names the timing head's layer, which the names leave out.
-    fn weights(
-        &self,
-        names: &Names,
-        ctc: Option<usize>,
-        dtype: DType,
-        device: &Device,
-    ) -> Result<Weights> {
-        let mut bindings = HashMap::new();
-        for (stored, info) in self.archive.tensors() {
-            let name = match (stored.strip_prefix("ts.ctc."), ctc) {
-                (Some(rest), Some(layer)) => Some(format!("aux_ctc.heads.{layer}.net.1.{rest}")),
-                _ => release_name(stored, names),
-            };
-            let Some(name) = name else { continue };
-            let shape = release_shape(&name, info.shape());
-            let binding = GgufTensorBinding::tensor(stored);
-            let binding = match shape == info.shape() {
-                true => binding,
-                false => GgufTensorBinding::Reshape {
-                    input: Box::new(binding),
-                    dims: shape,
-                },
-            };
-            bindings.insert(name, binding);
-        }
-        let source = Arc::new(GgufWeightSource::new(
-            self.archive.clone(),
-            &bindings,
-            dtype,
-        )?);
-        Ok(Weights {
-            linears: source.sharded_var_builder(device.clone()),
-            dense: VarBuilder::from_backend(
-                Box::new(GgufTensorBackend::new(source)),
-                dtype,
-                device.clone(),
-            ),
-        })
     }
 }
 
@@ -383,7 +435,12 @@ fn text_vocab(file: &File) -> Result<(Vec<String>, Vec<String>)> {
     Ok((tokens, specials))
 }
 
-fn single_file(file: &File, dtype: DType, device: &Device) -> Result<Parts> {
+fn single_file(
+    file: &File,
+    files: &mut Opened,
+    dtype: DType,
+    device: &Device,
+) -> anyhow::Result<Parts> {
     let usize_at = |prefix: &str, key: &str| file.usize(&format!("stt.{prefix}.{key}"));
     let encoder = |key: &str| usize_at("cohere_v2.encoder", key);
     let decoder = |key: &str| usize_at("cohere_v2.decoder", key);
@@ -502,7 +559,12 @@ fn single_file(file: &File, dtype: DType, device: &Device) -> Result<Parts> {
     label_steps.push(Strip::new(true, true).into());
     label_steps.extend(word_starts(Some(&charsmap))?);
 
-    let weights = file.weights(&SINGLE_FILE_NAMES, Some(ctc_layer), dtype, device)?;
+    // named by its layer in the release
+    for (part, steps) in [("weight", &POINTWISE[..]), ("bias", &[])] {
+        let published = format!("aux_ctc.heads.{ctc_layer}.net.1.{part}");
+        files.also(&format!("{TIMING_HEAD}{part}"), published, steps)?;
+    }
+    let linears = files.sharded(dtype, device)?;
     Ok(Parts {
         config,
         processor,
@@ -513,35 +575,34 @@ fn single_file(file: &File, dtype: DType, device: &Device) -> Result<Parts> {
             label_steps,
         )?),
         tokenizer: tokenizer(tokens, merges, specials, word_starts(Some(&charsmap))?)?,
-        audio: weights.linears.clone(),
-        text: weights.linears,
-        dense: weights.dense,
+        audio: linears.clone(),
+        text: linears,
+        dense: files.dense(dtype, device)?,
     })
 }
 
-fn llama_cpp_pair(text: &File, audio: &File, dtype: DType, device: &Device) -> Result<Parts> {
-    if audio.string(PROJECTOR_KEY).ok() != Some(TEXT_MODEL) {
-        return Err(msg(format!(
-            "{} is not Cohere Transcribe 2's audio projector",
-            audio.path.display()
-        )));
-    }
-    let clip = |key: &str| audio.usize(&format!("clip.audio.{key}"));
+fn llama_cpp_pair(
+    file: &File,
+    files: &Opened,
+    dtype: DType,
+    device: &Device,
+) -> anyhow::Result<Parts> {
+    let clip = |key: &str| file.usize(&format!("clip.audio.{key}"));
     let text_key = |key: &str| format!("{TEXT_MODEL}.{key}");
-    let decoder = |key: &str| text.usize(&text_key(key));
+    let decoder = |key: &str| file.usize(&text_key(key));
     let rope = |rope_theta| RopeParameters { rope_theta };
-    let (tokens, specials) = text_vocab(text)?;
+    let (tokens, specials) = text_vocab(file)?;
     let config = Config {
         encoder_config: EncoderConfig {
             hidden_size: clip("embedding_length")?,
             num_hidden_layers: clip("block_count")?,
             num_attention_heads: clip("attention.head_count")?,
             intermediate_size: clip("feed_forward_length")?,
-            rms_norm_eps: audio.f32("clip.audio.attention.layer_norm_epsilon")?.into(),
+            rms_norm_eps: file.f32("clip.audio.attention.layer_norm_epsilon")?.into(),
             rope_parameters: rope(ROPE_THETA),
             conv_kernel_size: clip("conv_kernel_size")?,
             subsampling_factor: clip("subsampling_factor")?,
-            subsampling_conv_channels: audio.archive.tensor_info("a.conv1d.0.weight")?.shape()[0],
+            subsampling_conv_channels: file.0.tensor_info("a.conv1d.0.weight")?.shape()[0],
             subsampling_conv_kernel_size: SUBSAMPLING_KERNEL,
             subsampling_conv_stride: SUBSAMPLING_STRIDE,
             num_mel_bins: clip("num_mel_bins")?,
@@ -555,10 +616,10 @@ fn llama_cpp_pair(text: &File, audio: &File, dtype: DType, device: &Device) -> R
             num_key_value_heads: decoder("attention.head_count_kv")?,
             head_dim: decoder("attention.key_length")?,
             intermediate_size: decoder("feed_forward_length")?,
-            rms_norm_eps: text
+            rms_norm_eps: file
                 .f32(&text_key("attention.layer_norm_rms_epsilon"))?
                 .into(),
-            rope_parameters: rope(text.f32(&text_key("rope.freq_base"))?),
+            rope_parameters: rope(file.f32(&text_key("rope.freq_base"))?),
         },
         alignment_head_config: None,
     };
@@ -578,85 +639,39 @@ fn llama_cpp_pair(text: &File, audio: &File, dtype: DType, device: &Device) -> R
         word_boundary_min_duration_frames: BOUNDARY_MIN_DURATION,
         prompt_slots: PromptSlots {
             language: PromptSlot {
-                values: text.strings("general.languages")?,
+                values: file.strings("general.languages")?,
             },
             transcript_mode: PromptSlot {
                 values: MODES.map(str::to_string).to_vec(),
             },
         },
     };
-    let audio = audio.weights(&LLAMA_CPP_NAMES, None, dtype, device)?;
+    let linears = files.sharded(dtype, device)?;
     Ok(Parts {
         config,
         processor,
         tokenizer: tokenizer(tokens, Vec::new(), specials, word_starts(None)?)?,
         alignment_tokenizer: None,
-        audio: audio.linears,
-        text: text.weights(&LLAMA_CPP_NAMES, None, dtype, device)?.linears,
-        dense: audio.dense,
+        audio: linears.clone(),
+        text: linears,
+        dense: files.dense(dtype, device)?,
     })
-}
-
-fn architecture_of(path: &Path) -> Option<String> {
-    if path.extension().is_none_or(|e| e != GGUF_EXTENSION) || !path.is_file() {
-        return None;
-    }
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    peek_architecture(&mut file).ok()?
 }
 
 /// Whether `path` is a Cohere Transcribe 2 GGUF: transcribe.cpp's file, or llama.cpp's text model.
 pub fn is_cohere_asr_v2_gguf(path: &Path) -> bool {
-    architecture_of(path).is_some_and(|a| a == SINGLE_FILE || a == TEXT_MODEL)
-}
-
-/// Whether `path` is llama.cpp's text model, which needs its audio projector beside it.
-pub fn needs_projector(path: &Path) -> bool {
-    architecture_of(path).is_some_and(|a| a == TEXT_MODEL)
-}
-
-/// llama.cpp's audio projector in the directory of its text model `path`, where there is one.
-pub fn projector_beside(path: &Path) -> Option<PathBuf> {
-    let is_projector = |path: &PathBuf| {
-        architecture_of(path).is_some_and(|a| a == PROJECTOR)
-            && File::open(path)
-                .is_ok_and(|f| f.string(PROJECTOR_KEY).is_ok_and(|kind| kind == TEXT_MODEL))
-    };
-    let mut found: Vec<PathBuf> = std::fs::read_dir(path.parent()?)
-        .ok()?
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(is_projector)
-        .collect();
-    found.sort();
-    found.into_iter().next()
+    SINGLE_FILE.is_named_by(path) || LLAMA_CPP.is_named_by(path)
 }
 
 impl CohereAsrV2 {
-    /// `projector` is llama.cpp's `mmproj` file, for a text model of its conversion.
-    pub fn load_gguf(
-        path: &Path,
-        projector: Option<&Path>,
-        device: &Device,
-        dtype: DType,
-    ) -> Result<Self> {
-        let file = File::open(path)?;
-        let parts = match (file.string(ARCHITECTURE_KEY)?, projector) {
-            (SINGLE_FILE, _) => single_file(&file, dtype, device)?,
-            (TEXT_MODEL, Some(projector)) => {
-                llama_cpp_pair(&file, &File::open(projector)?, dtype, device)?
-            }
-            (TEXT_MODEL, None) => {
-                return Err(msg(format!(
-                    "{} is the text half of the model; give its audio projector (`mmproj`) too",
-                    path.display()
-                )));
-            }
-            (other, _) => {
-                return Err(msg(format!(
-                    "`{other}` is not a Cohere Transcribe 2 architecture"
-                )));
-            }
+    pub fn load_gguf(found: &Found, device: &Device, dtype: DType) -> anyhow::Result<Self> {
+        let mut files = found.open()?;
+        let file = File(files.archive.clone());
+        let parts = if std::ptr::eq(found.layout, &SINGLE_FILE) {
+            single_file(&file, &mut files, dtype, device)?
+        } else {
+            llama_cpp_pair(&file, &files, dtype, device)?
         };
-        Self::new(parts)
+        Ok(Self::new(parts)?)
     }
 }

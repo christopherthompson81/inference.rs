@@ -26,7 +26,7 @@ use inference_tensor::{DType, Device, Tensor};
 use serde::de::DeserializeOwned;
 
 use crate::{
-    chatterbox_tiny::{Heard, Said, draws, files, tokens_off_by, values},
+    chatterbox_tiny::{Heard, Said, clip_parts, draws, files, tokens_off_by, values},
     fish_s2_tiny,
     lfm2_bidirectional_tiny::devices,
     minimax_music3_tiny::{self, FrameLogits},
@@ -461,12 +461,13 @@ fn chatterbox_speaks(env: &str, t3s: &[&str]) -> anyhow::Result<()> {
             let model = Chatterbox::load(&files(&root, t3, perth.clone()), DType::F32, &device)?;
             let heard = &golden.clip.heard;
             let clip = model.voice(Some(&reference))?;
-            let prompt = tokens_off_by(&clip.prompt, &heard.prompt);
+            let (speaker, prompt) = clip_parts(&clip);
+            let prompt = tokens_off_by(prompt, &heard.prompt);
             check("the clip's prompt".into(), prompt, CODES_TOL);
             let tokens = tokens_off_by(&clip.tokens, &heard.tokens);
             check("the clip's tokens".into(), tokens, CODES_TOL);
             for (what, ours, stride, expected) in [
-                ("speaker", &clip.speaker, 1, &heard.speaker),
+                ("speaker", speaker, 1, &heard.speaker),
                 ("x-vector", &clip.xvector, 1, &heard.xvector),
                 ("mels", &clip.mel, heard.stride, &heard.mel),
             ] {

@@ -15,7 +15,7 @@ use inference_tensor::{DType, Device, Result, Tensor};
 use rand::SeedableRng;
 use rand_isaac::Isaac64Rng;
 
-use super::{ChatterboxSampling, Voice};
+use super::{ChatterboxSampling, Heard, Voice};
 use crate::bidirectional::Attention;
 use crate::mimi::linear;
 use crate::stack::StackCache;
@@ -26,7 +26,7 @@ const STOP_TEXT: u32 = 0;
 const START_SPEECH: u32 = 6561;
 /// What T3 says last.
 pub const STOP_SPEECH: u32 = 6562;
-const HEAD_DIM: usize = 64;
+pub(super) const HEAD_DIM: usize = 64;
 const PERCEIVER_HEADS: usize = 4;
 const EPS: f64 = 1e-5;
 const THETA: f32 = 500_000.0;
@@ -291,6 +291,29 @@ impl T3 {
         Self::embed(table, ids)? + positions.narrow(0, 0, ids.len())?.unsqueeze(0)?
     }
 
+    // the embeddings of a voice's speaker and of what it said
+    fn heard(&self, heard: &Heard) -> anyhow::Result<(Tensor, Tensor)> {
+        let (speaker, prompt) = match heard {
+            Heard::Clip { speaker, prompt } => (speaker, prompt),
+            Heard::Rows(rows) => {
+                let feeling = usize::from(matches!(self.backbone, Backbone::Llama(_)));
+                let rows = rows.to_dtype(self.text.dtype())?.unsqueeze(0)?;
+                let heard = rows.narrow(1, 1, rows.dim(1)? - 1 - feeling)?;
+                return Ok((rows.narrow(1, 0, 1)?, heard));
+            }
+        };
+        let speaker = speaker.to_dtype(self.text.dtype())?;
+        let speaker = self.speaker.forward(&speaker)?.unsqueeze(0)?;
+        let heard = match &self.backbone {
+            Backbone::Llama(guide) => {
+                let placed = Self::placed(&self.speech, &guide.speech_positions, prompt)?;
+                guide.perceiver.forward(&placed)?
+            }
+            Backbone::Gpt(_) => Self::embed(&self.speech, prompt)?,
+        };
+        Ok((speaker, heard))
+    }
+
     /// The embeddings before the first token: the voice, the text and the start of speech; with guidance a second row
     /// whose text is only its positions.
     pub fn prompt(
@@ -313,21 +336,15 @@ impl T3 {
             text.len(),
             most - marks
         );
-        let speaker = self
-            .speaker
-            .forward(&voice.speaker.to_dtype(self.text.dtype())?)?
-            .unsqueeze(0)?;
+        let (speaker, heard) = self.heard(&voice.heard)?;
         let guide = match &self.backbone {
             Backbone::Llama(guide) => guide,
             Backbone::Gpt(_) => {
-                let heard = Self::embed(&self.speech, &voice.prompt)?;
                 let text = Self::embed(&self.text, &ids)?;
                 let start = Self::embed(&self.speech, &[START_SPEECH])?;
                 return Ok(Tensor::cat(&[speaker, heard, text, start], 1)?);
             }
         };
-        let heard = Self::placed(&self.speech, &guide.speech_positions, &voice.prompt)?;
-        let heard = guide.perceiver.forward(&heard)?;
         let emotion = (guide.emotion.t()? * f64::from(sampling.exaggeration))?.unsqueeze(0)?;
         // the authors' code starts speech twice
         let start = Self::placed(&self.speech, &guide.speech_positions, &[START_SPEECH])?;

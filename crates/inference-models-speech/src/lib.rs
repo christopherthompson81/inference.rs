@@ -18,6 +18,7 @@ pub mod diarization;
 pub mod drama3;
 pub mod ecapa;
 pub mod fish_s2;
+pub mod gguf_layout;
 mod hubert;
 pub mod kokoro;
 mod llama_cpp;

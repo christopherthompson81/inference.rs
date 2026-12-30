@@ -6,7 +6,7 @@ use inference_tensor::{D, DType, Result, Tensor};
 use super::config::PlBertConfig;
 
 // transformers' AlbertConfig defaults, which the release keeps
-const EMBEDDING_SIZE: usize = 128;
+pub(super) const EMBEDDING_SIZE: usize = 128;
 const LAYER_NORM_EPS: f64 = 1e-12;
 
 #[derive(Debug, Clone)]

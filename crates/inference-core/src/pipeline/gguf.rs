@@ -2283,6 +2283,25 @@ impl Loader for GGUFLoader {
                 options,
             );
         }
+        if let [path] = paths.get_weight_filenames() {
+            let laid_out = match &self.mmproj_filenames {
+                Some(files) => {
+                    let beside = super::paths::get_paths_gguf(request(files), None)?;
+                    let given = [&[path.clone()], beside.get_weight_filenames()].concat();
+                    super::speech::given_layout(&given)
+                }
+                None => super::speech::local_layout(&path.to_string_lossy())?,
+            };
+            if let Some((arch, found)) = laid_out {
+                let loader = super::SpeechLoader {
+                    model_id: self.quantized_model_id.clone(),
+                    dac_model_id: None,
+                    arch: Some(arch),
+                    cfg: None,
+                };
+                return loader.load_layout(arch, found, options);
+            }
+        }
         let archive = inference_quant::GgufArchive::open(paths.get_weight_filenames())?;
         if is_chatterbox(&archive) {
             return Err(super::speech::chatterbox_gguf_refusal(

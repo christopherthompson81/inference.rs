@@ -27,7 +27,7 @@ use crate::{TimedText, Transcription, TranscriptionOptions, parakeet};
 use align::{Aligner, BoundaryLimits, ChunkScores, PlacedWord, WORD_START, is_unspaced};
 use decoder::Decoder;
 use encoder::Encoder;
-pub use gguf_checkpoint::{is_cohere_asr_v2_gguf, needs_projector, projector_beside};
+pub use gguf_checkpoint::{LLAMA_CPP, SINGLE_FILE, is_cohere_asr_v2_gguf};
 use heads::Heads;
 
 pub const MODEL_TYPE: &str = "cohere_asr_v2";

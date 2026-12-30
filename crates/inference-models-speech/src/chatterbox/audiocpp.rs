@@ -7,7 +7,7 @@ use inference_tensor::nn::VarBuilder;
 use inference_tensor::{DType, Result};
 use tokenizers::Tokenizer;
 
-use super::{ENGLISH_T3, MULTILINGUAL_T3, Voice};
+use super::{ENGLISH_T3, Heard, MULTILINGUAL_T3, Voice};
 use crate::bpe::{self, BpeFiles};
 
 pub const FAMILY: &str = "chatterbox";
@@ -72,8 +72,10 @@ pub fn turbo_s3gen_name(name: &str) -> String {
 pub fn turbo_voice(vb: &VarBuilder, prompt: Vec<u32>, tokens: Vec<u32>) -> Result<Voice> {
     let floats = |name| vb.get_unchecked_dtype(name, DType::F32);
     Ok(Voice {
-        speaker: floats("t3.speaker_emb")?.unsqueeze(0)?,
-        prompt,
+        heard: Heard::Clip {
+            speaker: floats("t3.speaker_emb")?.unsqueeze(0)?,
+            prompt,
+        },
         tokens,
         mel: floats("gen.prompt_feat")?,
         xvector: floats("gen.embedding")?.unsqueeze(0)?,

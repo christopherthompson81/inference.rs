@@ -27,6 +27,7 @@ use inference_gguf::audiocpp::AudioCppGguf;
 use inference_models_speech::chatterbox::{self, Chatterbox, ChatterboxFiles, Edition};
 use inference_models_speech::drama3::{self, Drama3};
 use inference_models_speech::fish_s2::{self, FishS2, FishS2Config};
+use inference_models_speech::gguf_layout::{self, Family, Found};
 use inference_models_speech::kokoro::{GGUF_EXTENSION, KokoroConfig, KokoroTts, is_kokoro_gguf};
 use inference_models_speech::minimax_music3::{self, MiniMaxMusic3};
 use inference_models_speech::omnivoice::{self, OmniVoice, OmniVoiceConfig};
@@ -395,6 +396,56 @@ pub(crate) fn local_drama3_gguf(model_id: &str) -> Option<(PathBuf, PathBuf)> {
     drama3::gguf::files(std::path::Path::new(model_id))
 }
 
+/// The local GGUFs that `model_id` names in a layout of `gguf_layout`, and the model they are of.
+pub(crate) fn local_layout(model_id: &str) -> Result<Option<(SpeechLoaderType, Found)>> {
+    let found = gguf_layout::find(std::path::Path::new(model_id))?;
+    Ok(found.and_then(spoken))
+}
+
+/// The model `files` are all the GGUFs of, in a layout of `gguf_layout`.
+pub(crate) fn given_layout(files: &[PathBuf]) -> Option<(SpeechLoaderType, Found)> {
+    gguf_layout::given(files).and_then(spoken)
+}
+
+fn spoken(found: Found) -> Option<(SpeechLoaderType, Found)> {
+    let arch = match found.layout.family {
+        Family::Chatterbox => SpeechLoaderType::Chatterbox,
+        Family::Kokoro => SpeechLoaderType::Kokoro,
+        Family::CohereAsrV2 => return None,
+    };
+    Some((arch, found))
+}
+
+impl SpeechLoader {
+    pub(crate) fn load_layout(
+        &self,
+        found: SpeechLoaderType,
+        files: Found,
+        options: LoadOptions<'_>,
+    ) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
+        if let Some(arch) = self.arch.filter(|arch| *arch != found) {
+            anyhow::bail!("`{}` is {}, not {arch:?}", self.model_id, files.layout.name)
+        }
+        let config = files.paths[0].clone();
+        let mut weights = files.paths;
+        if found == SpeechLoaderType::Chatterbox {
+            weights.push(perth_weights(config.parent())?);
+        }
+        let paths = SpeechModelPaths {
+            weights,
+            config,
+            voices: Vec::new(),
+        };
+        let loader = Self {
+            model_id: self.model_id.clone(),
+            dac_model_id: self.dac_model_id.clone(),
+            arch: Some(found),
+            cfg: self.cfg,
+        };
+        loader.load_model_from_path(&paths, options)
+    }
+}
+
 fn detect_arch(config: &std::path::Path) -> Result<SpeechLoaderType> {
     if is_kokoro_gguf(config) {
         return Ok(SpeechLoaderType::Kokoro);
@@ -478,6 +529,9 @@ impl Loader for SpeechLoader {
                 voices: Vec::new(),
             };
             return self.load_model_from_path(&paths, options);
+        }
+        if let Some((found, files)) = local_layout(&self.model_id)? {
+            return self.load_layout(found, files, options);
         }
         let pairs = [
             (
@@ -690,13 +744,12 @@ impl Loader for SpeechLoader {
             if in_situ_quant.is_some() {
                 anyhow::bail!("Kokoro does not support in-situ quantization.")
             }
-            let [weights] = paths.weights.as_slice() else {
-                anyhow::bail!(
-                    "Kokoro loads from one weight file, got {}",
-                    paths.weights.len()
-                )
+            let Some(weights) = paths.weights.first() else {
+                anyhow::bail!("Kokoro has no weight file")
             };
-            let model = if inference_gguf::audiocpp::is_audiocpp_gguf(weights) {
+            let model = if let Some(found) = gguf_layout::given(&paths.weights) {
+                KokoroTts::load_layout(&found, device)?
+            } else if inference_gguf::audiocpp::is_audiocpp_gguf(weights) {
                 let vb = AudioCppGguf::open(weights)?.dense_var_builder(
                     Some(AUDIOCPP_KOKORO_SOURCE),
                     inference_tensor::DType::F32,
@@ -979,15 +1032,31 @@ impl Loader for SpeechLoader {
                 anyhow::bail!("Chatterbox does not support in-situ quantization.")
             }
             let (dir, dtype) = paths.dir_and_dtype(dtype, device)?;
-            let [t3, watermark] = paths.weights.as_slice() else {
-                anyhow::bail!("Chatterbox loads one T3 and a watermark")
+            let Some(([t3, beside @ ..], watermark)) = paths
+                .weights
+                .split_last()
+                .map(|(watermark, files)| (files, watermark))
+            else {
+                anyhow::bail!("Chatterbox loads a T3 and a watermark")
             };
             let files = ChatterboxFiles {
                 dir: dir.to_path_buf(),
                 t3: t3.clone(),
                 watermark: watermark.clone(),
             };
-            let parts = audiocpp::chatterbox_parts(t3, dir, watermark, dtype, device)?;
+            let parts = if beside.is_empty() {
+                audiocpp::chatterbox_parts(t3, dir, watermark, dtype, device)?
+            } else {
+                let given = &paths.weights[..=beside.len()];
+                let found = gguf_layout::given(given)
+                    .ok_or_else(|| anyhow::anyhow!("these are not the files of a Chatterbox"))?;
+                Some(chatterbox::llama_cpp::parts(
+                    &found,
+                    watermark.clone(),
+                    dtype,
+                    device,
+                )?)
+            };
             let model = match parts {
                 Some(parts) => Chatterbox::new(parts, device)?,
                 None => Chatterbox::load(&files, dtype, device)?,
@@ -1404,8 +1473,9 @@ pub(super) fn chatterbox_gguf_refusal(name: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "`{name}` holds a Chatterbox as GGUF in a layout that is not supported. Chatterbox loads from its original \
         safetensors repositories, `ResembleAI/chatterbox`, `ResembleAI/chatterbox-turbo`, `ResembleAI/chatterbox-nano` \
-        or `ResembleAI/chatterbox-flash`, and from audio.cpp's GGUFs of the first two, such as \
-        `audio-cpp/audio.cpp-gguf/Chatterbox-GGUF/chatterbox-q8_0.gguf`"
+        or `ResembleAI/chatterbox-flash`, from audio.cpp's GGUFs of the first two, such as \
+        `audio-cpp/audio.cpp-gguf/Chatterbox-GGUF/chatterbox-q8_0.gguf`, and from a folder with both files of \
+        `ggml-org/chatterbox-GGUF` or `ggml-org/chatterbox-turbo-GGUF`"
     )
 }
 

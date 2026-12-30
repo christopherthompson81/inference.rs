@@ -7,6 +7,7 @@ use inference_tensor::safetensors;
 use serde_json::Value;
 
 use super::*;
+use crate::gguf_layout;
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -182,12 +183,12 @@ fn matches_transformers_on_cuda() -> Result<()> {
 }
 
 #[test]
-fn both_gguf_layouts_transcribe_as_the_checkpoint() -> Result<()> {
+fn both_gguf_layouts_transcribe_as_the_checkpoint() -> anyhow::Result<()> {
     let load = |file: &str| {
         let path = fixture(file);
         assert!(is_cohere_asr_v2_gguf(&path), "{file}");
-        let projector = projector_beside(&path).filter(|_| needs_projector(&path));
-        CohereAsrV2::load_gguf(&path, projector.as_deref(), &Device::Cpu, DType::F32)
+        let found = gguf_layout::find(&path)?.expect("a layout it knows");
+        CohereAsrV2::load_gguf(&found, &Device::Cpu, DType::F32)
     };
     let single = load("single-file-f16.gguf")?;
     assert_transcribes(&single, None)?;
@@ -199,13 +200,11 @@ fn both_gguf_layouts_transcribe_as_the_checkpoint() -> Result<()> {
     assert_transcribes(&pair, Some("short"))?;
     assert!(pair.align(&clip("short"), RATE, "bom", None)?.is_none());
 
-    let alone = CohereAsrV2::load_gguf(
-        &fixture("llama-cpp-f16.gguf"),
-        None,
-        &Device::Cpu,
-        DType::F32,
-    );
-    assert!(alone.err().unwrap().to_string().contains("mmproj"));
+    let dir = tempfile::tempdir()?;
+    let alone = dir.path().join("llama-cpp-f16.gguf");
+    std::fs::copy(fixture("llama-cpp-f16.gguf"), &alone)?;
+    let missing = gguf_layout::find(&alone).err().unwrap().to_string();
+    assert!(missing.contains("mmproj"), "{missing}");
     assert!(!is_cohere_asr_v2_gguf(&fixture(
         "mmproj-llama-cpp-f16.gguf"
     )));

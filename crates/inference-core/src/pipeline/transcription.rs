@@ -15,7 +15,7 @@ use crate::{
     MessageContent, Pipeline, TranscriptionStreamOp, TranscriptionStreamRequest,
     TranscriptionStreamUpdate,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures::future::BoxFuture;
 use hf_hub::{Repo, RepoType};
 use indexmap::IndexMap;
@@ -35,6 +35,7 @@ use inference_models_speech::diarization::{
     DiarizationOptions, Diarizer, Nemotron3Diarizer, Nemotron3Files, SortformerDiarizer,
     is_sortformer, release_name,
 };
+use inference_models_speech::gguf_layout::{self, Family};
 use inference_models_speech::nemo::{self, parakeet_encoder_name};
 use inference_models_speech::parakeet::{
     self, MODEL_TYPES, Parakeet, ParakeetFiles, ParakeetStream, QuantPolicy, is_asr, is_asr_gguf,
@@ -868,19 +869,20 @@ pub(crate) fn load_cohere_asr_v2_gguf(
     projector: Option<PathBuf>,
     options: LoadOptions<'_>,
 ) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
-    let projector = match projector {
-        None if cohere_asr_v2::needs_projector(&model) => cohere_asr_v2::projector_beside(&model),
-        given => given,
+    let found = match projector {
+        None => gguf_layout::find(&model)?,
+        Some(projector) => gguf_layout::given(&[model.clone(), projector]),
     };
+    let found = found
+        .filter(|found| found.layout.family == Family::CohereAsrV2)
+        .with_context(|| format!("`{}` is not a Cohere Transcribe 2 GGUF", model.display()))?;
     let loader = TranscriptionLoader {
         model_id: model_id.to_string(),
         arch: Some(TranscriptionLoaderType::CohereAsrV2),
         vad_model_id: None,
     };
     let paths = TranscriptionModelPaths {
-        checkpoint: AsrCheckpoint::CohereAsrV2Gguf(
-            std::iter::once(model).chain(projector).collect(),
-        ),
+        checkpoint: AsrCheckpoint::CohereAsrV2Gguf(found.paths),
         vad: None,
     };
     loader.load_model_from_path(&paths, options)
@@ -1199,10 +1201,9 @@ impl Loader for TranscriptionLoader {
                 CohereAsrV2::load(files, device, dtype)?,
             ))),
             AsrCheckpoint::CohereAsrV2Gguf(files) => {
-                let projector = files.get(1).map(PathBuf::as_path);
-                Some(AudioModel::CohereAsrV2(Box::new(CohereAsrV2::load_gguf(
-                    &files[0], projector, device, dtype,
-                )?)))
+                let found = gguf_layout::given(files).context("not Cohere Transcribe 2's GGUFs")?;
+                let model = CohereAsrV2::load_gguf(&found, device, dtype)?;
+                Some(AudioModel::CohereAsrV2(Box::new(model)))
             }
             AsrCheckpoint::VibeVoiceStreaming(files) => {
                 Some(load_vibevoice_streaming(files, device, options_dtype)?)

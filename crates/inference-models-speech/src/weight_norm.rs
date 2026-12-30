@@ -8,14 +8,17 @@ use inference_tensor::{Result, Tensor};
 // keeps a zero divisor of SnakeBeta finite
 const LOG_SNAKE_EPS: f64 = 1e-9;
 
+// The weight, folded by a converter already or here from its norm and direction.
 // https://pytorch.org/docs/stable/generated/torch.nn.utils.weight_norm.html, dim 0: one norm per leading channel
 fn folded(vb: &VarBuilder, lead: usize, rest: (usize, usize)) -> Result<Tensor> {
     // torch's older names, and those of `torch.nn.utils.parametrizations`
     let parametrized = vb.pp("parametrizations").pp("weight");
     let (vb, g, v) = if vb.contains_tensor("weight_g") {
         (vb, "weight_g", "weight_v")
-    } else {
+    } else if parametrized.contains_tensor("original0") {
         (&parametrized, "original0", "original1")
+    } else {
+        return vb.get((lead, rest.0, rest.1), "weight");
     };
     let g = vb.get((lead, 1, 1), g)?;
     let v = vb.get((lead, rest.0, rest.1), v)?;
