@@ -95,6 +95,7 @@ mod minimax_01_tiny;
 mod minimax_m2_tiny;
 mod minimax_m3_tiny;
 mod minimax_m3_vl_tiny;
+mod minimax_music3_tiny;
 mod mistral4_tiny;
 mod mistral_large4_tiny;
 mod model_matrix;

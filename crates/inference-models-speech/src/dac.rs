@@ -30,6 +30,8 @@ pub enum Layout {
     /// `stable-audio-tools`' Oobleck: Descript's order with SnakeBeta, a last block that keeps its width and no bias on the
     /// last convolution.
     Oobleck,
+    /// diffusers' MiniMax-Music3 vocoder: transformers' names inside a block and others outside, weight-normed convolutions.
+    Diffusers,
 }
 
 impl Layout {
@@ -42,7 +44,7 @@ impl Layout {
         vb: VarBuilder,
     ) -> Result<Conv1d> {
         match self {
-            Self::Descript | Self::Oobleck => {
+            Self::Descript | Self::Oobleck | Self::Diffusers => {
                 conv1d_weight_norm(in_c, out_c, kernel, true, cfg, vb)
             }
             Self::Transformers => conv1d(in_c, out_c, kernel, cfg, vb),
@@ -58,7 +60,7 @@ impl Layout {
         vb: VarBuilder,
     ) -> Result<ConvTranspose1d> {
         match self {
-            Self::Descript | Self::Oobleck => {
+            Self::Descript | Self::Oobleck | Self::Diffusers => {
                 conv_transpose1d_weight_norm(in_c, out_c, kernel, true, cfg, vb)
             }
             Self::Transformers => conv_transpose1d(in_c, out_c, kernel, cfg, vb),
@@ -92,7 +94,7 @@ impl Layout {
     fn unit(self) -> [&'static str; 4] {
         match self {
             Self::Descript => ["block.0", "block.1", "block.2", "block.3"],
-            Self::Transformers => ["snake1", "conv1", "snake2", "conv2"],
+            Self::Transformers | Self::Diffusers => ["snake1", "conv1", "snake2", "conv2"],
             Self::Oobleck => ["layers.0", "layers.1", "layers.2", "layers.3"],
         }
     }
@@ -101,7 +103,9 @@ impl Layout {
     fn decoder_block(self) -> [&'static str; 5] {
         match self {
             Self::Descript => ["block.0", "block.1", "block.2", "block.3", "block.4"],
-            Self::Transformers => ["snake1", "conv_t1", "res_unit1", "res_unit2", "res_unit3"],
+            Self::Transformers | Self::Diffusers => {
+                ["snake1", "conv_t1", "res_unit1", "res_unit2", "res_unit3"]
+            }
             Self::Oobleck => ["layers.0", "layers.1", "layers.2", "layers.3", "layers.4"],
         }
     }
@@ -120,6 +124,12 @@ impl Layout {
                 (0..blocks).map(|i| format!("block.{i}")).collect(),
                 "snake1".to_string(),
                 "conv2".to_string(),
+            ),
+            Self::Diffusers => (
+                "conv_in".to_string(),
+                (0..blocks).map(|i| format!("blocks.{i}")).collect(),
+                "snake_out".to_string(),
+                "conv_out".to_string(),
             ),
         }
     }

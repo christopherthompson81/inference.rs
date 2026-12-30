@@ -248,6 +248,8 @@ pub enum NormKind {
     },
     /// An RMS norm with no weight (Muse Spark's q and k).
     RmsNoWeight,
+    /// No norm, for a stack that ends without one (MiniMax-Music3's flow).
+    Absent,
 }
 
 /// A layer's norm names; a sandwich adds post norms (Gemma 2, GLM4), no `pre_ffn` makes it parallel (Phi-2).
@@ -2348,6 +2350,7 @@ pub enum Norm {
         weight: Tensor,
         eps: f64,
     },
+    Absent,
 }
 
 impl Norm {
@@ -2393,6 +2396,7 @@ impl Norm {
                     eps,
                 }
             }
+            NormKind::Absent => Self::Absent,
             NormKind::LayerPerHead | NormKind::LayerPerHeadNoBias => {
                 inference_tensor::bail!("only q and k have heads to norm apart")
             }
@@ -2466,6 +2470,7 @@ impl Norm {
                 norm.forward(xs)
             }
             Self::F32Rms(norm) => norm.forward(xs),
+            Self::Absent => Ok(xs.clone()),
             Self::Split(norms) => {
                 let width = xs.dim(D::Minus1)? / norms.len();
                 let parts = norms
@@ -2491,7 +2496,8 @@ impl Norm {
             | Self::Bare(_)
             | Self::Split(_)
             | Self::PerHead { .. }
-            | Self::GroupedRms { .. } => self.forward(x)? + residual,
+            | Self::GroupedRms { .. }
+            | Self::Absent => self.forward(x)? + residual,
         }
     }
 
@@ -2523,7 +2529,8 @@ impl Norm {
             | Self::Bare(_)
             | Self::Split(_)
             | Self::PerHead { .. }
-            | Self::GroupedRms { .. } => {
+            | Self::GroupedRms { .. }
+            | Self::Absent => {
                 let xs = (x + residual)?;
                 let normed = self.forward(&xs)?;
                 Ok((xs, normed))
@@ -2551,7 +2558,8 @@ impl Norm {
             (Self::Layer(_), Self::Layer(_))
             | (Self::Layer1p { .. }, Self::Layer1p { .. })
             | (Self::Bare(_), Self::Bare(_))
-            | (Self::GroupedRms { .. }, Self::GroupedRms { .. }) => {
+            | (Self::GroupedRms { .. }, Self::GroupedRms { .. })
+            | (Self::Absent, Self::Absent) => {
                 let xs = self.forward_residual(x, residual)?;
                 let normed = next.forward(&xs)?;
                 Ok((xs, normed))
@@ -2574,7 +2582,7 @@ impl Norm {
                 uvb.add_tensor("bias", bias.clone());
             }
             Self::F32Rms(norm) => uvb.add(norm),
-            Self::Bare(_) | Self::BareRms(_) => {}
+            Self::Bare(_) | Self::BareRms(_) | Self::Absent => {}
             Self::GroupedRms { weight, .. } => uvb.add_tensor("weight", weight.clone()),
             Self::Split(_) => unreachable!("each part goes under its own name"),
             Self::PerHead {
@@ -2604,7 +2612,8 @@ impl Norm {
             | Self::Bare(_)
             | Self::Split(_)
             | Self::PerHead { .. }
-            | Self::GroupedRms { .. } => None,
+            | Self::GroupedRms { .. }
+            | Self::Absent => None,
         }
     }
 }

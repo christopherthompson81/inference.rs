@@ -1,8 +1,8 @@
 # Music generation: YuE2-3B and MiniMax-Music3
 
-Songs from lyrics and a description (#1713). YuE2-3B is ported, behind `/v1/audio/music`; MiniMax-Music3 waits. Runs 1 to 5
-chose between them (licenses, architecture, fit, API and order) without weights, with sizes from configs, file lists and
-safetensors headers read by range request. The rest is YuE2.
+Songs from lyrics and a description (#1713). YuE2-3B came first, behind `/v1/audio/music`, then MiniMax-Music3 on the same
+route. Runs 1 to 5 chose between them (licenses, architecture, fit, API and order) without weights, with sizes from configs,
+file lists and safetensors headers read by range request. Runs 6 to 17 are YuE2, the later ones MiniMax-Music3.
 
 ## Run 1 - 2026-12-29 15:27
 
@@ -381,3 +381,115 @@ which a release build wraps around and gets right. With both fixed, the longest 
 each of 1 to 6 tokens more is refused as the request's error, and the engine answers after each.
 
 The places of the latents hold for the published config: a part has at most (24576 - 3) / 2 latents, and there are 24576.
+
+## Run 18 - 2026-12-29 18:46
+
+Command: `scripts/minimax_music3_reference.py --diffusers DIR` (diffusers `a3159a156`, Apache-2.0), then `minimax_music3_tiny`
+with `INFERENCE_CPU_EXACT=1` on the CPU and the RTX 5080.
+
+Question: does each stage of our MiniMax-Music3 give what diffusers gives, on a tiny checkpoint of random weights?
+
+Read: diffusers' `minimax_music3` pipeline, transformer and autoencoder, and llama.cpp's `music3-gen.cpp` (MIT) beside it.
+Nothing of the publisher's repository, which has no license.
+
+Finding, as a part of the largest value:
+
+| Stage | CPU | CUDA |
+|---|---|---|
+| texts, prompt ids, the row that asks nothing | equal | equal |
+| logits of both decoders, three given frames | 1.3e-6 | 5.7e-4 |
+| states | 4.9e-7 | 2.6e-4 |
+| condition of the flow | 3.2e-7 | 2.2e-7 |
+| one evaluation of the flow, three times | 7.9e-7 | 2.9e-4 |
+| decoder of the latents | 4.1e-6 | 4.2e-6 |
+| latents of four songs, up to three windows | 9.5e-7 | 8.1e-4 |
+| sound of the four songs | 2.8e-6 | 2.3e-4 |
+
+The songs' codes are equal on the CPU. On CUDA one song of 205 frames parted from it: two codes all but tie there (1.5e-6 of
+the logit). So the CUDA check gives it the reference's codes and asks that each is the likeliest, within the tolerance.
+The smallest mistake the script tried moves a value by 9.4e-2, and the CUDA tolerance is 5e-3.
+
+A prompt of 115 tokens with 330 frames asked for was refused by ours (the tiny context has 400 positions) where diffusers
+goes past it, as it checks no such thing; the fixture asks for 280.
+
+audio.cpp's package of the same weights loads from its five GGUFs. In F32 its song is 2.3e-4 off the checkpoint's in 16 bits
+(another matrix product), in Q8_0 0.64: with random weights the rounding changes the codes.
+
+## Run 19 - 2026-12-29 19:06
+
+Command: `scripts/minimax_music3_reference.py --diffusers DIR --published DIR`, then
+`speech_published::minimax_music3_sings_as_in_diffusers`, one after the other, both in f32 on the CPU.
+
+Question: do the published weights give the same in both, in full precision?
+
+Finding: the prompts of five texts are equal, by our tokenizer, by the `tokenizers` package and by diffusers' own. For nine
+frames that diffusers drew from an invented verse and chorus, as a part of the largest value:
+
+| Stage | Off by |
+|---|---|
+| logits of the Qwen3, and which codes guidance leaves | 8.2e-6, equal |
+| logits of the small decoder, seven a frame | 2.1e-5 |
+| states | 8.9e-7 |
+| condition of the flow | 3.5e-6 |
+| one evaluation of the flow, three times | 2.0e-6 |
+| latents after two steps | 1.6e-6 |
+| sound | 1.1e-5 |
+
+The reference took 100 s and 51 GB (its parts loaded in turn), ours 105 s and 74 GB (all at once).
+
+Implication: whatever a song sounds like is the weights' and the sampling's doing, not the port's. Eight frames are a third
+of a second in one window; the joins of windows are checked on the tiny checkpoint only.
+
+## Run 20 - 2026-12-29 19:25 and 19:41
+
+Command: a CUDA build of the server on the RTX 5080 with audio.cpp's `q4_k` package (revision `46fe77f8`, checksums as
+published; the condition encoder and the vocoder are F32), `POST /v1/audio/music` with the lyrics and styles of run 14, then
+YuE2's example lyrics with no limit given.
+
+Question: does our reader take the package, and does it write songs, in what time and memory?
+
+Finding: it loads as it is, in 9,554 MiB.
+
+| Song | Length | Took | Per second of audio | Peak memory | RMS | Samples at full scale | Half seconds under -50 dB |
+|---|---|---|---|---|---|---|---|
+| folk | 73.7 s | 65.8 s | 0.89 s | 13,464 MiB | -16.3 dB | none | 1.4% |
+| pop | 35.0 s | 29.8 s | 0.85 s | 13,656 MiB | -15.6 dB | 6 | none |
+| the example | 211.3 s | 196.9 s | 0.93 s | 13,336 MiB | -16.9 dB | 11 | none |
+
+All three ended themselves; one asked for at most 10 s ended with `length`. The channels differ (side level -15 to -20 dB).
+The pop song in one step instead of 30 took 14.1 s, so writing it is 47% of its time. After a client left 3 s and 12 s into a
+song, the next, of a second, was answered in 0.39 s and 0.36 s.
+
+audio.cpp's README gives 1.35 times real time on an RTX 5090; ours is 1.07 to 1.17 times on the 5080. Not the same card,
+and theirs was not run.
+
+## Run 21 - 2026-12-29 19:57
+
+Command: Qwen3-ASR-1.7B and Parakeet TDT 0.6B v3 over the three songs.
+
+Question: are the lyrics sung?
+
+Finding, in words off of 56:
+
+| Song | Qwen3-ASR | Parakeet |
+|---|---|---|
+| folk | 3 | 17 (it stops before the last two lines, which Qwen3-ASR hears) |
+| pop | 1 | 3 |
+
+The example is in Chinese, which Parakeet does not read; Qwen3-ASR is 55 characters off of 391, and heard 424: the
+chorus seven times where six are written. Nobody has listened: how it sounds is not known.
+
+## Run 22 - 2026-12-29 20:01
+
+Command: `minimax_music3_tiny` on the CPU and CUDA, with the code broken one way at a time.
+
+Question: do the tests see it?
+
+| Broken | Tests that fail |
+|---|---|
+| the room is one frame too many | the longest prompts |
+| the flow never asks whether to stop | both tests of stopping |
+| the gate and the values are the same half | the comparison with diffusers |
+| a window's first latents are not led to the last one's | the comparison with diffusers |
+| the leading frame is sung | the comparison, and stopping anywhere |
+| both halves of a package's tensor are the first | the package against the checkpoint |

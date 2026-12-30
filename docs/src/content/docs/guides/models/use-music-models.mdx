@@ -1,23 +1,44 @@
 ---
 title: Music models
-description: Songs with vocals from a style and lyrics, with YuE2 through /v1/audio/music.
+description: Songs with vocals from a style and lyrics, with YuE2 or MiniMax-Music3 through /v1/audio/music.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-**YuE2-3B** writes whole songs, voice and instruments together, from a style and lyrics: up to six minutes of 48 kHz
-stereo. It first writes a score in ABC notation, then sings it.
+Two models write whole songs, voice and instruments together, from a style and lyrics, up to six minutes long:
+
+| | YuE2-3B | MiniMax-Music3 |
+|---|---|---|
+| Sound | 48 kHz stereo | 44.1 kHz stereo |
+| Writes a score first, or sings yours | yes | no |
+| Download | 7.8 GB | 28.5 GB, or 9.3 GB as 4-bit GGUFs |
+| License of the weights | CC BY-NC 4.0, with a permission for individuals | the publisher's own, commercial use included, with terms |
 
 ```bash
 inference serve -m m-a-p/YuE2-3B
 ```
 
-The weights (7.3 GB) and their audio decoder, `m-a-p/YuE2-Vae` (0.5 GB), download the first time. A local checkpoint can
-hold the decoder in a `YuE2-Vae` folder; the spec's `dac_model_id` names another place.
+YuE2's audio decoder, `m-a-p/YuE2-Vae`, downloads with it the first time. A local checkpoint can hold the decoder in a
+`YuE2-Vae` folder; the spec's `dac_model_id` names another place.
+
+### MiniMax-Music3 on a 16 GB GPU
+
+`MiniMaxAI/MiniMax-Music3` loads as published, whose weights alone are about 22 GB in half precision. The GGUFs that audio.cpp makes of it load too,
+from a folder with one GGUF of each part:
+
+```bash
+hf download audio-cpp/MiniMax-Music3-GGUF --local-dir MiniMax-Music3-GGUF \
+  --include LICENSE --include "config*" --include "tokenizer/*" --include "*_q4_k.gguf" \
+  --include "condition_encoder.gguf" --include "vocoder.gguf"
+inference serve -m ./MiniMax-Music3-GGUF
+```
 
 ## License: read this first
 
-The code here is ours, but the weights are not free for every use:
+The code here is ours, but the weights are not free for every use. These are summaries and not legal advice; the
+publishers' texts are what counts. The audio is not watermarked.
+
+### YuE2
 
 - The weights are [CC BY-NC 4.0](https://huggingface.co/m-a-p/YuE2-3B/blob/main/LICENSE): no commercial use.
 - The publisher's [`MODEL_LICENSE`](https://github.com/multimodal-art-projection/YuE/blob/main/MODEL_LICENSE) adds a
@@ -26,7 +47,23 @@ The code here is ours, but the weights are not free for every use:
 - Companies need a license from the publisher to use the weights commercially, a hosted service included.
 - Songs are not bound by the noncommercial term just for having been made with YuE2, and crediting it is optional.
 
-This is a summary and not legal advice; the two texts are what counts. The audio is not watermarked.
+### MiniMax-Music3
+
+The weights are under the
+[MiniMax-Music3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-Music3/blob/main/LICENSE), as read on
+2026-12-29. It allows commercial use, with terms:
+
+- A commercial product or service that uses it must display "MiniMax-Music3" prominently in its user interface.
+- Above 20 million US dollars a year from such products and services, affiliates included, you need MiniMax's written
+  authorization first.
+- If others can generate songs through what you offer, a hosted service included, you must put safeguards in place
+  against uses and songs that break the license, infringement above all, before it opens, and keep them working.
+- Its Acceptable Use Policy (Exhibit A of the license) binds every user. Among its rules: songs put before the public must
+  be clearly disclosed as machine-generated, and imitating a person needs that person's consent.
+- Copies must carry the license and its copyright notice.
+
+Some conversions on Hugging Face are labelled Apache-2.0 or OpenRAIL. Those labels are wrong: a conversion of the weights
+stays under the license above.
 
 ## Ask for a song
 
@@ -97,13 +134,13 @@ or its score, reached its limit and was cut.
 | Field | |
 |---|---|
 | `prompt` | The style: genre, mood, instruments, voice, tempo. |
-| `lyrics` | What to sing, its sections marked (`[Verse]`, `[Chorus]`). Required, though it can be an empty text. |
-| `max_duration` | The most seconds, up to 360, which is also the default. It is a limit and not a target: the model ends a song itself, and nothing makes one longer. |
-| `score_mode` | The score the model writes first: `full` (melody and chords, the default), `melody`, or `off` for none. |
-| `score` | A score of your own to sing, in ABC notation, in place of the model's. |
+| `lyrics` | What to sing, its sections marked (`[Verse]`, `[Chorus]`). Required, though for YuE2 it can be an empty text. |
+| `max_duration` | The most seconds, up to 360, which is also the default. With MiniMax-Music3 a prompt of over 1,240 tokens leaves room for less: a longer `max_duration` than fits is an error, and without one the song gets the room there is. It is a limit and not a target: the model ends a song itself, and nothing makes one longer. |
+| `score_mode` | YuE2 only. The score the model writes first: `full` (melody and chords, the default), `melody`, or `off` for none. |
+| `score` | YuE2 only. A score of your own to sing, in ABC notation, in place of the model's. |
 | `seed` | Repeats a song. |
-| `guidance_scale` | 0 to 20. The default is 1 (none), or 1.01 with `score_mode` `off`; any value but 1 doubles the work of writing the song. |
-| `steps` | The steps from noise to sound, 32 by default. |
+| `guidance_scale` | 0 to 20, 1 being none. YuE2: 1 by default, or 1.01 with `score_mode` `off`; any other value doubles the work of writing the song. MiniMax-Music3: 1.7 by default, for the steps to sound. |
+| `steps` | The steps from noise to sound: 32 by default for YuE2, 30 for MiniMax-Music3. |
 | `response_format` | `wav` (the default) or `pcm`. |
 | `details` | Answers with JSON: `audio` (base64), `content_type`, `duration`, `finish_reason` and `score`. |
 
@@ -131,15 +168,21 @@ In C these are `inference_music_generation` and `inference_music_generation_stre
 
 ## Speed and memory
 
-Measured on an RTX 5080 (16 GB), one song each at the defaults:
+Measured on an RTX 5080 (16 GB), one song each at the defaults, MiniMax-Music3 from its 4-bit GGUFs:
 
-| Song | Took | Peak GPU memory |
-|---|---|---|
-| 38 s | 10 s | 11.4 GiB |
-| 56 s | 15 s | 10.8 GiB |
-| 213 s | 76 s | 11.1 GiB |
+| Model | Song | Took | Peak GPU memory |
+|---|---|---|---|
+| YuE2 | 38 s | 10 s | 11.4 GiB |
+| YuE2 | 56 s | 15 s | 10.8 GiB |
+| YuE2 | 213 s | 76 s | 11.1 GiB |
+| MiniMax-Music3 | 35 s | 30 s | 13.3 GiB |
+| MiniMax-Music3 | 74 s | 66 s | 13.1 GiB |
+| MiniMax-Music3 | 211 s | 197 s | 13.0 GiB |
 
-The loaded model alone takes 8.0 GiB. A `guidance_scale` other than 1 takes more of both, and was not measured. On a CPU
-a song takes over a minute per second of audio, so use a GPU.
+The loaded models alone take 8.0 GiB and 9.3 GiB. With YuE2, a `guidance_scale` other than 1 takes more of both, and was
+not measured. MiniMax-Music3 spends about half its time on the steps to sound, so fewer `steps` are quicker, at a cost in
+sound that was not measured either. On a CPU a song of YuE2 takes over a minute per second of audio, and MiniMax-Music3 is
+the larger model, so use a GPU.
 
-There is no quantized form yet, and a GGUF does not load.
+YuE2 has no quantized form yet, and a GGUF of it does not load. MiniMax-Music3 loads from audio.cpp's GGUFs;
+of the published ones, the `q4_k` were tried.

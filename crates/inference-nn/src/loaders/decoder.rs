@@ -330,11 +330,11 @@ pub fn spec_non_mapped_bytes(
         None => 0,
     };
     let norm = match spec.last_norm_kind.unwrap_or(spec.norm) {
-        NormKind::RmsNoWeight | NormKind::LayerNoAffine => 0,
+        NormKind::RmsNoWeight | NormKind::LayerNoAffine | NormKind::Absent => 0,
         _ => spec.hidden_size + norm_bias(spec),
     };
     let embed_norm = match spec.embed_norm.map(|norm| norm.kind) {
-        None | Some(NormKind::RmsNoWeight | NormKind::LayerNoAffine) => 0,
+        None | Some(NormKind::RmsNoWeight | NormKind::LayerNoAffine | NormKind::Absent) => 0,
         Some(NormKind::Layer | NormKind::Layer1p) => 2 * spec.hidden_size,
         Some(_) => spec.hidden_size,
     };
@@ -436,7 +436,10 @@ fn block_bytes(
     if heads > 0 && kv_heads == 0 {
         elems += hidden * hidden / pack + usize::from(spec.o_bias) * hidden;
     }
-    if matches!(spec.norm, NormKind::RmsNoWeight | NormKind::LayerNoAffine) {
+    if matches!(
+        spec.norm,
+        NormKind::RmsNoWeight | NormKind::LayerNoAffine | NormKind::Absent
+    ) {
         elems = elems.saturating_sub(shape.norms * hidden);
     }
     if matches!(

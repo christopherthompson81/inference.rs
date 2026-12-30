@@ -25,6 +25,7 @@ use indexmap::IndexMap;
 use inference_gguf::audiocpp::AudioCppGguf;
 use inference_models_speech::chatterbox::{self, Chatterbox, ChatterboxFiles, Edition};
 use inference_models_speech::kokoro::{GGUF_EXTENSION, KokoroConfig, KokoroTts, is_kokoro_gguf};
+use inference_models_speech::minimax_music3::{self, MiniMaxMusic3};
 use inference_models_speech::omnivoice::{self, OmniVoice, OmniVoiceConfig};
 use inference_models_speech::outetts::{self, OuteTts};
 use inference_models_speech::pocket_tts::{self, PocketTts};
@@ -91,6 +92,9 @@ pub enum SpeechLoaderType {
     /// writes music
     #[serde(rename = "yue2")]
     Yue2,
+    /// writes music
+    #[serde(rename = "minimax_music3")]
+    MiniMaxMusic3,
     /// LFM2-Audio, and LFM3-Audio and LFM3-Omni
     #[serde(rename = "lfm2_audio", alias = "lfm3_audio", alias = "lfm3_omni")]
     Lfm2Audio,
@@ -110,9 +114,10 @@ impl FromStr for SpeechLoaderType {
             "voxcpm2" => Ok(Self::VoxCpm2),
             "zonos3" => Ok(Self::Zonos3),
             "yue2" => Ok(Self::Yue2),
+            minimax_music3::MODEL_TYPE => Ok(Self::MiniMaxMusic3),
             "lfm2_audio" | "lfm3_audio" | "lfm3_omni" => Ok(Self::Lfm2Audio),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`, `outetts`, `voxcpm2`, `zonos3`, `yue2`, `lfm2_audio`."
+                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`, `outetts`, `voxcpm2`, `zonos3`, `yue2`, `minimax_music3`, `lfm2_audio`."
             )),
         }
     }
@@ -121,7 +126,7 @@ impl FromStr for SpeechLoaderType {
 impl SpeechLoaderType {
     /// Whether the model writes songs rather than speaks.
     pub fn writes_music(self) -> bool {
-        self == Self::Yue2
+        matches!(self, Self::Yue2 | Self::MiniMaxMusic3)
     }
 
     /// Auto-detect speech loader type from a config.json string.
@@ -149,6 +154,9 @@ impl SpeechLoaderType {
         }
         if Yue2Config::from_json(config).is_ok() {
             return Some(Self::Yue2);
+        }
+        if minimax_music3::is_config(config) {
+            return Some(Self::MiniMaxMusic3);
         }
         None
     }
@@ -303,6 +311,7 @@ enum SpeechModel {
     VoxCpm2(Box<VoxCpm2>),
     Zonos3(Box<Zonos3>),
     Yue2(Box<Yue2>),
+    MiniMaxMusic3(Box<MiniMaxMusic3>),
     #[cfg(feature = "models-ssm")]
     Lfm2Audio(Box<Lfm2AudioSpeaker>),
 }
@@ -369,7 +378,7 @@ fn detect_arch(config: &std::path::Path) -> Result<SpeechLoaderType> {
     }
     SpeechLoaderType::auto_detect_from_config(&json).ok_or_else(|| {
         anyhow::anyhow!(
-            "`{}` is not the config of a Dia, Kokoro, Phonon, Qwen3-TTS, OmniVoice, VoxCPM2, ZONOS3, YuE2, LFM2-Audio, LFM3-Audio or LFM3-Omni model; pass the architecture explicitly",
+            "`{}` is not the config of a Dia, Kokoro, Phonon, Qwen3-TTS, OmniVoice, VoxCPM2, ZONOS3, YuE2, MiniMax-Music3, LFM2-Audio, LFM3-Audio or LFM3-Omni model; pass the architecture explicitly",
             config.display()
         )
     })
@@ -516,6 +525,10 @@ impl Loader for SpeechLoader {
         if arch == SpeechLoaderType::Yue2 {
             let vae = self.dac_model_id.as_deref();
             let paths = yue2_paths(&self.model_id, vae, revision, &token_source, silent)?;
+            return self.load_model_from_path(&paths, options);
+        }
+        if arch == SpeechLoaderType::MiniMaxMusic3 {
+            let paths = minimax_music3_paths(&self.model_id, revision, &token_source, silent)?;
             return self.load_model_from_path(&paths, options);
         }
         #[cfg(feature = "models-ssm")]
@@ -804,6 +817,30 @@ impl Loader for SpeechLoader {
                     None => SpeechGenerationConfig::yue2_default(),
                     Some(cfg @ SpeechGenerationConfig::Yue2 { .. }) => cfg,
                     Some(cfg) => anyhow::bail!("a YuE2 model was given {cfg:?}"),
+                },
+            ))));
+        }
+
+        if arch == SpeechLoaderType::MiniMaxMusic3 {
+            if in_situ_quant.is_some() {
+                anyhow::bail!(
+                    "MiniMax-Music3 does not support in-situ quantization; audio.cpp's GGUFs of it load"
+                )
+            }
+            let (dir, dtype) = paths.dir_and_dtype(dtype, device)?;
+            let model = if paths.weights.is_empty() {
+                MiniMaxMusic3::load(dir, dtype, device)?
+            } else {
+                audiocpp::minimax_music3(dir, &paths.weights, dtype, device)?
+            };
+            return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
+                self.model_id.clone(),
+                SpeechModel::MiniMaxMusic3(Box::new(model)),
+                dtype,
+                match self.cfg {
+                    None => SpeechGenerationConfig::minimax_music3_default(),
+                    Some(cfg @ SpeechGenerationConfig::MiniMaxMusic3 { .. }) => cfg,
+                    Some(cfg) => anyhow::bail!("a MiniMax-Music3 model was given {cfg:?}"),
                 },
             ))));
         }
@@ -1413,6 +1450,49 @@ fn yue2_paths(
     Ok(paths)
 }
 
+/// MiniMax-Music3's config, with the rest of it where the config is: the publisher's folders, or audio.cpp's package, whose
+/// parts are the weights.
+fn minimax_music3_paths(
+    model_id: &str,
+    revision: Option<String>,
+    token_source: &TokenSource,
+    silent: bool,
+) -> Result<SpeechModelPaths> {
+    let revision = revision.unwrap_or_else(|| "main".to_string());
+    let repo = Repo::with_revision(model_id.to_string(), RepoType::Model, revision.clone());
+    let api = crate::pipeline::hf::build_api(token_source, !silent)?.repo(repo);
+    let id = std::path::Path::new(model_id);
+    let get = |file: &str| crate::pipeline::hf::get_file(&api, id, file, &revision);
+    let files = crate::pipeline::hf::list_repo_files(&api, id, true, &revision)?;
+    let package = audiocpp::package_parts(model_id, &files, &minimax_music3::PARTS)?;
+    let weights = match &package {
+        Some(parts) => {
+            for part in minimax_music3::PARTS {
+                get(&audiocpp::part_config(part))?;
+            }
+            parts.iter().map(|part| get(part)).collect::<Result<_>>()?
+        }
+        None => {
+            if !id.is_dir() {
+                let of_a_part = |file: &&String| {
+                    let part = file.split_once('/').map(|(part, _)| part);
+                    part.is_some_and(|part| minimax_music3::PARTS.contains(&part))
+                };
+                for file in files.iter().filter(of_a_part) {
+                    get(file)?;
+                }
+            }
+            Vec::new()
+        }
+    };
+    get(minimax_music3::TOKENIZER)?;
+    Ok(SpeechModelPaths {
+        weights,
+        config: get(minimax_music3::CONFIG)?,
+        voices: Vec::new(),
+    })
+}
+
 /// Perth's weights beside a checkpoint, or its authors' own, downloaded once.
 fn perth_weights(beside: Option<&std::path::Path>) -> Result<PathBuf> {
     if let Some(path) = beside
@@ -1550,6 +1630,7 @@ impl MetadataMixin for SpeechPipeline {
             SpeechModel::VoxCpm2(model) => model.device().clone(),
             SpeechModel::Zonos3(model) => model.device().clone(),
             SpeechModel::Yue2(model) => model.device().clone(),
+            SpeechModel::MiniMaxMusic3(model) => model.device().clone(),
             #[cfg(feature = "models-ssm")]
             SpeechModel::Lfm2Audio(model) => model.device().clone(),
         }
@@ -1581,13 +1662,21 @@ impl Pipeline for SpeechPipeline {
             options,
             songs,
         } = *inputs.downcast().expect("Downcast failed.");
-        if let (SpeechModel::Yue2(model), SpeechGenerationConfig::Yue2 { sampling }) =
-            (&self.model, &self.cfg)
-        {
+        if self.category() == ModelCategory::Music {
             let songs = prompts.iter().zip(&songs);
             let results = songs.map(|(style, (options, abandonment))| {
                 let stopped = || abandonment.is_abandoned();
-                match model.generate(style, options, sampling, &stopped) {
+                let song = match (&self.model, &self.cfg) {
+                    (SpeechModel::Yue2(model), SpeechGenerationConfig::Yue2 { sampling }) => {
+                        model.generate(style, options, sampling, &stopped)
+                    }
+                    (
+                        SpeechModel::MiniMaxMusic3(model),
+                        SpeechGenerationConfig::MiniMaxMusic3 { sampling },
+                    ) => model.generate(style, options, sampling, &stopped),
+                    _ => inference_tensor::bail!("a music model was given another's config"),
+                };
+                match song {
                     Ok(song) => Ok(Ok(song)),
                     // the engine's own failure, where any other is the request's
                     Err(err) => match err.downcast::<inference_tensor::Error>() {
@@ -1704,8 +1793,8 @@ impl Pipeline for SpeechPipeline {
                 (SpeechModel::Zonos3(_), _) => {
                     inference_tensor::bail!("ZONOS3 was given another model's speech config")
                 }
-                (SpeechModel::Yue2(_), _) => {
-                    inference_tensor::bail!("YuE2 was given another model's speech config")
+                (SpeechModel::Yue2(_) | SpeechModel::MiniMaxMusic3(_), _) => {
+                    unreachable!("songs are written above")
                 }
                 #[cfg(feature = "models-ssm")]
                 (
@@ -1758,18 +1847,22 @@ impl Pipeline for SpeechPipeline {
 
     fn category(&self) -> ModelCategory {
         match &self.model {
-            SpeechModel::Yue2(_) => ModelCategory::Music,
+            SpeechModel::Yue2(_) | SpeechModel::MiniMaxMusic3(_) => ModelCategory::Music,
             _ => ModelCategory::Speech,
         }
     }
 
     fn validate_music_options(&self, options: &MusicOptions) -> std::result::Result<(), String> {
         match self.cfg {
-            SpeechGenerationConfig::Yue2 { sampling } => Yue2::draws(options, &sampling)
-                .map(|_| ())
-                .map_err(|err| err.to_string()),
+            SpeechGenerationConfig::Yue2 { sampling } => {
+                Yue2::draws(options, &sampling).map(|_| ())
+            }
+            SpeechGenerationConfig::MiniMaxMusic3 { sampling } => {
+                MiniMaxMusic3::draws(options, &sampling).map(|_| ())
+            }
             _ => Ok(()),
         }
+        .map_err(|err| err.to_string())
     }
 
     fn validate_speech_options(&self, options: &SpeechOptions) -> std::result::Result<(), String> {
@@ -1792,7 +1885,7 @@ impl Pipeline for SpeechPipeline {
             SpeechModel::VoxCpm2(_) => VoxCpm2::validate(options).map_err(|err| err.to_string()),
             SpeechModel::Zonos3(model) => model.validate(options).map_err(|err| err.to_string()),
             // refused by its category
-            SpeechModel::Yue2(_) => Ok(()),
+            SpeechModel::Yue2(_) | SpeechModel::MiniMaxMusic3(_) => Ok(()),
             #[cfg(feature = "models-ssm")]
             SpeechModel::Lfm2Audio(model) => model.validate(options).map_err(|err| err.to_string()),
         }

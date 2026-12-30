@@ -281,6 +281,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | Architecture | Model families | Example |
 |---|---|---|
 | `Yue2` | YuE2 | <details><summary><code>m-a-p/YuE2-3B</code></summary><code>inference run -m m-a-p/YuE2-3B</code></details> |
+| `MiniMaxMusic3` | MiniMax-Music3 | <details><summary><code>MiniMaxAI/MiniMax-Music3</code></summary><code>inference run -m MiniMaxAI/MiniMax-Music3</code></details> |
 
 ## Transcription
 

@@ -18,6 +18,7 @@ pub mod ecapa;
 mod hubert;
 pub mod kokoro;
 pub mod mimi;
+pub mod minimax_music3;
 mod music;
 pub mod nemo;
 pub mod omnivoice;
@@ -39,7 +40,7 @@ pub mod yue2;
 pub mod zonos3;
 
 pub use dia::{DiaConfig, DiaPipeline};
-pub use music::{GeneratedMusic, MUSIC_STOPPED, MusicOptions, ScoreMode, Stopped};
+pub use music::{GeneratedMusic, MUSIC_STOPPED, MusicOptions, Noise, ScoreMode, Stopped};
 pub use transcript::{
     ProgressFn, TRANSCRIPTION_STOPPED, TimedText, Transcription, TranscriptionOptions,
     TranscriptionProgress,
@@ -80,6 +81,9 @@ pub enum SpeechGenerationConfig {
     },
     Yue2 {
         sampling: yue2::Yue2Sampling,
+    },
+    MiniMaxMusic3 {
+        sampling: minimax_music3::MiniMaxMusic3Sampling,
     },
     /// the model's own sampling stands for what is `None`
     Lfm2Audio {
@@ -168,6 +172,12 @@ impl SpeechGenerationConfig {
     pub fn yue2_default() -> Self {
         Self::Yue2 {
             sampling: yue2::Yue2Sampling::default(),
+        }
+    }
+
+    pub fn minimax_music3_default() -> Self {
+        Self::MiniMaxMusic3 {
+            sampling: minimax_music3::MiniMaxMusic3Sampling::default(),
         }
     }
 
