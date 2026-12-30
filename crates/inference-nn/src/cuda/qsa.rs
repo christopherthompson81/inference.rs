@@ -1110,6 +1110,8 @@ pub(crate) mod tests {
     use crate::paged_attention::{GatheredAttention, PagedAttention};
     use inference_paged_attn::kv_quant;
     use inference_tensor::{Device, WithDType};
+    use rand::{Rng, SeedableRng};
+    use rand_isaac::Isaac64Rng;
 
     const RATIO: usize = 4;
     const K: usize = 3;
@@ -1658,7 +1660,16 @@ pub(crate) mod tests {
         const WIDTH: usize = 35;
         const KEPT: [u32; ROWS] = [35, 1, 20];
         for &(d, dtype, cache, tolerance) in cases {
-            let random = |shape: &[usize]| Tensor::randn(0f32, 1., shape, &Device::Cpu);
+            // seeded: a row that keeps one cell shows all of a 4-bit cache's rounding, which some draws take past any limit
+            let mut rng = Isaac64Rng::seed_from_u64(d as u64);
+            let mut random = |shape: &[usize]| {
+                let count = shape.iter().product();
+                let normal = std::iter::repeat_with(|| {
+                    let (radius, angle) = (1.0 - rng.random::<f32>(), rng.random::<f32>());
+                    (-2.0 * radius.ln()).sqrt() * (std::f32::consts::TAU * angle).cos()
+                });
+                Tensor::from_vec(normal.take(count).collect::<Vec<_>>(), shape, &Device::Cpu)
+            };
             let (k, v) = (
                 random(&[1, KV_HEADS, TOKENS, d])?,
                 random(&[1, KV_HEADS, TOKENS, d])?,

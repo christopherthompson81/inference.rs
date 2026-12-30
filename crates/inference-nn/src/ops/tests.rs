@@ -4244,17 +4244,13 @@ impl PackedExperts {
 }
 
 // every width, group and dtype: each token's row through the experts its ids name, in each shape callers pass
-// `half_slack` widens the bound of the 16-bit dtypes
-fn afq_gathers_match_the_exact_products(
-    device: &Device,
-    half_slack: f64,
-) -> inference_tensor::Result<()> {
+fn afq_gathers_match_the_exact_products(device: &Device) -> inference_tensor::Result<()> {
     use inference_quant::{AfqBits, AfqGroupSize};
     let (b, s, k) = AFQ_ROUTED;
     let dtypes = [
         (DType::F32, f64::from(f32::EPSILON)),
-        (DType::BF16, half_slack * half::bf16::EPSILON.to_f64()),
-        (DType::F16, half_slack * half::f16::EPSILON.to_f64()),
+        (DType::BF16, half::bf16::EPSILON.to_f64()),
+        (DType::F16, half::f16::EPSILON.to_f64()),
     ];
     let quants = [
         AfqBits::Two,
@@ -4305,21 +4301,17 @@ fn afq_gathers_match_the_exact_products(
 
 #[test]
 fn cpu_afq_gathers_match_the_exact_products() -> inference_tensor::Result<()> {
-    afq_gathers_match_the_exact_products(&Device::Cpu, 1.0)
+    afq_gathers_match_the_exact_products(&Device::Cpu)
 }
-
-// the weight, the product and the bias each round to 16 bits, half an epsilon at a time: 1.5, not measured
-#[cfg(feature = "cuda")]
-const CUDA_AFQ_HALF_SLACK: f64 = 2.0;
 
 #[cfg(feature = "cuda")]
 fn cuda_afq_gathers_match_the_exact_products() -> inference_tensor::Result<()> {
-    afq_gathers_match_the_exact_products(&Device::new_cuda(0)?, CUDA_AFQ_HALF_SLACK)
+    afq_gathers_match_the_exact_products(&Device::new_cuda(0)?)
 }
 
 fn vulkan_afq_gathers_match_the_exact_products() -> inference_tensor::Result<()> {
     let Ok(vk) = Device::new_vulkan(0) else {
         return Ok(());
     };
-    afq_gathers_match_the_exact_products(&vk, 1.0)
+    afq_gathers_match_the_exact_products(&vk)
 }
