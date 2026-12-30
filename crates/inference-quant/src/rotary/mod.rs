@@ -1572,3 +1572,52 @@ mod composite_tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "metal"))]
+mod metal_tests {
+    use inference_tensor::{DType, Device, Result, Tensor};
+
+    #[test]
+    fn a_lone_query_rotates_at_its_positions_as_on_the_cpu() -> Result<()> {
+        const DIMS: (usize, usize, usize, usize) = (2, 3, 5, 16);
+        const TABLE_ROWS: usize = 40;
+        const PEAK: f64 = 2.0;
+        let metal = Device::new_metal(0)?;
+        let wave = |shape: &[usize], step: f64| -> Result<Tensor> {
+            let n = shape.iter().product::<usize>();
+            Tensor::arange(0f32, n as f32, &Device::Cpu)?
+                .affine(step, 0.3)?
+                .reshape(shape)
+        };
+        let (batch, heads, seq, head) = DIMS;
+        let q = wave(&[batch, heads, seq, head], 0.37)?.sin()?;
+        let angles = wave(&[TABLE_ROWS, head / 2], 0.11)?;
+        // each sequence at positions of its own
+        let positions = Tensor::new(&[[0u32, 1, 2, 3, 4], [35, 36, 37, 38, 39]], &Device::Cpu)?;
+        for (dtype, unit) in [
+            (DType::F32, f64::from(f32::EPSILON)),
+            (DType::F16, half::f16::EPSILON.to_f64()),
+            (DType::BF16, half::bf16::EPSILON.to_f64()),
+        ] {
+            for neox in [true, false] {
+                let typed = [q.clone(), angles.cos()?, angles.sin()?]
+                    .iter()
+                    .map(|t| t.to_dtype(dtype))
+                    .collect::<Result<Vec<_>>>()?;
+                let run = |device: &Device, dtype: DType| -> Result<Tensor> {
+                    let on = |t: &Tensor| t.to_dtype(dtype)?.to_device(device);
+                    let (q, cos, sin) = (on(&typed[0])?, on(&typed[1])?, on(&typed[2])?);
+                    super::apply_rotary_q(&q, &cos, &sin, &positions.to_device(device)?, neox)?
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)
+                };
+                // the same rounded inputs, multiplied out in F32
+                let want = run(&Device::Cpu, DType::F32)?;
+                let diff = (run(&metal, dtype)? - want)?;
+                let diff = f64::from(diff.abs()?.max_all()?.to_scalar::<f32>()?);
+                assert!(diff <= PEAK * unit, "{dtype:?} neox {neox}: {diff}");
+            }
+        }
+        Ok(())
+    }
+}

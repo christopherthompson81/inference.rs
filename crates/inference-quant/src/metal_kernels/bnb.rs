@@ -17,6 +17,7 @@ pub fn call_dequant_bnb_nf4(
     output: &Buffer,
     blocksize: usize,
     n: usize,
+    n_out: usize,
 ) -> Result<(), MetalKernelError> {
     let name = match ty {
         DType::F32 => "kernel_dequantize_nf4_float",
@@ -42,7 +43,8 @@ pub fn call_dequant_bnb_nf4(
             absmax,
             Output::new(output),
             blocksize as i32,
-            n as i32
+            n as i32,
+            n_out as i32
         )
     );
 
@@ -63,6 +65,7 @@ pub fn call_dequant_bnb_fp4(
     output: &Buffer,
     blocksize: usize,
     n: usize,
+    n_out: usize,
 ) -> Result<(), MetalKernelError> {
     let name = match ty {
         DType::F32 => "kernel_dequantize_fp4_float",
@@ -88,7 +91,8 @@ pub fn call_dequant_bnb_fp4(
             absmax,
             Output::new(output),
             blocksize as i32,
-            n as i32
+            n as i32,
+            n_out as i32
         )
     );
 

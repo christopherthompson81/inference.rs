@@ -107,6 +107,7 @@ template <typename T>
                                       device T *out [[buffer(3)]],
                                       device const int &blocksize,
                                       device const int &n,
+                                      device const int &n_out,
                                       uint id [[thread_position_in_grid]]) {
 
   int block_idx = id * blocksize;
@@ -121,7 +122,10 @@ template <typename T>
     float low_nibble = dequantize_nf4(input_value & 0x0F);
 
     out[i * 2] = static_cast<T>(high_nibble * local_abs_max);
-    out[i * 2 + 1] = static_cast<T>(low_nibble * local_abs_max);
+    // an odd count leaves the last nibble out
+    if (i * 2 + 1 < n_out) {
+      out[i * 2 + 1] = static_cast<T>(low_nibble * local_abs_max);
+    }
   }
 }
 
@@ -132,6 +136,7 @@ template <typename T>
                                       device T *out [[buffer(3)]],
                                       device const int &blocksize,
                                       device const int &n,
+                                      device const int &n_out,
                                       uint id [[thread_position_in_grid]]) {
 
   int block_idx = id * blocksize;
@@ -147,7 +152,9 @@ template <typename T>
     float low_nibble = dequantize_fp4_tree(input_value & 0x0F, local_abs_max);
 
     out[i * 2] = static_cast<T>(high_nibble);
-    out[i * 2 + 1] = static_cast<T>(low_nibble);
+    if (i * 2 + 1 < n_out) {
+      out[i * 2 + 1] = static_cast<T>(low_nibble);
+    }
   }
 }
 
@@ -178,7 +185,8 @@ template <typename T>
       const device uchar *input [[buffer(1)]],                                 \
       const device float *absmax [[buffer(2)]],                                \
       device type *out [[buffer(3)]], device const int &blocksize,             \
-      device const int &n, uint id [[thread_position_in_grid]]);
+      device const int &n, device const int &n_out,                            \
+      uint id [[thread_position_in_grid]]);
 
 instantiate_dequantize_nf4(float) instantiate_dequantize_nf4(bfloat16_t)
     instantiate_dequantize_nf4(half)
@@ -190,7 +198,8 @@ instantiate_dequantize_nf4(float) instantiate_dequantize_nf4(bfloat16_t)
       const device uchar *input [[buffer(1)]],                                 \
       const device float *absmax [[buffer(2)]],                                \
       device type *out [[buffer(3)]], device const int &blocksize,             \
-      device const int &n, uint id [[thread_position_in_grid]]);
+      device const int &n, device const int &n_out,                            \
+      uint id [[thread_position_in_grid]]);
 
         instantiate_dequantize_fp4(float) instantiate_dequantize_fp4(bfloat16_t)
             instantiate_dequantize_fp4(half)

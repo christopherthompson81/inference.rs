@@ -14,8 +14,7 @@ pub mod kv_quant;
 
 #[cfg(not(any(all(feature = "cuda", target_family = "unix"), feature = "metal")))]
 pub use cpu::{
-    copy_blocks, gather_kv_cache, gather_kv_cache_quant, kv_scale_update, paged_attention,
-    reshape_and_cache,
+    copy_blocks, gather_kv_cache, gather_kv_cache_quant, paged_attention, reshape_and_cache,
 };
 
 #[cfg(all(feature = "cuda", target_family = "unix"))]
@@ -24,8 +23,6 @@ mod cuda;
 pub use cuda::*;
 #[cfg(feature = "metal")]
 mod metal;
-#[cfg(feature = "metal")]
-pub use metal::*;
 // a GPU build's other devices run the shared module's kernels, which hand Vulkan tensors to its backend
 #[cfg(any(all(feature = "cuda", target_family = "unix"), feature = "metal"))]
 pub use by_device::{

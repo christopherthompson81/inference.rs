@@ -2940,6 +2940,25 @@ mod tests {
             let past = gpu.embedding(&Tensor::new(&[0u32, ROWS as u32], &metal)?)?;
             let past = past.get(1)?.abs()?.max_all()?.to_scalar::<f32>()?;
             assert_eq!(past, 0.0, "{ty:?}");
+            // the same rows as a stack of experts
+            let bytes = random_rows(ty, ROWS, cols, 11);
+            let stack = [2, ROWS / 2, cols];
+            let ids = [1u32, 0, 1];
+            let host = RawGgufTensor::new(ty, &stack, bytes.clone(), &Device::Cpu)?;
+            let stacked = RawGgufTensor::new(ty, &stack, bytes, &metal)?;
+            for dtype in [DType::F32, DType::F16, DType::BF16] {
+                let got = stacked.experts(&ids, dtype)?;
+                assert_eq!(got.dtype(), dtype);
+                // both round the F32 value once
+                let full = stacked.experts(&ids, DType::F32)?.to_device(&Device::Cpu)?;
+                let got = got.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+                let once = full.to_dtype(dtype)?.to_dtype(DType::F32)?;
+                let diff = (got - once)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(diff <= 1e-3 * peak, "{ty:?} experts as {dtype:?}: {diff}");
+                let diff = (full - host.experts(&ids, DType::F32)?)?;
+                let diff = diff.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(diff <= 1e-6 * peak, "{ty:?} experts: {diff}");
+            }
         }
         Ok(())
     }

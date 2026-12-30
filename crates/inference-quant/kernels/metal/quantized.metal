@@ -3,7 +3,6 @@
 // Licensed under the MIT License
 // Copyright © 2023 Apple Inc.
 
-#include "float4.metal"
 #include "utils.metal"
 #include <metal_common>
 #include <metal_math>
@@ -1064,29 +1063,16 @@ struct BlockLoaderT {
 MLX_MTL_CONST int SIMD_SIZE = 32;
 MLX_MTL_CONST int QUAD_SIZE = 4;
 
-// Helper to load scale based on bit width
-template <typename T, typename S, int bits>
-inline T load_scale(const device S *scale_ptr) {
-  if (bits == 40) {
-    // For mxfp4, scale is stored as uint8_t UM8E0 format
-    const device uint8_t *uint_scale = (const device uint8_t *)scale_ptr;
-    return static_cast<T>(scale_to_float(*uint_scale));
-  } else {
-    return static_cast<T>(*scale_ptr);
-  }
-}
-
 template <typename T, typename U, int values_per_thread, int bits>
 inline U load_vector(const device T *x, thread U *x_thread) {
-  static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8 ||
-                    bits == 40,
-                "Template undefined for bits not in {2, 3, 4, 6, 8, 40}");
+  static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8,
+                "Template undefined for bits not in {2, 3, 4, 6, 8}");
 
   U sum = 0;
 
   if (bits == 2) {
     for (int i = 0; i < values_per_thread; i += 4) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+      sum += U(x[i]) + x[i + 1] + x[i + 2] + x[i + 3];
       x_thread[i] = x[i];
       x_thread[i + 1] = x[i + 1] / 4.0f;
       x_thread[i + 2] = x[i + 2] / 16.0f;
@@ -1096,7 +1082,7 @@ inline U load_vector(const device T *x, thread U *x_thread) {
 
   else if (bits == 3) {
     for (int i = 0; i < values_per_thread; i += 8) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3] + x[i + 4] + x[i + 5] +
+      sum += U(x[i]) + x[i + 1] + x[i + 2] + x[i + 3] + x[i + 4] + x[i + 5] +
              x[i + 6] + x[i + 7];
       x_thread[i] = x[i];
       x_thread[i + 1] = x[i + 1] / 8.0f;
@@ -1111,7 +1097,7 @@ inline U load_vector(const device T *x, thread U *x_thread) {
 
   else if (bits == 4) {
     for (int i = 0; i < values_per_thread; i += 4) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+      sum += U(x[i]) + x[i + 1] + x[i + 2] + x[i + 3];
       x_thread[i] = x[i];
       x_thread[i + 1] = x[i + 1] / 16.0f;
       x_thread[i + 2] = x[i + 2] / 256.0f;
@@ -1121,7 +1107,7 @@ inline U load_vector(const device T *x, thread U *x_thread) {
 
   else if (bits == 6) {
     for (int i = 0; i < values_per_thread; i += 4) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+      sum += U(x[i]) + x[i + 1] + x[i + 2] + x[i + 3];
       x_thread[i] = x[i];
       x_thread[i + 1] = x[i + 1] / 64.0f;
       x_thread[i + 2] = x[i + 2] / 16.0f;
@@ -1130,14 +1116,6 @@ inline U load_vector(const device T *x, thread U *x_thread) {
   }
 
   else if (bits == 8) {
-    for (int i = 0; i < values_per_thread; i++) {
-      sum += x[i];
-      x_thread[i] = x[i];
-    }
-  }
-
-  else if (bits == 40) {
-    // mxfp4: block size of 32, no special scaling needed for load_vector
     for (int i = 0; i < values_per_thread; i++) {
       sum += x[i];
       x_thread[i] = x[i];
@@ -1149,15 +1127,14 @@ inline U load_vector(const device T *x, thread U *x_thread) {
 
 template <typename T, typename U, int values_per_thread, int bits>
 inline U load_vector_safe(const device T *x, thread U *x_thread, int N) {
-  static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8 ||
-                    bits == 40,
-                "Template undefined for bits not in {2, 3, 4, 6, 8, 40}");
+  static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8,
+                "Template undefined for bits not in {2, 3, 4, 6, 8}");
 
   U sum = 0;
 
   if (bits == 2) {
     for (int i = 0; i < N; i += 4) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+      sum += U(x[i]) + x[i + 1] + x[i + 2] + x[i + 3];
       x_thread[i] = x[i];
       x_thread[i + 1] = x[i + 1] / 4.0f;
       x_thread[i + 2] = x[i + 2] / 16.0f;
@@ -1167,7 +1144,7 @@ inline U load_vector_safe(const device T *x, thread U *x_thread, int N) {
 
   else if (bits == 3) {
     for (int i = 0; i < N; i += 8) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3] + x[i + 4] + x[i + 5] +
+      sum += U(x[i]) + x[i + 1] + x[i + 2] + x[i + 3] + x[i + 4] + x[i + 5] +
              x[i + 6] + x[i + 7];
 
       x_thread[i] = x[i];
@@ -1183,7 +1160,7 @@ inline U load_vector_safe(const device T *x, thread U *x_thread, int N) {
 
   else if (bits == 4) {
     for (int i = 0; i < N; i += 4) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+      sum += U(x[i]) + x[i + 1] + x[i + 2] + x[i + 3];
       x_thread[i] = x[i];
       x_thread[i + 1] = x[i + 1] / 16.0f;
       x_thread[i + 2] = x[i + 2] / 256.0f;
@@ -1193,7 +1170,7 @@ inline U load_vector_safe(const device T *x, thread U *x_thread, int N) {
 
   else if (bits == 6) {
     for (int i = 0; i < N; i += 4) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+      sum += U(x[i]) + x[i + 1] + x[i + 2] + x[i + 3];
       x_thread[i] = x[i];
       x_thread[i + 1] = x[i + 1] / 64.0f;
       x_thread[i + 2] = x[i + 2] / 16.0f;
@@ -1202,14 +1179,6 @@ inline U load_vector_safe(const device T *x, thread U *x_thread, int N) {
   }
 
   else if (bits == 8) {
-    for (int i = 0; i < N; i++) {
-      sum += x[i];
-      x_thread[i] = x[i];
-    }
-  }
-
-  else if (bits == 40) {
-    // mxfp4: block size of 32, no special scaling needed for load_vector_safe
     for (int i = 0; i < N; i++) {
       sum += x[i];
       x_thread[i] = x[i];
@@ -1226,9 +1195,8 @@ inline U load_vector_safe(const device T *x, thread U *x_thread, int N) {
 template <typename U, int values_per_thread, int bits>
 inline U qdot(const device uint8_t *w, const thread U *x_thread, U scale,
               U bias, U sum) {
-  static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8 ||
-                    bits == 40,
-                "Template undefined for bits not in {2, 3, 4, 6, 8, 40}");
+  static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8,
+                "Template undefined for bits not in {2, 3, 4, 6, 8}");
 
   U accum = 0;
 
@@ -1294,26 +1262,14 @@ inline U qdot(const device uint8_t *w, const thread U *x_thread, U scale,
     }
   }
 
-  else if (bits == 40) {
-    // mxfp4: 4-bit FP4 weights, block size 32
-    // Each byte contains 2 FP4 values
-    for (int i = 0; i < values_per_thread; i += 2) {
-      uint8_t packed = w[i / 2];
-      U w0 = static_cast<U>(fp4_to_float(packed & 0x0f));
-      U w1 = static_cast<U>(fp4_to_float((packed >> 4) & 0x0f));
-      accum += x_thread[i] * w0 + x_thread[i + 1] * w1;
-    }
-  }
-
   return scale * accum + sum * bias;
 }
 
 template <typename U, int values_per_thread, int bits>
 inline U qdot_safe(const device uint8_t *w, const thread U *x_thread, U scale,
                    U bias, U sum, int N) {
-  static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8 ||
-                    bits == 40,
-                "Template undefined for bits not in {2, 3, 4, 6, 8, 40}");
+  static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8,
+                "Template undefined for bits not in {2, 3, 4, 6, 8}");
 
   U accum = 0;
 
@@ -1379,106 +1335,14 @@ inline U qdot_safe(const device uint8_t *w, const thread U *x_thread, U scale,
     }
   }
 
-  else if (bits == 40) {
-    // mxfp4: 4-bit FP4 weights, block size 32
-    // Each byte contains 2 FP4 values
-    for (int i = 0; i < N; i += 2) {
-      uint8_t packed = w[i / 2];
-      U w0 = static_cast<U>(fp4_to_float(packed & 0x0f));
-      U w1 = static_cast<U>(fp4_to_float((packed >> 4) & 0x0f));
-      accum += x_thread[i] * w0;
-      if (i + 1 < N) {
-        accum += x_thread[i + 1] * w1;
-      }
-    }
-  }
-
   return scale * accum + sum * bias;
-}
-
-template <typename U, int values_per_thread, int bits>
-inline void qouter(const thread uint8_t *w, U x, U scale, U bias,
-                   thread U *result) {
-  static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8 ||
-                    bits == 40,
-                "Template undefined for bits not in {2, 3, 4, 6, 8, 40}");
-
-  if (bits == 2) {
-    U s[4] = {scale, scale / 4.0f, scale / 16.0f, scale / 64.0f};
-    for (int i = 0; i < (values_per_thread / 4); i++) {
-      result[4 * i] += x * (s[0] * (w[i] & 0x03) + bias);
-      result[4 * i + 1] += x * (s[1] * (w[i] & 0x0c) + bias);
-      result[4 * i + 2] += x * (s[2] * (w[i] & 0x30) + bias);
-      result[4 * i + 3] += x * (s[3] * (w[i] & 0xc0) + bias);
-    }
-  }
-
-  else if (bits == 3) {
-    for (int i = 0; i < (values_per_thread / 8); i++) {
-      uint8_t w0 = w[3 * i];
-      uint8_t w1 = w[3 * i + 1];
-      uint8_t w2 = w[3 * i + 2];
-
-      result[8 * i] += x * ((w0 & 0x7) * scale + bias);
-      result[8 * i + 1] += x * (((w0 & 0x38) >> 3) * scale + bias);
-      result[8 * i + 2] +=
-          x * ((((w0 & 0xc0) >> 6) + ((w1 & 0x1) << 2)) * scale + bias);
-      result[8 * i + 3] += x * (((w1 & 0xe) >> 1) * scale + bias);
-      result[8 * i + 4] += x * (((w1 & 0x70) >> 4) * scale + bias);
-      result[8 * i + 5] +=
-          x * ((((w1 & 0x80) >> 7) + ((w2 & 0x3) << 1)) * scale + bias);
-      result[8 * i + 6] += x * (((w2 & 0x1c) >> 2) * scale + bias);
-      result[8 * i + 7] += x * (((w2 & 0xe0) >> 5) * scale + bias);
-    }
-  }
-
-  else if (bits == 4) {
-    U s[2] = {scale, scale / 16.0f};
-    for (int i = 0; i < (values_per_thread / 2); i++) {
-      result[2 * i] += x * (s[0] * (w[i] & 0x0f) + bias);
-      result[2 * i + 1] += x * (s[1] * (w[i] & 0xf0) + bias);
-    }
-
-  } else if (bits == 6) {
-    for (int i = 0; i < (values_per_thread / 4); i++) {
-      uint8_t w0 = w[3 * i];
-      uint8_t w1 = w[3 * i + 1];
-      uint8_t w2 = w[3 * i + 2];
-
-      result[4 * i] += x * ((w0 & 0x3f) * scale + bias);
-      result[4 * i + 1] +=
-          x * ((((w0 >> 6) & 0x03) + ((w1 & 0x0f) << 2)) * scale + bias);
-      result[4 * i + 2] +=
-          x * ((((w1 >> 4) & 0x0f) + ((w2 & 0x03) << 4)) * scale + bias);
-      result[4 * i + 3] += x * (((w2 >> 2) & 0x3f) * scale + bias);
-    }
-  }
-
-  else if (bits == 8) {
-    for (int i = 0; i < values_per_thread; i++) {
-      result[i] += x * (scale * w[i] + bias);
-    }
-  }
-
-  else if (bits == 40) {
-    // mxfp4: 4-bit FP4 weights, block size 32
-    // Each byte contains 2 FP4 values
-    for (int i = 0; i < values_per_thread; i += 2) {
-      uint8_t packed = w[i / 2];
-      U w0 = static_cast<U>(fp4_to_float(packed & 0x0f));
-      U w1 = static_cast<U>(fp4_to_float((packed >> 4) & 0x0f));
-      result[i] += x * (scale * w0);     // No bias for mxfp4
-      result[i + 1] += x * (scale * w1); // No bias for mxfp4
-    }
-  }
 }
 
 template <typename U, int N, int bits>
 inline void dequantize(const device uint8_t *w, U scale, U bias,
                        threadgroup U *w_local) {
-  static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8 ||
-                    bits == 40,
-                "Template undefined for bits not in {2, 3, 4, 6, 8, 40}");
+  static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8,
+                "Template undefined for bits not in {2, 3, 4, 6, 8}");
 
   if (bits == 2) {
     U s[4] = {scale, scale / static_cast<U>(4.0f),
@@ -1532,22 +1396,6 @@ inline void dequantize(const device uint8_t *w, U scale, U bias,
       w_local[i] = scale * w[i] + bias;
     }
   }
-
-  else if (bits == 40) {
-    // mxfp4: 4-bit FP4 weights, block size 32
-    // Each byte contains 2 FP4 values
-    for (int i = 0; i < N; i += 2) {
-      uint8_t packed = w[i / 2];
-      w_local[i] =
-          scale *
-          static_cast<U>(fp4_to_float(packed & 0x0f)); // No bias for mxfp4
-      if (i + 1 < N) {
-        w_local[i + 1] =
-            scale * static_cast<U>(fp4_to_float((packed >> 4) &
-                                                0x0f)); // No bias for mxfp4
-      }
-    }
-  }
 }
 
 template <typename T, short BROWS, short BCOLS, short dst_ld,
@@ -1557,13 +1405,11 @@ struct QuantizedBlockLoader {
                 "The group size should be larger than the columns");
   static_assert(group_size % BCOLS == 0,
                 "The group size should be divisible by the columns");
-  static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8 ||
-                    bits == 40,
-                "Template undefined for bits not in {2, 3, 4, 6, 8, 40}");
+  static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8,
+                "Template undefined for bits not in {2, 3, 4, 6, 8}");
 
   MLX_MTL_CONST short pack_factor = bits == 3    ? 8
                                     : bits == 6  ? 4
-                                    : bits == 40 ? 2
                                                  : 8 / bits;
   MLX_MTL_CONST short bytes_per_pack = (bits == 3 || bits == 6) ? 3 : 1;
   MLX_MTL_CONST short BCOLS_PACKED = BCOLS / pack_factor;
@@ -1609,8 +1455,8 @@ struct QuantizedBlockLoader {
       return;
     }
 
-    T scale = load_scale<T, T, bits>(scales);
-    T bias = bits == 40 ? T(0) : *biases; // No bias for mxfp4
+    T scale = *scales;
+    T bias = *biases;
     for (int i = 0; i < n_reads; i++) {
       dequantize<T, pack_factor, bits>(src + i * bytes_per_pack, scale, bias,
                                        dst + i * pack_factor);
@@ -1636,8 +1482,8 @@ struct QuantizedBlockLoader {
       return;
     }
 
-    T scale = load_scale<T, T, bits>(scales);
-    T bias = bits == 40 ? T(0) : *biases; // No bias for mxfp4
+    T scale = *scales;
+    T bias = *biases;
     for (int i = 0; i < n_reads; i++) {
       dequantize<T, pack_factor, bits>(
           (device uint8_t *)(src + i * bytes_per_pack), scale, bias,
@@ -1675,7 +1521,7 @@ METAL_FUNC void qmv_quad_impl(const device uint32_t *w, const device T *scales,
                               uint quad_gid [[quadgroup_index_in_threadgroup]],
                               uint quad_lid [[thread_index_in_quadgroup]]) {
   constexpr int quads_per_simd = SIMD_SIZE / QUAD_SIZE;
-  constexpr int pack_factor = bits == 40 ? 2 : 32 / bits;
+  constexpr int pack_factor = 32 / bits;
   constexpr int values_per_thread = D / QUAD_SIZE;
   constexpr int packs_per_thread = values_per_thread / pack_factor;
   constexpr int scale_step_per_thread = group_size / values_per_thread;
@@ -1705,8 +1551,8 @@ METAL_FUNC void qmv_quad_impl(const device uint32_t *w, const device T *scales,
     const device T *sl = scales + row * in_vec_size_g * quads_per_simd;
     const device T *bl = biases + row * in_vec_size_g * quads_per_simd;
 
-    U s = load_scale<U, T, bits>(sl);
-    U b = bits == 40 ? U(0) : bl[0];
+    U s = *sl;
+    U b = bl[0];
     if (row * quads_per_simd + out_row < out_vec_size) {
       result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s, b, sum);
     }
@@ -1734,7 +1580,6 @@ METAL_FUNC void qmv_fast_impl(const device uint32_t *w, const device T *scales,
   constexpr int results_per_simdgroup = 4;
   constexpr int pack_factor = bits == 3    ? 8
                               : bits == 6  ? 4
-                              : bits == 40 ? 2
                                            : 32 / bits;
   constexpr int bytes_per_pack = power_of_2_bits ? 4 : 3;
   constexpr int values_per_thread = pack_factor * packs_per_thread;
@@ -1826,7 +1671,6 @@ METAL_FUNC void qmv_impl(const device uint32_t *w, const device T *scales,
   constexpr int packs_per_thread = 1;
   constexpr int pack_factor = bits == 3    ? 8
                               : bits == 6  ? 4
-                              : bits == 40 ? 2
                                            : 32 / bits;
   constexpr int bytes_per_pack = power_of_2_bits ? 4 : 3;
   constexpr int values_per_thread = pack_factor * packs_per_thread;
@@ -1860,12 +1704,13 @@ METAL_FUNC void qmv_impl(const device uint32_t *w, const device T *scales,
     biases += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
     x += tid.y * in_vec_size + simd_lid * values_per_thread;
     y += tid.y * out_vec_size + out_row;
+    const int rows = min(out_vec_size - out_row, results_per_simdgroup);
 
     int k = 0;
     for (; k < in_vec_size - block_size; k += block_size) {
       U sum = load_vector<T, U, values_per_thread, bits>(x, x_thread);
 
-      for (int row = 0; out_row + row < out_vec_size; row++) {
+      for (int row = 0; row < rows; row++) {
         auto wl = (const device uint8_t *)(ws + row * in_vec_size_w);
         const device T *sl = scales + row * in_vec_size_g;
         const device T *bl = biases + row * in_vec_size_g;
@@ -1888,7 +1733,7 @@ METAL_FUNC void qmv_impl(const device uint32_t *w, const device T *scales,
       U sum = load_vector_safe<T, U, values_per_thread, bits>(x, x_thread,
                                                               remaining);
 
-      for (int row = 0; out_row + row < out_vec_size; row++) {
+      for (int row = 0; row < rows; row++) {
         auto wl = (const device uint8_t *)(ws + row * in_vec_size_w);
         const device T *sl = scales + row * in_vec_size_g;
         const device T *bl = biases + row * in_vec_size_g;
@@ -1900,7 +1745,7 @@ METAL_FUNC void qmv_impl(const device uint32_t *w, const device T *scales,
       }
     }
 
-    for (int row = 0; out_row + row < out_vec_size; row++) {
+    for (int row = 0; row < rows; row++) {
       result[row] = simd_sum(result[row]);
       if (simd_lid == 0) {
         y[row] = static_cast<T>(result[row]);
@@ -1964,112 +1809,6 @@ METAL_FUNC void qmv_impl(const device uint32_t *w, const device T *scales,
   }
 }
 
-template <typename T, const int group_size, const int bits>
-METAL_FUNC void qvm_impl(const device uint32_t *w, const device T *scales,
-                         const device T *biases, const device T *x, device T *y,
-                         const int in_vec_size, const int out_vec_size,
-                         uint3 tid [[threadgroup_position_in_grid]],
-                         uint simd_gid [[simdgroup_index_in_threadgroup]],
-                         uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int power_of_2_bits = (bits & (bits - 1)) == 0;
-  constexpr int num_simdgroups = 2;
-  constexpr int pack_factor = bits == 3    ? 8
-                              : bits == 6  ? 4
-                              : bits == 40 ? 2
-                                           : 32 / bits;
-  constexpr int bytes_per_pack = power_of_2_bits ? 1 : 3;
-  constexpr int tn = 32 / pack_factor;
-  constexpr int block_size = SIMD_SIZE;
-
-  using W_T =
-      typename ConditionalType<power_of_2_bits, uint32_t, uint8_t>::type;
-  const device W_T *ws = (const device W_T *)w;
-
-  typedef float U;
-  typedef struct {
-    W_T wi[tn * bytes_per_pack];
-  } vec_w;
-
-  thread vec_w w_local;
-  thread U result[tn * pack_factor] = {0};
-  thread U scale = 1;
-  thread U bias = 0;
-  thread U x_local = 0;
-
-  // Adjust positions
-  const int out_vec_size_w = out_vec_size * bytes_per_pack / pack_factor;
-  const int out_vec_size_g = out_vec_size / group_size;
-  int out_col = pack_factor * tn * (tid.x * num_simdgroups + simd_gid);
-  ws += out_col * bytes_per_pack / pack_factor + simd_lid * out_vec_size_w;
-  scales += out_col / group_size + simd_lid * out_vec_size_g;
-  biases += out_col / group_size + simd_lid * out_vec_size_g;
-  x += tid.y * in_vec_size + simd_lid;
-  y += tid.y * out_vec_size + out_col;
-
-  if (out_col >= out_vec_size) {
-    return;
-  }
-
-  // Loop over in_vec in blocks of block_size
-  int remaining = in_vec_size % block_size;
-  if (remaining == 0) {
-    for (int i = 0; i < in_vec_size; i += block_size) {
-      x_local = *x;
-      scale = load_scale<U, T, bits>(scales);
-      bias = bits == 40 ? U(0) : *biases;
-      w_local = *((device vec_w *)ws);
-      qouter<U, tn * pack_factor, bits>((thread uint8_t *)&w_local, x_local,
-                                        scale, bias, result);
-
-      x += block_size;
-      scales += block_size * out_vec_size_g;
-      biases += block_size * out_vec_size_g;
-      ws += block_size * out_vec_size_w;
-    }
-  } else {
-    for (int i = block_size; i < in_vec_size; i += block_size) {
-      x_local = *x;
-      scale = load_scale<U, T, bits>(scales);
-      bias = bits == 40 ? U(0) : *biases;
-      w_local = *((device vec_w *)ws);
-
-      qouter<U, tn * pack_factor, bits>((thread uint8_t *)&w_local, x_local,
-                                        scale, bias, result);
-
-      x += block_size;
-      scales += block_size * out_vec_size_g;
-      biases += block_size * out_vec_size_g;
-      ws += block_size * out_vec_size_w;
-    }
-    if (static_cast<int>(simd_lid) < remaining) {
-      x_local = *x;
-      scale = load_scale<U, T, bits>(scales);
-      bias = bits == 40 ? U(0) : *biases;
-      w_local = *((device vec_w *)ws);
-    } else {
-      x_local = 0;
-      scale = 0;
-      bias = 0;
-    }
-    qouter<U, tn * pack_factor, bits>((thread uint8_t *)&w_local, x_local,
-                                      scale, bias, result);
-  }
-
-// Accumulate in the simdgroup
-#pragma clang loop unroll(full)
-  for (int k = 0; k < tn * pack_factor; k++) {
-    result[k] = simd_sum(result[k]);
-  }
-
-  // Store the result
-  if (simd_lid == 0) {
-#pragma clang loop unroll(full)
-    for (int k = 0; k < tn * pack_factor; k++) {
-      y[k] = static_cast<T>(result[k]);
-    }
-  }
-}
-
 template <typename T, const int group_size, const int bits,
           const bool aligned_N, const int BM = 32, const int BK = 32,
           const int BN = 32>
@@ -2091,7 +1830,6 @@ METAL_FUNC void qmm_t_impl(const device uint32_t *w, const device T *scales,
   constexpr int WN = 2;
   constexpr int pack_factor = bits == 3    ? 8
                               : bits == 6  ? 4
-                              : bits == 40 ? 2
                                            : 8 / bits;
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int bytes_per_pack = (bits == 3 || bits == 6) ? 3 : 1;
@@ -2232,7 +1970,6 @@ qmm_t_gate_up_impl(const device uint32_t *w_gate, const device T *scales_gate,
   constexpr int WN = 2;
   constexpr int pack_factor = bits == 3    ? 8
                               : bits == 6  ? 4
-                              : bits == 40 ? 2
                                            : 8 / bits;
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int bytes_per_pack = (bits == 3 || bits == 6) ? 3 : 1;
@@ -2379,7 +2116,6 @@ qmm_t_qkv(const device uint32_t *w_q [[buffer(0)]],
   constexpr int WN = 2;
   constexpr int pack_factor = bits == 3    ? 8
                               : bits == 6  ? 4
-                              : bits == 40 ? 2
                                            : 8 / bits;
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int bytes_per_pack = (bits == 3 || bits == 6) ? 3 : 1;
@@ -2470,158 +2206,6 @@ qmm_t_qkv(const device uint32_t *w_q [[buffer(0)]],
   }
 }
 
-template <typename T, const int group_size, const int bits, const int BM = 32,
-          const int BK = 32, const int BN = 32>
-METAL_FUNC void qmm_n_impl(const device uint32_t *w, const device T *scales,
-                           const device T *biases, const device T *x,
-                           device T *y, threadgroup T *Xs, threadgroup T *Ws,
-                           const constant int &K, const constant int &N,
-                           const constant int &M,
-                           uint3 tid [[threadgroup_position_in_grid]],
-                           uint lid [[thread_index_in_threadgroup]],
-                           uint simd_gid [[simdgroup_index_in_threadgroup]],
-                           uint simd_lid [[thread_index_in_simdgroup]]) {
-  static_assert(BK >= SIMD_SIZE, "BK should be larger than SIMD_SIZE");
-  static_assert(BK % SIMD_SIZE == 0, "BK should be divisible by SIMD_SIZE");
-
-  (void)lid;
-
-  constexpr int WM = 2;
-  constexpr int WN = 2;
-  constexpr int pack_factor = bits == 3    ? 8
-                              : bits == 6  ? 4
-                              : bits == 40 ? 2
-                                           : 8 / bits;
-  constexpr int BK_padded = (BK + 16 / sizeof(T));
-  constexpr int BN_padded = (BN + 16 / sizeof(T));
-  constexpr int power_of_2_bits = (bits & (bits - 1)) == 0;
-  constexpr int bytes_per_pack = power_of_2_bits ? 1 : 3;
-
-  // Instantiate the appropriate BlockMMA and Loader
-  using mma_t = mlx::steel::BlockMMA<T, T, BM, BN, BK, WM, WN, false, false,
-                                     BK_padded, BN_padded>;
-  using loader_x_t = mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1,
-                                             WM * WN * SIMD_SIZE, 1, 4>;
-  using loader_w_t =
-      QuantizedBlockLoader<T, BK, BN, BN_padded, 0, WM * WN * SIMD_SIZE,
-                           group_size, bits>;
-
-  auto wl = (const device uint8_t *)w;
-
-  const int y_row = tid.y * BM;
-  const int y_col = tid.x * BN;
-  // int64 stride math avoids 32-bit overflow on very large M*K / M*N
-  x += y_row * static_cast<int64_t>(K);
-  wl += y_col * bytes_per_pack / pack_factor;
-  scales += y_col / group_size;
-  biases += y_col / group_size;
-  y += y_row * static_cast<int64_t>(N) + y_col;
-
-  const short num_els = min(BM, M - y_row);
-  loader_x_t loader_x(x, K, Xs, simd_gid, simd_lid);
-  loader_w_t loader_w(wl, scales, biases, N, Ws, simd_gid, simd_lid);
-  mma_t mma_op(simd_gid, simd_lid);
-
-  if (num_els < BM) {
-    if ((K % BK) != 0) {
-      const int k_blocks = K / BK;
-      for (int k = 0; k < k_blocks; k++) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        loader_x.load_safe(short2(BK, num_els));
-        loader_w.load_unsafe();
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        mma_op.mma(Xs, Ws);
-        loader_x.next();
-        loader_w.next();
-      }
-      const short num_k = K - k_blocks * BK;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      loader_x.load_safe(short2(num_k, num_els));
-      loader_w.load_safe(short2(BN, num_k));
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      mma_op.mma(Xs, Ws);
-    } else {
-      for (int k = 0; k < K; k += BK) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        loader_x.load_safe(short2(BK, num_els));
-        loader_w.load_unsafe();
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        mma_op.mma(Xs, Ws);
-        loader_x.next();
-        loader_w.next();
-      }
-    }
-  } else {
-    if ((K % BK) != 0) {
-      const int k_blocks = K / BK;
-      for (int k = 0; k < k_blocks; k++) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        loader_x.load_unsafe();
-        loader_w.load_unsafe();
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        mma_op.mma(Xs, Ws);
-        loader_x.next();
-        loader_w.next();
-      }
-      const short num_k = K - k_blocks * BK;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      loader_x.load_safe(short2(num_k, BM));
-      loader_w.load_safe(short2(BN, num_k));
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      mma_op.mma(Xs, Ws);
-    } else {
-      for (int k = 0; k < K; k += BK) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        loader_x.load_unsafe();
-        loader_w.load_unsafe();
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        mma_op.mma(Xs, Ws);
-        loader_x.next();
-        loader_w.next();
-      }
-    }
-  }
-
-  // Store results to device memory
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (num_els < BM) {
-    mma_op.store_result_safe(y, N, short2(BN, num_els));
-  } else {
-    mma_op.store_result(y, N);
-  }
-}
-
-template <typename T>
-METAL_FUNC void adjust_matrix_offsets(
-    const device T *&x, const device uint32_t *&w, const device T *&scales,
-    const device T *&biases, device T *&y, int output_stride,
-    const constant int &x_batch_ndims, const constant int *x_shape,
-    const constant int64_t *x_strides, const constant int &w_batch_ndims,
-    const constant int *w_shape, const constant int64_t *w_strides,
-    const constant int64_t *s_strides, const constant int64_t *b_strides,
-    uint3 tid [[threadgroup_position_in_grid]]) {
-  // Set the input/output matrices
-  uint32_t x_idx = tid.z;
-  uint32_t w_idx = tid.z;
-  if (x_batch_ndims == 1) {
-    x += x_idx * x_strides[0];
-  } else {
-    x += elem_to_loc(x_idx, x_shape, x_strides, x_batch_ndims);
-  }
-  if (w_batch_ndims == 1) {
-    w += w_idx * w_strides[0];
-    scales += w_idx * s_strides[0];
-    biases += w_idx * b_strides[0];
-  } else {
-    ulong3 idx = elem_to_loc_broadcast(w_idx, w_shape, w_strides, s_strides,
-                                       b_strides, w_batch_ndims);
-    w += idx.x;
-    scales += idx.y;
-    biases += idx.z;
-  }
-  y += tid.z * output_stride;
-}
-
 template <typename T>
 METAL_FUNC void adjust_matrix_offsets(
     const device T *&x, const device uint32_t *&w, const device T *&scales,
@@ -2665,7 +2249,7 @@ METAL_FUNC void adjust_matrix_offsets(
   y += tid.z * output_stride;
 }
 
-template <typename T, int group_size, int bits, int D, bool batched>
+template <typename T, int group_size, int bits, int D>
 [[kernel]] void qmv_quad(const device uint32_t *w [[buffer(0)]],
                          const device T *scales [[buffer(1)]],
                          const device T *biases [[buffer(2)]],
@@ -2673,28 +2257,14 @@ template <typename T, int group_size, int bits, int D, bool batched>
                          device T *y [[buffer(4)]],
                          const constant int &in_vec_size [[buffer(5)]],
                          const constant int &out_vec_size [[buffer(6)]],
-                         const constant int &x_batch_ndims [[buffer(7)]],
-                         const constant int *x_shape [[buffer(8)]],
-                         const constant int64_t *x_strides [[buffer(9)]],
-                         const constant int &w_batch_ndims [[buffer(10)]],
-                         const constant int *w_shape [[buffer(11)]],
-                         const constant int64_t *w_strides [[buffer(12)]],
-                         const constant int64_t *s_strides [[buffer(13)]],
-                         const constant int64_t *b_strides [[buffer(14)]],
                          uint3 tid [[threadgroup_position_in_grid]],
                          uint quad_gid [[quadgroup_index_in_threadgroup]],
                          uint quad_lid [[thread_index_in_quadgroup]]) {
-  if (batched) {
-    int M = x_shape[x_batch_ndims];
-    adjust_matrix_offsets<T>(x, w, scales, biases, y, out_vec_size * M,
-                             x_batch_ndims, x_shape, x_strides, w_batch_ndims,
-                             w_shape, w_strides, s_strides, b_strides, tid);
-  }
   qmv_quad_impl<T, group_size, bits, D>(w, scales, biases, x, y, in_vec_size,
                                         out_vec_size, tid, quad_gid, quad_lid);
 }
 
-template <typename T, int group_size, int bits, bool batched>
+template <typename T, int group_size, int bits>
 [[kernel]] void qmv_fast(const device uint32_t *w [[buffer(0)]],
                          const device T *scales [[buffer(1)]],
                          const device T *biases [[buffer(2)]],
@@ -2702,118 +2272,29 @@ template <typename T, int group_size, int bits, bool batched>
                          device T *y [[buffer(4)]],
                          const constant int &in_vec_size [[buffer(5)]],
                          const constant int &out_vec_size [[buffer(6)]],
-                         const constant int &x_batch_ndims [[buffer(7)]],
-                         const constant int *x_shape [[buffer(8)]],
-                         const constant int64_t *x_strides [[buffer(9)]],
-                         const constant int &w_batch_ndims [[buffer(10)]],
-                         const constant int *w_shape [[buffer(11)]],
-                         const constant int64_t *w_strides [[buffer(12)]],
-                         const constant int64_t *s_strides [[buffer(13)]],
-                         const constant int64_t *b_strides [[buffer(14)]],
                          uint3 tid [[threadgroup_position_in_grid]],
                          uint simd_gid [[simdgroup_index_in_threadgroup]],
                          uint simd_lid [[thread_index_in_simdgroup]]) {
-  if (batched) {
-    int M = x_shape[x_batch_ndims];
-    adjust_matrix_offsets<T>(x, w, scales, biases, y, out_vec_size * M,
-                             x_batch_ndims, x_shape, x_strides, w_batch_ndims,
-                             w_shape, w_strides, s_strides, b_strides, tid);
-  }
   qmv_fast_impl<T, group_size, bits>(w, scales, biases, x, y, in_vec_size,
                                      out_vec_size, tid, simd_gid, simd_lid);
 }
 
-template <typename T, const int group_size, const int bits, bool batched>
+template <typename T, const int group_size, const int bits>
 [[kernel]] void qmv(const device uint32_t *w [[buffer(0)]],
                     const device T *scales [[buffer(1)]],
                     const device T *biases [[buffer(2)]],
                     const device T *x [[buffer(3)]], device T *y [[buffer(4)]],
                     const constant int &in_vec_size [[buffer(5)]],
                     const constant int &out_vec_size [[buffer(6)]],
-                    const constant int &x_batch_ndims [[buffer(7)]],
-                    const constant int *x_shape [[buffer(8)]],
-                    const constant int64_t *x_strides [[buffer(9)]],
-                    const constant int &w_batch_ndims [[buffer(10)]],
-                    const constant int *w_shape [[buffer(11)]],
-                    const constant int64_t *w_strides [[buffer(12)]],
-                    const constant int64_t *s_strides [[buffer(13)]],
-                    const constant int64_t *b_strides [[buffer(14)]],
                     uint3 tid [[threadgroup_position_in_grid]],
                     uint simd_gid [[simdgroup_index_in_threadgroup]],
                     uint simd_lid [[thread_index_in_simdgroup]]) {
-  if (batched) {
-    int M = x_shape[x_batch_ndims];
-    adjust_matrix_offsets<T>(x, w, scales, biases, y, out_vec_size * M,
-                             x_batch_ndims, x_shape, x_strides, w_batch_ndims,
-                             w_shape, w_strides, s_strides, b_strides, tid);
-  }
   qmv_impl<T, group_size, bits>(w, scales, biases, x, y, in_vec_size,
                                 out_vec_size, tid, simd_gid, simd_lid);
 }
 
-template <typename T, const int group_size, const int bits, bool batched>
-[[kernel]] void qvm(const device uint32_t *w [[buffer(0)]],
-                    const device T *scales [[buffer(1)]],
-                    const device T *biases [[buffer(2)]],
-                    const device T *x [[buffer(3)]], device T *y [[buffer(4)]],
-                    const constant int &in_vec_size [[buffer(5)]],
-                    const constant int &out_vec_size [[buffer(6)]],
-                    const constant int &x_batch_ndims [[buffer(7)]],
-                    const constant int *x_shape [[buffer(8)]],
-                    const constant int64_t *x_strides [[buffer(9)]],
-                    const constant int &w_batch_ndims [[buffer(10)]],
-                    const constant int *w_shape [[buffer(11)]],
-                    const constant int64_t *w_strides [[buffer(12)]],
-                    const constant int64_t *s_strides [[buffer(13)]],
-                    const constant int64_t *b_strides [[buffer(14)]],
-                    uint3 tid [[threadgroup_position_in_grid]],
-                    uint simd_gid [[simdgroup_index_in_threadgroup]],
-                    uint simd_lid [[thread_index_in_simdgroup]]) {
-  if (batched) {
-    int M = x_shape[x_batch_ndims];
-    adjust_matrix_offsets<T>(x, w, scales, biases, y, out_vec_size * M,
-                             x_batch_ndims, x_shape, x_strides, w_batch_ndims,
-                             w_shape, w_strides, s_strides, b_strides, tid);
-  }
-  qvm_impl<T, group_size, bits>(w, scales, biases, x, y, in_vec_size,
-                                out_vec_size, tid, simd_gid, simd_lid);
-}
-
-template <typename T, const int group_size, const int bits, int split_k = 32>
-[[kernel]] void qvm_split_k(const device uint32_t *w [[buffer(0)]],
-                            const device T *scales [[buffer(1)]],
-                            const device T *biases [[buffer(2)]],
-                            const device T *x [[buffer(3)]],
-                            device T *y [[buffer(4)]],
-                            const constant int &in_vec_size [[buffer(5)]],
-                            const constant int &out_vec_size [[buffer(6)]],
-                            const constant int &x_batch_ndims [[buffer(7)]],
-                            const constant int *x_shape [[buffer(8)]],
-                            const constant int64_t *x_strides [[buffer(9)]],
-                            const constant int &w_batch_ndims [[buffer(10)]],
-                            const constant int *w_shape [[buffer(11)]],
-                            const constant int64_t *w_strides [[buffer(12)]],
-                            const constant int64_t *s_strides [[buffer(13)]],
-                            const constant int64_t *b_strides [[buffer(14)]],
-                            const constant int &final_block_size [[buffer(15)]],
-                            uint3 tid [[threadgroup_position_in_grid]],
-                            uint simd_gid [[simdgroup_index_in_threadgroup]],
-                            uint simd_lid [[thread_index_in_simdgroup]]) {
-  int M = x_shape[x_batch_ndims];
-  adjust_matrix_offsets<T>(x, w, scales, biases, y, out_vec_size * M,
-                           x_batch_ndims, x_shape, x_strides, w_batch_ndims,
-                           w_shape, w_strides, s_strides, b_strides, tid);
-
-  // When (in_vec_size % split_k != 0) the final block needs to be smaller
-  int in_vec_size_adj =
-      tid.z % split_k == split_k - 1 ? final_block_size : in_vec_size;
-
-  qvm_impl<T, group_size, bits>(w, scales, biases, x, y, in_vec_size_adj,
-                                out_vec_size, tid, simd_gid, simd_lid);
-}
-
 template <typename T, const int group_size, const int bits,
-          const bool aligned_N, const bool batched, const int BM = 32,
+          const bool aligned_N, const int BM = 32,
           const int BK = 32, const int BN = 32>
 [[kernel]] void
 qmm_t(const device uint32_t *w [[buffer(0)]],
@@ -2821,14 +2302,6 @@ qmm_t(const device uint32_t *w [[buffer(0)]],
       const device T *biases [[buffer(2)]], const device T *x [[buffer(3)]],
       device T *y [[buffer(4)]], const constant int &K [[buffer(5)]],
       const constant int &N [[buffer(6)]], const constant int &M [[buffer(7)]],
-      const constant int &x_batch_ndims [[buffer(8)]],
-      const constant int *x_shape [[buffer(9)]],
-      const constant int64_t *x_strides [[buffer(10)]],
-      const constant int &w_batch_ndims [[buffer(11)]],
-      const constant int *w_shape [[buffer(12)]],
-      const constant int64_t *w_strides [[buffer(13)]],
-      const constant int64_t *s_strides [[buffer(14)]],
-      const constant int64_t *b_strides [[buffer(15)]],
       uint3 tid [[threadgroup_position_in_grid]],
       uint lid [[thread_index_in_threadgroup]],
       uint simd_gid [[simdgroup_index_in_threadgroup]],
@@ -2840,11 +2313,6 @@ qmm_t(const device uint32_t *w [[buffer(0)]],
   threadgroup T Xs[BM * BK_padded];
   threadgroup T Ws[BN * BK_padded];
 
-  if (batched) {
-    adjust_matrix_offsets<T>(x, w, scales, biases, y, M * N, x_batch_ndims,
-                             x_shape, x_strides, w_batch_ndims, w_shape,
-                             w_strides, s_strides, b_strides, tid);
-  }
   qmm_t_impl<T, group_size, bits, aligned_N, BM, BK, BN>(
       w, scales, biases, x, y, Xs, Ws, K, N, M, K, tid, lid, simd_gid,
       simd_lid);
@@ -2872,7 +2340,6 @@ template <typename T, const int group_size, const int bits,
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int pack_factor = bits == 3    ? 8
                               : bits == 6  ? 4
-                              : bits == 40 ? 2
                                            : 8 / bits;
   constexpr int bytes_per_pack = (bits == 3 || bits == 6) ? 3 : 1;
 
@@ -2891,44 +2358,6 @@ template <typename T, const int group_size, const int bits,
   qmm_t_impl<T, group_size, bits, aligned_N, BM, BK, BN>(
       (const device uint32_t *)wl, scales, biases, x, y, Xs, Ws, K, N, M,
       k_partition_size, tid, lid, simd_gid, simd_lid);
-}
-
-template <typename T, const int group_size, const int bits, const bool batched,
-          const int BM = 32, const int BK = 32, const int BN = 32>
-[[kernel]] void
-qmm_n(const device uint32_t *w [[buffer(0)]],
-      const device T *scales [[buffer(1)]],
-      const device T *biases [[buffer(2)]], const device T *x [[buffer(3)]],
-      device T *y [[buffer(4)]], const constant int &K [[buffer(5)]],
-      const constant int &N [[buffer(6)]], const constant int &M [[buffer(7)]],
-      const constant int &x_batch_ndims [[buffer(8)]],
-      const constant int *x_shape [[buffer(9)]],
-      const constant int64_t *x_strides [[buffer(10)]],
-      const constant int &w_batch_ndims [[buffer(11)]],
-      const constant int *w_shape [[buffer(12)]],
-      const constant int64_t *w_strides [[buffer(13)]],
-      const constant int64_t *s_strides [[buffer(14)]],
-      const constant int64_t *b_strides [[buffer(15)]],
-      uint3 tid [[threadgroup_position_in_grid]],
-      uint lid [[thread_index_in_threadgroup]],
-      uint simd_gid [[simdgroup_index_in_threadgroup]],
-      uint simd_lid [[thread_index_in_simdgroup]]) {
-  (void)lid;
-
-  constexpr int BK_padded = (BK + 16 / sizeof(T));
-  constexpr int BN_padded = (BN + 16 / sizeof(T));
-
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BK * BN_padded];
-
-  if (batched) {
-    adjust_matrix_offsets<T>(x, w, scales, biases, y, M * N, x_batch_ndims,
-                             x_shape, x_strides, w_batch_ndims, w_shape,
-                             w_strides, s_strides, b_strides, tid);
-  }
-
-  qmm_n_impl<T, group_size, bits, BM, BK, BN>(
-      w, scales, biases, x, y, Xs, Ws, K, N, M, tid, lid, simd_gid, simd_lid);
 }
 
 template <typename T, int group_size, int bits>
@@ -3000,492 +2429,6 @@ bs_qmv(const device uint32_t *w [[buffer(0)]],
                                 out_vec_size, tid, simd_gid, simd_lid);
 }
 
-template <typename T, int group_size, int bits>
-[[kernel]] void
-bs_qvm(const device uint32_t *w [[buffer(0)]],
-       const device T *scales [[buffer(1)]],
-       const device T *biases [[buffer(2)]], const device T *x [[buffer(3)]],
-       device T *y [[buffer(4)]], const constant int &in_vec_size [[buffer(5)]],
-       const constant int &out_vec_size [[buffer(6)]],
-       const constant int &x_batch_ndims [[buffer(7)]],
-       const constant int *x_shape [[buffer(8)]],
-       const constant int64_t *x_strides [[buffer(9)]],
-       const constant int &w_batch_ndims [[buffer(10)]],
-       const constant int *w_shape [[buffer(11)]],
-       const constant int64_t *w_strides [[buffer(12)]],
-       const constant int64_t *s_strides [[buffer(13)]],
-       const constant int64_t *b_strides [[buffer(14)]],
-       const constant int &batch_ndims [[buffer(15)]],
-       const constant int *batch_shape [[buffer(16)]],
-       const device uint32_t *lhs_indices [[buffer(17)]],
-       const device uint32_t *rhs_indices [[buffer(18)]],
-       const constant int64_t *lhs_strides [[buffer(19)]],
-       const constant int64_t *rhs_strides [[buffer(20)]],
-       uint3 tid [[threadgroup_position_in_grid]],
-       uint simd_gid [[simdgroup_index_in_threadgroup]],
-       uint simd_lid [[thread_index_in_simdgroup]]) {
-  int M = x_shape[x_batch_ndims];
-  adjust_matrix_offsets<T>(x, w, scales, biases, lhs_indices, rhs_indices, y,
-                           out_vec_size * M, batch_ndims, batch_shape,
-                           lhs_strides, rhs_strides, x_batch_ndims, x_shape,
-                           x_strides, w_batch_ndims, w_shape, w_strides,
-                           s_strides, b_strides, tid);
-  qvm_impl<T, group_size, bits>(w, scales, biases, x, y, in_vec_size,
-                                out_vec_size, tid, simd_gid, simd_lid);
-}
-
-// MLX-ported K-loop helpers for tiled GEMM. Shared by the gather_qmm_rhs kernel.
-template <typename T, typename mma_t, typename loader_a_t, typename loader_b_t>
-METAL_FUNC void gemm_loop_aligned(threadgroup T *As, threadgroup T *Bs,
-                                  thread mma_t &mma_op,
-                                  thread loader_a_t &loader_a,
-                                  thread loader_b_t &loader_b,
-                                  const int k_iterations) {
-  for (int k = 0; k < k_iterations; k++) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    loader_a.load_unsafe();
-    loader_b.load_unsafe();
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    mma_op.mma(As, Bs);
-    loader_a.next();
-    loader_b.next();
-  }
-}
-
-template <bool rows_aligned, bool cols_aligned, bool transpose, typename T,
-          typename mma_t, typename loader_a_t, typename loader_b_t>
-METAL_FUNC void
-gemm_loop_unaligned(threadgroup T *As, threadgroup T *Bs, thread mma_t &mma_op,
-                    thread loader_a_t &loader_a, thread loader_b_t &loader_b,
-                    const int k_iterations, const short tgp_bm,
-                    const short tgp_bn, const short tgp_bk) {
-  for (int k = 0; k < k_iterations; k++) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (rows_aligned) {
-      loader_a.load_unsafe();
-    } else {
-      loader_a.load_safe(short2(tgp_bk, tgp_bm));
-    }
-    if (cols_aligned) {
-      loader_b.load_unsafe();
-    } else {
-      loader_b.load_safe(transpose ? short2(tgp_bk, tgp_bn)
-                                   : short2(tgp_bn, tgp_bk));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    mma_op.mma(As, Bs);
-    loader_a.next();
-    loader_b.next();
-  }
-}
-
-template <typename T, typename mma_t, typename loader_a_t, typename loader_b_t>
-METAL_FUNC void gemm_loop_finalize(threadgroup T *As, threadgroup T *Bs,
-                                   thread mma_t &mma_op,
-                                   thread loader_a_t &loader_a,
-                                   thread loader_b_t &loader_b,
-                                   const short2 tile_a, const short2 tile_b) {
-  loader_a.load_safe(tile_a);
-  loader_b.load_safe(tile_b);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  mma_op.mma(As, Bs);
-}
-
-// Sorted-MoE tiled grouped GEMM: x rows are pre-sorted by expert id so that
-// each BM-row tile covers at most a handful of expert runs. For each run inside
-// the tile we materialize one BlockMMA against the run's expert weights and
-// store either the full result (run == BM) or a slice. transpose=true means
-// w is laid out as [N, K] (the AFQ matmul `transpose` flag, matching MLX).
-template <typename T, int group_size, int bits, int BM, int BN, int BK, int WM,
-          int WN, bool transpose, bool align_M, bool align_N, bool align_K>
-[[kernel]] void affine_gather_qmm_rhs(
-    const device T *x [[buffer(0)]],
-    const device uint32_t *w [[buffer(1)]],
-    const device T *scales [[buffer(2)]],
-    const device T *biases [[buffer(3)]],
-    const device uint32_t *indices [[buffer(4)]],
-    device T *y [[buffer(5)]], const constant int &M [[buffer(6)]],
-    const constant int &N [[buffer(7)]], const constant int &K [[buffer(8)]],
-    uint3 tid [[threadgroup_position_in_grid]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint simd_lane_id [[thread_index_in_simdgroup]]) {
-  constexpr int pack_factor = bits == 3    ? 8
-                              : bits == 6  ? 4
-                              : bits == 40 ? 2
-                                           : 8 / bits;
-  constexpr int bytes_per_pack = (bits == 3 || bits == 6) ? 3 : 1;
-  constexpr int BK_padded = (BK + 16 / sizeof(T));
-  constexpr int BN_padded = (BN + 16 / sizeof(T));
-
-  using mma_t =
-      mlx::steel::BlockMMA<T, T, BM, BN, BK, WM, WN, false, transpose,
-                           BK_padded, transpose ? BK_padded : BN_padded>;
-  using loader_x_t =
-      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
-  using loader_w_t =
-      QuantizedBlockLoader<T, transpose ? BN : BK, transpose ? BK : BN,
-                           transpose ? BK_padded : BN_padded, transpose,
-                           WM * WN * SIMD_SIZE, group_size, bits>;
-
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[transpose ? BN * BK_padded : BK * BN_padded];
-
-  const int K_w = K * bytes_per_pack / pack_factor;
-  const int K_g = K / group_size;
-  const int N_w = N * bytes_per_pack / pack_factor;
-  const int N_g = N / group_size;
-  const int K_it = K / BK;
-  const size_t stride_w = transpose ? size_t(N) * K_w : size_t(K) * N_w;
-  const size_t stride_s = transpose ? size_t(N) * K_g : size_t(K) * N_g;
-  const int y_row = tid.y * BM;
-  const int y_col = tid.x * BN;
-  const size_t y_row_long = size_t(y_row);
-  const size_t y_col_long = size_t(y_col);
-
-  const short tgp_bm = align_M ? BM : short(min(BM, M - y_row));
-  const short tgp_bn = align_N ? BN : short(min(BN, N - y_col));
-
-  const int k_remain = K - K_it * BK;
-  const short2 tile_x = short2(k_remain, tgp_bm);
-  const short2 tile_w =
-      transpose ? short2(k_remain, tgp_bn) : short2(tgp_bn, k_remain);
-
-  auto wl = (const device uint8_t *)w;
-  x += y_row_long * K;
-  y += y_row_long * N + y_col_long;
-  wl += transpose ? y_col_long * K_w : y_col * bytes_per_pack / pack_factor;
-  scales += transpose ? y_col_long * K_g : y_col / group_size;
-  biases += transpose ? y_col_long * K_g : y_col / group_size;
-
-  uint32_t index;
-  short offset;
-  uint32_t index_next = indices[y_row];
-  short offset_next = 0;
-  int n = 0;
-  while (n < tgp_bm) {
-    n++;
-    offset = offset_next;
-    index = index_next;
-    offset_next = tgp_bm;
-    for (; n < tgp_bm; n++) {
-      if (indices[y_row + n] != index) {
-        offset_next = n;
-        index_next = indices[y_row + n];
-        break;
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_none);
-
-    thread mma_t mma_op(simd_group_id, simd_lane_id);
-    thread loader_x_t loader_x(x, K, Xs, simd_group_id, simd_lane_id);
-    thread loader_w_t loader_w(
-        wl + index * stride_w, scales + index * stride_s,
-        biases + index * stride_s, transpose ? K : N, Ws, simd_group_id,
-        simd_lane_id);
-
-    if (align_M && align_N) {
-      gemm_loop_aligned(Xs, Ws, mma_op, loader_x, loader_w, K_it);
-      if (!align_K) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
-      }
-      if (offset_next - offset == BM) {
-        mma_op.store_result(y, N);
-      } else {
-        mma_op.store_result_slice(y, N, short2(0, offset),
-                                  short2(BN, offset_next));
-      }
-    } else {
-      if ((align_M || tgp_bm == BM) && (align_N || tgp_bn == BN)) {
-        gemm_loop_aligned(Xs, Ws, mma_op, loader_x, loader_w, K_it);
-        if (!align_K) {
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-          gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x,
-                             tile_w);
-        }
-        if (offset_next - offset == BM) {
-          mma_op.store_result(y, N);
-        } else {
-          mma_op.store_result_slice(y, N, short2(0, offset),
-                                    short2(BN, offset_next));
-        }
-      } else if (align_N || tgp_bn == BN) {
-        gemm_loop_unaligned<false, true, transpose>(
-            Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-        if (!align_K) {
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-          gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x,
-                             tile_w);
-        }
-        mma_op.store_result_slice(y, N, short2(0, offset),
-                                  short2(BN, offset_next));
-      } else if (align_M || tgp_bm == BM) {
-        gemm_loop_unaligned<true, false, transpose>(
-            Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-        if (!align_K) {
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-          gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x,
-                             tile_w);
-        }
-        mma_op.store_result_slice(y, N, short2(0, offset),
-                                  short2(tgp_bn, offset_next));
-      } else {
-        gemm_loop_unaligned<false, false, transpose>(
-            Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-        if (!align_K) {
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-          gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x,
-                             tile_w);
-        }
-        mma_op.store_result_slice(y, N, short2(0, offset),
-                                  short2(tgp_bn, offset_next));
-      }
-    }
-  }
-}
-
-// Fused gate+up variant of `affine_gather_qmm_rhs`. Reads x once, runs two
-// MMAs per K-iter (gate and up sharing Xs in threadgroup mem, Ws reloaded
-// between the two), and writes a single tensor `y = activation(gate) * up`.
-// Saves one matmul launch + the intermediate gate buffer vs running gate and
-// up separately.
-template <typename T, int group_size, int bits, int ACT, int BM, int BN, int BK,
-          int WM, int WN, bool align_M, bool align_N, bool align_K>
-[[kernel]] void affine_gather_qmm_rhs_gate_up(
-    const device T *x [[buffer(0)]],
-    const device uint32_t *w_gate [[buffer(1)]],
-    const device T *scales_gate [[buffer(2)]],
-    const device T *biases_gate [[buffer(3)]],
-    const device uint32_t *w_up [[buffer(4)]],
-    const device T *scales_up [[buffer(5)]],
-    const device T *biases_up [[buffer(6)]],
-    const device uint32_t *indices [[buffer(7)]],
-    device T *y [[buffer(8)]], const constant int &M [[buffer(9)]],
-    const constant int &N [[buffer(10)]], const constant int &K [[buffer(11)]],
-    uint3 tid [[threadgroup_position_in_grid]],
-    uint simd_group_id [[simdgroup_index_in_threadgroup]],
-    uint simd_lane_id [[thread_index_in_simdgroup]]) {
-  constexpr int pack_factor = bits == 3    ? 8
-                              : bits == 6  ? 4
-                              : bits == 40 ? 2
-                                           : 8 / bits;
-  constexpr int bytes_per_pack = (bits == 3 || bits == 6) ? 3 : 1;
-  constexpr int BK_padded = (BK + 16 / sizeof(T));
-
-  using mma_t = mlx::steel::BlockMMA<T, T, BM, BN, BK, WM, WN, false, true,
-                                     BK_padded, BK_padded>;
-  using loader_x_t =
-      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
-  using loader_w_t =
-      QuantizedBlockLoader<T, BN, BK, BK_padded, 1, WM * WN * SIMD_SIZE,
-                           group_size, bits>;
-
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BN * BK_padded];
-
-  const int K_w = K * bytes_per_pack / pack_factor;
-  const int K_g = K / group_size;
-  const int K_it = K / BK;
-  const size_t stride_w = size_t(N) * K_w;
-  const size_t stride_s = size_t(N) * K_g;
-  const int y_row = tid.y * BM;
-  const int y_col = tid.x * BN;
-  const size_t y_row_long = size_t(y_row);
-  const size_t y_col_long = size_t(y_col);
-
-  const short tgp_bm = align_M ? BM : short(min(BM, M - y_row));
-  const short tgp_bn = align_N ? BN : short(min(BN, N - y_col));
-
-  const int k_remain = K - K_it * BK;
-  const short2 tile_x = short2(k_remain, tgp_bm);
-  const short2 tile_w = short2(k_remain, tgp_bn);
-
-  auto gwl = (const device uint8_t *)w_gate;
-  auto uwl = (const device uint8_t *)w_up;
-  x += y_row_long * K;
-  y += y_row_long * N + y_col_long;
-  gwl += y_col_long * K_w;
-  uwl += y_col_long * K_w;
-  scales_gate += y_col_long * K_g;
-  biases_gate += y_col_long * K_g;
-  scales_up += y_col_long * K_g;
-  biases_up += y_col_long * K_g;
-
-  uint32_t index;
-  short offset;
-  uint32_t index_next = indices[y_row];
-  short offset_next = 0;
-  int n = 0;
-  while (n < tgp_bm) {
-    n++;
-    offset = offset_next;
-    index = index_next;
-    offset_next = tgp_bm;
-    for (; n < tgp_bm; n++) {
-      if (indices[y_row + n] != index) {
-        offset_next = n;
-        index_next = indices[y_row + n];
-        break;
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_none);
-
-    thread mma_t mma_gate(simd_group_id, simd_lane_id);
-    thread mma_t mma_up(simd_group_id, simd_lane_id);
-
-    thread loader_x_t loader_x(x, K, Xs, simd_group_id, simd_lane_id);
-    thread loader_w_t loader_g(
-        gwl + index * stride_w, scales_gate + index * stride_s,
-        biases_gate + index * stride_s, K, Ws, simd_group_id, simd_lane_id);
-    thread loader_w_t loader_u(
-        uwl + index * stride_w, scales_up + index * stride_s,
-        biases_up + index * stride_s, K, Ws, simd_group_id, simd_lane_id);
-
-    const bool m_full = align_M || tgp_bm == BM;
-    const bool n_full = align_N || tgp_bn == BN;
-    for (int k = 0; k < K_it; ++k) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (m_full) {
-        loader_x.load_unsafe();
-      } else {
-        loader_x.load_safe(short2(BK, tgp_bm));
-      }
-      if (n_full) {
-        loader_g.load_unsafe();
-      } else {
-        loader_g.load_safe(short2(BK, tgp_bn));
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      mma_gate.mma(Xs, Ws);
-
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (n_full) {
-        loader_u.load_unsafe();
-      } else {
-        loader_u.load_safe(short2(BK, tgp_bn));
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      mma_up.mma(Xs, Ws);
-
-      loader_x.next();
-      loader_g.next();
-      loader_u.next();
-    }
-    if (!align_K) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      loader_x.load_safe(tile_x);
-      loader_g.load_safe(tile_w);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      mma_gate.mma(Xs, Ws);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      loader_u.load_safe(tile_w);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      mma_up.mma(Xs, Ws);
-    }
-
-    for (short i = 0; i < decltype(mma_gate.Ctile)::kElemsPerTile; ++i) {
-      float g = static_cast<float>(mma_gate.Ctile.elems()[i]);
-      float u = static_cast<float>(mma_up.Ctile.elems()[i]);
-      mma_gate.Ctile.elems()[i] =
-          static_cast<T>(fused_glu_activation<ACT>(g) * u);
-    }
-
-    if (offset_next - offset == BM && n_full) {
-      mma_gate.store_result(y, N);
-    } else {
-      mma_gate.store_result_slice(y, N, short2(0, offset),
-                                  short2(n_full ? BN : tgp_bn, offset_next));
-    }
-  }
-}
-
-template <typename T, const int group_size, const int bits,
-          const bool aligned_N, const int BM = 32, const int BK = 32,
-          const int BN = 32>
-[[kernel]] void
-bs_qmm_t(const device uint32_t *w [[buffer(0)]],
-         const device T *scales [[buffer(1)]],
-         const device T *biases [[buffer(2)]], const device T *x [[buffer(3)]],
-         device T *y [[buffer(4)]], const constant int &K [[buffer(5)]],
-         const constant int &N [[buffer(6)]],
-         const constant int &M [[buffer(7)]],
-         const constant int &x_batch_ndims [[buffer(8)]],
-         const constant int *x_shape [[buffer(9)]],
-         const constant int64_t *x_strides [[buffer(10)]],
-         const constant int &w_batch_ndims [[buffer(11)]],
-         const constant int *w_shape [[buffer(12)]],
-         const constant int64_t *w_strides [[buffer(13)]],
-         const constant int64_t *s_strides [[buffer(14)]],
-         const constant int64_t *b_strides [[buffer(15)]],
-         const constant int &batch_ndims [[buffer(16)]],
-         const constant int *batch_shape [[buffer(17)]],
-         const device uint32_t *lhs_indices [[buffer(18)]],
-         const device uint32_t *rhs_indices [[buffer(19)]],
-         const constant int64_t *lhs_strides [[buffer(20)]],
-         const constant int64_t *rhs_strides [[buffer(21)]],
-         uint3 tid [[threadgroup_position_in_grid]],
-         uint lid [[thread_index_in_threadgroup]],
-         uint simd_gid [[simdgroup_index_in_threadgroup]],
-         uint simd_lid [[thread_index_in_simdgroup]]) {
-  (void)lid;
-
-  constexpr int BK_padded = (BK + 16 / sizeof(T));
-
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BN * BK_padded];
-
-  adjust_matrix_offsets<T>(
-      x, w, scales, biases, lhs_indices, rhs_indices, y, M * N, batch_ndims,
-      batch_shape, lhs_strides, rhs_strides, x_batch_ndims, x_shape, x_strides,
-      w_batch_ndims, w_shape, w_strides, s_strides, b_strides, tid);
-  qmm_t_impl<T, group_size, bits, aligned_N, BM, BK, BN>(
-      w, scales, biases, x, y, Xs, Ws, K, N, M, K, tid, lid, simd_gid,
-      simd_lid);
-}
-
-template <typename T, const int group_size, const int bits, const int BM = 32,
-          const int BK = 32, const int BN = 32>
-[[kernel]] void
-bs_qmm_n(const device uint32_t *w [[buffer(0)]],
-         const device T *scales [[buffer(1)]],
-         const device T *biases [[buffer(2)]], const device T *x [[buffer(3)]],
-         device T *y [[buffer(4)]], const constant int &K [[buffer(5)]],
-         const constant int &N [[buffer(6)]],
-         const constant int &M [[buffer(7)]],
-         const constant int &x_batch_ndims [[buffer(8)]],
-         const constant int *x_shape [[buffer(9)]],
-         const constant int64_t *x_strides [[buffer(10)]],
-         const constant int &w_batch_ndims [[buffer(11)]],
-         const constant int *w_shape [[buffer(12)]],
-         const constant int64_t *w_strides [[buffer(13)]],
-         const constant int64_t *s_strides [[buffer(14)]],
-         const constant int64_t *b_strides [[buffer(15)]],
-         const constant int &batch_ndims [[buffer(16)]],
-         const constant int *batch_shape [[buffer(17)]],
-         const device uint32_t *lhs_indices [[buffer(18)]],
-         const device uint32_t *rhs_indices [[buffer(19)]],
-         const constant int64_t *lhs_strides [[buffer(20)]],
-         const constant int64_t *rhs_strides [[buffer(21)]],
-         uint3 tid [[threadgroup_position_in_grid]],
-         uint lid [[thread_index_in_threadgroup]],
-         uint simd_gid [[simdgroup_index_in_threadgroup]],
-         uint simd_lid [[thread_index_in_simdgroup]]) {
-  (void)lid;
-
-  constexpr int BK_padded = (BK + 16 / sizeof(T));
-  constexpr int BN_padded = (BN + 16 / sizeof(T));
-
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BK * BN_padded];
-
-  adjust_matrix_offsets<T>(
-      x, w, scales, biases, lhs_indices, rhs_indices, y, M * N, batch_ndims,
-      batch_shape, lhs_strides, rhs_strides, x_batch_ndims, x_shape, x_strides,
-      w_batch_ndims, w_shape, w_strides, s_strides, b_strides, tid);
-  qmm_n_impl<T, group_size, bits, BM, BK, BN>(
-      w, scales, biases, x, y, Xs, Ws, K, N, M, tid, lid, simd_gid, simd_lid);
-}
-
 template <typename T, const int group_size, const int bits>
 [[kernel]] void affine_quantize(const device T *w [[buffer(0)]],
                                 device uint8_t *out [[buffer(1)]],
@@ -3493,13 +2436,11 @@ template <typename T, const int group_size, const int bits>
                                 device T *biases [[buffer(3)]],
                                 uint2 index [[thread_position_in_grid]],
                                 uint2 grid_dim [[threads_per_grid]]) {
-  constexpr T eps = T(1e-7);
+  constexpr float eps = 1e-7f;
   constexpr int simd_size = 32;
-  constexpr T n_bins =
-      bits == 40 ? 15 : (1 << bits) - 1; // mxfp4 has 16 values (0-15)
+  constexpr float n_bins = (1 << bits) - 1;
   constexpr int packs_per_int = bits == 3    ? 8
                                 : bits == 6  ? 4
-                                : bits == 40 ? 2
                                              : 8 / bits;
   constexpr int values_per_reduce = group_size / simd_size;
   constexpr int writes_per_reduce = packs_per_int / values_per_reduce;
@@ -3517,13 +2458,14 @@ template <typename T, const int group_size, const int bits>
                          ? offset * writes_per_pack
                          : offset * bytes_per_pack / writes_per_reduce;
 
-  T w_thread[values_per_reduce];
-  T w_min = Limits<T>::max;
-  T w_max = 0;
+  // 16 bits are too few for the codes of an 8-bit level
+  float w_thread[values_per_reduce];
+  float w_min = Limits<float>::max;
+  float w_max = 0;
 
 #pragma clang loop unroll(full)
   for (int i = 0; i < values_per_reduce; i++) {
-    T val = w[in_index + i];
+    float val = w[in_index + i];
     w_thread[i] = val;
     w_min = min(w_min, val);
     w_max = max(w_max, val);
@@ -3532,20 +2474,21 @@ template <typename T, const int group_size, const int bits>
   w_min = simd_min(w_min);
   w_max = simd_max(w_max);
 
-  T scale = max((w_max - w_min) / n_bins, eps);
+  float scale = max((w_max - w_min) / n_bins, eps);
   bool side = abs(w_min) > abs(w_max);
   scale = side ? scale : -scale;
-  T edge = side ? w_min : w_max;
-  T q0 = round(edge / scale);
+  float edge = side ? w_min : w_max;
+  float q0 = round(edge / scale);
   bool at_zero = q0 == 0.0f;
-  scale = at_zero ? scale : edge / q0;
-  T bias = at_zero ? T(0) : edge;
+  // the codes are of the scale as it is stored
+  scale = float(T(at_zero ? scale : edge / q0));
+  float bias = at_zero ? 0.0f : edge;
 
   // Write out the scales and biases
   size_t gindex = in_index / group_size;
   if (in_index % group_size == 0) {
-    scales[gindex] = scale;
-    biases[gindex] = bias;
+    scales[gindex] = T(scale);
+    biases[gindex] = T(bias);
   }
 
   // We accumulate 3 bytes worth for 3/6 bit so we need a uint32_t
@@ -3553,14 +2496,7 @@ template <typename T, const int group_size, const int bits>
 
 #pragma clang loop unroll(full)
   for (int i = 0; i < values_per_reduce; i++) {
-    uint8_t val;
-    if (bits == 40) {
-      // TODO: mxfp4 quantization would need to convert float to FP4 format
-      // For now, this is primarily for inference with pre-quantized weights
-      val = 0;
-    } else {
-      val = min(round((w_thread[i] - bias) / scale), n_bins);
-    }
+    uint8_t val = min(round((w_thread[i] - bias) / scale), n_bins);
     if (bits == 8) {
       output = val;
     } else {
@@ -3601,7 +2537,6 @@ template <typename T, const int group_size, const int bits>
                                   uint2 grid_dim [[threads_per_grid]]) {
   constexpr int packs_per_int = bits == 3    ? 8
                                 : bits == 6  ? 4
-                                : bits == 40 ? 2
                                              : 8 / bits;
   constexpr int power_of_2_bits = (bits & (bits - 1)) == 0;
   constexpr int bytes_per_pack = power_of_2_bits ? 1 : 3;
@@ -3609,8 +2544,8 @@ template <typename T, const int group_size, const int bits>
   size_t offset = index.x + grid_dim.x * size_t(index.y);
   size_t oindex = offset * packs_per_int;
   size_t gindex = oindex / group_size;
-  T scale = load_scale<T, T, bits>(scales + gindex);
-  T bias = bits == 40 ? T(0) : biases[gindex];
+  T scale = scales[gindex];
+  T bias = biases[gindex];
 
   out += oindex;
 
@@ -3642,17 +2577,6 @@ template <typename T, const int group_size, const int bits>
         d = (val >> (bits * i)) & 0x0f;
       } else if (bits == 8) {
         d = val;
-      } else if (bits == 40) {
-        // mxfp4: Handle 2 FP4 values per byte
-        uint8_t byte = w[offset / 2];
-        if (i == 0) {
-          d = byte & 0x0f;
-          out[i] = static_cast<T>(scale * fp4_to_float(d));
-        } else {
-          d = (byte >> 4) & 0x0f;
-          out[i] = static_cast<T>(scale * fp4_to_float(d));
-        }
-        continue;
       }
       out[i] = scale * d + bias;
     }
@@ -3671,10 +2595,9 @@ template <typename T, const int group_size, const int bits>
                                  uint2 grid_dim [[threads_per_grid]]) {
   constexpr int packs_per_int = bits == 3    ? 8
                                 : bits == 6  ? 4
-                                : bits == 40 ? 2
                                              : 8 / bits;
   constexpr int power_of_2_bits = (bits & (bits - 1)) == 0;
-  constexpr int bytes_per_pack = bits == 40 ? 1 : (power_of_2_bits ? 1 : 3);
+  constexpr int bytes_per_pack = power_of_2_bits ? 1 : 3;
 
   size_t offset = index.x + grid_dim.x * size_t(index.y);
   size_t packs_per_row = hidden_size / packs_per_int;
@@ -3694,8 +2617,8 @@ template <typename T, const int group_size, const int bits>
   device T *row_out = out + out_row * hidden_size + col;
 
   size_t gindex = col / group_size;
-  T scale = load_scale<T, T, bits>(row_scales + gindex);
-  T bias = bits == 40 ? T(0) : row_biases[gindex];
+  T scale = row_scales[gindex];
+  T bias = row_biases[gindex];
 
   if (bits == 3) {
     row_out[0] = (row_w[0] & 0x7) * scale + bias;
@@ -3724,278 +2647,90 @@ template <typename T, const int group_size, const int bits>
         d = (val >> (bits * i)) & 0x0f;
       } else if (bits == 8) {
         d = val;
-      } else if (bits == 40) {
-        if (i == 0) {
-          d = val & 0x0f;
-        } else {
-          d = (val >> 4) & 0x0f;
-        }
-        row_out[i] = static_cast<T>(scale * fp4_to_float(d));
-        continue;
       }
       row_out[i] = scale * d + bias;
     }
   }
 }
 
+// clang-format off
 #define instantiate_quantized(name, type, group_size, bits)                    \
   instantiate_kernel(#name "_" #type "_gs_" #group_size "_b_" #bits, name,     \
                      type, group_size, bits)
 
-#define instantiate_quantized_batched(name, type, group_size, bits, batched)   \
+#define instantiate_quantized_quad(type, group_size, bits, D)                  \
+  instantiate_kernel("qmv_quad_" #type "_gs_" #group_size "_b_" #bits "_d_" #D, \
+                     qmv_quad, type, group_size, bits, D)
+
+#define instantiate_quantized_aligned(name, type, group_size, bits)            \
   instantiate_kernel(#name "_" #type "_gs_" #group_size "_b_" #bits            \
-                           "_batch_" #batched,                                 \
-                     name, type, group_size, bits, batched)
-
-#define instantiate_quantized_aligned(name, type, group_size, bits, aligned)   \
+                           "_alN_true",                                        \
+                     name, type, group_size, bits, true)                       \
   instantiate_kernel(#name "_" #type "_gs_" #group_size "_b_" #bits            \
-                           "_alN_" #aligned,                                   \
-                     name, type, group_size, bits, aligned)
+                           "_alN_false",                                       \
+                     name, type, group_size, bits, false)
 
-#define instantiate_quantized_aligned_batched(name, type, group_size, bits,    \
-                                              aligned, batched)                \
-  instantiate_kernel(#name "_" #type "_gs_" #group_size "_b_" #bits            \
-                           "_alN_" #aligned "_batch_" #batched,                \
-                     name, type, group_size, bits, aligned, batched)
-
-#define instantiate_quantized_quad(name, type, group_size, bits, D, batched)   \
-  instantiate_kernel(#name "_" #type "_gs_" #group_size "_b_" #bits "_d_" #D   \
-                           "_batch_" #batched,                                 \
-                     name, type, group_size, bits, D, batched)
-
-#define instantiate_quantized_split_k(name, type, group_size, bits, split_k)   \
-  instantiate_kernel(#name "_" #type "_gs_" #group_size "_b_" #bits            \
-                           "_spk_" #split_k,                                   \
-                     name, type, group_size, bits, split_k)
-
-#define instantiate_quantized_batched_wrap(name, type, group_size, bits)       \
-  instantiate_quantized_batched(name, type, group_size, bits, 1)               \
-      instantiate_quantized_batched(name, type, group_size, bits, 0)
-
-#define instantiate_quantized_all_batched(type, group_size, bits)              \
-  instantiate_quantized_batched_wrap(qmv_fast, type, group_size, bits)         \
-      instantiate_quantized_batched_wrap(qmv, type, group_size, bits)          \
-          instantiate_quantized_batched_wrap(qvm, type, group_size, bits)      \
-              instantiate_quantized_batched_wrap(qmm_n, type, group_size,      \
-                                                 bits)
-
-#define instantiate_quantized_all_single(type, group_size, bits)               \
-  instantiate_quantized(affine_quantize, type, group_size, bits)               \
-      instantiate_quantized(affine_dequantize, type, group_size, bits)         \
-          instantiate_quantized(affine_embedding, type, group_size, bits)      \
-              instantiate_quantized(bs_qmv_fast, type, group_size, bits)       \
-                  instantiate_quantized(bs_qmv, type, group_size, bits)        \
-                      instantiate_quantized(bs_qvm, type, group_size, bits)    \
-                          instantiate_quantized(bs_qmm_n, type, group_size,    \
-                                               bits)
-
-#define instantiate_quantized_aligned_batched_bn(name, type, group_size, bits, \
-                                                 aligned, batched, BM, BN, BK) \
-  instantiate_kernel(                                                          \
-      #name "_" #type "_gs_" #group_size "_b_" #bits "_alN_" #aligned          \
-            "_batch_" #batched "_t_" #BM "_" #BN "_" #BK,                      \
-      name, type, group_size, bits, aligned, batched, BM, BK, BN)
-
-#define instantiate_quantized_aligned_splitk(name, type, group_size, bits,     \
-                                             aligned)                          \
-  instantiate_kernel(#name "_" #type "_gs_" #group_size "_b_" #bits            \
-                           "_alN_" #aligned,                                   \
-                     name, type, group_size, bits, aligned)
+// a taller tile, for the prompts and outputs that fill it
+#define instantiate_quantized_tall(type, group_size, bits)                     \
+  instantiate_kernel("qmm_t_" #type "_gs_" #group_size "_b_" #bits             \
+                     "_alN_true_t_64_32_32",                                   \
+                     qmm_t, type, group_size, bits, true, 64, 32, 32)
 
 #define instantiate_qmm_t_gate_up(type, group_size, bits, act)                 \
   instantiate_kernel("qmm_t_gate_up_" #type "_gs_" #group_size "_b_" #bits     \
                      "_act_" #act "_alN_true",                                 \
                      qmm_t_gate_up, type, group_size, bits, act, true)         \
-      instantiate_kernel("qmm_t_gate_up_" #type "_gs_" #group_size "_b_" #bits \
-                         "_act_" #act "_alN_false",                            \
-                         qmm_t_gate_up, type, group_size, bits, act, false)
-
-#define instantiate_affine_gather_qmm_rhs_one(                                 \
-    type, group_size, bits, bm, bn, bk, wm, wn, transpose, alM, alN, alK,      \
-    alM_c, alN_c, alK_c)                                                       \
-  instantiate_kernel("affine_gather_qmm_rhs_" #type "_gs_" #group_size         \
-                     "_b_" #bits "_bm_" #bm "_bn_" #bn "_bk_" #bk "_wm_" #wm   \
-                     "_wn_" #wn "_t_" #transpose "_alM_" #alM_c "_alN_" #alN_c \
-                     "_alK_" #alK_c,                                           \
-                     affine_gather_qmm_rhs, type, group_size, bits, bm, bn,    \
-                     bk, wm, wn, transpose, alM, alN, alK)
-
-#define instantiate_affine_gather_qmm_rhs_align(type, group_size, bits, bm,    \
-                                                bn, bk, wm, wn, transpose)     \
-  instantiate_affine_gather_qmm_rhs_one(type, group_size, bits, bm, bn, bk,    \
-                                        wm, wn, transpose, true, true, true,   \
-                                        t, t, t)                               \
-      instantiate_affine_gather_qmm_rhs_one(                                   \
-          type, group_size, bits, bm, bn, bk, wm, wn, transpose, true, true,   \
-          false, t, t, n)                                                      \
-          instantiate_affine_gather_qmm_rhs_one(                               \
-              type, group_size, bits, bm, bn, bk, wm, wn, transpose, true,     \
-              false, true, t, n, t)                                            \
-              instantiate_affine_gather_qmm_rhs_one(                           \
-                  type, group_size, bits, bm, bn, bk, wm, wn, transpose, true, \
-                  false, false, t, n, n)                                       \
-                  instantiate_affine_gather_qmm_rhs_one(                       \
-                      type, group_size, bits, bm, bn, bk, wm, wn, transpose,   \
-                      false, true, true, n, t, t)                              \
-                      instantiate_affine_gather_qmm_rhs_one(                   \
-                          type, group_size, bits, bm, bn, bk, wm, wn,          \
-                          transpose, false, true, false, n, t, n)              \
-                          instantiate_affine_gather_qmm_rhs_one(               \
-                              type, group_size, bits, bm, bn, bk, wm, wn,      \
-                              transpose, false, false, true, n, n, t)          \
-                              instantiate_affine_gather_qmm_rhs_one(           \
-                                  type, group_size, bits, bm, bn, bk, wm, wn,  \
-                                  transpose, false, false, false, n, n, n)
-
-#define instantiate_affine_gather_qmm_rhs(type, group_size, bits)              \
-  instantiate_affine_gather_qmm_rhs_align(type, group_size, bits, 16, 32, 32,  \
-                                          1, 2, true)                          \
-      instantiate_affine_gather_qmm_rhs_align(type, group_size, bits, 32, 32,  \
-                                              32, 1, 2, true)                  \
-          instantiate_affine_gather_qmm_rhs_align(type, group_size, bits, 16,  \
-                                                  64, 32, 1, 2, true)          \
-              instantiate_affine_gather_qmm_rhs_align(type, group_size, bits,  \
-                                                      32, 64, 32, 1, 2, true)  \
-                  instantiate_affine_gather_qmm_rhs_align(                     \
-                      type, group_size, bits, 16, 32, 64, 1, 2, true)          \
-                      instantiate_affine_gather_qmm_rhs_align(                 \
-                          type, group_size, bits, 32, 32, 64, 1, 2, true)
-
-#define instantiate_gather_gate_up_one(type, group_size, bits, act, bm, bn,    \
-                                       bk, wm, wn, alM, alN, alK, alM_c,       \
-                                       alN_c, alK_c)                           \
-  instantiate_kernel("affine_gather_qmm_rhs_gate_up_" #type "_gs_" #group_size \
-                     "_b_" #bits "_act_" #act "_bm_" #bm "_bn_" #bn "_bk_" #bk \
-                     "_wm_" #wm "_wn_" #wn "_alM_" #alM_c "_alN_" #alN_c       \
-                     "_alK_" #alK_c,                                           \
-                     affine_gather_qmm_rhs_gate_up, type, group_size, bits,    \
-                     act, bm, bn, bk, wm, wn, alM, alN, alK)
-
-#define instantiate_gather_gate_up_align(type, group_size, bits, act, bm, bn,  \
-                                         bk, wm, wn)                           \
-  instantiate_gather_gate_up_one(type, group_size, bits, act, bm, bn, bk, wm,  \
-                                 wn, true, true, true, t, t, t)                \
-      instantiate_gather_gate_up_one(type, group_size, bits, act, bm, bn, bk,  \
-                                     wm, wn, false, true, true, n, t, t)       \
-          instantiate_gather_gate_up_one(type, group_size, bits, act, bm, bn,  \
-                                         bk, wm, wn, true, false, true, t, n,  \
-                                         t)                                    \
-              instantiate_gather_gate_up_one(type, group_size, bits, act, bm,  \
-                                             bn, bk, wm, wn, false, false,    \
-                                             true, n, n, t)                    \
-                  instantiate_gather_gate_up_one(type, group_size, bits, act,  \
-                                                 bm, bn, bk, wm, wn, true,    \
-                                                 true, false, t, t, n)         \
-                      instantiate_gather_gate_up_one(                          \
-                          type, group_size, bits, act, bm, bn, bk, wm, wn,     \
-                          false, true, false, n, t, n)                         \
-                          instantiate_gather_gate_up_one(                      \
-                              type, group_size, bits, act, bm, bn, bk, wm, wn, \
-                              true, false, false, t, n, n)                     \
-                              instantiate_gather_gate_up_one(                  \
-                                  type, group_size, bits, act, bm, bn, bk, wm, \
-                                  wn, false, false, false, n, n, n)
-
-#define instantiate_gather_gate_up_act(type, group_size, bits, act)            \
-  instantiate_gather_gate_up_align(type, group_size, bits, act, 16, 32, 32, 1, \
-                                   2)                                          \
-      instantiate_gather_gate_up_align(type, group_size, bits, act, 32, 32,    \
-                                       32, 1, 2)
-
-#define instantiate_gather_gate_up(type, group_size, bits)                     \
-  instantiate_gather_gate_up_act(type, group_size, bits, 0)                    \
-      instantiate_gather_gate_up_act(type, group_size, bits, 1)                \
-          instantiate_gather_gate_up_act(type, group_size, bits, 2)            \
-              instantiate_gather_gate_up_act(type, group_size, bits, 3)
-
-#define instantiate_qmm_t_qkv(type, group_size, bits)                          \
-  instantiate_kernel("qmm_t_qkv_" #type "_gs_" #group_size "_b_" #bits,        \
-                     qmm_t_qkv, type, group_size, bits)
-
-#define instantiate_quantized_all_aligned(type, group_size, bits)              \
-  instantiate_quantized_aligned(                                               \
-      bs_qmm_t, type, group_size, bits,                                        \
-      true) instantiate_quantized_aligned(bs_qmm_t, type, group_size, bits,    \
-                                          false)                               \
-      instantiate_quantized_aligned_batched(                                   \
-          qmm_t, type, group_size, bits, true,                                 \
-          1) instantiate_quantized_aligned_batched(qmm_t, type, group_size,    \
-                                                   bits, true, 0)              \
-          instantiate_quantized_aligned_batched(                               \
-              qmm_t, type, group_size, bits, false,                            \
-              1) instantiate_quantized_aligned_batched(qmm_t, type,            \
-                                                       group_size, bits,       \
-                                                       false, 0)               \
-              instantiate_quantized_aligned_batched_bn(                        \
-                  qmm_t, type, group_size, bits, true, 0, 64, 64,              \
-                  32) instantiate_quantized_aligned_batched_bn(qmm_t, type,    \
-                                                               group_size,     \
-                                                               bits, false, 0, \
-                                                               64, 64, 32)     \
-                  instantiate_quantized_aligned_batched_bn(                    \
-                      qmm_t, type, group_size, bits, true, 0, 64, 32, 32)      \
-                      instantiate_quantized_aligned_batched_bn(                \
-                          qmm_t, type, group_size, bits, false, 0, 64, 32, 32) \
-                          instantiate_quantized_aligned_splitk(                \
-                              qmm_t_splitk, type, group_size, bits, true)      \
-                              instantiate_quantized_aligned_splitk(            \
-                                  qmm_t_splitk, type, group_size, bits, false) \
-                                  instantiate_qmm_t_gate_up(type, group_size,  \
-                                                            bits, 0)           \
-                                      instantiate_qmm_t_gate_up(               \
-                                          type, group_size, bits, 1)           \
-                                          instantiate_qmm_t_gate_up(           \
-                                              type, group_size, bits, 2)       \
-                                              instantiate_qmm_t_gate_up(       \
-                                                  type, group_size, bits, 3)   \
-                                                  instantiate_qmm_t_qkv(       \
-                                                      type, group_size, bits)
-
-#define instantiate_quantized_all_quad(type, group_size, bits)                 \
-  instantiate_quantized_quad(qmv_quad, type, group_size, bits, 64, 1)          \
-      instantiate_quantized_quad(qmv_quad, type, group_size, bits, 64, 0)      \
-          instantiate_quantized_quad(qmv_quad, type, group_size, bits, 128, 1) \
-              instantiate_quantized_quad(qmv_quad, type, group_size, bits,     \
-                                         128, 0)
-
-#define instantiate_quantized_all_splitk(type, group_size, bits)               \
-  instantiate_quantized_split_k(qvm_split_k, type, group_size, bits, 8)        \
-      instantiate_quantized_split_k(qvm_split_k, type, group_size, bits, 32)
+  instantiate_kernel("qmm_t_gate_up_" #type "_gs_" #group_size "_b_" #bits     \
+                     "_act_" #act "_alN_false",                                \
+                     qmm_t_gate_up, type, group_size, bits, act, false)
 
 #define instantiate_quantized_funcs(type, group_size, bits)                    \
-  instantiate_quantized_all_single(type, group_size, bits)                     \
-      instantiate_quantized_all_batched(type, group_size, bits)                \
-          instantiate_quantized_all_aligned(type, group_size, bits)            \
-              instantiate_quantized_all_quad(type, group_size, bits)           \
-                  instantiate_quantized_all_splitk(type, group_size, bits)
+  instantiate_quantized(affine_quantize, type, group_size, bits)               \
+  instantiate_quantized(affine_dequantize, type, group_size, bits)             \
+  instantiate_quantized(affine_embedding, type, group_size, bits)              \
+  instantiate_quantized(qmv_fast, type, group_size, bits)                      \
+  instantiate_quantized(qmv, type, group_size, bits)                           \
+  instantiate_quantized(bs_qmv_fast, type, group_size, bits)                   \
+  instantiate_quantized(bs_qmv, type, group_size, bits)                        \
+  instantiate_quantized(qmm_t_qkv, type, group_size, bits)                     \
+  instantiate_quantized_aligned(qmm_t, type, group_size, bits)                 \
+  instantiate_quantized_aligned(qmm_t_splitk, type, group_size, bits)          \
+  instantiate_quantized_tall(type, group_size, bits)                           \
+  instantiate_qmm_t_gate_up(type, group_size, bits, 0)                         \
+  instantiate_qmm_t_gate_up(type, group_size, bits, 1)                         \
+  instantiate_qmm_t_gate_up(type, group_size, bits, 2)                         \
+  instantiate_qmm_t_gate_up(type, group_size, bits, 3)
+
+// a quadgroup reads packs of 32 bits, which 3 and 6 bits do not fill
+#define instantiate_quantized_quads(type, bits)                                \
+  instantiate_quantized_quad(type, 32, bits, 64)                               \
+  instantiate_quantized_quad(type, 64, bits, 64)                               \
+  instantiate_quantized_quad(type, 32, bits, 128)                              \
+  instantiate_quantized_quad(type, 64, bits, 128)                              \
+  instantiate_quantized_quad(type, 128, bits, 128)
 
 #define instantiate_quantized_types(group_size, bits)                          \
   instantiate_quantized_funcs(float, group_size, bits)                         \
-      instantiate_quantized_funcs(float16_t, group_size, bits)                 \
-          instantiate_quantized_funcs(bfloat16_t, group_size, bits)
+  instantiate_quantized_funcs(float16_t, group_size, bits)                     \
+  instantiate_quantized_funcs(bfloat16_t, group_size, bits)
+
+#define instantiate_quantized_quad_types(bits)                                 \
+  instantiate_quantized_quads(float, bits)                                     \
+  instantiate_quantized_quads(float16_t, bits)                                 \
+  instantiate_quantized_quads(bfloat16_t, bits)
 
 #define instantiate_quantized_groups(bits)                                     \
-  instantiate_quantized_types(128, bits) instantiate_quantized_types(64, bits) \
-      instantiate_quantized_types(32, bits)
+  instantiate_quantized_types(128, bits)                                       \
+  instantiate_quantized_types(64, bits)                                        \
+  instantiate_quantized_types(32, bits)
 
-#define instantiate_quantized_all()                                            \
-  instantiate_quantized_groups(2) instantiate_quantized_groups(3)              \
-      instantiate_quantized_groups(4) instantiate_quantized_groups(6)          \
-          instantiate_quantized_groups(8) instantiate_quantized_types(         \
-              32, 40) /* mxfp4 with block size 32 */
+instantiate_quantized_groups(2)
+instantiate_quantized_groups(3)
+instantiate_quantized_groups(4)
+instantiate_quantized_groups(6)
+instantiate_quantized_groups(8)
 
-instantiate_quantized_all()
-
-// Targeted instantiations for affine_gather_qmm_rhs.
-// Keeps kernel count small: only the (dtype, bits, group_size) tuples used by
-// real MoE models. Add more as new MoE quants come online.
-#define instantiate_affine_gather_qmm_rhs_for_type(type)                       \
-  instantiate_affine_gather_qmm_rhs(type, 64, 8)                               \
-      instantiate_affine_gather_qmm_rhs(type, 64, 4)                           \
-          instantiate_gather_gate_up(type, 64, 8)                              \
-              instantiate_gather_gate_up(type, 64, 4)
-
-instantiate_affine_gather_qmm_rhs_for_type(bfloat16_t)
-instantiate_affine_gather_qmm_rhs_for_type(float16_t)
-instantiate_affine_gather_qmm_rhs_for_type(float)
+instantiate_quantized_quad_types(2)
+instantiate_quantized_quad_types(4)
+instantiate_quantized_quad_types(8)
 // clang-format on

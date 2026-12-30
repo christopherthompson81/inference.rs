@@ -860,9 +860,11 @@ impl HqqLayer {
                 .w_q
                 .apply_op3_no_bwd(&self.scales, &self.zeros, &Dequant4Bit { h, w })?
                 .reshape(&self.w_shape),
+            // ten values a word, the last ones padding
             3 => self
                 .w_q
                 .apply_op3_no_bwd(&self.scales, &self.zeros, &Dequant3Bit { h, w })?
+                .narrow(0, 0, self.w_shape.elem_count() / w)?
                 .reshape(&self.w_shape),
             2 => self
                 .w_q
@@ -1440,6 +1442,96 @@ mod tests {
             "mean errors: 4-bit {four}, 8-bit {eight}"
         );
         Ok(())
+    }
+
+    // every width and dtype, on rows that do not fill the last word of ten 3-bit codes
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_dequantization_matches_the_exact_weights() -> Result<()> {
+        const ROWS: usize = 64;
+        const COLS: usize = 33;
+        const THREE_BIT_CODES: usize = 10;
+        let metal = Device::new_metal(0)?;
+        for (bits, per_word) in [
+            (HqqBits::Eight, 1),
+            (HqqBits::Four, 2),
+            (HqqBits::Three, THREE_BIT_CODES),
+            (HqqBits::Two, 4),
+            (HqqBits::One, 8),
+        ] {
+            let width = bits as usize;
+            let words = ROWS.div_ceil(per_word);
+            let word = |i: usize| (i as u32).wrapping_mul(0x9E37_79B1) >> 2;
+            let word_bits = if per_word == THREE_BIT_CODES { 30 } else { 8 };
+            // the first row's code is the highest bits
+            let code = |row: usize, col: usize| {
+                let (chunk, at) = (row / words, row % words);
+                let shift = word_bits - width * (chunk + 1);
+                (word(at * COLS + col) >> shift) & ((1 << width) - 1)
+            };
+            for (dtype, unit) in [
+                (DType::F32, f32::EPSILON),
+                (DType::F16, half::f16::EPSILON.to_f32()),
+                (DType::BF16, half::bf16::EPSILON.to_f32()),
+            ] {
+                let read = |device: &Device| -> Result<Vec<f32>> {
+                    let shape = (words, COLS);
+                    let n = words * COLS;
+                    let w_q = if per_word == THREE_BIT_CODES {
+                        Tensor::from_vec((0..n).map(|i| word(i) as i32).collect(), shape, device)?
+                    } else {
+                        Tensor::from_vec((0..n).map(|i| word(i) as u8).collect(), shape, device)?
+                    };
+                    let column = |f: fn(usize) -> f32| -> Result<Tensor> {
+                        Tensor::from_vec((0..COLS).map(f).collect(), (1, COLS), device)?
+                            .to_dtype(dtype)
+                    };
+                    let layer = HqqLayer::from_parts(
+                        w_q,
+                        column(scale)?,
+                        column(zero)?,
+                        None,
+                        (ROWS, COLS).into(),
+                        HqqConfig {
+                            bits,
+                            group_size: ROWS.try_into()?,
+                            axis: HqqAxis::Zero,
+                            optimization_steps: None,
+                            round_zeros: false,
+                            channel_wise: true,
+                        },
+                    );
+                    layer
+                        .dequantize_w()?
+                        .to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1()
+                };
+                let (got, host) = (read(&metal)?, read(&Device::Cpu)?);
+                assert_eq!(got, host, "{width} bits {dtype:?}");
+                for (i, got) in got.iter().enumerate() {
+                    let want = (code(i / COLS, i % COLS) as f32 - zero(i % COLS)) * scale(i % COLS);
+                    let limit = 2.0 * unit * want.abs();
+                    assert!(
+                        (got - want).abs() <= limit,
+                        "{width} bits {dtype:?} at {i}: {got} for {want}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // both exact in 8 bits
+    #[cfg(feature = "metal")]
+    fn scale(col: usize) -> f32 {
+        (col + 1) as f32 / 64.0
+    }
+
+    #[cfg(feature = "metal")]
+    fn zero(col: usize) -> f32 {
+        (col % 5) as f32 * 0.25
     }
 
     inference_tensor::gpu_cases!(

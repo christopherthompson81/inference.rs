@@ -338,305 +338,141 @@ pub(crate) fn afq_embedding_op(
     inference_tensor::bail!("AFQ embedding_forward is only supported on Metal, CUDA, and CPU")
 }
 
+// each of `x`'s matrices, numbered in the shape of its batch dims
+#[cfg(feature = "metal")]
 fn make_dummy_indices(x: &Tensor) -> Result<Tensor> {
-    let x_batches = x
-        .dims()
-        .iter()
-        .take(x.rank() - 2)
-        .copied()
-        .collect::<Vec<_>>();
-
-    Tensor::arange(0u32, x_batches.iter().product::<usize>() as u32, x.device())?.reshape(x_batches)
-
-    // (Tensor::ones(x_batches.iter().product::<usize>(), DType::F32, x.device())?
-    //     .cumsum(0)?
-    //     .to_dtype(DType::U32)?
-    //     - 1.)?
-    //     .reshape(x_batches)
+    let batch = &x.dims()[..x.rank() - 2];
+    Tensor::arange(0u32, batch.iter().product::<usize>() as u32, x.device())?.reshape(batch)
 }
 
-/// The indices lhs_indices and rhs_indices contain flat indices along the batch dimensions (i.e. all but the last two dimensions) of a and b respectively.
-#[allow(clippy::too_many_arguments)]
+// `rows_by_expert` with no host reads, for graphs: every slot reads its own copy of its expert's weight
+fn rows_by_slot(
+    x: &Tensor,
+    (w, scales, biases): (&Tensor, &Tensor, &Tensor),
+    ids: &Tensor,
+    group_size: AfqGroupSize,
+    bits: AfqBits,
+) -> Result<Tensor> {
+    let (tokens, _, in_dim) = x.dims3()?;
+    let k = ids.dim(1)?;
+    let ids = ids.flatten_all()?;
+    let w = afq_dequantize_op(
+        &w.index_select(&ids, 0)?,
+        &scales.index_select(&ids, 0)?,
+        &biases.index_select(&ids, 0)?,
+        group_size,
+        bits,
+    )?
+    .to_dtype(x.dtype())?;
+    x.broadcast_as((tokens, k, in_dim))?
+        .reshape((tokens * k, 1, in_dim))?
+        .matmul(&w.transpose(1, 2)?)?
+        .reshape((tokens, k, ()))
+}
+
+/// `x @ w^T`. With `experts` (u32), `w` is a stack `[experts, out, in]` and each id's weight multiplies the row of `x`
+/// its place among the ids broadcasts from: `x` is `[..batch, 1, in]`, the output `[..ids, 1, out]`.
 pub(crate) fn afq_mm_op(
     x: &Tensor,
     w: &Tensor,
     scales: &Tensor,
     biases: &Tensor,
-    lhs_indices: Option<&Tensor>,
-    rhs_indices: Option<&Tensor>,
+    experts: Option<&Tensor>,
     group_size: AfqGroupSize,
     bits: AfqBits,
-    transpose: bool,
 ) -> Result<Tensor> {
-    let group_size = group_size as usize;
-    let bits = bits as usize;
+    if w.dtype() != DType::U32 {
+        inference_tensor::bail!("AFQ weight matrix must be u32");
+    }
+    if scales.dims() != biases.dims() {
+        inference_tensor::bail!("Scales and biases should have the same shapes");
+    }
+    let in_dim = w.dim(D::Minus1)? * 32 / bits as usize;
+    if in_dim != scales.dim(D::Minus1)? * group_size as usize {
+        inference_tensor::bail!("Last dims of w and scales must be compatible.");
+    }
+    if in_dim != x.dim(D::Minus1)? {
+        inference_tensor::bail!(
+            "w inner dims ({:?}) must match x inner dims ({:?})",
+            w.dims(),
+            x.dims()
+        );
+    }
+    let stacked = if experts.is_some() { 3 } else { 2 };
+    if w.rank() != stacked {
+        inference_tensor::bail!(
+            "AFQ product: expected a weight of rank {stacked}, got {:?}",
+            w.dims()
+        );
+    }
 
-    let w_outer_dims = {
-        if w.dtype() != DType::U32 {
-            inference_tensor::bail!("AFQ weight matrix must be u32");
-        }
-        if scales.dims() != biases.dims() {
-            inference_tensor::bail!("Scales and biases should have the same shapes");
-        }
-        if w.dim(D::Minus1)? * 32 / bits != scales.dim(D::Minus1)? * group_size {
-            inference_tensor::bail!("Last dims of w and scales must be compatible.");
-        }
-
-        let x_inner_dims = x.dim(D::Minus1)?;
-
-        // Calculate transpose w dims
-        let w_inner_dims = if transpose {
-            w.dim(D::Minus1)? * 32 / bits
-        } else {
-            w.dim(D::Minus2)?
-        };
-        let w_outer_dims = if transpose {
-            w.dim(D::Minus2)?
-        } else {
-            w.dim(D::Minus1)? * 32 / bits
-        };
-
-        if w_inner_dims != x_inner_dims {
-            inference_tensor::bail!(
-                "w inner dims ({:?}) must match x inner dims ({:?}). transpose={transpose}",
-                w.dims(),
-                x.dims()
-            );
-        }
-
-        w_outer_dims
-    };
-
-    // dequantized on the device as the activations, then their own matmul
-    if w.device().is_vulkan()
-        && lhs_indices.is_none()
-        && rhs_indices.is_none()
-        && let Some(w) = inference_tensor::vulkan::afq_dequantize(
-            w,
-            scales,
-            biases,
-            (group_size, bits),
-            x.dtype(),
-        )?
-    {
-        return if transpose {
-            x.broadcast_matmul(&w.t()?)
-        } else {
-            x.broadcast_matmul(&w)
-        };
+    if experts.is_some() && x.dim(D::Minus2)? != 1 {
+        inference_tensor::bail!("AFQ gather: expected one row an expert, got {:?}", x.dims());
     }
 
     #[cfg(feature = "metal")]
     if w.device().is_metal() {
-        let x_s = x.storage_and_layout().0;
-        let Storage::Metal(x_s) = &*x_s else {
-            inference_tensor::bail!("expected metal")
-        };
-        let w_s = w.storage_and_layout().0;
-        let Storage::Metal(w_s) = &*w_s else {
-            inference_tensor::bail!("expected metal")
-        };
-        let s_s = scales.storage_and_layout().0;
-        let Storage::Metal(s_s) = &*s_s else {
-            inference_tensor::bail!("expected metal")
-        };
-        let b_s = biases.storage_and_layout().0;
-        let Storage::Metal(b_s) = &*b_s else {
-            inference_tensor::bail!("expected metal")
-        };
-
-        let device = w_s.device();
-
-        assert_eq!(w.layout().start_offset(), 0);
-        assert_eq!(scales.layout().start_offset(), 0);
-        assert_eq!(biases.layout().start_offset(), 0);
-
-        let (output, out_shape) = if lhs_indices.is_some() || rhs_indices.is_some() {
-            let mut lhs_indices = match lhs_indices {
-                Some(lhs_indices) => lhs_indices.clone(),
-                None => make_dummy_indices(x)?,
-            };
-            let mut rhs_indices = match rhs_indices {
-                Some(rhs_indices) => rhs_indices.clone(),
-                None => make_dummy_indices(w)?,
-            };
-            assert_eq!(lhs_indices.layout().start_offset(), 0);
-            assert_eq!(rhs_indices.layout().start_offset(), 0);
-            if lhs_indices.dtype() != DType::U32 || rhs_indices.dtype() != DType::U32 {
-                inference_tensor::bail!("lhs and rhs indices must be u32.")
-            }
-            // Broadcast the indices if applicable.
-            {
-                let mut shape = lhs_indices.shape().clone();
-                shape = rhs_indices
-                    .shape()
-                    .broadcast_shape_binary_op(rhs_indices.shape(), "afq-qmm")?;
-                lhs_indices = lhs_indices.broadcast_as(shape.clone())?;
-                rhs_indices = rhs_indices.broadcast_as(shape)?;
-            }
-
-            let li_s = lhs_indices.storage_and_layout().0;
-            let Storage::Metal(li_s) = &*li_s else {
-                inference_tensor::bail!("expected metal")
-            };
-            let ri_s = rhs_indices.storage_and_layout().0;
-            let Storage::Metal(ri_s) = &*ri_s else {
-                inference_tensor::bail!("expected metal")
-            };
-
-            let mut out_shape = lhs_indices.dims().to_vec();
-            out_shape.push(x.dim(D::Minus2)?);
-            out_shape.push(w_outer_dims);
-
-            let encoder = device.command_encoder()?;
-            encoder.set_label("afq-qmm");
-
-            let output =
-                device.new_buffer(out_shape.iter().product(), scales.dtype(), "afq-qmm-output")?;
-
-            crate::metal_kernels::call_afq_qmm(
-                device.device(),
-                &encoder,
-                crate::metal_kernels::Kernels::global(),
-                scales.dtype(),
-                x_s.buffer(),
-                x.layout().start_offset() * x.dtype().size_in_bytes(),
-                x.dims(),
-                x.stride(),
-                w_s.buffer(),
-                w.dims(),
-                w.stride(),
-                s_s.buffer(),
-                scales.stride(),
-                b_s.buffer(),
-                biases.stride(),
-                &output,
-                &out_shape,
-                Some((li_s.buffer(), ri_s.buffer())),
-                Some(lhs_indices.dims()),
-                Some((lhs_indices.stride(), rhs_indices.stride())),
-                transpose,
-                bits,
-                group_size,
-            )
-            .map_err(inference_tensor::Error::wrap)?;
-
-            (output, out_shape)
-        } else {
-            let mut out_shape = x.dims().to_vec();
-            *out_shape.last_mut().unwrap() = w_outer_dims;
-
-            // Split-K (rank-2 only): partition K across grid.z when the
-            // output tile count alone would leave the GPU underutilized.
-            if transpose && x.rank() == 2 {
-                let m_outer = x.dim(0)?;
-                let n_out = w_outer_dims;
-                let k_in = x.dim(1)?;
-                const BM: usize = 32;
-                const BN: usize = 32;
-                const TARGET_TGS: usize = 512;
-                let n_tiles = n_out.div_ceil(BN);
-                let m_tiles = m_outer.div_ceil(BM);
-                let current_tgs = n_tiles * m_tiles;
-                let mut split_k = (TARGET_TGS / current_tgs.max(1)).max(1);
-                if k_in == 0 || group_size == 0 {
-                    split_k = 1;
-                } else {
-                    split_k = split_k.min(k_in / group_size);
-                    while split_k > 1 && k_in % (split_k * group_size) != 0 {
-                        split_k -= 1;
-                    }
-                }
-                if split_k >= 2 {
-                    let intermediate_elems = split_k * m_outer * n_out;
-                    let intermediate = device.new_buffer(
-                        intermediate_elems,
-                        scales.dtype(),
-                        "afq-qmm-splitk-intermediate",
-                    )?;
-                    let encoder = device.command_encoder()?;
-                    encoder.set_label("afq-qmm-splitk");
-                    crate::metal_kernels::call_afq_qmm_splitk(
-                        device.device(),
-                        &encoder,
-                        crate::metal_kernels::Kernels::global(),
-                        scales.dtype(),
-                        x_s.buffer(),
-                        x.layout().start_offset() * x.dtype().size_in_bytes(),
-                        w_s.buffer(),
-                        s_s.buffer(),
-                        b_s.buffer(),
-                        &intermediate,
-                        m_outer,
-                        n_out,
-                        k_in,
-                        split_k,
-                        bits,
-                        group_size,
-                    )
-                    .map_err(inference_tensor::Error::wrap)?;
-
-                    let intermediate_tensor = Tensor::from((
-                        Storage::Metal(MetalStorage::new(
-                            intermediate,
-                            device.clone(),
-                            intermediate_elems,
-                            scales.dtype(),
-                        )),
-                        Shape::from(vec![split_k, m_outer, n_out]),
-                    ));
-                    return intermediate_tensor.sum(0);
-                }
-            }
-
-            let encoder = device.command_encoder()?;
-            encoder.set_label("afq-qmm");
-
-            let output =
-                device.new_buffer(out_shape.iter().product(), scales.dtype(), "afq-qmm-output")?;
-
-            crate::metal_kernels::call_afq_qmm(
-                device.device(),
-                &encoder,
-                crate::metal_kernels::Kernels::global(),
-                scales.dtype(),
-                x_s.buffer(),
-                x.layout().start_offset() * x.dtype().size_in_bytes(),
-                x.dims(),
-                x.stride(),
-                w_s.buffer(),
-                w.dims(),
-                w.stride(),
-                s_s.buffer(),
-                scales.stride(),
-                b_s.buffer(),
-                biases.stride(),
-                &output,
-                &out_shape,
-                None,
-                None,
-                None,
-                transpose,
-                bits,
-                group_size,
-            )
-            .map_err(inference_tensor::Error::wrap)?;
-
-            (output, out_shape)
-        };
-
-        let output = Tensor::from((
-            Storage::Metal(MetalStorage::new(
-                output,
-                device.clone(),
-                out_shape.iter().product(),
-                scales.dtype(),
-            )),
-            Shape::from(out_shape),
-        ));
-
-        return Ok(output);
+        // the kernels read `x`, the scales and the biases as one dtype
+        if x.dtype() != scales.dtype() {
+            return metal_mm(
+                &x.to_dtype(DType::F32)?,
+                w,
+                &scales.to_dtype(DType::F32)?,
+                &biases.to_dtype(DType::F32)?,
+                experts,
+                (group_size as usize, bits as usize),
+            )?
+            .to_dtype(x.dtype());
+        }
+        return metal_mm(
+            x,
+            w,
+            scales,
+            biases,
+            experts,
+            (group_size as usize, bits as usize),
+        );
     }
+
+    if let Some(experts) = experts {
+        let k = experts.dim(D::Minus1)?;
+        let tokens = experts.elem_count() / k;
+        let rows_per = x.elem_count() / (tokens * in_dim);
+        let rows = x.contiguous()?.reshape((tokens, rows_per, in_dim))?;
+        let ids = experts.contiguous()?.reshape((tokens, k))?;
+        let y = if crate::unquantized::in_graph_pass(x.device()) {
+            rows_by_slot(&rows, (w, scales, biases), &ids, group_size, bits)?
+        } else {
+            let weight = |e: usize| {
+                afq_dequantize_op(
+                    &w.get(e)?,
+                    &scales.get(e)?,
+                    &biases.get(e)?,
+                    group_size,
+                    bits,
+                )?
+                .to_dtype(x.dtype())
+            };
+            crate::unquantized::rows_by_expert(&rows, &ids, &weight)?
+        };
+        let mut dims = experts.dims().to_vec();
+        dims.extend([1, w.dim(1)?]);
+        return y.reshape(dims);
+    }
+
+    // dequantized on the device as the activations, then their own matmul
+    if w.device().is_vulkan()
+        && let Some(w) = inference_tensor::vulkan::afq_dequantize(
+            w,
+            scales,
+            biases,
+            (group_size as usize, bits as usize),
+            x.dtype(),
+        )?
+    {
+        return x.broadcast_matmul(&w.t()?);
+    }
+
     #[cfg(feature = "cuda")]
     if x.device().is_cuda() {
         return cuda_backend::afq_mm_op(
@@ -644,356 +480,177 @@ pub(crate) fn afq_mm_op(
             w,
             scales,
             biases,
-            lhs_indices,
-            rhs_indices,
-            group_size,
-            bits,
-            transpose,
+            None,
+            None,
+            group_size as usize,
+            bits as usize,
+            true,
         );
     }
 
     // CPU fallback for non-accelerated devices
-    cpu_backend::afq_mm_op(
-        x,
-        w,
-        scales,
-        biases,
-        lhs_indices,
-        rhs_indices,
-        group_size,
-        bits,
-        transpose,
-    )
+    cpu_backend::afq_mm_op(x, w, scales, biases, group_size as usize, bits as usize)
 }
 
-/// Fused topk-weighted reduce: collapses `[num_tokens * topk, hidden]`
-/// per-assignment outputs into `[num_tokens, hidden]` by topk-weighted sum.
-/// One Metal launch replaces the `reshape -> to_dtype(F32) -> broadcast_mul ->
-/// sum -> to_dtype` tail. Accepts BF16/F16/F32 input, f32 weights.
+/// [`afq_mm_op`] on Metal, `x` in the scales' dtype.
 #[cfg(feature = "metal")]
-pub fn metal_moe_weighted_reduce_flat(
-    inputs: &Tensor,
-    topk_weights: &Tensor,
-    num_tokens: usize,
-    topk: usize,
-) -> Result<Tensor> {
-    if inputs.rank() != 2 {
-        inference_tensor::bail!(
-            "metal_moe_weighted_reduce_flat: inputs must be rank 2 [M,H], got {:?}",
-            inputs.dims()
-        );
-    }
-    let total_assignments = inputs.dim(0)?;
-    let hidden = inputs.dim(1)?;
-    if total_assignments != num_tokens * topk {
-        inference_tensor::bail!(
-            "metal_moe_weighted_reduce_flat: input rows {total_assignments} != num_tokens {num_tokens} * topk {topk}"
-        );
-    }
-    if topk_weights.elem_count() != total_assignments {
-        inference_tensor::bail!(
-            "metal_moe_weighted_reduce_flat: topk_weights must have {total_assignments} elements, got {}",
-            topk_weights.elem_count()
-        );
-    }
-    if !matches!(inputs.dtype(), DType::F32 | DType::F16 | DType::BF16) {
-        inference_tensor::bail!(
-            "metal_moe_weighted_reduce_flat: unsupported input dtype {:?}",
-            inputs.dtype()
-        );
-    }
-
-    let inputs = inputs.contiguous()?;
-    let topk_weights = topk_weights
-        .flatten_all()?
-        .to_dtype(DType::F32)?
-        .contiguous()?;
-    let (in_storage, in_layout) = inputs.storage_and_layout();
-    let Storage::Metal(in_s) = &*in_storage else {
-        inference_tensor::bail!("metal_moe_weighted_reduce_flat: inputs must live on Metal");
-    };
-    let (tw_storage, tw_layout) = topk_weights.storage_and_layout();
-    let Storage::Metal(tw_s) = &*tw_storage else {
-        inference_tensor::bail!("metal_moe_weighted_reduce_flat: topk_weights must live on Metal");
-    };
-
-    let device = in_s.device();
-    let out_elems = num_tokens * hidden;
-    let dtype = inputs.dtype();
-    let output = device.new_buffer(out_elems, dtype, "moe-weighted-reduce")?;
-
-    let encoder = device.command_encoder()?;
-    encoder.set_label("moe-weighted-reduce");
-    crate::metal_kernels::call_moe_weighted_reduce_flat(
-        device.device(),
-        &encoder,
-        crate::metal_kernels::Kernels::global(),
-        dtype,
-        in_s.buffer(),
-        in_layout.start_offset() * dtype.size_in_bytes(),
-        tw_s.buffer(),
-        tw_layout.start_offset() * DType::F32.size_in_bytes(),
-        &output,
-        num_tokens,
-        hidden,
-        topk,
-    )
-    .map_err(inference_tensor::Error::wrap)?;
-
-    Ok(Tensor::from((
-        Storage::Metal(MetalStorage::new(output, device.clone(), out_elems, dtype)),
-        Shape::from(vec![num_tokens, hidden]),
-    )))
-}
-
-/// Sorted-MoE tiled grouped GEMM via the MLX-ported `affine_gather_qmm_rhs`
-/// kernel. `x_sorted` is `[M, K]` row-contiguous with rows pre-sorted so that
-/// rows mapped to the same expert are contiguous. `sorted_expert_ids` is `[M]`
-/// u32 of expert ids in the same order. `w` is `[E, N, K]` (transpose=true).
-/// Output is `[M, N]` in the sorted row order; caller is responsible for the
-/// inverse permutation back to the natural token-expert order.
-#[cfg(feature = "metal")]
-#[allow(clippy::too_many_arguments)]
-pub fn afq_gather_qmm_rhs_sorted(
-    x_sorted: &Tensor,
+fn metal_mm(
+    x: &Tensor,
     w: &Tensor,
     scales: &Tensor,
     biases: &Tensor,
-    sorted_expert_ids: &Tensor,
-    group_size: AfqGroupSize,
-    bits: AfqBits,
+    experts: Option<&Tensor>,
+    (group_size, bits): (usize, usize),
 ) -> Result<Tensor> {
-    let group_size = group_size as usize;
-    let bits = bits as usize;
-
-    if w.dtype() != DType::U32 {
-        inference_tensor::bail!("AFQ weight matrix must be u32");
-    }
-    if scales.dims() != biases.dims() {
-        inference_tensor::bail!("Scales and biases must share shape");
-    }
-    if x_sorted.rank() != 2 {
-        inference_tensor::bail!(
-            "afq_gather_qmm_rhs_sorted expects x_sorted rank 2 [M,K]; got {:?}",
-            x_sorted.dims()
-        );
-    }
-    if w.rank() != 3 {
-        inference_tensor::bail!(
-            "afq_gather_qmm_rhs_sorted expects w rank 3 [E,N,K] (transpose=true); got {:?}",
-            w.dims()
-        );
-    }
-    if sorted_expert_ids.dtype() != DType::U32 || sorted_expert_ids.rank() != 1 {
-        inference_tensor::bail!(
-            "sorted_expert_ids must be u32 rank-1; got dtype={:?} rank={}",
-            sorted_expert_ids.dtype(),
-            sorted_expert_ids.rank()
-        );
-    }
-
-    let m = x_sorted.dim(0)?;
-    let k = x_sorted.dim(1)?;
-    let n = w.dim(1)?;
-    let k_w = w.dim(2)? * 32 / bits;
-    if k != k_w {
-        inference_tensor::bail!("x_sorted K ({k}) must match w K ({k_w})");
-    }
-    if sorted_expert_ids.dim(0)? != m {
-        inference_tensor::bail!(
-            "sorted_expert_ids len ({}) must match M ({m})",
-            sorted_expert_ids.dim(0)?
-        );
-    }
-    assert_eq!(x_sorted.layout().start_offset(), 0);
-    assert_eq!(w.layout().start_offset(), 0);
-    assert_eq!(scales.layout().start_offset(), 0);
-    assert_eq!(biases.layout().start_offset(), 0);
-    assert_eq!(sorted_expert_ids.layout().start_offset(), 0);
-
-    let x_s = x_sorted.storage_and_layout().0;
+    let x = &x.contiguous()?;
+    let x_s = x.storage_and_layout().0;
     let Storage::Metal(x_s) = &*x_s else {
-        inference_tensor::bail!("expected metal x_sorted")
+        inference_tensor::bail!("expected metal")
     };
     let w_s = w.storage_and_layout().0;
     let Storage::Metal(w_s) = &*w_s else {
-        inference_tensor::bail!("expected metal w")
+        inference_tensor::bail!("expected metal")
     };
     let s_s = scales.storage_and_layout().0;
     let Storage::Metal(s_s) = &*s_s else {
-        inference_tensor::bail!("expected metal scales")
+        inference_tensor::bail!("expected metal")
     };
     let b_s = biases.storage_and_layout().0;
     let Storage::Metal(b_s) = &*b_s else {
-        inference_tensor::bail!("expected metal biases")
-    };
-    let i_s = sorted_expert_ids.storage_and_layout().0;
-    let Storage::Metal(i_s) = &*i_s else {
-        inference_tensor::bail!("expected metal sorted_expert_ids")
+        inference_tensor::bail!("expected metal")
     };
 
     let device = w_s.device();
-    let out_shape = vec![m, n];
-    let output = device.new_buffer(out_shape.iter().product(), scales.dtype(), "afq-gather-rhs")?;
-    let encoder = device.command_encoder()?;
-    encoder.set_label("afq-gather-rhs");
+    let dtype = scales.dtype();
+    let out_dim = w.dim(D::Minus2)?;
 
-    crate::metal_kernels::call_afq_gather_qmm_rhs(
-        device.device(),
-        &encoder,
-        crate::metal_kernels::Kernels::global(),
-        scales.dtype(),
-        x_s.buffer(),
-        x_sorted.layout().start_offset() * x_sorted.dtype().size_in_bytes(),
-        w_s.buffer(),
-        s_s.buffer(),
-        b_s.buffer(),
-        i_s.buffer(),
-        &output,
-        m,
-        n,
-        k,
+    assert_eq!(w.layout().start_offset(), 0);
+    assert_eq!(scales.layout().start_offset(), 0);
+    assert_eq!(biases.layout().start_offset(), 0);
+
+    let product = crate::metal_kernels::AfqProduct {
+        ty: dtype,
+        x: (
+            x_s.buffer(),
+            x.layout().start_offset() * dtype.size_in_bytes(),
+        ),
+        x_shape: x.dims(),
+        x_stride: x.stride(),
+        w: w_s.buffer(),
+        w_shape: w.dims(),
+        w_stride: w.stride(),
+        scales: s_s.buffer(),
+        s_stride: scales.stride(),
+        biases: b_s.buffer(),
+        b_stride: biases.stride(),
         bits,
         group_size,
-    )
-    .map_err(inference_tensor::Error::wrap)?;
-
-    Ok(Tensor::from((
-        Storage::Metal(MetalStorage::new(
-            output,
-            device.clone(),
-            out_shape.iter().product(),
-            scales.dtype(),
-        )),
-        Shape::from(out_shape),
-    )))
-}
-
-/// Fused gate+up sorted-MoE kernel: computes `y = activation(gate(x)) * up(x)`
-/// in a single launch. Saves one matmul + the intermediate gate buffer + the
-/// extra x global reads. `act_idx` matches the codes used by qmm_t_gate_up:
-/// 0=Silu/Swish, 1=Gelu(tanh approx), 2=Gelu(erf approx), 3=Relu.
-#[cfg(feature = "metal")]
-#[allow(clippy::too_many_arguments)]
-pub fn afq_gather_qmm_rhs_sorted_gate_up(
-    x_sorted: &Tensor,
-    w_gate: &Tensor,
-    scales_gate: &Tensor,
-    biases_gate: &Tensor,
-    w_up: &Tensor,
-    scales_up: &Tensor,
-    biases_up: &Tensor,
-    sorted_expert_ids: &Tensor,
-    group_size: AfqGroupSize,
-    bits: AfqBits,
-    act_idx: usize,
-) -> Result<Tensor> {
-    let group_size = group_size as usize;
-    let bits = bits as usize;
-
-    if x_sorted.rank() != 2 {
-        inference_tensor::bail!("expects x_sorted rank 2 [M,K]; got {:?}", x_sorted.dims());
-    }
-    for (name, w) in [("w_gate", w_gate), ("w_up", w_up)] {
-        if w.dtype() != DType::U32 {
-            inference_tensor::bail!("{name} must be u32");
-        }
-        if w.rank() != 3 {
-            inference_tensor::bail!("{name} expects rank 3 [E,N,K]; got {:?}", w.dims());
-        }
-    }
-    if scales_gate.dims() != biases_gate.dims() || scales_up.dims() != biases_up.dims() {
-        inference_tensor::bail!("Scales/biases shape mismatch");
-    }
-    if w_gate.dims() != w_up.dims() || scales_gate.dims() != scales_up.dims() {
-        inference_tensor::bail!("Gate and up weight shapes must match");
-    }
-    if sorted_expert_ids.dtype() != DType::U32 || sorted_expert_ids.rank() != 1 {
-        inference_tensor::bail!("sorted_expert_ids must be u32 rank-1");
-    }
-
-    let m = x_sorted.dim(0)?;
-    let k = x_sorted.dim(1)?;
-    let n = w_gate.dim(1)?;
-    let k_w = w_gate.dim(2)? * 32 / bits;
-    if k != k_w {
-        inference_tensor::bail!("x K ({k}) must match w K ({k_w})");
-    }
-    if sorted_expert_ids.dim(0)? != m {
-        inference_tensor::bail!("sorted_expert_ids len must be M");
-    }
-    for t in [
-        x_sorted,
-        w_gate,
-        scales_gate,
-        biases_gate,
-        w_up,
-        scales_up,
-        biases_up,
-        sorted_expert_ids,
-    ] {
-        assert_eq!(t.layout().start_offset(), 0);
-    }
-
-    let extract = |t: &Tensor, lbl: &str| -> Result<_> {
-        let s = t.storage_and_layout().0;
-        let Storage::Metal(s) = &*s else {
-            inference_tensor::bail!("expected metal {lbl}")
-        };
-        Ok(s.clone())
     };
-    let x_s = extract(x_sorted, "x_sorted")?;
-    let wg_s = extract(w_gate, "w_gate")?;
-    let sg_s = extract(scales_gate, "scales_gate")?;
-    let bg_s = extract(biases_gate, "biases_gate")?;
-    let wu_s = extract(w_up, "w_up")?;
-    let su_s = extract(scales_up, "scales_up")?;
-    let bu_s = extract(biases_up, "biases_up")?;
-    let i_s = extract(sorted_expert_ids, "sorted_expert_ids")?;
+    let tensor = |buffer, dims: Vec<usize>| {
+        let elems = dims.iter().product();
+        Tensor::from((
+            Storage::Metal(MetalStorage::new(buffer, device.clone(), elems, dtype)),
+            Shape::from(dims),
+        ))
+    };
 
-    let device = wg_s.device();
-    let out_shape = vec![m, n];
-    let output = device.new_buffer(
-        out_shape.iter().product(),
-        scales_gate.dtype(),
-        "afq-gather-rhs-gate-up",
-    )?;
+    if let Some(experts) = experts {
+        if experts.dtype() != DType::U32 {
+            inference_tensor::bail!("AFQ expert ids must be u32.")
+        }
+        let x_rows = make_dummy_indices(x)?;
+        let shape = x_rows
+            .shape()
+            .broadcast_shape_binary_op(experts.shape(), "afq-qmm")?;
+        let x_rows = x_rows.broadcast_as(shape.clone())?;
+        let experts = experts.broadcast_as(shape)?;
+        let li_s = x_rows.storage_and_layout().0;
+        let Storage::Metal(li_s) = &*li_s else {
+            inference_tensor::bail!("expected metal")
+        };
+        let ri_s = experts.storage_and_layout().0;
+        let Storage::Metal(ri_s) = &*ri_s else {
+            inference_tensor::bail!("expected metal")
+        };
+        let mut out_shape = experts.dims().to_vec();
+        out_shape.extend([1, out_dim]);
+
+        let output = device.new_buffer(out_shape.iter().product(), dtype, "afq-qmm-output")?;
+        let encoder = device.command_encoder()?;
+        encoder.set_label("afq-qmm");
+        crate::metal_kernels::call_afq_qmm(
+            device.device(),
+            &encoder,
+            crate::metal_kernels::Kernels::global(),
+            &product,
+            Some(&crate::metal_kernels::AfqRoutes {
+                shape: experts.dims(),
+                x_rows: li_s.buffer(),
+                x_rows_stride: x_rows.stride(),
+                experts: (
+                    ri_s.buffer(),
+                    experts.layout().start_offset() * DType::U32.size_in_bytes(),
+                ),
+                experts_stride: experts.stride(),
+            }),
+            &output,
+            &out_shape,
+        )
+        .map_err(inference_tensor::Error::wrap)?;
+        return Ok(tensor(output, out_shape));
+    }
+
+    // Split-K (rank-2 only): partition K across grid.z when the
+    // output tile count alone would leave the GPU underutilized.
+    if x.rank() == 2 {
+        const BM: usize = 32;
+        const BN: usize = 32;
+        const TARGET_TGS: usize = 512;
+        let (m, k_in) = x.dims2()?;
+        let current_tgs = out_dim.div_ceil(BN) * m.div_ceil(BM);
+        let mut split_k = (TARGET_TGS / current_tgs.max(1)).min(k_in / group_size);
+        while split_k > 1 && k_in % (split_k * group_size) != 0 {
+            split_k -= 1;
+        }
+        if split_k >= 2 {
+            let parts = vec![split_k, m, out_dim];
+            let intermediate =
+                device.new_buffer(parts.iter().product(), dtype, "afq-qmm-splitk-intermediate")?;
+            // the sum below takes an encoder too, so this one must be gone by then
+            {
+                let encoder = device.command_encoder()?;
+                encoder.set_label("afq-qmm-splitk");
+                crate::metal_kernels::call_afq_qmm_splitk(
+                    device.device(),
+                    &encoder,
+                    crate::metal_kernels::Kernels::global(),
+                    &product,
+                    &intermediate,
+                    (m, out_dim, k_in),
+                    split_k,
+                )
+                .map_err(inference_tensor::Error::wrap)?;
+            }
+            return tensor(intermediate, parts).sum(0);
+        }
+    }
+
+    let mut out_shape = x.dims().to_vec();
+    *out_shape.last_mut().unwrap() = out_dim;
+    let output = device.new_buffer(out_shape.iter().product(), dtype, "afq-qmm-output")?;
     let encoder = device.command_encoder()?;
-    encoder.set_label("afq-gather-rhs-gate-up");
-
-    crate::metal_kernels::call_afq_gather_qmm_rhs_gate_up(
+    encoder.set_label("afq-qmm");
+    crate::metal_kernels::call_afq_qmm(
         device.device(),
         &encoder,
         crate::metal_kernels::Kernels::global(),
-        scales_gate.dtype(),
-        x_s.buffer(),
-        x_sorted.layout().start_offset() * x_sorted.dtype().size_in_bytes(),
-        wg_s.buffer(),
-        sg_s.buffer(),
-        bg_s.buffer(),
-        wu_s.buffer(),
-        su_s.buffer(),
-        bu_s.buffer(),
-        i_s.buffer(),
+        &product,
+        None,
         &output,
-        m,
-        n,
-        k,
-        bits,
-        group_size,
-        act_idx,
+        &out_shape,
     )
     .map_err(inference_tensor::Error::wrap)?;
-
-    Ok(Tensor::from((
-        Storage::Metal(MetalStorage::new(
-            output,
-            device.clone(),
-            out_shape.iter().product(),
-            scales_gate.dtype(),
-        )),
-        Shape::from(out_shape),
-    )))
+    Ok(tensor(output, out_shape))
 }
 
 #[cfg(test)]
@@ -1005,7 +662,7 @@ mod cpu_tests {
         afq::ops::{afq_dequantize_op, afq_embedding_op},
     };
 
-    use super::afq_quantize_op;
+    use super::{afq_mm_op, afq_quantize_op, rows_by_slot};
 
     fn run_afq_cpu_roundtrip(bits: AfqBits) -> Result<f32> {
         let device = Device::Cpu;
@@ -1077,6 +734,50 @@ mod cpu_tests {
     }
 
     #[test]
+    fn slot_gathers_match_grouped_ones() -> Result<()> {
+        const EXPERTS: usize = 5;
+        const OUT: usize = 7;
+        let (tokens, k, group) = (3, 2, AfqGroupSize::Low);
+        let cols = 3 * group as usize;
+        let dev = Device::Cpu;
+        let ids = Tensor::new(&[[4u32, 1], [0, 4], [3, 3]], &dev)?;
+        for bits in [
+            AfqBits::Two,
+            AfqBits::Three,
+            AfqBits::Four,
+            AfqBits::Six,
+            AfqBits::Eight,
+        ] {
+            let weights = (0..EXPERTS)
+                .map(|_| {
+                    let w = Tensor::randn(0f32, 1f32, (OUT, cols), &dev)?;
+                    afq_quantize_op(&w, group, bits)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let w = Tensor::stack(&weights.iter().map(|w| &w.0).collect::<Vec<_>>(), 0)?;
+            let scales = Tensor::stack(&weights.iter().map(|w| &w.1).collect::<Vec<_>>(), 0)?;
+            let biases = Tensor::stack(&weights.iter().map(|w| &w.2).collect::<Vec<_>>(), 0)?;
+            for rows_per in [1, k] {
+                let x = Tensor::randn(0f32, 1f32, (tokens, rows_per, cols), &dev)?;
+                let slots = rows_by_slot(&x, (&w, &scales, &biases), &ids, group, bits)?;
+                let grouped = afq_mm_op(
+                    &x.reshape((tokens, rows_per, 1, cols))?,
+                    &w,
+                    &scales,
+                    &biases,
+                    Some(&ids),
+                    group,
+                    bits,
+                )?
+                .reshape((tokens, k, OUT))?;
+                let off = (slots - grouped)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(off < 1e-4, "{bits:?}, {rows_per} rows a token: {off}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_afq_cpu_eight() -> Result<()> {
         let rmse = run_afq_cpu_roundtrip(AfqBits::Eight)?;
         assert!(rmse < 0.005, "{rmse}");
@@ -1123,24 +824,6 @@ mod metal_tests {
     };
 
     use super::afq_quantize_op;
-
-    // One contiguous row range per expert, since sorted_ids is sorted. Selecting the weights per row instead would
-    // materialize m * n * k floats: 16 GB at the largest case here, past what a unified-memory device can map.
-    fn matmul_by_expert_runs(x: &Tensor, w: &Tensor, sorted: &[u32]) -> Result<Tensor> {
-        let mut rows = Vec::new();
-        let mut start = 0;
-        while start < sorted.len() {
-            let expert = sorted[start];
-            let mut end = start + 1;
-            while end < sorted.len() && sorted[end] == expert {
-                end += 1;
-            }
-            let w_e = w.get(expert as usize)?;
-            rows.push(x.narrow(0, start, end - start)?.matmul(&w_e.t()?)?);
-            start = end;
-        }
-        Tensor::cat(&rows, 0)
-    }
 
     fn run_afq_roundtrip(bits: AfqBits) -> Result<f32> {
         let device = Device::new_metal(0)?;
@@ -1318,169 +1001,6 @@ mod metal_tests {
     // Cross-check the MLX-ported sorted-MoE kernel against a dequantized
     // reference. Catches RoPE-style layout / dispatch / unalignment bugs
     // before they hit the benchmark.
-    #[test]
-    fn test_afq_gather_qmm_rhs_sorted_matches_dequant_ref() -> Result<()> {
-        use crate::afq::ops::{afq_dequantize_op, afq_gather_qmm_rhs_sorted, afq_quantize_op};
-
-        let device = Device::new_metal(0)?;
-        let group_size = AfqGroupSize::Med;
-        let bits = AfqBits::Eight;
-        let bits_usize = bits as usize;
-        let gs_usize = group_size as usize;
-
-        // Includes M < 128 (BM=16 path), 128 <= M < 512 (BM=32), M >= 512 (BM=64),
-        // and an unaligned-M case for the unaligned branches.
-        let cases: &[(usize, usize, usize, usize)] = &[
-            (4, 64, 64, 64),
-            (4, 17, 64, 64),
-            (4, 64, 96, 64),
-            (4, 64, 64, 128),
-            (8, 128, 704, 2816),
-            (8, 200, 704, 2816),
-            (8, 512, 704, 2816),
-            (8, 600, 704, 2816),
-            (8, 2048, 704, 2816),
-        ];
-        for &(num_experts, m, n, k) in cases {
-            assert!(k % gs_usize == 0);
-            let w = Tensor::randn(0f32, 0.02f32, (num_experts, n, k), &device)?;
-            let (w_q, scales, biases) = afq_quantize_op(&w, group_size, bits)?;
-            let w_dequant = afq_dequantize_op(&w_q, &scales, &biases, group_size, bits)?;
-
-            let x = Tensor::randn(0f32, 1f32, (m, k), &device)?;
-
-            let ids_vec: Vec<u32> = (0..m)
-                .map(|i| ((i * 7 + 13) % num_experts) as u32)
-                .collect();
-            let mut sorted: Vec<u32> = ids_vec.clone();
-            sorted.sort();
-            let sorted_ids = Tensor::from_vec(sorted.clone(), (m,), &device)?;
-
-            let y_new = afq_gather_qmm_rhs_sorted(
-                &x,
-                &w_q,
-                &scales,
-                &biases,
-                &sorted_ids,
-                group_size,
-                bits,
-            )?;
-
-            let y_ref = matmul_by_expert_runs(&x, &w_dequant, &sorted)?;
-            let diff = (y_new - y_ref.clone())?
-                .abs()?
-                .max_all()?
-                .to_scalar::<f32>()?;
-            let scale = y_ref.abs()?.max_all()?.to_scalar::<f32>()?;
-            assert!(
-                diff <= scale * 1e-2,
-                "case e={num_experts} m={m} n={n} k={k}: max diff {diff} exceeds 1e-2 * |ref| ({})",
-                scale * 1e-2
-            );
-            let _ = bits_usize;
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_metal_moe_weighted_reduce_flat_matches_ref() -> Result<()> {
-        use crate::afq::ops::metal_moe_weighted_reduce_flat;
-        let device = Device::new_metal(0)?;
-
-        // Mix of small (cache-friendly) and Gemma-4-26B-A4B-shape cases.
-        let cases: &[(usize, usize, usize)] = &[(2, 2, 8), (4, 8, 64), (4096, 8, 2816)];
-        for &(num_tokens, topk, hidden) in cases {
-            let m = num_tokens * topk;
-            let inputs = Tensor::randn(0f32, 1f32, (m, hidden), &device)?.to_dtype(DType::BF16)?;
-            let topk_weights = Tensor::randn(0f32, 0.5f32, (num_tokens, topk), &device)?;
-
-            let y_new = metal_moe_weighted_reduce_flat(&inputs, &topk_weights, num_tokens, topk)?;
-
-            let y_ref = inputs
-                .reshape((num_tokens, topk, hidden))?
-                .to_dtype(DType::F32)?
-                .broadcast_mul(&topk_weights.unsqueeze(D::Minus1)?)?
-                .sum(D::Minus2)?
-                .to_dtype(DType::BF16)?;
-            let diff = (y_new - y_ref.clone())?
-                .abs()?
-                .max_all()?
-                .to_dtype(DType::F32)?
-                .to_scalar::<f32>()?;
-            let scale = y_ref
-                .abs()?
-                .max_all()?
-                .to_dtype(DType::F32)?
-                .to_scalar::<f32>()?
-                .max(1e-3);
-            assert!(
-                diff <= scale * 5e-2,
-                "num_tokens={num_tokens} topk={topk} hidden={hidden}: diff {diff} > 5e-2 * |ref| ({})",
-                scale * 5e-2
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_afq_gather_qmm_rhs_sorted_gate_up_matches_dequant_ref() -> Result<()> {
-        use crate::afq::ops::{
-            afq_dequantize_op, afq_gather_qmm_rhs_sorted_gate_up, afq_quantize_op,
-        };
-
-        let device = Device::new_metal(0)?;
-        let group_size = AfqGroupSize::Med;
-        let bits = AfqBits::Eight;
-
-        // Test with act=0 (Silu), since it's simple to reference.
-        let cases: &[(usize, usize, usize, usize)] =
-            &[(4, 64, 64, 64), (8, 128, 704, 2816), (8, 600, 704, 2816)];
-        for &(num_experts, m, n, k) in cases {
-            let wg = Tensor::randn(0f32, 0.02f32, (num_experts, n, k), &device)?;
-            let wu = Tensor::randn(0f32, 0.02f32, (num_experts, n, k), &device)?;
-            let (wg_q, sg, bg) = afq_quantize_op(&wg, group_size, bits)?;
-            let (wu_q, su, bu) = afq_quantize_op(&wu, group_size, bits)?;
-            let wg_d = afq_dequantize_op(&wg_q, &sg, &bg, group_size, bits)?;
-            let wu_d = afq_dequantize_op(&wu_q, &su, &bu, group_size, bits)?;
-
-            let x = Tensor::randn(0f32, 1f32, (m, k), &device)?;
-
-            let ids_vec: Vec<u32> = (0..m)
-                .map(|i| ((i * 7 + 13) % num_experts) as u32)
-                .collect();
-            let mut sorted: Vec<u32> = ids_vec.clone();
-            sorted.sort();
-            let sorted_ids = Tensor::from_vec(sorted.clone(), (m,), &device)?;
-
-            let y_new = afq_gather_qmm_rhs_sorted_gate_up(
-                &x,
-                &wg_q,
-                &sg,
-                &bg,
-                &wu_q,
-                &su,
-                &bu,
-                &sorted_ids,
-                group_size,
-                bits,
-                /* act=Silu */ 0,
-            )?;
-
-            let gate = matmul_by_expert_runs(&x, &wg_d, &sorted)?;
-            let up = matmul_by_expert_runs(&x, &wu_d, &sorted)?;
-            let y_ref = (gate.silu()? * up)?;
-            let diff = (y_new - y_ref.clone())?
-                .abs()?
-                .max_all()?
-                .to_scalar::<f32>()?;
-            let scale = y_ref.abs()?.max_all()?.to_scalar::<f32>()?.max(1e-6);
-            assert!(
-                diff <= scale * 5e-2,
-                "case e={num_experts} m={m} n={n} k={k}: gate_up diff {diff} > 5e-2 * {scale}"
-            );
-        }
-        Ok(())
-    }
 }
 
 // Portable CPU back-end
@@ -1708,24 +1228,16 @@ mod cpu_backend {
     }
 
     /// Very simple (and slow) matmul after full de-quantisation.  Handles 2-D tensors.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn afq_mm_op(
         x: &Tensor,
         w: &Tensor,
         scales: &Tensor,
         biases: &Tensor,
-        _lhs_indices: Option<&Tensor>,
-        _rhs_indices: Option<&Tensor>,
         group_size: usize,
         bits: usize,
-        transpose: bool,
     ) -> Result<Tensor> {
-        let w_f32 = afq_dequantize_op(w, scales, biases, group_size, bits)?.to_dtype(x.dtype())?;
-        if transpose {
-            x.broadcast_matmul(&w_f32.t()?)
-        } else {
-            x.broadcast_matmul(&w_f32)
-        }
+        let w = afq_dequantize_op(w, scales, biases, group_size, bits)?.to_dtype(x.dtype())?;
+        x.broadcast_matmul(&w.t()?)
     }
 }
 

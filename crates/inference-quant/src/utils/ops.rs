@@ -3456,6 +3456,125 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "metal")]
+    inference_tensor::gpu_cases!(
+        metal_cases,
+        [
+            metal_bitwise_ops_match_the_cpu_in_every_dtype,
+            metal_softmax_with_sinks_matches_the_exact_one,
+        ]
+    );
+
+    #[cfg(feature = "metal")]
+    fn metal_bitwise_ops_match_the_cpu_in_every_dtype() -> inference_tensor::Result<()> {
+        use super::{BitWiseOp, LeftshiftOp};
+        use inference_tensor::{DType, Device, Tensor};
+
+        const LEN: usize = 259;
+        // past 32 bits, and negative
+        const STEP: i64 = -0x0123_4567_89AB;
+        let metal = Device::new_metal(0)?;
+        let wide = |from: i64| {
+            (0..LEN as i64)
+                .map(|i| (i + from) * STEP)
+                .collect::<Vec<_>>()
+        };
+        for dtype in [DType::U8, DType::U32, DType::I32, DType::I64] {
+            let mask = match dtype {
+                DType::U8 => 0xff,
+                DType::U32 => 0xffff_ffff,
+                _ => -1,
+            };
+            let run = |device: &Device| -> inference_tensor::Result<Vec<Vec<i64>>> {
+                let side = |from: i64| {
+                    let values = wide(from);
+                    let len = values.len();
+                    match dtype {
+                        DType::I32 => {
+                            let values = values.iter().map(|v| *v as i32).collect::<Vec<_>>();
+                            Tensor::from_vec(values, len, device)
+                        }
+                        DType::U32 => {
+                            let values = values.iter().map(|v| *v as u32).collect::<Vec<_>>();
+                            Tensor::from_vec(values, len, device)
+                        }
+                        DType::U8 => {
+                            let values = values.iter().map(|v| *v as u8).collect::<Vec<_>>();
+                            Tensor::from_vec(values, len, device)
+                        }
+                        _ => Tensor::from_vec(values, len, device),
+                    }
+                };
+                let (a, b) = (side(3)?, side(71)?);
+                [a.bitwise_and(&b)?, a.bitwise_or(&b)?, a.leftshift(3)?]
+                    .iter()
+                    .map(|t| t.to_device(&Device::Cpu)?.to_dtype(DType::I64)?.to_vec1())
+                    .collect()
+            };
+            let got = run(&metal)?;
+            assert_eq!(got, run(&Device::Cpu)?, "{dtype:?}");
+            let and = wide(3).into_iter().zip(wide(71)).map(|(a, b)| a & b & mask);
+            let and = and.map(|v| {
+                if dtype == DType::I32 {
+                    v as i32 as i64
+                } else {
+                    v
+                }
+            });
+            assert_eq!(got[0], and.collect::<Vec<_>>(), "{dtype:?}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_softmax_with_sinks_matches_the_exact_one() -> inference_tensor::Result<()> {
+        use inference_tensor::{DType, Device, Tensor};
+
+        const BATCH: usize = 2;
+        const HEADS: usize = 3;
+        const QUERIES: usize = 5;
+        let metal = Device::new_metal(0)?;
+        for (dtype, unit) in [
+            (DType::F32, 1e-6),
+            (DType::F16, half::f16::EPSILON.to_f64()),
+            (DType::BF16, half::bf16::EPSILON.to_f64()),
+        ] {
+            // one key, fewer than a simdgroup, and more than a threadgroup
+            for keys in [1usize, 31, 1027] {
+                let n = BATCH * HEADS * QUERIES * keys;
+                // eighths, exact in 16 bits
+                let logits = (0..n)
+                    .map(|i| ((i * 7919) % 97) as f32 / 8.0 - 6.0)
+                    .collect::<Vec<_>>();
+                let sinks = [-1.0f32, 5.5, 0.25, 7.0];
+                let x = Tensor::from_vec(logits.clone(), (BATCH, HEADS, QUERIES, keys), &metal)?
+                    .to_dtype(dtype)?;
+                let s = Tensor::new(&sinks, &metal)?
+                    .to_dtype(dtype)?
+                    .narrow(0, 1, HEADS)?;
+                let got = super::softmax_with_sinks(&x, &s, None)?
+                    .to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                for (row, (got, logits)) in got.chunks(keys).zip(logits.chunks(keys)).enumerate() {
+                    let sink = f64::from(sinks[1 + row / QUERIES % HEADS]).exp();
+                    let sum = sink + logits.iter().map(|l| f64::from(*l).exp()).sum::<f64>();
+                    for (got, logit) in got.iter().zip(logits) {
+                        let want = f64::from(*logit).exp() / sum;
+                        // F16 loses relative precision below its normal range
+                        let limit = unit * want.max(f64::from(half::f16::MIN_POSITIVE));
+                        assert!(
+                            (f64::from(*got) - want).abs() <= limit,
+                            "{dtype:?} {keys} keys: {got} for {want}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_nonzero_and() {
         use crate::utils::ops::{BitWiseOp, NonZeroOp};

@@ -168,8 +168,6 @@ mod bnb;
 pub use bnb::*;
 mod afq;
 pub use afq::*;
-mod moe;
-pub use moe::*;
 mod fp4;
 pub use fp4::*;
 mod blockwise_fp8;

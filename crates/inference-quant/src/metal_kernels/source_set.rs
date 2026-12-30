@@ -13,7 +13,6 @@ inference_metal_compile::metal_source_set! {
         "gguf_raw",
         "hqq_dequantize",
         "hqq_bitpack",
-        "moe",
         "quantized",
         "rotary",
         "rmsnorm_residual",
@@ -24,5 +23,5 @@ inference_metal_compile::metal_source_set! {
         "topk_logits",
     ],
     header_sources: ["utils", "bf16"],
-    include_only_sources: ["float8", "float4", "gguf_iq_tables"],
+    include_only_sources: ["float8", "gguf_iq_tables"],
 }
