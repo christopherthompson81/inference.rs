@@ -16,8 +16,6 @@
     formOf,
     freeId,
     heldState,
-    keptMedia,
-    mediaOf,
     newQuestion,
     percent,
     previewText,
@@ -31,11 +29,10 @@
     stateProblem,
     stretches,
     wholeState,
-    withBytes,
     type DecisionForm,
-    type KeptMedia,
   } from "../services/decisions";
   import type { Job } from "../services/jobs";
+  import { keptMedia, mediaFiles, mediaOf, withBytes, type KeptMedia } from "../services/media";
 
   /** A request as it was asked, with its answers. */
   interface Asked {
@@ -217,13 +214,7 @@
         stateFiles: held.files.map((file) => file.name),
         reply,
       };
-      const files = await Promise.all(
-        [...new Map(media.map((entry) => [entry.file, entry])).values()].map(async (entry) => ({
-          name: entry.file,
-          blob: await (await fetch(entry.data!)).blob(),
-        })),
-      );
-      await jobsStore.save({ kind: "decisions", title, slot: "decisions", data }, [...files, ...held.files]);
+      await jobsStore.save({ kind: "decisions", title, slot: "decisions", data }, [...(await mediaFiles(media)), ...held.files]);
     } catch (e) {
       status += `; not kept: ${message(e)}`;
     }
