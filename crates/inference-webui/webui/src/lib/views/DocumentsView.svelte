@@ -690,13 +690,15 @@
                   {#if rows}
                     <div class="mt-1 overflow-x-auto">
                       <table class="text-xs">
-                        {#each rows as row, r (r)}
-                          <tr>
-                            {#each row as cell, c (c)}
-                              <td class="border border-gray-300 px-1.5 py-0.5 dark:border-gray-700 {r === 0 ? 'bg-gray-50 font-medium dark:bg-gray-900' : ''}">{cell}</td>
-                            {/each}
-                          </tr>
-                        {/each}
+                        <tbody>
+                          {#each rows as row, r (r)}
+                            <tr>
+                              {#each row as cell, c (c)}
+                                <td class="border border-gray-300 px-1.5 py-0.5 dark:border-gray-700 {r === 0 ? 'bg-gray-50 font-medium dark:bg-gray-900' : ''}">{cell}</td>
+                              {/each}
+                            </tr>
+                          {/each}
+                        </tbody>
                       </table>
                     </div>
                   {:else}
