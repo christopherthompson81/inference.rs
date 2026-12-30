@@ -49,6 +49,10 @@ export async function streamChatCompletion(
   if (options.agent_permission) body.agent_permission = options.agent_permission;
   if (options.session_id) body.session_id = options.session_id;
   if (options.files?.length) body.files = options.files;
+  if (options.spoken) {
+    body.modalities = ["text", "audio"];
+    body.audio = { format: "pcm16" };
+  }
 
   let response: Response;
   try {
@@ -145,6 +149,12 @@ export async function streamChatCompletion(
                 }
                 if (choice.delta.reasoning_content) {
                   callbacks.onReasoning(choice.delta.reasoning_content);
+                }
+                if (choice.delta.audio?.transcript) {
+                  callbacks.onContent(choice.delta.audio.transcript);
+                }
+                if (choice.delta.audio?.data) {
+                  callbacks.onAudio(choice.delta.audio.data);
                 }
               }
               if (choice?.finish_reason) {

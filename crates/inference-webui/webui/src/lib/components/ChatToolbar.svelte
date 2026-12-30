@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { chatStore } from "../stores/chat.svelte";
   import { modelStore } from "../stores/models.svelte";
   import { settingsStore } from "../stores/settings.svelte";
   import ParamPopover from "./ParamPopover.svelte";
@@ -109,7 +110,7 @@
 
   <!-- Active tool indicators -->
   <div class="ml-auto flex items-center gap-1.5">
-    {#if settingsStore.enableSearch && modelStore.capabilities.search_enabled}
+    {#if !chatStore.speaking && settingsStore.enableSearch && modelStore.capabilities.search_enabled}
       <span class="flex items-center gap-1 rounded-full bg-green-100 px-2 py-0.5 text-xs font-medium text-green-700 dark:bg-green-900/40 dark:text-green-300" title="Web search active">
         <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
@@ -117,7 +118,7 @@
         Search
       </span>
     {/if}
-    {#if settingsStore.enableCodeExecution && modelStore.capabilities.code_execution_enabled}
+    {#if !chatStore.speaking && settingsStore.enableCodeExecution && modelStore.capabilities.code_execution_enabled}
       <span class="flex items-center gap-1 rounded-full bg-purple-100 px-2 py-0.5 text-xs font-medium text-purple-700 dark:bg-purple-900/40 dark:text-purple-300" title="Code execution active">
         <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4" />
@@ -125,7 +126,7 @@
         Code
       </span>
     {/if}
-    {#if settingsStore.enableShell && modelStore.capabilities.shell_enabled}
+    {#if !chatStore.speaking && settingsStore.enableShell && modelStore.capabilities.shell_enabled}
       <span class="flex items-center gap-1 rounded-full bg-teal-100 px-2 py-0.5 text-xs font-medium text-teal-700 dark:bg-teal-900/40 dark:text-teal-300" title="Shell active">
         <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 17l6-6-6-6M12 19h8" />

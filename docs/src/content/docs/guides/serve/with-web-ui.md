@@ -35,7 +35,12 @@ The chat panel provides:
 - Inline rendering of thinking tokens when the model emits them, with Default, Off, Low, Medium, High, and XHigh reasoning controls.
 - Tool-call visualization when `--enable-search`, `--enable-code-execution`, or `--enable-shell` is also set.
 - Tool approval cards when approval mode is `ask`.
+- [Spoken replies](#spoken-replies) from a model that speaks, such as LFM3-Audio.
 - Multimodal attachments when the loaded model supports images, audio, or video; an attached audio file reaches the model as an `audio_url` part.
+
+### Spoken replies
+
+A model that [speaks its replies](/guides/models/use-speech-models/#spoken-chat-replies) adds a speaker button beside **Send**. With it on, a reply plays while it streams, its words are the message, and the audio stays with the chat to play again. **Stop speaking** silences a reply without ending it. The prompt these models were trained to speak with goes ahead of your system prompt, and the tools are off, since the server takes none beside audio.
 
 ### Recording from the microphone
 

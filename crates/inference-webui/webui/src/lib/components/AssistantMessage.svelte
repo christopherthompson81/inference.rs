@@ -14,6 +14,7 @@
 
   let renderedBlocks = $derived(message.blocks ?? []);
   let copied = $state(false);
+  let aloud = $derived(chatStore.speech?.player.playing && (streaming || chatStore.speech.messageId === message.id));
   let sibInfo = $derived(message.id ? chatStore.siblingInfo(message.id) : null);
 
   function regenerate() {
@@ -110,6 +111,19 @@
         <AgentApproval data={block.data} />
       {/if}
     {/each}
+
+    {#each message.audios ?? [] as audio (audio)}
+      <audio class="h-9 w-80 max-w-full dark:scheme-dark" controls preload="metadata" src={audio} aria-label="The spoken reply" onplay={() => chatStore.hush()}></audio>
+    {/each}
+    {#if aloud}
+      <button
+        class="flex items-center gap-1.5 rounded-md border border-gray-300 px-2 py-1 text-xs text-gray-600 hover:bg-gray-100 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-800"
+        onclick={() => chatStore.hush()}
+      >
+        <span class="h-2 w-2 animate-pulse rounded-full bg-blue-600"></span>
+        Stop speaking
+      </button>
+    {/if}
 
     <!-- "Working..." spinner: shown until end/stop signal received -->
     {#if streaming}
