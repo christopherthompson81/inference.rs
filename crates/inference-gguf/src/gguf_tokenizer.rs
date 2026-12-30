@@ -1079,6 +1079,29 @@ fn spm_merges(p: &PropsGGUF, vocab: &BpeVocab) -> Result<BpeMerges> {
     Ok(merges_by_score(&pieces.collect::<Vec<_>>(), vocab))
 }
 
+/// Spells the ASCII bytes that `vocab` has no piece for as their characters, where a longer piece is made of them:
+/// SentencePiece merges characters it knows as bytes alone, and the BPE model only pieces.
+pub(crate) fn spell_merged_bytes<'a>(pieces: impl Iterator<Item = &'a str>, vocab: &mut BpeVocab) {
+    let mut merged = [false; 128];
+    for piece in pieces.filter(|piece| piece.chars().nth(1).is_some() && !is_byte_piece(piece)) {
+        for byte in piece.bytes().filter(u8::is_ascii) {
+            merged[usize::from(byte)] = true;
+        }
+    }
+    for byte in (0u8..128).filter(|&byte| merged[usize::from(byte)]) {
+        let character = char::from(byte).to_string();
+        if !vocab.contains_key(&character)
+            && let Some(id) = vocab.remove(&format!("<0x{byte:02X}>"))
+        {
+            vocab.insert(character, id);
+        }
+    }
+}
+
+fn is_byte_piece(piece: &str) -> bool {
+    piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>')
+}
+
 /// SentencePiece BPE merges from piece scores, as transformers' SentencePieceExtractor recovers them (stable on ties).
 pub(crate) fn merges_by_score(pieces: &[(&str, f32)], vocab: &BpeVocab) -> BpeMerges {
     let mut merges = Vec::new();
@@ -1113,6 +1136,7 @@ fn spm_bpe_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
         #[allow(clippy::cast_possible_truncation)]
         vocab.insert(token.clone(), i as u32);
     }
+    spell_merged_bytes(p.tokens.iter().map(String::as_str), &mut vocab);
     let merges = spm_merges(p, &vocab)?;
     let unk = p.unk.unwrap_or(SPM_DEFAULT_UNK);
     let bpe = BpeBuilder::new()
