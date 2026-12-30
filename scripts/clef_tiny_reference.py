@@ -70,6 +70,8 @@ HEARD = [
     ({"zeta": [1, 2.5, None], "alpha": {"note": "it came late", "id": 7}}, ["topic", "severity", "late"], []),
     *REQUESTS[1:],
     ("Listen.", ["topic", "late"], [11200]),
+    # longer than the audio encoder's attention window of eight seconds
+    ("Listen.", ["topic", "late"], [192000]),
     # the model reads the pictures ahead of the clips, whatever the request's order. transformers pads a shorter clip to
     # the longest with silence, which its last frame hears and ours does not: these are of one length
     ({"seen": True}, ["severity", "late"], [11200, (320, 256), 11200]),

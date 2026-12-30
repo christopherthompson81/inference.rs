@@ -231,6 +231,40 @@
    }
   },
   {
+   "state": "Listen.",
+   "questions": {
+    "topic": {
+     "type": "choice",
+     "instructions": "What is it about?",
+     "criteria": {
+      "delivery": "a parcel or an order",
+      "weather": "rain or storms",
+      "sport": null
+     }
+    },
+    "late": {
+     "type": "noul",
+     "instructions": {
+      "ask": "Was it late?"
+     }
+    }
+   },
+   "media": [
+    192000
+   ],
+   "tokens": 920,
+   "probabilities": {
+    "topic": [
+     0.2565726041793823,
+     0.36204901337623596,
+     0.3813784122467041
+    ],
+    "late": [
+     0.6404663324356079
+    ]
+   }
+  },
+  {
    "state": {
     "seen": true
    },

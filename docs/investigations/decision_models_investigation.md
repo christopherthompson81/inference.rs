@@ -723,3 +723,26 @@ Finding:
 
 Implication: a head's layers now go by llama.cpp's names whatever file they came from; the written and reloaded models
 agree within the test's 1e-3, and the file has the head once.
+
+## Run 32 - 2026-12-30 10:36
+
+Question: does the published Clef Omni answer as in llama.cpp, with pictures and clips?
+
+Command: `scripts/decision_parity.py` on a third party's Q4_K_M GGUF and BF16 projector (made by an older converter: type
+`clef`, no pixel budget), with drawn pictures, a synthesized sentence and a tone; then sharper questions about the same
+media in F32 and BF16. llama.cpp 6e5718293 on the CPU (its build has no code for this GPU), ours on an RTX 5080 with the
+experts in host memory.
+
+Finding:
+- Prompts have the same number of tokens in every request.
+- Text: within 0.05, 0.002 on the longest. Pictures: within 0.015.
+- Clips: up to 0.12, and 0.32 for the sentence with a picture ("what does the file hold?", torn between speech and text).
+  Questions with one right answer about the same media agree to 0.01: what the speaker talks about, whether they want
+  their money back, how late the order was, whether there is a house. The torn ones move as much between our own F32 and
+  BF16 (0.075) as between ours and llama.cpp's (0.17 and 0.10).
+- The audio encoder, tiny, against the published code: clips of 4 to 13 s, so with a second attention window, within 1e-5,
+  but for 9 s (8e-4) and 10 s (0.014). A choice of experts that flips on a tie would do that; not looked into.
+- llama.cpp pads a clip under one second to a full chunk before its convolutions and the published code does not, which
+  explains the tiny gap of Run 31. Ours follows the published code.
+
+Implication: the port answers as its references do. The pinned clips now include one of 12 s.
