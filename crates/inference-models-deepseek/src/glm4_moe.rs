@@ -332,6 +332,10 @@ impl Glm4MoeAttention {
 impl LayerAttention for Glm4MoeAttention {
     const CUDA_DECODE_GRAPHS: bool = true;
 
+    fn needs_cache(&self) -> bool {
+        true
+    }
+
     fn forward(
         &self,
         xs: &Tensor,
