@@ -63,7 +63,7 @@
     onChunk?.(pcm);
   }
 
-  async function stop(why = "") {
+  export async function stop(why = "") {
     const open = microphone;
     if (!open || open === stopping) return;
     stopping = open;

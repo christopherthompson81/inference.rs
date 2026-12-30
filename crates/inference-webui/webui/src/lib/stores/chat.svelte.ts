@@ -135,7 +135,8 @@ class ChatStore {
 
   // ===== send/generate =====
 
-  async sendMessage(content: string, imageUrls?: string[], videoUrls?: string[], audioUrls?: string[]) {
+  /** `heard` names the clips the server already has, by their URLs in `audioUrls`. */
+  async sendMessage(content: string, imageUrls?: string[], videoUrls?: string[], audioUrls?: string[], heard?: Map<string, string>) {
     if (!content.trim() && !imageUrls?.length && !videoUrls?.length && !audioUrls?.length) return;
     if (this.isStreaming) return;
 
@@ -179,11 +180,11 @@ class ChatStore {
         .catch((e) => console.error("Failed to persist user message:", e));
     }
 
-    await this.generateAssistant(model);
+    await this.generateAssistant(model, heard);
   }
 
   /** Streams a new assistant message under the current tail. Used by send, edit-of-user, and regenerate. */
-  private async generateAssistant(model: string) {
+  private async generateAssistant(model: string, heard?: Map<string, string>) {
     const apiMessages: ChatCompletionMessage[] = [];
 
     const spoken = this.speaking;
@@ -220,7 +221,7 @@ class ChatStore {
         for (const url of audios) {
           (contentParts as Array<{ type: string; audio_url?: { url: string } }>).push({
             type: "audio_url",
-            audio_url: { url: inferenceMediaUrl(url) },
+            audio_url: { url: heard?.get(url) ?? inferenceMediaUrl(url) },
           });
         }
         apiMessages.push({ role: msg.role, content: contentParts });

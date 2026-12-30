@@ -2,15 +2,26 @@
   import { chatStore } from "../stores/chat.svelte";
   import { modelStore } from "../stores/models.svelte";
   import { settingsStore } from "../stores/settings.svelte";
+  import { chatAudio } from "../stores/chatAudio.svelte";
   import * as api from "../services/api";
+  import { AudioBuffer } from "../services/audioBuffer";
+  import { MODEL_RATE } from "../services/audioUpload";
+  import Recorder from "./Recorder.svelte";
 
   let textareaEl: HTMLTextAreaElement;
   let inputValue = $state("");
   let pendingImages = $state<{ file: File; url: string; uploadedUrl?: string }[]>([]);
   let pendingVideos = $state<{ file: File; url: string; uploadedUrl?: string }[]>([]);
-  // recordings go up when attached and are sent by their `uploads/...` URL, so chat history keeps no copy
-  let pendingAudios = $state<{ name: string; url: string }[]>([]);
   let isDragging = $state(false);
+  let recorder = $state<Recorder>();
+  let recording = $state(false);
+  // from its start until it is attached
+  let taking = $state(false);
+  let sending = $state(false);
+  let sendWhenKept = false;
+  let buffer: AudioBuffer | undefined;
+
+  const hears = $derived(modelStore.selectedInputModalities.includes("audio"));
 
   function fileToDataUrl(file: File): Promise<string> {
     return new Promise((resolve, reject) => {
@@ -28,9 +39,15 @@
   }
 
   async function handleSend() {
-    if (chatStore.isStreaming) return;
+    if (chatStore.isStreaming || sending || chatAudio.unsaved) return;
+    if (taking) {
+      sendWhenKept = true;
+      return recorder?.stop();
+    }
+    if (chatAudio.saving) return;
     const content = inputValue.trim();
-    if (!content && !pendingImages.length && !pendingVideos.length && !pendingAudios.length) return;
+    if (!content && !pendingImages.length && !pendingVideos.length && !chatAudio.attached.length) return;
+    sending = true;
 
     // Encode as data URLs; the /v1/chat/completions endpoint only accepts
     // http/https/data sources, not the server's relative `uploads/...` paths.
@@ -64,22 +81,51 @@
       }
     }
 
-    const audioUrls = pendingAudios.map((audio) => audio.url);
+    const audios = chatAudio.take();
+    const audioUrls = audios.map((audio) => audio.url);
 
     inputValue = "";
     pendingImages = [];
     pendingVideos = [];
-    pendingAudios = [];
     if (textareaEl) {
       textareaEl.style.height = "auto";
     }
 
-    await chatStore.sendMessage(
+    const heard = new Map<string, string>();
+    for (const audio of audios) {
+      const url = await audio.buffer?.url();
+      if (url) heard.set(audio.url, url);
+    }
+
+    const answered = chatStore.sendMessage(
       content,
       imageUrls.length ? imageUrls : undefined,
       videoUrls.length ? videoUrls : undefined,
       audioUrls.length ? audioUrls : undefined,
+      heard,
     );
+    sending = false;
+    await answered;
+    // later turns send the uploaded recording
+    for (const audio of audios) audio.buffer?.drop();
+  }
+
+  function startRecording(rate: number) {
+    // or the microphone would hear it
+    chatStore.hush();
+    sendWhenKept = false;
+    taking = true;
+    buffer = modelStore.selectedModel ? new AudioBuffer(modelStore.selectedModel, rate) : undefined;
+  }
+
+  async function recorded(file: File | null) {
+    const heard = buffer;
+    const chat = chatStore.currentChatId;
+    buffer = undefined;
+    if (!file) heard?.drop();
+    const kept = file && (await chatAudio.keep(file, heard));
+    taking = false;
+    if (kept && sendWhenKept && chat === chatStore.currentChatId) await handleSend();
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -111,8 +157,7 @@
       pendingImages = [...pendingImages, { file, url }];
     } else if (file.type.startsWith("audio/")) {
       try {
-        const { url } = await api.uploadAudio(file);
-        pendingAudios = [...pendingAudios, { name: file.name, url }];
+        await chatAudio.attach(file);
       } catch (e) {
         console.error("Audio upload failed:", e);
       }
@@ -128,10 +173,6 @@
   function removeImage(index: number) {
     URL.revokeObjectURL(pendingImages[index].url);
     pendingImages = pendingImages.filter((_, i) => i !== index);
-  }
-
-  function removeAudio(index: number) {
-    pendingAudios = pendingAudios.filter((_, i) => i !== index);
   }
 
   function removeVideo(index: number) {
@@ -168,7 +209,7 @@
 >
   <div class="mx-auto max-w-3xl">
     <!-- Media previews -->
-    {#if pendingImages.length > 0 || pendingVideos.length > 0 || pendingAudios.length > 0}
+    {#if pendingImages.length > 0 || pendingVideos.length > 0 || chatAudio.attached.length > 0}
       <div class="mb-2 flex flex-wrap gap-2">
         {#each pendingImages as img, i}
           <div class="relative h-16 w-16 overflow-hidden rounded-lg border border-gray-200 dark:border-gray-700">
@@ -204,7 +245,7 @@
             </button>
           </div>
         {/each}
-        {#each pendingAudios as audio, i}
+        {#each chatAudio.attached as audio, i}
           <div class="relative flex h-16 max-w-56 items-center gap-2 rounded-lg border border-gray-200 px-3 pr-6 text-xs text-gray-600 dark:border-gray-700 dark:text-gray-300">
             <svg class="h-5 w-5 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm12-3c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zM9 10l12-3" />
@@ -212,7 +253,7 @@
             <span class="truncate">{audio.name}</span>
             <button
               class="absolute right-0 top-0 rounded-bl bg-black/60 p-0.5 text-white hover:bg-black/80"
-              onclick={() => removeAudio(i)}
+              onclick={() => chatAudio.remove(i)}
               aria-label="Remove audio"
             >
               <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -296,9 +337,14 @@
       {:else}
         <button
           onclick={handleSend}
-          disabled={!modelStore.selectedModel || (!inputValue.trim() && !pendingImages.length && !pendingAudios.length)}
+          disabled={!modelStore.selectedModel ||
+            sending ||
+            (taking && !recording) ||
+            chatAudio.saving ||
+            !!chatAudio.unsaved ||
+            (!recording && !inputValue.trim() && !pendingImages.length && !chatAudio.attached.length)}
           class="shrink-0 rounded-xl bg-blue-600 p-2.5 text-white transition-colors hover:bg-blue-700 disabled:opacity-40 disabled:hover:bg-blue-600"
-          title="Send message"
+          title={recording ? "Stop recording and send" : "Send message"}
         >
           <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19V5m-7 7l7-7 7 7" />
@@ -306,6 +352,28 @@
         </button>
       {/if}
     </div>
+
+    {#if chatAudio.unsaved}
+      {@const { file, buffer: heard, why } = chatAudio.unsaved}
+      <div class="mt-2 flex flex-wrap items-center gap-2 text-xs text-red-600 dark:text-red-400" role="alert">
+        The recording was not saved: {why}
+        <button class="underline" onclick={() => chatAudio.keep(file, heard)}>Try again</button>
+        <button class="underline" onclick={() => chatAudio.discard()}>Discard it</button>
+      </div>
+    {:else if hears || recording}
+      <div class="mt-2">
+        <Recorder
+          bind:this={recorder}
+          rate={MODEL_RATE}
+          label="Record a message"
+          disabled={sending || taking || chatAudio.saving}
+          bind:recording
+          onStart={startRecording}
+          onChunk={(pcm) => buffer?.push(pcm)}
+          onStop={recorded}
+        />
+      </div>
+    {/if}
 
     <p class="mt-1.5 text-center text-xs text-gray-400 dark:text-gray-500">
       Press Enter to send, Shift+Enter for new line
