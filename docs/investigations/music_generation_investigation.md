@@ -539,3 +539,31 @@ Command: YuE2-3B on the CPU, the first 50 s of its stream, in which it writes it
 Question: does something reach the client while the model has nothing to tell?
 
 Finding: the first event at 0.0 s, then a keep-alive comment at 15, 30 and 45 s.
+
+## Run 26 - 2026-12-30 01:27
+
+Command: the web UI's Music tab in a muted Chromium, over YuE2-3B and the 4-bit MiniMax-Music3 GGUFs on the RTX 5080,
+songs of at most 30 s.
+
+Question: does the tab show what the models tell, and does its Cancel reach the server?
+
+Finding:
+
+- The GPU goes from 80-95% busy to 0% after Cancel, while either model writes and while MiniMax-Music3 renders, and also
+  when the tab is left.
+- The seed the page picked repeats YuE2's song byte for byte. An edited score is sung without a score being written.
+- `/v1/audio/music/stream` does not tell the seed it used, so the page picks one for every song.
+- A first try listed no models: the scan of a model folder does not follow a link to a directory.
+
+## Run 27 - 2026-12-30 01:30
+
+Command: the page's reader of server-sent events over one event of 92 MB in pieces of 64 KB, which is a song of six
+minutes, in Node.
+
+Question: does the last event of a long song hold the page up?
+
+Finding: 27.8 s as it was, searching all it had read again after every piece; 0.08 s when the pieces are joined once, at
+the event's end.
+
+In the browser after it, a YuE2 song of 204 s (39 MB of WAV) took 67.6 s, was playable 1.8 s after its last step, and
+reopened from the history byte for byte.

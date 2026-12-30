@@ -287,8 +287,9 @@ pub use pipeline::{
     NormalSpecificConfig, ReferenceImages, ResolvedLoraAdapter, SpeechLoader, SpeechLoaderType,
     SpeechPipeline, SupportedModality, TokenSource, TranscriptionLoader, TranscriptionLoaderType,
     TranscriptionPipeline, UQFF_MULTI_FILE_DELIMITER, UqffWriteConfig, VoiceActivityLoader,
-    detect_local_model, expand_isq_value, expand_uqff_shards, parse_uqff_shard,
-    resolve_uqff_report_output, resolve_uqff_shorthand, write_asr_gguf, write_hidream_gguf,
+    detect_local_model, expand_isq_value, expand_uqff_shards, local_package_ggufs,
+    parse_uqff_shard, resolve_uqff_report_output, resolve_uqff_shorthand, write_asr_gguf,
+    write_hidream_gguf,
 };
 pub use pipeline::{
     DEFAULT_CALIBRATION_CHUNK, Exl3WriteConfig, HessiansConfig, InOrderQuantizeConfig,

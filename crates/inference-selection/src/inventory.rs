@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use inference_core::{
     DetectedModelKind, checkpoint_answers_decisions, checkpoint_reranks, default_hf_cache_dir,
-    detect_local_model, gguf_answers_decisions, gguf_reranks,
+    detect_local_model, gguf_answers_decisions, gguf_reranks, local_package_ggufs,
 };
 use inference_gguf::base_model::source_hf_base_model_id;
 use inference_gguf::embedding_gguf::{DecoderEmbeddingGguf, EmbeddingGgufArchitecture};
@@ -97,7 +97,8 @@ pub enum InventorySource {
     HfCache,
 }
 
-/// One loadable model: a model directory, a GGUF (all its split shards) or a `.nemo` file.
+/// One loadable model: a model directory (one with a GGUF for each part included), a GGUF (all its split shards) or a
+/// `.nemo` file.
 #[derive(Debug, Clone, Serialize)]
 pub struct InventoryModel {
     /// The file or directory a spec names to load it.
@@ -123,7 +124,7 @@ pub struct InventoryModel {
     pub size_bytes: u64,
     /// Last modification, in Unix seconds.
     pub modified: Option<u64>,
-    /// A GGUF's files, its split shards in order.
+    /// A GGUF's files, its split shards in order, or a directory's GGUFs when they are the parts of one model.
     pub files: Vec<String>,
     /// For a text GGUF, the projector GGUFs beside it made for the same base model.
     pub projectors: Vec<String>,
@@ -400,6 +401,12 @@ fn scan_dir(
         }
     };
     let mut found = Vec::new();
+    // its GGUFs are the parts of one model, each no model by itself; a folder unclear about them says so in its entry
+    if !matches!(local_package_ggufs(dir), Ok(None)) {
+        let model = dir_model(dir, origin);
+        models.entry(model.path.clone()).or_insert(model);
+        return;
+    }
     let model_dir = MODEL_DIR_MARKERS.iter().any(|marker| {
         files
             .iter()
@@ -819,6 +826,29 @@ fn dir_model(dir: &Path, origin: Origin<'_>) -> InventoryModel {
             .is_some_and(inference_nn::speculative::is_drafter_architecture)
         {
             model.kind = Some(InventoryKind::Drafter);
+            return model;
+        }
+    }
+    match local_package_ggufs(dir) {
+        Ok(None) => {}
+        Ok(Some(parts)) => {
+            let bytes = |part: &PathBuf| file_size(part);
+            model.format = ModelFormat::Gguf;
+            model.size_bytes = parts.iter().map(bytes).sum();
+            let label = |part: &PathBuf| quant_label(file_name(part).trim_end_matches(".gguf"));
+            // of the largest part whose name states one
+            model.quantization = parts
+                .iter()
+                .filter_map(|part| Some((bytes(part), label(part)?)))
+                .max()
+                .map(|(_, label)| label);
+            model.files = parts
+                .iter()
+                .map(|part| part.to_string_lossy().into_owned())
+                .collect();
+        }
+        Err(error) => {
+            model.error = Some(error.to_string());
             return model;
         }
     }
@@ -1433,6 +1463,69 @@ mod tests {
         let inspected = inspect_model(&shards.join("Gamma-Q8_0-00002-of-00002.gguf")).unwrap();
         assert_eq!(inspected.path, gamma.path);
         assert!(inspect_model(&root.join("Alpha-7B-imatrix.gguf")).is_err());
+    }
+
+    #[test]
+    fn a_folder_with_a_gguf_of_each_part_is_one_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("Song-GGUF");
+        fs::create_dir_all(package.join("config")).unwrap();
+        fs::write(
+            package.join("config.json"),
+            r#"{"architectures": ["MiniMaxMusic3ForConditionalGeneration"], "model_type": "minimax_music3"}"#,
+        )
+        .unwrap();
+        let part = |name: &str| {
+            write_gguf(
+                &package.join(name),
+                &[
+                    ("general.architecture", text("audiocpp")),
+                    ("general.name", text(name)),
+                ],
+            );
+        };
+        for name in [
+            "language_model_q4_k.gguf",
+            "rvq_depth_decoder_q4_k.gguf",
+            "condition_encoder.gguf",
+            "transformer_q4_k.gguf",
+            "vocoder.gguf",
+        ] {
+            part(name);
+        }
+        let scan = |folder: &Path| {
+            let request = ScanRequest {
+                folders: vec![folder.to_path_buf()],
+                hf_cache: false,
+                hf_cache_path: None,
+            };
+            scan_models(&request).models
+        };
+
+        // as a folder of a library, and as a library's own folder
+        for folder in [dir.path(), &package] {
+            let models = scan(folder);
+            assert_eq!(models.len(), 1, "{models:?}");
+            let song = &models[0];
+            assert_eq!(song.path, package.to_string_lossy());
+            assert_eq!(song.kind, Some(InventoryKind::Music));
+            assert_eq!(song.loader.as_deref(), Some("minimax_music3"));
+            assert_eq!(song.format, ModelFormat::Gguf);
+            assert_eq!(song.name.as_deref(), Some("Song-GGUF"));
+            assert_eq!(song.quantization.as_deref(), Some("Q4_K"));
+            assert_eq!(song.error, None);
+            assert_eq!(song.files.len(), 5);
+            assert!(song.files[0].ends_with("language_model_q4_k.gguf"));
+            let bytes = song.files.iter().map(|file| file_size(Path::new(file)));
+            assert_eq!(song.size_bytes, bytes.sum::<u64>());
+        }
+
+        part("transformer_q8_0.gguf");
+        let models = scan(dir.path());
+        assert_eq!(models.len(), 1, "{models:?}");
+        assert_eq!(models[0].kind, None);
+        let error = models[0].error.as_deref().unwrap();
+        assert!(error.contains("`transformer`"), "{error}");
     }
 
     #[test]
