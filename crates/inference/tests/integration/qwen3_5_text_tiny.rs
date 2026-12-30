@@ -94,10 +94,16 @@ fn tiny_qwen3_5_text_with(
     ];
     let files = files.iter().map(|path| path.as_path()).collect::<Vec<_>>();
     let cfg: TextConfig = serde_json::from_value(config)?;
-    recording::record_checkpoint_seeded_by_name(
+    // the joint head reads its last layer in whichever shape the file has, under GGUF's names or the published ones
+    let shapes = [(
+        "decision.scorer_out.weight".to_string(),
+        vec![JOINT_HEAD_WIDTH],
+    )];
+    recording::record_checkpoint_seeded_with_shapes(
         &files,
         NUM_LAYERS + usize::from(mtp),
-        &["mtp.d2t"],
+        &["mtp.d2t", "residual_scorer.0.weight"],
+        shapes.into(),
         |vb, metadata| {
             Qwen3_5TextModel::new(
                 &cfg,
@@ -281,7 +287,7 @@ async fn a_joint_head_returns_the_hidden_states() -> anyhow::Result<()> {
         HEAD_DIM,
         false,
         serde_json::json!({"joint_head": {
-            "width": 16, "feedforward": 32, "heads": 2, "routing_layers": 1, "layers": 1, "norm_eps": 1e-5
+            "width": JOINT_HEAD_WIDTH, "feedforward": 32, "heads": 2, "routing_layers": 1, "layers": 1, "norm_eps": 1e-5
         }}),
     )?;
     let model = TextModelBuilder::new(checkpoint.path().to_string_lossy())
@@ -304,6 +310,7 @@ async fn a_joint_head_returns_the_hidden_states() -> anyhow::Result<()> {
     Ok(())
 }
 
+const JOINT_HEAD_WIDTH: usize = 16;
 const GRAPH_MAX_LEN: usize = 8;
 const MTP_N_PREDICT: usize = 2;
 // plain decoding of a split keeps f16 K/V on the CPU, drafting the paged cache's
