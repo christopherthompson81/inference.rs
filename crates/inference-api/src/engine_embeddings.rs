@@ -154,7 +154,7 @@ async fn taken_dimensions(
     let capabilities = config.embedding_capabilities.as_deref();
     let message = match capabilities.and_then(|does| does.dimensions.as_ref()) {
         Some(dimensions) if dimensions.takes(length) => return Ok(dimensions.clone()),
-        Some(dimensions) if dimensions.trained_shorter() => {
+        Some(dimensions) if dimensions.lengths().is_some() => {
             format!("This model's vectors come in {dimensions} dimensions, not {length}.")
         }
         Some(dimensions) => format!(

@@ -247,7 +247,7 @@ Beyond `model` and `input`:
 - `task`: inference.rs extension, as Jina's API takes it. Picks one of the model's task adapters and prepends its instruction or prefix to text inputs; a model without adapters, or an unknown task, is a validation error that names the model's tasks.
 - `truncate_sequence`: inference.rs extension. `true` truncates inputs that exceed the model's context length (or a sentence-transformers `max_seq_length`) to their start instead of erroring.
 
-`GET /v1/models` lists under `embedding` the tasks a loaded model takes, whether it reranks, and the prompts its own `config_sentence_transformers.json` names. The server does not add those prompts: put the one you want before each text.
+`GET /v1/models` lists under `embedding` the tasks a loaded model takes, its [vector sizes](#shorter-vectors), whether it reranks, and the prompts its own `config_sentence_transformers.json` names. The server does not add those prompts: put the one you want before each text.
 
 ## Shorter vectors
 
@@ -276,6 +276,15 @@ The lengths come from `matryoshka_dimensions` in the model's `config.json` when 
 | `Snowflake/snowflake-arctic-embed-m-v1.5` | 256, 768 |
 | `Snowflake/snowflake-arctic-embed-l-v2.0` | 256, 1024 |
 | `mixedbread-ai/mxbai-embed-large-v1` | 512, 1024 |
+
+`GET /v1/models` says what the loaded model takes, as `embedding.dimensions`. It has one of two forms, told apart by `type`, and is absent for a model that takes no `dimensions`:
+
+```json
+{"type": "list", "sizes": [128, 256, 512, 768]}
+{"type": "range", "min": 32, "max": 1024}
+```
+
+The last of `sizes`, or `max`, is the full size, which a request without `dimensions` gets.
 
 - Any other length is a validation error that names the ones the model takes, and any other model refuses `dimensions` whatever its value: a vector cut from a model not trained for it ranks poorly without a sign of it.
 - A model from the table is known by its name: that of its repository, its directory, or a GGUF's file or `general.name`, with a format or quantization after it (`Qwen3-Embedding-0.6B-GGUF`). A fine-tune, or a copy under another name, is refused unless its `config.json` has `matryoshka_dimensions`.

@@ -8,6 +8,7 @@
   import { embed, modelMedia, rerank, type ManagedModel } from "../services/manager";
   import { familyOf, nameOfSide, NO_PROMPT, ownPrompts, PROMPT_FAMILIES, type PromptUse, type Side } from "../services/embeddingPrompts";
   import {
+    fullSize,
     inputKey,
     inputOf,
     isMedia,
@@ -17,11 +18,13 @@
     similarities,
     split,
     SPLITS,
+    takesSize,
     takesTitle,
     textsOf,
     titleSent,
     vectorsCsv,
     vectorsJson,
+    type Embedding,
     type Item,
     type Split,
   } from "../services/search";
@@ -37,11 +40,20 @@
     /** The prompts as the user wrote them, in place of a format's */
     own: PromptUse | null;
     truncate: boolean;
+    /** The vectors' size, null for the model's full one */
+    size: number | null;
+    /** Shows the full size's order beside a shorter one's */
+    beside: boolean;
   }
 
   interface Ranking {
     model: string;
     scores: (number | null)[];
+  }
+
+  interface Sized {
+    dimensions: number;
+    scores: number[];
   }
 
   /** A finished run: what was asked, and what came back. */
@@ -53,6 +65,8 @@
     /** The similarities of the first items; null without an embedding model */
     grid: number[][] | null;
     dimensions: number;
+    /** The full size's ranking, asked for beside a shorter one's */
+    full: Sized | null;
     /** The vectors themselves, which the history does not keep */
     vectors: { query: number[] | null; items: number[][] } | null;
   }
@@ -65,6 +79,8 @@
     reranked: Ranking | null;
     grid: number[][] | null;
     dimensions: number;
+    /** Jobs of an earlier version have none */
+    full?: Sized | null;
   }
 
   // inputs a request, so a large set shows its progress and can be canceled
@@ -78,7 +94,7 @@
   const NOTHING = "none";
   const OWN = "own";
 
-  const emptyForm = (): Form => ({ query: "", items: [], format: null, own: null, truncate: false });
+  const emptyForm = (): Form => ({ query: "", items: [], format: null, own: null, truncate: false, size: null, beside: true });
   const sampleForm = (): Form => ({
     ...emptyForm(),
     query: "How do I get my money back?",
@@ -152,6 +168,16 @@
     return from && use ? { family: from, use } : null;
   });
   let prompt = $derived(form.own ?? followed ?? chosen?.use ?? NO_PROMPT);
+  let sizes = $derived(does?.dimensions);
+  // a size this model does not list falls back to the full one, but for a range's, which is typed and gets told
+  let size = $derived.by(() => {
+    if (!does || form.size === null) return form.size;
+    if (!sizes || form.size === fullSize(sizes)) return null;
+    return sizes.type === "list" && !takesSize(sizes, form.size) ? null : form.size;
+  });
+  let wrongSize = $derived(
+    sizes?.type === "range" && size !== null && !takesSize(sizes, size) ? `The vectors of this model have ${sizes.min} to ${sizes.max} dimensions` : "",
+  );
   let withTasks = $derived(prompt.query.task !== undefined || prompt.item.task !== undefined);
   let formatChoice = $derived(form.own ? OWN : (form.format ?? FOLLOW));
 
@@ -194,12 +220,20 @@
   let untold = $derived(form.items.filter((item) => item.title.trim() !== "" && titleSent(item, prompt.item) === "").length);
   let empty = $derived(form.items.some((item) => item.text.trim() === "" && !item.media));
   let query = $derived(form.query.trim());
-  let able = $derived(form.items.length > 0 && !empty && (embeds ? wrongMedia === "" : reranks && query !== ""));
+  let able = $derived(form.items.length > 0 && !empty && (embeds ? wrongMedia === "" && wrongSize === "" : reranks && query !== ""));
 
   // what the results on show depend on
   const formKey = (of: Form, by: PromptUse) =>
-    JSON.stringify([of.query.trim(), of.items.map((item) => [item.text, item.title.trim(), item.media?.id]), by.query, by.item, of.truncate]);
-  let moved = $derived(asked !== null && formKey(form, prompt) !== formKey(asked.form, asked.prompt));
+    JSON.stringify([
+      of.query.trim(),
+      of.items.map((item) => [item.text, item.title.trim(), item.media?.id]),
+      by.query,
+      by.item,
+      of.truncate,
+      of.size,
+      of.size !== null && of.beside,
+    ]);
+  let moved = $derived(asked !== null && formKey({ ...form, size }, prompt) !== formKey(asked.form, asked.prompt));
 
   const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -242,22 +276,23 @@
     return done;
   }
 
-  async function vectorsOf(inputs: Pick<Item, "text" | "title" | "media">[], side: Side, truncate: boolean, what: string, signal: AbortSignal) {
+  async function vectorsOf(inputs: Pick<Item, "text" | "title" | "media">[], as: Embedding, what: string, signal: AbortSignal) {
     const model = embedder!;
     if (knownOf !== serving(model)) {
       known = new Map();
       knownOf = serving(model);
     }
     const store = known;
-    const keyed = inputs.map((input) => ({ ...input, key: inputKey(input, side, truncate) }));
+    const keyed = inputs.map((input) => ({ ...input, key: inputKey(input, as) }));
     const missing = [...new Map(keyed.filter(({ key }) => !store.has(key)).map((input) => [input.key, input])).values()];
     await inBatches(missing, what, async (batch) => {
       const { vectors } = await embed(
         {
           model: model.model_id,
-          input: batch.map((input) => inputOf(input, side)),
-          task: side.task || undefined,
-          truncate_sequence: truncate,
+          input: batch.map((input) => inputOf(input, as.side)),
+          task: as.side.task || undefined,
+          dimensions: as.size ?? undefined,
+          truncate_sequence: as.truncate,
         },
         signal,
       );
@@ -265,6 +300,15 @@
       return [];
     });
     return keyed.map(({ key }) => store.get(key)!);
+  }
+
+  /** The vectors of what `sent` asks, all of one size. */
+  async function embedAll(sent: Form, by: PromptUse, size: number | null, signal: AbortSignal) {
+    const { truncate } = sent;
+    const items = await vectorsOf(sent.items, { side: by.item, truncate, size }, "Embedding items", signal);
+    if (sent.query === "") return { query: null, items };
+    const [query] = await vectorsOf([{ text: sent.query, title: "", media: null }], { side: by.query, truncate, size }, "", signal);
+    return { query, items };
   }
 
   const currentJob = () => jobsStore.lists.search.find((entry) => entry.id === jobsStore.current.search);
@@ -284,13 +328,17 @@
       );
       const sent = $state.snapshot(form) as Form;
       sent.query = sent.query.trim();
+      sent.size = size;
       const by = $state.snapshot(prompt) as PromptUse;
-      const next: Asked = { form: sent, prompt: by, embedded: null, reranked: null, grid: null, dimensions: 0, vectors: null };
+      const next: Asked = { form: sent, prompt: by, embedded: null, reranked: null, grid: null, dimensions: 0, full: null, vectors: null };
       if (embeds) {
         const model = nameOf(embedder!);
         try {
-          const items = await vectorsOf(sent.items, by.item, sent.truncate, "Embedding items", signal);
-          const asking = sent.query === "" ? null : (await vectorsOf([{ text: sent.query, title: "", media: null }], by.query, sent.truncate, "", signal))[0];
+          const { query: asking, items } = await embedAll(sent, by, sent.size, signal);
+          if (sent.size !== null && sent.beside && asking) {
+            const full = await embedAll(sent, by, null, signal);
+            next.full = { dimensions: full.items[0].length, scores: scoresOf(full.query!, full.items) };
+          }
           next.vectors = { query: asking, items };
           next.dimensions = items[0].length;
           next.embedded = { model, scores: asking ? scoresOf(asking, items) : items.map(() => null) };
@@ -359,7 +407,7 @@
   }
 
   function open(job: Job) {
-    const { prompt: by, embedded, reranked, grid, dimensions, items, ...fields } = $state.snapshot(job.data) as unknown as SearchJob;
+    const { prompt: by, embedded, reranked, grid, dimensions, full = null, items, ...fields } = $state.snapshot(job.data) as unknown as SearchJob;
     clear();
     const restored: Form = {
       ...emptyForm(),
@@ -369,20 +417,27 @@
     // the prompts it was asked with, whichever model is loaded now
     if (!restored.own && restored.format === null) restored.own = by;
     form = restored;
-    asked = { form: structuredClone(restored), prompt: by, embedded, reranked, grid, dimensions, vectors: null };
+    asked = { form: structuredClone(restored), prompt: by, embedded, reranked, grid, dimensions, full, vectors: null };
     jobsStore.current.search = job.id;
   }
 
   function saveVectors(format: "json" | "csv") {
-    const { vectors, embedded, prompt: by, form: sent } = asked!;
+    const { vectors, embedded, dimensions, prompt: by, form: sent } = asked!;
     const set = {
       model: embedded!.model,
+      dimensions,
       prompt: by,
       query: vectors!.query && { text: sent.query, vector: vectors!.query },
       items: sent.items.map((item, i) => ({ text: item.text, title: titleSent(item, by.item), media: item.media?.name ?? null, vector: vectors!.items[i] })),
     };
-    if (format === "json") download(vectorsJson(set), "embeddings.json", "application/json");
-    else download(vectorsCsv(set), "embeddings.csv", "text/csv");
+    if (format === "json") download(vectorsJson(set), `embeddings-${dimensions}.json`, "application/json");
+    else download(vectorsCsv(set), `embeddings-${dimensions}.csv`, "text/csv");
+  }
+
+  const sizeText = (dimensions: number) => `${dimensions.toLocaleString("en")} dimensions`;
+  function sizeOf(job: Job): string {
+    const { embedded, dimensions } = job.data as unknown as SearchJob;
+    return embedded ? sizeText(dimensions) : "";
   }
 
   let unranked = $derived(asked?.reranked?.scores.filter((score) => score === null).length ?? 0);
@@ -397,7 +452,7 @@
 </script>
 
 <div class="flex min-h-0 w-full flex-1 flex-col md:flex-row">
-  <JobHistory kind="search" newLabel="New search" onOpen={open} onNew={startNew} {busy} />
+  <JobHistory kind="search" newLabel="New search" onOpen={open} onNew={startNew} noteOf={sizeOf} {busy} />
   <div class="min-h-0 min-w-0 flex-1 overflow-y-auto">
     <div class="mx-auto flex w-full max-w-5xl flex-col gap-4 p-4">
       <SlotBar slot="embedding" />
@@ -568,16 +623,60 @@
           <input type="checkbox" class="accent-blue-600" bind:checked={form.truncate} disabled={busy} />
           Cut long texts
         </label>
+        {#if embeds && sizes}
+          <label class="flex items-center gap-1.5 text-xs" title="The model is trained so that the start of a vector works alone: smaller to store, a little less exact">
+            Vector size
+            {#if sizes.type === "list"}
+              <select class="{field} py-1 text-xs" bind:value={() => size, (picked) => (form.size = picked)} disabled={busy}>
+                {#each sizes.sizes.toSorted((a, b) => b - a) as listed (listed)}
+                  <option value={listed === fullSize(sizes) ? null : listed}>{listed}{listed === fullSize(sizes) ? " (full)" : ""}</option>
+                {/each}
+              </select>
+            {:else}
+              <input
+                type="number"
+                min={sizes.min}
+                max={sizes.max}
+                class="w-28 {field} py-1 text-xs"
+                placeholder="{sizes.max} (full)"
+                bind:value={form.size}
+                disabled={busy}
+              />
+            {/if}
+          </label>
+          {#if size !== null}
+            <label class="flex items-center gap-1.5 pb-2 text-xs">
+              <input type="checkbox" class="accent-blue-600" bind:checked={form.beside} disabled={busy} />
+              Show the full size's order beside it
+            </label>
+          {/if}
+        {/if}
         <span class="pb-2 text-xs text-gray-500" role="status">{!embeds && !reranks ? "Load an embedding model or a reranker first" : status}</span>
       </form>
+      {#if wrongSize}<p class={alarm}>{wrongSize}</p>{/if}
       {#each failures as failure, i (i)}<p class={alarm} role="alert">{failure}</p>{/each}
 
       {#if asked}
         {#if moved}<p class="text-xs text-amber-700 dark:text-amber-300">Changed since these results</p>{/if}
         {#if asked.form.query !== ""}
-          <div class="grid gap-4 {asked.embedded && asked.reranked ? 'lg:grid-cols-2' : ''} {moved ? 'opacity-60' : ''}">
+          <div class="grid gap-4 {asked.full || (asked.embedded && asked.reranked) ? 'lg:grid-cols-2' : ''} {moved ? 'opacity-60' : ''}">
+            {#if asked.embedded && asked.full}
+              <RankList
+                title="By embedding, full size"
+                model="{asked.embedded.model}, {sizeText(asked.full.dimensions)}"
+                items={asked.form.items}
+                scores={asked.full.scores}
+              />
+            {/if}
             {#if asked.embedded}
-              <RankList title="By embedding" model={asked.embedded.model} items={asked.form.items} scores={asked.embedded.scores} note="The score is the cosine similarity to the query." />
+              <RankList
+                title="By embedding"
+                model="{asked.embedded.model}, {sizeText(asked.dimensions)}"
+                items={asked.form.items}
+                scores={asked.embedded.scores}
+                before={asked.full?.scores}
+                note={["The score is the cosine similarity to the query.", asked.full ? "Moves are from the full size's order." : ""].filter(Boolean).join(" ")}
+              />
             {/if}
             {#if asked.reranked}
               <RankList
@@ -588,6 +687,7 @@
                 before={asked.embedded?.scores}
                 note={[
                   "The score is the reranker's own.",
+                  asked.full ? `Moves are from the order at ${sizeText(asked.dimensions)}.` : "",
                   unranked > 0 ? `It reads text only, so ${unranked} without text ${unranked === 1 ? "is" : "are"} left out.` : "",
                   titled ? "It is not given the titles." : "",
                   captioned ? "Of a picture or clip it reads the caption only." : "",
@@ -607,7 +707,7 @@
         {#if asked.embedded}
           <section class="flex flex-wrap items-center gap-2" aria-label="Vectors">
             <h3 class={heading}>Vectors</h3>
-            <span class="text-xs text-gray-500">{asked.dimensions.toLocaleString("en")} dimensions</span>
+            <span class="text-xs text-gray-500">{sizeText(asked.dimensions)}</span>
             <button class="{plain} px-2 py-1 text-xs" onclick={() => saveVectors("json")} disabled={!asked.vectors}>Download JSON</button>
             <button class="{plain} px-2 py-1 text-xs" onclick={() => saveVectors("csv")} disabled={!asked.vectors}>Download CSV</button>
             {#if !asked.vectors}<span class="text-xs text-gray-500">The history keeps no vectors: search again to download them.</span>{/if}

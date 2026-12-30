@@ -7296,6 +7296,17 @@
           "tasks"
         ],
         "properties": {
+          "dimensions": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EmbeddingDimensions",
+                "description": "What an embeddings request may ask for in `dimensions`; absent when the model takes none"
+              }
+            ]
+          },
           "prompts": {
             "type": "object",
             "description": "The texts the model expects before an input, by the names its `config_sentence_transformers.json` gives them;\nempty when it has none, as in a GGUF. The server adds none of them itself",
@@ -7342,6 +7353,69 @@
             "type": "string"
           }
         }
+      },
+      "EmbeddingDimensions": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Only the sizes listed",
+            "required": [
+              "sizes",
+              "type"
+            ],
+            "properties": {
+              "sizes": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "From the least to the full one",
+                "example": [
+                  128,
+                  256,
+                  512,
+                  768
+                ]
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "list"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Any whole number from `min` to `max`",
+            "required": [
+              "min",
+              "max",
+              "type"
+            ],
+            "properties": {
+              "max": {
+                "type": "integer",
+                "description": "The full one",
+                "example": 1024,
+                "minimum": 0
+              },
+              "min": {
+                "type": "integer",
+                "example": 32,
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "range"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "The lengths a model's vectors come in. The greatest is the full one, which a request without `dimensions` gets."
       },
       "EmbeddingEncodingFormat": {
         "type": "string",

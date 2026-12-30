@@ -2,7 +2,8 @@
 
 use futures::future::BoxFuture;
 use inference_core::{
-    EmbeddingCapabilities as CoreEmbeddingCapabilities, InferenceRsError,
+    EmbeddingCapabilities as CoreEmbeddingCapabilities,
+    EmbeddingDimensions as CoreEmbeddingDimensions, EmbeddingLengths, InferenceRsError,
     ModelCategory as CoreModelCategory, ModelGenerationDefaults, ModelStatus as CoreModelStatus,
     MusicCapabilities as CoreMusicCapabilities, OptionUse, ScoreMode,
     SpeechCapabilities as CoreSpeechCapabilities, SupportedModality,
@@ -15,9 +16,9 @@ use crate::{
     api_error::{ApiError, ApiErrorKind},
     lora_routing::{DEFAULT_MODEL_ID, list_lora_adapter_models},
     openai::{
-        EmbeddingCapabilities, GenerationDefaults, Modality, ModelCategory, ModelModalities,
-        ModelObject, ModelObjects, MusicCapabilities, MusicScoreMode, SpeechCapabilities,
-        SpeechOptionUse, TranscriptionCapabilities,
+        EmbeddingCapabilities, EmbeddingDimensions, GenerationDefaults, Modality, ModelCategory,
+        ModelModalities, ModelObject, ModelObjects, MusicCapabilities, MusicScoreMode,
+        SpeechCapabilities, SpeechOptionUse, TranscriptionCapabilities,
     },
     types::SharedInferenceRsState,
 };
@@ -363,6 +364,21 @@ fn embedding_capabilities(does: &CoreEmbeddingCapabilities) -> EmbeddingCapabili
         reranks: does.reranks,
         prompts: does.prompts.clone(),
         tasks: does.tasks.clone(),
+        dimensions: (does.dimensions.as_ref())
+            .and_then(CoreEmbeddingDimensions::lengths)
+            .map(embedding_dimensions),
+    }
+}
+
+fn embedding_dimensions(lengths: &EmbeddingLengths) -> EmbeddingDimensions {
+    match lengths {
+        EmbeddingLengths::List(sizes) => EmbeddingDimensions::List {
+            sizes: sizes.clone(),
+        },
+        EmbeddingLengths::Range(sizes) => EmbeddingDimensions::Range {
+            min: *sizes.start(),
+            max: *sizes.end(),
+        },
     }
 }
 

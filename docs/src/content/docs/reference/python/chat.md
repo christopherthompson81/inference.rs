@@ -620,11 +620,12 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 
 What a loaded embedding model or reranker does with a text.
 
-| Field | Type |
-| --- | --- |
-| `prompts` | `dict[str, str]` |
-| `reranks` | `bool` |
-| `tasks` | `list[str]` |
+| Field | Type | Default |
+| --- | --- | --- |
+| `dimensions` | `EmbeddingDimensions \| None` | optional |
+| `prompts` | `dict[str, str]` | required |
+| `reranks` | `bool` | required |
+| `tasks` | `list[str]` | required |
 
 
 ## `EmbeddingData`
@@ -634,6 +635,32 @@ What a loaded embedding model or reranker does with a text.
 | `embedding` | `EmbeddingVector` |
 | `index` | `int` |
 | `object` | `str` |
+
+
+## `EmbeddingDimensions`
+
+One of: `Union[EmbeddingDimensionsList, EmbeddingDimensionsRange]`.
+
+
+## `EmbeddingDimensionsList`
+
+Only the sizes listed
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `sizes` | `list[int]` | required |
+| `type` | `Literal['list']` | `'list'` |
+
+
+## `EmbeddingDimensionsRange`
+
+Any whole number from `min` to `max`
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `max` | `int` | required |
+| `min` | `int` | required |
+| `type` | `Literal['range']` | `'range'` |
 
 
 ## `EmbeddingEncodingFormat`

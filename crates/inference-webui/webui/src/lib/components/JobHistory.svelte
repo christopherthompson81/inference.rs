@@ -11,8 +11,9 @@
     onOpen,
     onNew,
     newLabel,
+    noteOf = () => "",
     busy = false,
-  }: { kind: JobKind; onOpen: (job: Job) => void; onNew: () => void; newLabel: string; busy?: boolean } = $props();
+  }: { kind: JobKind; onOpen: (job: Job) => void; onNew: () => void; newLabel: string; noteOf?: (job: Job) => string; busy?: boolean } = $props();
   let error = $state("");
 
   // the entry the tab showed last, reopened once the list is in; one deleted, or another owner's, is skipped
@@ -47,7 +48,7 @@
     jobsStore.lists[kind].map((job) => ({
       id: job.id,
       title: job.title,
-      detail: `${when(job.created_at)}${job.model ? `, ${job.model}` : ""}`,
+      detail: [when(job.created_at), noteOf(job), job.model].filter(Boolean).join(", "),
     })),
   );
 </script>

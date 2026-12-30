@@ -278,3 +278,29 @@ vectors (768) are wider than its layers (512). The tiny fixture has that shape a
 
 Implies: nothing open for this model. No weights of a model from the table that leaves its vectors unscaled were at hand, so
 nomic-embed-text-v1.5's layer norm before the cut is tested on its arithmetic only.
+
+## Run 15 - 2026-12-30 07:37
+
+Question: does the Search tab ask for the size it says, and is the order it shows the one of vectors cut by hand?
+
+Command: `inference serve --cpu` (F32, `INFERENCE_CPU_EXACT=1`) with EmbeddingGemma 2, then with the same files under a name
+that says nothing, then with the Q8_0 GGUF of Qwen3-Embedding-0.6B; Chromium on the Search tab, reading what it posts. The
+check asks for the full vectors itself, cuts them and compares order and scores, over 12 sentences and a query. Again at
+07:41 with the check and the page corrected, and at 07:44 for the GGUF with a reranker.
+
+| Model | `embedding.dimensions` | Sizes checked |
+|---|---|---|
+| EmbeddingGemma 2 | `{"type": "list", "sizes": [128, 256, 512, 768]}` | 768, 256, 128 |
+| The same, renamed | absent | no size control, no `dimensions` sent |
+| Qwen3-Embedding-0.6B | `{"type": "range", "min": 32, "max": 1024}` | 1024, 100, 32 |
+
+Finding: every order as cut by hand, scores within the four decimals shown. At the full size the requests have no
+`dimensions`. At a shorter one the same inputs go again with it, and the full vectors already made are reused.
+
+Two faults on the way. The first check compared too few items, since the tab does not send texts again that an earlier search
+embedded. The history cut the size off behind a long model path, so the size now goes before the model.
+
+Sentences that move, on this one query: 9 of 12 at 128 and 2 at 256 for EmbeddingGemma 2, all 12 at 32 and 8 at 100 for Qwen3.
+One query says nothing about quality.
+
+Implies: nothing open.

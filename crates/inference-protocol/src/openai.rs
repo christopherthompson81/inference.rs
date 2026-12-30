@@ -2195,6 +2195,29 @@ pub struct EmbeddingCapabilities {
     pub prompts: BTreeMap<String, String>,
     /// The tasks an embeddings request may name in `task`; the server adds a task's own prompt
     pub tasks: Vec<String>,
+    /// What an embeddings request may ask for in `dimensions`; absent when the model takes none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<EmbeddingDimensions>,
+}
+
+/// The lengths a model's vectors come in. The greatest is the full one, which a request without `dimensions` gets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, inference_json::FromJson, ToSchema)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum EmbeddingDimensions {
+    /// Only the sizes listed
+    List {
+        /// From the least to the full one
+        #[schema(example = json!([128, 256, 512, 768]))]
+        sizes: Vec<usize>,
+    },
+    /// Any whole number from `min` to `max`
+    Range {
+        #[schema(example = 32)]
+        min: usize,
+        /// The full one
+        #[schema(example = 1024)]
+        max: usize,
+    },
 }
 
 /// What a loaded speech recognition model does with audio.
