@@ -746,3 +746,66 @@ Finding:
   explains the tiny gap of Run 31. Ours follows the published code.
 
 Implication: the port answers as its references do. The pinned clips now include one of 12 s.
+
+## Run 33 - 2026-12-30 13:02
+
+Question: is the tiny 10 s clip's 0.014 a choice of experts that flips on a tie?
+
+Command: the published code on the CPU, on the tiny Clef Omni, printing each layer's margin between the last expert chosen
+and the first left out; again with noise of 1e-5 (relative) on the audio embeddings.
+
+Finding: yes.
+
+| Clip | Smallest margin | With the noise | Answer moves |
+|---|---|---|---|
+| 9 s | 1.5e-5 (token 761) | flips | 7.6e-4 |
+| 10 s | 1.3e-5 (layer 1, token 358) | flips | 1.4e-2 |
+| 11 s | larger | no flip | 2.5e-5 |
+
+These are the gaps of Run 32. Other questions about the 10 s clip have no tie and no jump.
+
+Implication: nothing to fix. Random weights of this size leave routers near ties; pinned requests need a clear margin.
+
+## Run 34 - 2026-12-30 13:36
+
+Question: where does the 0.32 of Run 32 (a sentence with a picture, "what does the file hold?") open?
+
+Command: the input embeddings and every layer's output dumped from both programs on the same Q4_K_M GGUF, for the sentence
+at 22.05 kHz (the clip of Run 32) and as a 16 kHz copy. Ours on an RTX 5080 (BF16, F32) and on the exact CPU path;
+llama.cpp 525dba565 on the CPU, with and without its repacked kernels. The published audio encoder, given this projector's
+weights, on the same clips after several resamplers.
+
+Finding:
+
+Audio rows, median distance relative to the row's norm:
+
+| Clip, pair | Embeddings | Layer 0 | Layer 5 | Layer 24 | Layer 47 |
+|---|---|---|---|---|---|
+| 16 kHz, ours exact - llama.cpp | 0.003 | 0.007 | 0.037 | 0.070 | 0.172 |
+| 16 kHz, llama.cpp repacked - not | 0 | 0.000 | 0.017 | 0.069 | 0.174 |
+| 16 kHz, ours F32 - ours exact | 0.0003 | 0.004 | 0.017 | 0.062 | 0.173 |
+| 22 kHz, ours exact - llama.cpp | 0.128 | 0.166 | 0.156 | 0.169 | 0.277 |
+
+- It opens before the encoder, in the resampler. On the 16 kHz copy our embeddings are the published encoder's to 1e-4.
+- On the 22 kHz clip ours are 0.011 from the published encoder's after soxr HQ, librosa's default; llama.cpp's are 0.126
+  from it (it lets miniaudio resample). Both soxr and ours take out the band just under 8 kHz, whose mel bins then sit
+  at their floor. With our filter's cutoff at 0.99 of the band in place of 0.95, the distance to torchaudio's resampler
+  falls from 0.114 to 0.014 and the one to soxr rises to 0.110. So the clip's top band is nearly all of it.
+- The references split the same way: transformers loads audio with librosa or, when it is installed, torchcodec, which is
+  ffmpeg. From the encoder's rows after ffmpeg (the 16 kHz copy is its), ours are 0.105, soxr's 0.103, llama.cpp's 0.052.
+- What is left at 16 kHz grows through the layers as rounding does. llama.cpp differs from itself as much, by the choice of
+  kernels alone, and its "speech" moves from 0.628 to 0.751 with it.
+
+"Speech" in the answer to "what does the file hold?":
+
+| | 16 kHz | 22 kHz | 16 kHz with the picture |
+|---|---|---|---|
+| ours, exact | 0.666 | 0.477 | 0.414 |
+| ours, F32 | 0.729 | 0.559 | 0.358 |
+| ours, BF16 | 0.741 | 0.570 | 0.295 |
+| llama.cpp | 0.628 | 0.723 | 0.314 |
+| llama.cpp, not repacked | 0.751 | 0.691 | 0.359 |
+
+Implication: no change here. Our resampler agrees with librosa's and not with ffmpeg's or torchaudio's. Its cutoff
+stays at 0.95: every audio model shares it, and one clip on one encoder is no reason to move it. Parity runs with audio should use 16 kHz clips, and a
+torn question's answer is only good to about 0.12 in either program. This is a separate cause from Run 33's.
