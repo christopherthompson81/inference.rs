@@ -123,6 +123,8 @@ pub const SPEECH_GENERATION_ROUTE: RouteInfo =
     RouteInfo::new("/v1/audio/speech", "POST", RouteKind::OpenAi);
 pub const MUSIC_GENERATION_ROUTE: RouteInfo =
     RouteInfo::new("/v1/audio/music", "POST", RouteKind::InferenceRs);
+pub const MUSIC_STREAM_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/audio/music/stream", "POST", RouteKind::InferenceRs);
 pub const TRANSCRIPTION_ROUTE: RouteInfo =
     RouteInfo::new("/v1/audio/transcriptions", "POST", RouteKind::OpenAi);
 pub const TRANSCRIPTION_STREAM_ROUTE: RouteInfo = RouteInfo::new(
@@ -241,6 +243,7 @@ pub const INFERENCE_RS_API_ROUTES: &[RouteInfo] = &[
     IMAGE_EDIT_ROUTE,
     SPEECH_GENERATION_ROUTE,
     MUSIC_GENERATION_ROUTE,
+    MUSIC_STREAM_ROUTE,
     TRANSCRIPTION_ROUTE,
     TRANSCRIPTION_STREAM_ROUTE,
     TRANSLATION_ROUTE,

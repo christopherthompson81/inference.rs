@@ -22,10 +22,9 @@ use prompt::{CODES, FIRST_CODE, SCORE_END, SONG_END, TEXT_IDS, default_guidance}
 pub use prompt::{Song, TextReader};
 pub use vae::AudioVae;
 
-use crate::music::unless;
 use crate::stack::{self, StackCache};
 use crate::utils::{likeliest, penalize, sample_among};
-use crate::{GeneratedMusic, MusicOptions, Noise, ScoreMode, Stopped};
+use crate::{GeneratedMusic, MusicCapabilities, MusicOptions, Noise, ScoreMode, Watch};
 
 pub const CONFIG: &str = "config.json";
 pub const WEIGHTS: &str = "model.safetensors";
@@ -235,7 +234,7 @@ impl Yue2 {
         unasked: Option<(&[u32], f32)>,
         draw: &Draw,
         rng: &mut Isaac64Rng,
-        stopped: Stopped,
+        watch: &Watch,
     ) -> anyhow::Result<(Vec<u32>, bool)> {
         let longest = prompt.len().max(unasked.map_or(0, |(ids, _)| ids.len()));
         anyhow::ensure!(
@@ -245,20 +244,23 @@ impl Yue2 {
             self.cfg.max_position_embeddings,
             draw.max_tokens
         );
-        unless(stopped)?;
+        watch.go_on()?;
         let mut writing = self.after(written, prompt, unasked)?;
         let first = writing.rows.start;
         let end = written.end() - first;
         // rows, not ids
         let mut tokens: Vec<u32> = Vec::new();
         loop {
-            unless(stopped)?;
+            watch.go_on()?;
             let mut logits = writing.logits().to_vec();
             written.weigh(&mut logits, &tokens, draw);
             let token = sample_among(&logits, &draw.among, rng);
             let ended = token == end;
             if !ended {
                 tokens.push(token);
+                if written == Written::Codes {
+                    watch.wrote(tokens.len(), CODES_PER_SECOND);
+                }
             }
             if ended || tokens.len() == draw.max_tokens {
                 let ids = tokens.into_iter().map(|token| token + first).collect();
@@ -289,13 +291,13 @@ impl Yue2 {
         codes: &[u32],
         noise: &Tensor,
         steps: usize,
-        stopped: Stopped,
+        watch: &Watch,
     ) -> anyhow::Result<Tensor> {
         let most = self.part(prompt)?;
         let mut cache = self.cache();
         let mut parts = Vec::new();
         for (i, part) in codes.chunks(most).enumerate() {
-            unless(stopped)?;
+            watch.go_on()?;
             cache.reset();
             let read = [prompt, part, &[SONG_END]].concat();
             self.read(&read, &mut cache)?;
@@ -304,7 +306,7 @@ impl Yue2 {
                 len: read.len(),
             };
             let noise = noise.narrow(1, i * most, part.len())?;
-            parts.push(self.flow.solve(&mut heard, noise, steps, stopped)?);
+            parts.push(self.flow.solve(&mut heard, noise, steps, watch)?);
         }
         Ok(Tensor::cat(&parts, 1)?)
     }
@@ -335,18 +337,18 @@ impl Yue2 {
         sampling: &Yue2Sampling,
         rng: &mut Isaac64Rng,
         noise: Noise,
-        stopped: Stopped,
+        watch: &Watch,
     ) -> anyhow::Result<Composed> {
         let (score, scored) = match score {
             Some(score) => (score, true),
             None if song.mode == ScoreMode::Off => (Vec::new(), true),
             None => {
                 let prompt = self.reader.before_score(song)?;
-                self.write(Written::Score, &prompt, None, &sampling.score, rng, stopped)?
+                self.write(Written::Score, &prompt, None, &sampling.score, rng, watch)?
             }
         };
         let prompt = self.reader.before_codes(song, &score)?;
-        self.part(&prompt)?;
+        let part = self.part(&prompt)?;
         let guidance = sampling
             .guidance_scale
             .unwrap_or_else(|| default_guidance(song.mode));
@@ -357,13 +359,15 @@ impl Yue2 {
         };
         let unasked = unasked.as_ref().map(|ids| (ids.as_slice(), guidance));
         let draw = sampling.codes.for_mode(song.mode);
-        let (codes, ended) = self.write(Written::Codes, &prompt, unasked, &draw, rng, stopped)?;
+        let (codes, ended) = self.write(Written::Codes, &prompt, unasked, &draw, rng, watch)?;
         anyhow::ensure!(!codes.is_empty(), "YuE2 ended the song before it began");
+        let steps = codes.len().div_ceil(part) * sampling.steps + AudioVae::steps(codes.len());
+        watch.render(codes.len(), CODES_PER_SECOND, steps);
         let latent = self.cfg.latent_dim;
         let mut draws = vec![0f32; codes.len() * latent];
         noise(&mut draws);
         let noise = Tensor::from_vec(draws, (1, codes.len(), latent), &self.device)?;
-        let latents = self.latents(&prompt, &codes, &noise, sampling.steps, stopped)?;
+        let latents = self.latents(&prompt, &codes, &noise, sampling.steps, watch)?;
         Ok(Composed {
             score,
             codes,
@@ -395,13 +399,30 @@ impl Yue2 {
         Ok(sampling)
     }
 
+    /// What it takes, `sampling` standing for what a request leaves out.
+    pub fn capabilities(sampling: &Yue2Sampling) -> MusicCapabilities {
+        let mode = ScoreMode::default();
+        #[allow(clippy::cast_precision_loss)]
+        let max_duration = sampling.codes.max_tokens as f64 / CODES_PER_SECOND as f64;
+        MusicCapabilities {
+            name: "YuE2",
+            empty_lyrics: true,
+            max_duration,
+            guidance_scale: sampling
+                .guidance_scale
+                .unwrap_or_else(|| default_guidance(mode)),
+            steps: sampling.steps,
+            score_modes: &[ScoreMode::Full, ScoreMode::Melody, ScoreMode::Off],
+        }
+    }
+
     /// Writes and plays a song in `style`.
     pub fn generate(
         &self,
         style: &str,
         options: &MusicOptions,
         sampling: &Yue2Sampling,
-        stopped: Stopped,
+        watch: &Watch,
     ) -> anyhow::Result<GeneratedMusic> {
         let sampling = Self::draws(options, sampling)?;
         let song = Song {
@@ -409,17 +430,18 @@ impl Yue2 {
             lyrics: options.lyrics.as_deref().unwrap_or_default(),
             mode: options.score_mode.unwrap_or_default(),
         };
+        watch.wrote(0, CODES_PER_SECOND);
         let given = options.score.as_deref();
         let given = given.map(|abc| self.reader.ids(abc)).transpose()?;
         let (mut rng, mut noise) = options.streams();
-        let composed = self.compose(&song, given, &sampling, &mut rng, &mut noise, stopped)?;
+        let composed = self.compose(&song, given, &sampling, &mut rng, &mut noise, watch)?;
         let score = match (&options.score, song.mode) {
             (_, ScoreMode::Off) => None,
             (Some(given), _) => Some(given.clone()),
             (None, _) => Some(self.reader.text(&composed.score)?),
         };
         Ok(GeneratedMusic {
-            pcm: Arc::new(self.vae.decode(&composed.latents, stopped)?),
+            pcm: Arc::new(self.vae.decode(&composed.latents, watch)?),
             rate: self.vae.sample_rate(),
             channels: self.vae.out_channels(),
             score,

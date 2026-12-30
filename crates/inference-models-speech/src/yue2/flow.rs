@@ -6,9 +6,8 @@ use inference_tensor::nn::{Linear, Module};
 use inference_tensor::{DType, Device, Result, Tensor};
 
 use super::config::Yue2Config;
-use crate::Stopped;
+use crate::Watch;
 use crate::mimi::linear;
-use crate::music::unless;
 use crate::stack::{self, StackCache};
 
 const TIME_WIDTH: usize = 256;
@@ -102,7 +101,7 @@ impl FlowDecoder {
         heard: &mut Heard,
         noise: Tensor,
         steps: usize,
-        stopped: Stopped,
+        watch: &Watch,
     ) -> anyhow::Result<Tensor> {
         #[allow(clippy::cast_precision_loss)]
         let length = 1.0 / steps as f64;
@@ -110,15 +109,16 @@ impl FlowDecoder {
         for step in 0..steps {
             #[allow(clippy::cast_precision_loss)]
             let time = 1.0 - step as f64 * length;
-            unless(stopped)?;
+            watch.go_on()?;
             let there = self.velocity(heard, &xs, time)?;
             let half = (&xs - (there * (length / 2.0))?)?;
             // or every step would be under way before a stop is seen
             self.device.synchronize()?;
-            unless(stopped)?;
+            watch.go_on()?;
             let there = self.velocity(heard, &half, time - length / 2.0)?;
             xs = (xs - (there * length)?)?;
             self.device.synchronize()?;
+            watch.rendered();
         }
         Ok(xs)
     }

@@ -35,7 +35,8 @@ use inference_models_speech::wavtokenizer::is_wavtokenizer_gguf;
 use inference_models_speech::yue2::{self, Yue2, Yue2Config};
 use inference_models_speech::zonos3::{self, Zonos3, Zonos3Config};
 use inference_models_speech::{
-    DiaConfig, DiaPipeline, MusicOptions, SpeechCapabilities, SpeechOptions,
+    DiaConfig, DiaPipeline, MusicCapabilities, MusicOptions, SpeechCapabilities, SpeechOptions,
+    Watch,
 };
 #[cfg(feature = "models-ssm")]
 use inference_models_ssm::lfm2_audio::speech::{self as lfm2_speech, Lfm2AudioSpeaker};
@@ -259,7 +260,7 @@ pub struct ModelInputs {
     pub(crate) prompts: Vec<String>,
     pub(crate) options: Vec<SpeechOptions>,
     // of a music request
-    pub(crate) songs: Vec<(MusicOptions, Abandonment)>,
+    pub(crate) songs: Vec<(MusicOptions, Abandonment, Option<crate::MusicProgressHook>)>,
 }
 
 impl InputsProcessor for SpeechInputsProcessor {
@@ -292,7 +293,10 @@ impl InputsProcessor for SpeechInputsProcessor {
                 .collect(),
             songs: input_seqs
                 .iter()
-                .filter_map(|seq| Some((seq.music_options()?.clone(), seq.abandonment())))
+                .filter_map(|seq| {
+                    let progress = seq.music_progress().cloned();
+                    Some((seq.music_options()?.clone(), seq.abandonment(), progress))
+                })
                 .collect(),
         };
         Ok(InputProcessorOutput {
@@ -1666,16 +1670,22 @@ impl Pipeline for SpeechPipeline {
         } = *inputs.downcast().expect("Downcast failed.");
         if self.category() == ModelCategory::Music {
             let songs = prompts.iter().zip(&songs);
-            let results = songs.map(|(style, (options, abandonment))| {
+            let results = songs.map(|(style, (options, abandonment, progress))| {
                 let stopped = || abandonment.is_abandoned();
+                let tell = |how_far| {
+                    if let Some(progress) = progress {
+                        (progress.0)(how_far);
+                    }
+                };
+                let watch = Watch::new(&stopped, &tell);
                 let song = match (&self.model, &self.cfg) {
                     (SpeechModel::Yue2(model), SpeechGenerationConfig::Yue2 { sampling }) => {
-                        model.generate(style, options, sampling, &stopped)
+                        model.generate(style, options, sampling, &watch)
                     }
                     (
                         SpeechModel::MiniMaxMusic3(model),
                         SpeechGenerationConfig::MiniMaxMusic3 { sampling },
-                    ) => model.generate(style, options, sampling, &stopped),
+                    ) => model.generate(style, options, sampling, &watch),
                     _ => inference_tensor::bail!("a music model was given another's config"),
                 };
                 match song {
@@ -1882,6 +1892,16 @@ impl Pipeline for SpeechPipeline {
             #[cfg(feature = "models-ssm")]
             SpeechModel::Lfm2Audio(model) => model.capabilities(),
         })
+    }
+
+    fn music_capabilities(&self) -> Option<MusicCapabilities> {
+        match self.cfg {
+            SpeechGenerationConfig::Yue2 { sampling } => Some(Yue2::capabilities(&sampling)),
+            SpeechGenerationConfig::MiniMaxMusic3 { sampling } => {
+                Some(MiniMaxMusic3::capabilities(&sampling))
+            }
+            _ => None,
+        }
     }
 
     fn validate_speech_options(&self, options: &SpeechOptions) -> std::result::Result<(), String> {

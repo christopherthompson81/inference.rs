@@ -1988,15 +1988,16 @@ impl Engine {
         &self,
         request: MusicGenerationRequest,
     ) -> Result<MusicAudio, ApiError> {
-        generate_music(self.state(), request, None).await
+        generate_music(self.state(), request, None, None).await
     }
 
     pub async fn music_generation_json(&self, request: &[u8]) -> Result<MusicAudio, ApiError> {
         self.music_generation(parse_json(request)?).await
     }
 
-    /// Writes a song as a stream of one event, `done` (data: `MusicWithDetails`), `canceled` or `error`, for a caller
-    /// that may cancel it: a cancel stops it before its next token or step.
+    /// Writes a song as a stream: `progress` as it is written (data: `{"stage": "writing", "seconds_written"}`, about
+    /// every second of song) and rendered (`{"stage": "rendering", "done", "total"}`), and last `done` (data:
+    /// `MusicWithDetails`), `canceled` or `error`. A cancel stops it before its next token or step.
     pub async fn music_generation_stream_json(
         &self,
         request: &[u8],

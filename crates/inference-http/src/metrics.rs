@@ -810,6 +810,7 @@ fn model_label_field(route: &str) -> Option<ModelLabelField> {
             | "/v1/images/generations"
             | "/v1/audio/speech"
             | "/v1/audio/music"
+            | "/v1/audio/music/stream"
     ) {
         return Some(ModelLabelField::Model);
     }

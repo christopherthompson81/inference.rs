@@ -480,8 +480,10 @@ INFERENCE_API inference_status inference_speech_generation(const inference_engin
 INFERENCE_API inference_status inference_music_generation(const inference_engine *engine, const char *request,
                                                          size_t request_len, inference_blob **out_blob);
 /* As inference_music_generation, as a stream (wait on it with inference_stream_next, stop it with
- * inference_stream_cancel) of one event: "done" (that JSON), "canceled" or "error" (the error envelope). A cancel takes
- * effect before the song's next token or step. */
+ * inference_stream_cancel): "progress" as the song is written ({"stage": "writing", "seconds_written"}, about every
+ * second of it; the model ends a song itself, so there is no total) and rendered ({"stage": "rendering", "done",
+ * "total"}, steps that are not equally long), and last "done" (that JSON), "canceled" or "error" (the error envelope). A
+ * cancel takes effect before the song's next token or step. */
 INFERENCE_API inference_status inference_music_generation_stream_open(const inference_engine *engine,
                                                                      const char *request, size_t request_len,
                                                                      inference_stream **out_stream);

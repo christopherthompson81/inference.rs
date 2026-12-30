@@ -100,6 +100,7 @@ mod mistral4_tiny;
 mod mistral_large4_tiny;
 mod model_matrix;
 mod muse_glimmer_tiny;
+mod music_report;
 mod nemochonk_tiny;
 mod nemotron3_diarization_tiny;
 mod nemotron_decision_tiny;
@@ -156,6 +157,8 @@ mod voxtral_chat_tiny;
 mod voxtral_tiny;
 mod whisper_tiny;
 mod xing4_0_tiny;
+#[path = "../support/yue2_tiny.rs"]
+mod yue2_support;
 mod yue2_tiny;
 mod zaya1_tiny;
 mod zonos3_tiny;

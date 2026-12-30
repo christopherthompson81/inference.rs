@@ -2457,6 +2457,7 @@ class ModelObject:
     memory_bytes: int | None = None
     memory_device: int | None = None
     modalities: ModelModalities | None = None
+    music: MusicCapabilities | None = None
     object: str
     owned_by: str
     parent: str | None = None
@@ -2779,6 +2780,18 @@ class MtpSpec:
     greedy_tolerance: float | None = None
     model: str | None = None
     n_predict: int | None = None
+
+
+@dataclass(kw_only=True)
+class MusicCapabilities:
+    """What a loaded music model takes in a music request. Every one takes `seed`, `guidance_scale` from 0 to 20 and `steps` from 1 to 1000."""
+
+    empty_lyrics: bool
+    guidance_scale: float
+    max_duration: float
+    name: str
+    score_modes: list[MusicScoreMode]
+    steps: int
 
 
 @dataclass(kw_only=True)

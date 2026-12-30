@@ -3,8 +3,8 @@
 use futures::future::BoxFuture;
 use inference_core::{
     InferenceRsError, ModelCategory as CoreModelCategory, ModelGenerationDefaults,
-    ModelStatus as CoreModelStatus, OptionUse, SpeechCapabilities as CoreSpeechCapabilities,
-    SupportedModality,
+    ModelStatus as CoreModelStatus, MusicCapabilities as CoreMusicCapabilities, OptionUse,
+    ScoreMode, SpeechCapabilities as CoreSpeechCapabilities, SupportedModality,
 };
 use inference_models_decision::{head_capabilities, label_capabilities};
 use serde::Serialize;
@@ -15,7 +15,7 @@ use crate::{
     lora_routing::{DEFAULT_MODEL_ID, list_lora_adapter_models},
     openai::{
         GenerationDefaults, Modality, ModelCategory, ModelModalities, ModelObject, ModelObjects,
-        SpeechCapabilities, SpeechOptionUse,
+        MusicCapabilities, MusicScoreMode, SpeechCapabilities, SpeechOptionUse,
     },
     types::SharedInferenceRsState,
 };
@@ -314,6 +314,7 @@ fn model_object(state: &SharedInferenceRsState, id: String) -> ModelObject {
         modalities: None,
         speech: None,
         decision: None,
+        music: None,
         generation_defaults: None,
         default: None,
     }
@@ -342,6 +343,7 @@ fn describe_loaded(
         Some(profile) => Some(label_capabilities(profile)),
         None => config.decision_head.then(head_capabilities),
     };
+    object.music = config.music_capabilities.as_deref().map(music_capabilities);
     object.generation_defaults = config.generation_defaults.map(generation_defaults);
 }
 
@@ -367,6 +369,22 @@ fn speech_capabilities(takes: &CoreSpeechCapabilities) -> SpeechCapabilities {
         instruction_tags: takes.instruction_tags.clone(),
         speed: takes.speed,
         seed: takes.seed,
+    }
+}
+
+fn music_capabilities(takes: &CoreMusicCapabilities) -> MusicCapabilities {
+    let modes = takes.score_modes.iter().map(|mode| match mode {
+        ScoreMode::Full => MusicScoreMode::Full,
+        ScoreMode::Melody => MusicScoreMode::Melody,
+        ScoreMode::Off => MusicScoreMode::Off,
+    });
+    MusicCapabilities {
+        name: takes.name.to_string(),
+        empty_lyrics: takes.empty_lyrics,
+        max_duration: takes.max_duration,
+        guidance_scale: takes.guidance_scale,
+        steps: takes.steps,
+        score_modes: modes.collect(),
     }
 }
 

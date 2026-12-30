@@ -42,7 +42,10 @@ pub mod zonos3;
 
 pub use capabilities::{OptionUse, SpeechCapabilities};
 pub use dia::{DiaConfig, DiaPipeline};
-pub use music::{GeneratedMusic, MUSIC_STOPPED, MusicOptions, Noise, ScoreMode, Stopped};
+pub use music::{
+    GeneratedMusic, MUSIC_STOPPED, MusicCapabilities, MusicOptions, MusicProgress, Noise,
+    ScoreMode, Stopped, Watch,
+};
 pub use transcript::{
     ProgressFn, TRANSCRIPTION_STOPPED, TimedText, Transcription, TranscriptionOptions,
     TranscriptionProgress,

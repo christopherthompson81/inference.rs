@@ -684,6 +684,7 @@ Model information metadata about an available mode
 | `memory_bytes` | `int \| None` | optional |
 | `memory_device` | `int \| None` | optional |
 | `modalities` | `ModelModalities \| None` | optional |
+| `music` | `MusicCapabilities \| None` | optional |
 | `object` | `str` | required |
 | `owned_by` | `str` | required |
 | `parent` | `str \| None` | optional |
@@ -747,6 +748,20 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `memory` | `ModelMemory \| None` | optional |
 | `model_id` | `str` | required |
 | `status` | `ModelStatus` | required |
+
+
+## `MusicCapabilities`
+
+What a loaded music model takes in a music request. Every one takes `seed`, `guidance_scale` from 0 to 20 and `steps` from 1 to 1000.
+
+| Field | Type |
+| --- | --- |
+| `empty_lyrics` | `bool` |
+| `guidance_scale` | `float` |
+| `max_duration` | `float` |
+| `name` | `str` |
+| `score_modes` | `list[MusicScoreMode]` |
+| `steps` | `int` |
 
 
 ## `MusicFinishReason`

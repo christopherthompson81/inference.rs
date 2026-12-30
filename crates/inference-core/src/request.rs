@@ -102,6 +102,9 @@ pub enum RequestMessage {
     MusicGeneration {
         style: String,
         options: inference_models_speech::MusicOptions,
+        /// Told how far the song is while it is written and rendered.
+        #[serde(skip)]
+        progress: Option<MusicProgressHook>,
     },
     Transcription {
         #[serde(skip)]
@@ -315,6 +318,16 @@ pub struct RequestCancellation(Arc<AtomicBool>);
 /// A transcription's progress callback ([`inference_models_speech::ProgressFn`]), shared with the request.
 #[derive(Clone)]
 pub struct TranscriptionProgressHook(pub Arc<inference_models_speech::ProgressFn>);
+
+/// A song's progress callback, called on the engine's thread.
+#[derive(Clone)]
+pub struct MusicProgressHook(pub Arc<dyn Fn(inference_models_speech::MusicProgress) + Send + Sync>);
+
+impl std::fmt::Debug for MusicProgressHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MusicProgressHook")
+    }
+}
 
 /// A diarization's progress callback ([`inference_models_speech::diarization::DiarizationProgressFn`]).
 #[derive(Clone)]

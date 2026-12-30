@@ -233,7 +233,11 @@ class Engine:
         return self.json.music_generation(to_json(request))
 
     def music_generation_stream(self, request: types.MusicGenerationRequest | str) -> Stream:
-        """A song that `cancel` stops part way: one event, `done` (a MusicWithDetails), `canceled` or `error`."""
+        """A song as a stream, which `cancel` stops part way.
+
+        Events are `progress` (a dict: `stage` `writing` with `seconds_written`, then `rendering` with `done` and `total`)
+        and last `done` (a MusicWithDetails), `canceled` or `error`.
+        """
         return _parsed(self.json.music_generation_stream(to_json(request)), MUSIC_EVENTS)
 
     def transcription(self, audio: bytes, request: types.TranscriptionRequest | str = "{}") -> Blob:

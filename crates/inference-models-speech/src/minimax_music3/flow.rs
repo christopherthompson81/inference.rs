@@ -7,9 +7,8 @@ use inference_tensor::nn::{Conv1d, Conv1dConfig, Linear, Module, VarBuilder};
 use inference_tensor::{D, DType, Device, Result, Tensor};
 
 use super::config::{ConditionConfig, FLOW_PARTS, FlowConfig, TIMES};
-use crate::Stopped;
+use crate::Watch;
 use crate::mimi::linear;
-use crate::music::unless;
 use crate::stack;
 use crate::weight_norm::conv1d;
 
@@ -100,7 +99,7 @@ pub struct Overlap {
 pub struct Solve<'a> {
     pub steps: usize,
     pub guidance: f32,
-    pub stopped: Stopped<'a>,
+    pub watch: &'a Watch<'a>,
 }
 
 fn pointwise(channels: usize, vb: &ShardedVarBuilder) -> Result<Linear> {
@@ -199,7 +198,7 @@ impl FlowDecoder {
         #[allow(clippy::cast_precision_loss)]
         let steps = how.steps as f64;
         for step in 0..how.steps {
-            unless(how.stopped)?;
+            how.watch.go_on()?;
             #[allow(clippy::cast_precision_loss)]
             let time = step as f64 / steps;
             if let (Some(latents), Some(noise)) = (overlap, &noise_there) {
@@ -216,6 +215,7 @@ impl FlowDecoder {
             xs = (xs + (there / steps)?)?;
             // or every step would be under way before a stop is seen
             self.device.synchronize()?;
+            how.watch.rendered();
         }
         Ok(match overlap {
             Some(latents) => with_first(&xs, latents)?,

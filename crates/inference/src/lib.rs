@@ -286,7 +286,7 @@ pub use inference_api::{
         DecisionUsage, DiarizationOutput, DiarizationRequest, DiarizationResponse,
         DiarizationResponseFormat, DiarizationSegment, EmbeddingRequest, EmbeddingResponse,
         EmbeddingVector, Grammar, ImageEditRequest, ImageGenerationRequest, ImageReference,
-        LanguageIdRequest, LanguageIdResponse, LanguageScore, MusicFinishReason,
+        LanguageIdRequest, LanguageIdResponse, LanguageScore, MusicCapabilities, MusicFinishReason,
         MusicGenerationRequest, MusicScoreMode, MusicWithDetails, OpenAiTool, ReplyAudioOrder,
         ReplyModality, RerankDocument, RerankRequest, RerankResponse, RerankResult,
         SpeechCapabilities, SpeechGenerationRequest, SpeechOptionUse, SpeechSegment, StopTokens,

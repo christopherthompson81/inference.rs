@@ -4,7 +4,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use inference_models_speech::SpeechReference;
 use inference_models_speech::chatterbox::{
     Chatterbox, ENGLISH_T3, Edition, FLASH_T3, MULTILINGUAL_T3, NANO_T3, STOP_SPEECH, TURBO_T3,
 };
@@ -20,6 +19,7 @@ use inference_models_speech::voxcpm2::VoxCpm2;
 use inference_models_speech::wavtokenizer::WavTokenizer;
 use inference_models_speech::yue2::{VAE_DIR, Written, Yue2, Yue2Sampling};
 use inference_models_speech::zonos3::{CODEC_DIR, Zonos3};
+use inference_models_speech::{SpeechReference, Watch};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_tensor::{DType, Device, Tensor};
 use serde::de::DeserializeOwned;
@@ -832,7 +832,13 @@ fn yue2_sings_as_its_package() -> anyhow::Result<()> {
                 kept,
             )?;
         }
-        let latents = model.latents(prompt, codes, &xs, sampling.steps, &|| false)?;
+        let latents = model.latents(
+            prompt,
+            codes,
+            &xs,
+            sampling.steps,
+            &Watch::stopping(&|| false),
+        )?;
         checks.values(
             "latents",
             &speech_drawn::values(&latents)?,
@@ -840,7 +846,7 @@ fn yue2_sings_as_its_package() -> anyhow::Result<()> {
             &golden.latents,
         )?;
         let latents = Tensor::from_vec(golden.latents.clone(), shape, &device)?;
-        let samples = model.vae().decode(&latents, &|| false)?;
+        let samples = model.vae().decode(&latents, &Watch::stopping(&|| false))?;
         checks.values("samples", &samples, golden.strides.samples, &golden.samples)?;
         failures.extend(checks.failures);
     }
@@ -915,14 +921,14 @@ fn minimax_music3_sings_as_in_diffusers() -> anyhow::Result<()> {
     let how = Solve {
         steps: golden.steps,
         guidance: 1.7,
-        stopped: &|| false,
+        watch: &Watch::stopping(&|| false),
     };
     let noise = &mut minimax_music3_tiny::normal(golden.seed);
     let windows = model.latents(&mixed, noise, &how)?;
     let drawn = speech_drawn::values(&windows[0])?;
     checks.values("latents", &drawn, 1, &golden.latents)?;
     let given = Tensor::from_vec(golden.latents.clone(), windows[0].shape(), &device)?;
-    let samples = model.play(&[given], &|| false)?;
+    let samples = model.play(&[given], &Watch::stopping(&|| false))?;
     checks.values("samples", &samples, golden.strides.samples, &golden.samples)?;
     anyhow::ensure!(checks.failures.is_empty(), "{}", checks.failures.join("\n"));
     Ok(())

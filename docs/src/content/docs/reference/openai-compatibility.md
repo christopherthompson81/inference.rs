@@ -206,8 +206,9 @@ JSON body whose `images` are `{"image_url": ...}` entries (`http(s)` or `data:` 
 ### `/v1/audio/music`
 
 An inference.rs route: a song from `prompt` (its style) and `lyrics`, as `wav` or `pcm`, with `X-Finish-Reason` `stop` or
-`length`. A field the model has no use for is an error. See [music models](/guides/models/use-music-models/), which also
-has the license of the weights.
+`length`. A field the model has no use for is an error. `/v1/audio/music/stream` takes the same body and answers with
+server-sent events: `progress` as the song is written and rendered, and last `done` or `error`. See
+[music models](/guides/models/use-music-models/), which also has the license of the weights.
 
 ### `/v1/audio/transcriptions` (speech recognition)
 

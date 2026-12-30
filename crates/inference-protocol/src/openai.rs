@@ -1485,6 +1485,9 @@ pub struct ModelObject {
     pub category: Option<ModelCategory>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub modalities: Option<ModelModalities>,
+    /// What a loaded music model takes in a music request
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub music: Option<MusicCapabilities>,
     /// From the model's `generation_config.json`; its temperature, top-k/p, min-p and repetition penalty fill unset fields
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_defaults: Option<GenerationDefaults>,
@@ -2867,6 +2870,26 @@ pub enum MusicScoreMode {
     Melody,
     /// None: the song is sung from its style and lyrics alone.
     Off,
+}
+
+/// What a loaded music model takes in a music request. Every one takes `seed`, `guidance_scale` from 0 to 20 and `steps`
+/// from 1 to 1000.
+#[derive(Debug, Clone, PartialEq, inference_json::FromJson, Serialize, ToSchema)]
+pub struct MusicCapabilities {
+    /// What its publisher calls it, to show beside its songs: MiniMax-Music3's license asks for that in a product
+    #[schema(example = "YuE2")]
+    pub name: String,
+    /// `lyrics`, which every one needs, may be an empty text
+    pub empty_lyrics: bool,
+    /// The longest song in seconds; a long prompt can leave room for less
+    pub max_duration: f64,
+    /// The `guidance_scale` of a request without one, in the first of `score_modes`
+    pub guidance_scale: f32,
+    /// The `steps` of a request without them
+    pub steps: usize,
+    /// The `score_mode`s it takes, the first standing for none given; empty when it writes no score, and then a request's
+    /// `score` is an error too
+    pub score_modes: Vec<MusicScoreMode>,
 }
 
 /// Music generation request. A field the loaded model has no use for is an error.

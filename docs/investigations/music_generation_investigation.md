@@ -493,3 +493,49 @@ Question: do the tests see it?
 | a window's first latents are not led to the last one's | the comparison with diffusers |
 | the leading frame is sung | the comparison, and stopping anywhere |
 | both halves of a package's tensor are the first | the package against the checkpoint |
+
+## Run 23 - 2026-12-29 22:44
+
+Command: YuE2-3B and the 4-bit MiniMax-Music3 GGUFs served on the RTX 5080, one song of at most 40 s each from
+`/v1/audio/music/stream`; then a client that leaves two seconds or two steps in, and the next song of 1 s.
+
+Question: what does a listener see of a real song, how long is the stream silent, and does leaving stop it?
+
+Finding:
+
+| | YuE2 | MiniMax-Music3 |
+|---|---|---|
+| song | 40.0 s, cut | 20.1 s |
+| written | by 8.5 s, 41 events | by 6.2 s, 22 events |
+| rendered | by 11.7 s, all 36 steps | by 17.2 s, all 155 steps |
+| longest silence | 3.95 s (its score) | 0.38 s |
+| next song of 1 s, left while written | 4.16 s | 0.79 s |
+| next song of 1 s, left while rendered | 4.18 s | 0.84 s |
+
+YuE2's next song writes a score of its own first, which is most of its 4 s.
+
+A first try seemed to hang for 300 s: the script read the socket past the end of the answer. The server had sent it all.
+
+## Run 24 - 2026-12-29 22:52
+
+Command: the tiny models' tests and the route's, with the code broken one way at a time.
+
+Question: do the tests see it?
+
+| Broken | Tests that fail |
+|---|---|
+| seconds are told of every code | both models' progress, the route |
+| a step of YuE2's flow is not told | YuE2's progress, the route |
+| a window of MiniMax-Music3's sound is not told | its progress |
+| MiniMax-Music3's card has a guidance of 1 | its card against its songs |
+| YuE2's card has another first score mode | its card against its songs, the route |
+| MiniMax-Music3's card says it sings no words | its card against its songs |
+| a song goes on when its listener leaves | both models' cancel, the route |
+
+## Run 25 - 2026-12-29 22:56
+
+Command: YuE2-3B on the CPU, the first 50 s of its stream, in which it writes its score.
+
+Question: does something reach the client while the model has nothing to tell?
+
+Finding: the first event at 0.0 s, then a keep-alive comment at 15, 30 and 45 s.

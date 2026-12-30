@@ -1,13 +1,12 @@
 //! A tiny YuE2 in the published layout with the weights the script drew, against the authors' package: each part alone and
 //! whole songs from the same noise (scripts/yue2_reference.py regenerates the fixture).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use futures::StreamExt;
 use inference::{
     AudioResponseFormat, ModelBuilder, MusicFinishReason, MusicGenerationRequest, MusicScoreMode,
     MusicWithDetails, SpeechGenerationRequest, SpeechGenerationSpec, SpeechLoaderType,
@@ -15,20 +14,21 @@ use inference::{
 };
 use inference_api::{api_error::ApiErrorKind, openai::ModelCategory};
 use inference_models_speech::yue2::{
-    CONFIG, Draw, Song, TOKENIZER, TextReader, VAE_DIR, WEIGHTS, Written, Yue2, Yue2Sampling,
+    Draw, Song, TOKENIZER, TextReader, Written, Yue2, Yue2Sampling,
 };
-use inference_models_speech::{MUSIC_STOPPED, MusicOptions, ScoreMode};
+use inference_models_speech::{MUSIC_STOPPED, MusicOptions, MusicProgress, ScoreMode, Watch};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
-use inference_tensor::{DType, Device, Tensor, safetensors};
+use inference_tensor::{DType, Device, Tensor};
 use rand::SeedableRng;
 use rand_isaac::Isaac64Rng;
 
 use crate::{
     lfm2_bidirectional_tiny::devices,
-    speech_drawn::{Checks, Weight, drawn, noise, values},
+    music_report,
+    speech_drawn::{Checks, noise, values},
+    yue2_support::{Checkpoint, FIXTURES},
 };
 
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/yue2_tiny");
 // of the largest value
 const CPU_TOL: f32 = 1e-4;
 const GPU_TOL: f32 = 1e-2;
@@ -113,12 +113,8 @@ struct Said {
 
 #[derive(serde::Deserialize)]
 struct Golden {
-    config: serde_json::Value,
-    vae_config: serde_json::Value,
-    weights: Vec<Weight>,
-    vae_weights: Vec<Weight>,
-    /// Rows of the head, each that of another token times a factor.
-    louder: Vec<(usize, usize, f64)>,
+    #[serde(flatten)]
+    checkpoint: Checkpoint,
     style: String,
     lyrics: String,
     ids: Vec<(String, Vec<u32>)>,
@@ -164,33 +160,6 @@ impl Golden {
             steps: self.steps,
             guidance_scale: None,
         }
-    }
-
-    /// The model's directory and its audio decoder's, in `dir`.
-    fn write(&self, dir: &Path) -> anyhow::Result<[std::path::PathBuf; 2]> {
-        let dirs = [dir.join("model"), dir.join("vae")];
-        let mut weights = drawn(&self.weights)?;
-        let mut head = weights["lm_head.weight"].to_vec2::<f32>()?;
-        for &(to, from, by) in &self.louder {
-            head[to] = head[from]
-                .iter()
-                .map(|x| (f64::from(*x) * by) as f32)
-                .collect();
-        }
-        let (rows, width) = (head.len(), head[0].len());
-        let head = Tensor::from_vec(head.concat(), (rows, width), &Device::Cpu)?;
-        weights.insert("lm_head.weight".to_string(), head);
-        let parts = [
-            (&self.config, weights),
-            (&self.vae_config, drawn(&self.vae_weights)?),
-        ];
-        for (dir, (config, weights)) in dirs.iter().zip(parts) {
-            std::fs::create_dir(dir)?;
-            std::fs::write(dir.join(CONFIG), config.to_string())?;
-            safetensors::save(&weights, dir.join(WEIGHTS))?;
-        }
-        std::fs::copy(Path::new(FIXTURES).join(TOKENIZER), dirs[0].join(TOKENIZER))?;
-        Ok(dirs)
     }
 }
 
@@ -305,10 +274,12 @@ fn parts_off(model: &Yue2, golden: &Golden, checks: &mut Checks) -> anyhow::Resu
     let latents = Tensor::from_vec(latents, (1, LATENT, decoded.frames), model.device())?;
     let latents = latents.transpose(1, 2)?;
     // the shortest song: one latent, less what the odd stride leaves out
-    let shortest = model.vae().decode(&latents.narrow(1, 0, 1)?, &|| false)?;
+    let shortest = model
+        .vae()
+        .decode(&latents.narrow(1, 0, 1)?, &Watch::stopping(&|| false))?;
     assert_eq!(shortest.len(), 2 * (1920 - 64));
     assert!(shortest.iter().all(|x| x.is_finite()));
-    let samples = model.vae().decode(&latents, &|| false)?;
+    let samples = model.vae().decode(&latents, &Watch::stopping(&|| false))?;
     checks.values(
         "audio of latents",
         &samples,
@@ -332,7 +303,7 @@ fn songs_off(model: &Yue2, golden: &Golden, checks: &mut Checks) -> anyhow::Resu
             &sampling,
             &mut Isaac64Rng::seed_from_u64(0),
             &mut normal(said.seed),
-            &|| false,
+            &Watch::stopping(&|| false),
         )?;
         assert_eq!(composed.score, said.score_ids, "{what}");
         assert_eq!(composed.codes, Written::Codes.ids(&said.codes), "{what}");
@@ -347,7 +318,9 @@ fn songs_off(model: &Yue2, golden: &Golden, checks: &mut Checks) -> anyhow::Resu
             golden.strides.latents,
             &said.latents,
         )?;
-        let samples = model.vae().decode(&composed.latents, &|| false)?;
+        let samples = model
+            .vae()
+            .decode(&composed.latents, &Watch::stopping(&|| false))?;
         assert_eq!(samples.len(), said.len, "{what}");
         checks.values(
             &format!("{what} audio"),
@@ -368,7 +341,7 @@ fn each_part_and_whole_songs_match_the_package() -> anyhow::Result<()> {
         anyhow::ensure!(by > VISIBLE, "the fixture hides {mistake}: {by}");
     }
     let dir = tempfile::tempdir()?;
-    let [model, vae] = golden.write(dir.path())?;
+    let [model, vae] = golden.checkpoint.write_parts(dir.path())?;
     let mut failures = Vec::new();
     for device in devices() {
         let model = Yue2::load(&model, &vae, DType::F32, &device)?;
@@ -390,7 +363,7 @@ fn each_part_and_whole_songs_match_the_package() -> anyhow::Result<()> {
 fn a_song_stops_wherever_it_is_asked_to() -> anyhow::Result<()> {
     let golden = Golden::read()?;
     let dir = tempfile::tempdir()?;
-    let [model, vae] = golden.write(dir.path())?;
+    let [model, vae] = golden.checkpoint.write_parts(dir.path())?;
     let model = Yue2::load(&model, &vae, DType::F32, &Device::Cpu)?;
     let mut sampling = golden.sampling();
     (sampling.score.max_tokens, sampling.codes.max_tokens) = (4, 6);
@@ -407,7 +380,7 @@ fn a_song_stops_wherever_it_is_asked_to() -> anyhow::Result<()> {
             asked.set(asked.get() + 1);
             asked.get() > stop_at
         };
-        model.generate(song.style, &options, &sampling, &stopped)
+        model.generate(song.style, &options, &sampling, &Watch::stopping(&stopped))
     };
     let whole = generate(usize::MAX)?;
     assert!(whole.pcm.iter().any(|x| *x != 0.0));
@@ -420,14 +393,31 @@ fn a_song_stops_wherever_it_is_asked_to() -> anyhow::Result<()> {
         assert_eq!(err.to_string(), MUSIC_STOPPED);
         assert_eq!(asked.get(), stop_at + 1);
     }
-    Ok(())
-}
 
-/// The tiny checkpoint in one directory, as a release beside its audio decoder.
-fn checkpoint(golden: &Golden, dir: &Path) -> anyhow::Result<String> {
-    let [model, vae] = golden.write(dir)?;
-    std::fs::rename(vae, model.join(VAE_DIR))?;
-    Ok(model.to_string_lossy().into_owned())
+    // a longer one, sung without a score: told of at the start, each second and the end, then of each step
+    sampling.codes = Draw {
+        min_tokens: 60,
+        max_tokens: 60,
+        ..sampling.codes
+    };
+    let options = MusicOptions {
+        score_mode: Some(ScoreMode::Off),
+        ..options
+    };
+    let told = RefCell::new(Vec::new());
+    let tell = |progress| told.borrow_mut().push(progress);
+    let watch = Watch::new(&|| false, &tell);
+    model.generate(song.style, &options, &sampling, &watch)?;
+    let told = told.into_inner();
+    let written =
+        [0.0, 1.0, 2.0, 2.4].map(|seconds_written| MusicProgress::Writing { seconds_written });
+    assert_eq!(told[..written.len()], written);
+    let Some(&MusicProgress::Rendering { total, .. }) = told.last() else {
+        panic!("{told:?}");
+    };
+    let rendered = (0..=total).map(|done| MusicProgress::Rendering { done, total });
+    assert_eq!(told[written.len()..], rendered.collect::<Vec<_>>());
+    Ok(())
 }
 
 // sung from the lyrics alone, since a score's limit is past what the tiny model reads
@@ -446,10 +436,15 @@ fn asked(golden: &Golden) -> MusicGenerationRequest {
 async fn it_is_detected_and_sings_through_the_engine() -> anyhow::Result<()> {
     let golden = Golden::read()?;
     let dir = tempfile::tempdir()?;
-    let path = checkpoint(&golden, dir.path())?;
+    let path = golden.checkpoint.write(dir.path())?;
     let model = ModelBuilder::new(&path).with_force_cpu().build().await?;
     let listed = model.models()?;
     assert_eq!(listed.data[0].category, Some(ModelCategory::Music));
+
+    music_report::tells_how_far(&model, &asked(&golden), 0.4).await?;
+    let takes = music_report::keeps_its_word(&model, asked(&golden)).await?;
+    let default = Yue2Sampling::default();
+    assert_eq!((takes.name.as_str(), takes.steps), ("YuE2", default.steps));
 
     let song = model.generate_music(asked(&golden)).await?;
     assert_eq!(song.finish_reason, MusicFinishReason::Length);
@@ -537,9 +532,9 @@ const LEAST_ROOM: usize = 5;
 async fn a_prompt_that_leaves_no_room_for_a_song_is_refused() -> anyhow::Result<()> {
     let golden = Golden::read()?;
     let dir = tempfile::tempdir()?;
-    let path = checkpoint(&golden, dir.path())?;
+    let path = golden.checkpoint.write(dir.path())?;
     let reader = TextReader::load(&Path::new(&path).join(TOKENIZER))?;
-    let positions = golden.config["max_position_embeddings"].as_u64();
+    let positions = golden.checkpoint.config["max_position_embeddings"].as_u64();
     let positions = usize::try_from(positions.expect("a context"))?;
     let filling = |len: usize| -> anyhow::Result<String> {
         let mut lyrics = String::new();
@@ -591,7 +586,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 async fn a_dropped_or_canceled_song_leaves_the_engine_to_the_next() -> anyhow::Result<()> {
     let golden = Golden::read()?;
     let dir = tempfile::tempdir()?;
-    let path = checkpoint(&golden, dir.path())?;
+    let path = golden.checkpoint.write(dir.path())?;
     let endless = SpeechGenerationSpec {
         steps: Some(ENDLESS_STEPS),
         ..Default::default()
@@ -616,22 +611,10 @@ async fn a_dropped_or_canceled_song_leaves_the_engine_to_the_next() -> anyhow::R
     assert!(dropped.is_err(), "the song ended");
     assert!(!next().await?.bytes.is_empty());
 
-    let body = serde_json::to_vec(&long)?;
-    let mut song = model.music_generation_stream_json(&body).await?;
-    let early = tokio::time::timeout(Duration::from_secs(1), song.events.next()).await;
-    assert!(early.is_err(), "the song ended: {early:?}");
+    let mut song = tokio::time::timeout(PATIENCE, music_report::rendering(&model, &long)).await??;
     song.cancellation.cancel();
-    let last = tokio::time::timeout(PATIENCE, song.events.next()).await?;
-    let last: serde_json::Value = serde_json::from_str(&last.expect("a last event"))?;
+    let last = tokio::time::timeout(PATIENCE, music_report::last(&mut song)).await??;
     assert_eq!(last["event"], "canceled", "{last}");
-    assert!(song.events.next().await.is_none());
     assert!(!next().await?.bytes.is_empty());
-
-    let body = serde_json::to_vec(&asked(&golden))?;
-    let mut song = model.music_generation_stream_json(&body).await?;
-    let last = song.events.next().await.expect("an event");
-    let last: serde_json::Value = serde_json::from_str(&last)?;
-    assert_eq!(last["event"], "done", "{last}");
-    assert_eq!(last["data"]["finish_reason"], "length");
     Ok(())
 }

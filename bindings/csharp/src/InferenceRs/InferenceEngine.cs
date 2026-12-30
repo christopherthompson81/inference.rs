@@ -461,8 +461,10 @@ public sealed unsafe class InferenceEngine : IDisposable
         return Owned.TakeBlob(blob);
     }
 
-    /// <summary>Writes a song that can be canceled: a stream of one event, <c>done</c> (the <c>"details"</c> JSON),
-    /// <c>canceled</c> or <c>error</c>. Canceling stops it before its next token or step.</summary>
+    /// <summary>Writes a song as a stream: <c>progress</c> as it is written (<c>stage</c> <c>writing</c>,
+    /// <c>seconds_written</c>) and rendered (<c>stage</c> <c>rendering</c>, <c>done</c>, <c>total</c>), and last
+    /// <c>done</c> (the <c>"details"</c> JSON), <c>canceled</c> or <c>error</c>. Canceling stops it before its next token or
+    /// step.</summary>
     public EngineStream MusicGenerationStream(string requestJson)
     {
         using var engine = Borrow();

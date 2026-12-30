@@ -24,10 +24,9 @@ pub use prompt::{SongReader, clean_caption, normalize_lyrics, unasked};
 pub use writer::{Frame, Pick, Writer, Writing};
 
 use crate::dac::{Decoder, DecoderShape, Layout};
-use crate::music::unless;
 use crate::utils::sample_among;
 use crate::weight_norm::conv1d;
-use crate::{GeneratedMusic, MusicOptions, Noise, Stopped};
+use crate::{GeneratedMusic, MusicCapabilities, MusicOptions, Noise, Watch};
 
 pub const FRAMES_PER_SECOND: usize = 25;
 const MOST_FRAMES: usize = 9_000;
@@ -265,15 +264,15 @@ impl MiniMaxMusic3 {
         prompt: &[u32],
         sampling: &MiniMaxMusic3Sampling,
         rng: &mut Isaac64Rng,
-        stopped: Stopped,
+        watch: &Watch,
     ) -> anyhow::Result<Written> {
         let most = self.most_frames(prompt, sampling.max_frames)?;
-        unless(stopped)?;
+        watch.go_on()?;
         let mut writing = self.writer.after(prompt)?;
         let (mut codes, mut frames) = (Vec::new(), Vec::new());
         let mut first = true;
         let cut = loop {
-            unless(stopped)?;
+            watch.go_on()?;
             let mut pick = |_, logits: &[f32]| sample_among(logits, &sampling.among, rng);
             // the end is before the codes
             let Some(code) = pick(0, &writing.logits()?).checked_sub(1) else {
@@ -284,6 +283,7 @@ impl MiniMaxMusic3 {
             if !std::mem::take(&mut first) {
                 frames.push(self.condition.mix(&frame.states)?);
                 codes.push(frame.codes.clone());
+                watch.wrote(codes.len(), FRAMES_PER_SECOND);
                 if frames.len() == most {
                     break true;
                 }
@@ -337,11 +337,11 @@ impl MiniMaxMusic3 {
     }
 
     /// The samples of each channel in turn of a song's windows.
-    pub fn play(&self, windows: &[Tensor], stopped: Stopped) -> anyhow::Result<Vec<f32>> {
+    pub fn play(&self, windows: &[Tensor], watch: &Watch) -> anyhow::Result<Vec<f32>> {
         let hop = self.vocoder.hop();
         let mut samples = Vec::new();
         for (i, latents) in windows.iter().enumerate() {
-            unless(stopped)?;
+            watch.go_on()?;
             let first = if i == 0 { 0 } else { LEAVE_FIRST };
             let last = if i + 1 == windows.len() {
                 0
@@ -352,6 +352,7 @@ impl MiniMaxMusic3 {
             let len = (latents.dim(1)? - first - last) * hop;
             let played = played.narrow(1, first * hop, len)?;
             samples.extend(played.transpose(0, 1)?.flatten_all()?.to_vec1::<f32>()?);
+            watch.rendered();
         }
         Ok(samples)
     }
@@ -382,27 +383,46 @@ impl MiniMaxMusic3 {
         })
     }
 
+    /// What it takes, `sampling` standing for what a request leaves out.
+    pub fn capabilities(sampling: &MiniMaxMusic3Sampling) -> MusicCapabilities {
+        #[allow(clippy::cast_precision_loss)]
+        let max_duration = MOST_FRAMES as f64 / FRAMES_PER_SECOND as f64;
+        MusicCapabilities {
+            name: "MiniMax-Music3",
+            empty_lyrics: false,
+            max_duration,
+            guidance_scale: sampling.guidance_scale,
+            steps: sampling.steps,
+            score_modes: &[],
+        }
+    }
+
     /// Writes and plays a song by its description.
     pub fn generate(
         &self,
         caption: &str,
         options: &MusicOptions,
         sampling: &MiniMaxMusic3Sampling,
-        stopped: Stopped,
+        watch: &Watch,
     ) -> anyhow::Result<GeneratedMusic> {
         let sampling = Self::draws(options, sampling)?;
         let lyrics = options.lyrics.as_deref().unwrap_or_default();
         let prompt = self.reader.asked(caption, lyrics)?;
+        watch.wrote(0, FRAMES_PER_SECOND);
         let (mut rng, mut noise) = options.streams();
-        let written = self.write(&prompt, &sampling, &mut rng, stopped)?;
+        let written = self.write(&prompt, &sampling, &mut rng, watch)?;
+        let frames = written.codes.len();
+        // a window's steps, and then its samples
+        let steps = windows(frames).len() * (sampling.steps + 1);
+        watch.render(frames, FRAMES_PER_SECOND, steps);
         let how = Solve {
             steps: sampling.steps,
             guidance: sampling.guidance_scale,
-            stopped,
+            watch,
         };
         let windows = self.latents(&written.frames, &mut noise, &how)?;
         Ok(GeneratedMusic {
-            pcm: Arc::new(self.play(&windows, stopped)?),
+            pcm: Arc::new(self.play(&windows, watch)?),
             rate: self.vocoder.cfg.sampling_rate,
             channels: STEREO,
             score: None,

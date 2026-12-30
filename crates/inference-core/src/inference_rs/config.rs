@@ -118,6 +118,8 @@ pub struct InferenceRsConfig {
     pub speech_sample_rate: Option<u32>,
     /// What a speech synthesis model takes in a request.
     pub speech_capabilities: Option<Arc<crate::SpeechCapabilities>>,
+    /// What a music model takes in a request.
+    pub music_capabilities: Option<Arc<crate::MusicCapabilities>>,
 }
 
 /// What a model was loaded from, able to build its loader again; `inference_selection::ModelSelected` is the usual one.
