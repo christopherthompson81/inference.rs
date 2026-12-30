@@ -9,9 +9,9 @@ use inference_api::{
     engine_chat::ReasoningEffort,
     lora_adapters::ListLoraAdaptersQuery,
     openai::{
-        DiarizationRequest, DiarizationResponseFormat, ImageGenerationRequest, LanguageIdRequest,
-        ModelCategory, SpeechGenerationRequest, TranscriptionRequest, TranscriptionResponseFormat,
-        VoiceActivityRequest,
+        AudioResponseFormat, DiarizationRequest, DiarizationResponseFormat, ImageGenerationRequest,
+        LanguageIdRequest, ModelCategory, MusicGenerationRequest, SpeechGenerationRequest,
+        TranscriptionRequest, TranscriptionResponseFormat, VoiceActivityRequest,
     },
 };
 use regex::Regex;
@@ -68,6 +68,15 @@ Commands:
 - `/exit`: Quit interactive mode.
 "#;
 
+const MUSIC_INTERACTIVE_HELP: &str = r#"
+Welcome to interactive mode! Because this model writes music, you can enter a style and then the lyrics, a line at a
+time with an empty line after the last, and the model will write the song.
+
+Commands (at the style):
+- `/help`: Display this message.
+- `/exit`: Quit interactive mode.
+"#;
+
 const TRANSCRIPTION_INTERACTIVE_HELP: &str = r#"
 Welcome to interactive mode! Because this model is a speech recognition model, you can enter the path of an audio
 file (WAV, MP3, FLAC, ...) and the model will transcribe it.
@@ -112,6 +121,7 @@ const ADAPTER_CMD: &str = "/adapter";
 const BANNER: &str = "====================";
 const IMAGE_FILE_PREFIX: &str = "image-generation-";
 const SPEECH_FILE_PREFIX: &str = "speech-";
+const MUSIC_FILE_PREFIX: &str = "song-";
 
 /// Regex string used to extract image URLs from prompts.
 const IMAGE_REGEX: &str = r#"((?:https?://|file://)?\S+?\.(?:png|jpe?g|bmp|gif|webp)(?:\?\S+?)?)"#;
@@ -275,6 +285,7 @@ pub async fn interactive_mode(engine: &Engine, config: InteractiveConfig) {
         }
         Some(ModelCategory::Diffusion) => diffusion_interactive_mode(engine).await,
         Some(ModelCategory::Speech) => speech_interactive_mode(engine).await,
+        Some(ModelCategory::Music) => music_interactive_mode(engine).await,
         Some(ModelCategory::Transcription) => transcription_interactive_mode(engine).await,
         Some(ModelCategory::VoiceActivity) => voice_activity_interactive_mode(engine).await,
         Some(ModelCategory::Diarization) => diarization_interactive_mode(engine).await,
@@ -594,6 +605,62 @@ async fn generate_speech(engine: &Engine, prompt: &str, out_file: &str) -> anyho
     let duration = start.elapsed().as_secs_f32();
     fs::write(out_file, audio.bytes)?;
     Ok(duration)
+}
+
+async fn music_interactive_mode(engine: &Engine) {
+    println!("{BANNER}{MUSIC_INTERACTIVE_HELP}{BANNER}");
+    let mut editor = open_editor();
+    let mut n = 0;
+    loop {
+        let style = match read_line(&mut editor, "style> ").trim() {
+            "" => continue,
+            HELP_CMD => {
+                println!("{BANNER}{MUSIC_INTERACTIVE_HELP}{BANNER}");
+                continue;
+            }
+            EXIT_CMD => break,
+            style => style.to_string(),
+        };
+        let mut lyrics = String::new();
+        loop {
+            let line = read_line(&mut editor, "lyrics> ");
+            if line.trim().is_empty() {
+                break;
+            }
+            lyrics.push_str(line.trim_end());
+            lyrics.push('\n');
+        }
+        let out_file = format!("{MUSIC_FILE_PREFIX}{n}.wav");
+        match generate_music(engine, style, lyrics, &out_file).await {
+            Ok((length, took)) => {
+                println!("A song of {length:.1}s can be found at `{out_file}`. Took {took:.2}s.");
+                n += 1;
+            }
+            Err(e) => error!("{e}"),
+        }
+        println!();
+    }
+    editor.save_history(&history_file_path()).unwrap();
+}
+
+async fn generate_music(
+    engine: &Engine,
+    style: String,
+    lyrics: String,
+    out_file: &str,
+) -> anyhow::Result<(f64, f32)> {
+    let request = MusicGenerationRequest {
+        lyrics: Some(lyrics),
+        ..MusicGenerationRequest::new(style, AudioResponseFormat::Wav)
+    };
+    let start = Instant::now();
+    let song = engine
+        .music_generation(request)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let took = start.elapsed().as_secs_f32();
+    fs::write(out_file, song.bytes)?;
+    Ok((song.duration, took))
 }
 
 async fn transcription_interactive_mode(engine: &Engine) {

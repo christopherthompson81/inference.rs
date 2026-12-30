@@ -658,6 +658,50 @@ pub unsafe extern "C" fn inference_speech_generation(
     }
 }
 
+/// Safety: as for `inference_speech_generation`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn inference_music_generation(
+    engine: *const inference_engine,
+    request: *const c_char,
+    request_len: usize,
+    out_blob: *mut *mut inference_blob,
+) -> inference_status {
+    unsafe {
+        engine_call(
+            engine,
+            (request, request_len, "request"),
+            (out_blob, "out_blob"),
+            |engine, request| {
+                let song = engine.music_generation_json(request).map_err(api_failure)?;
+                Ok(blob_handle(song.bytes, song.content_type))
+            },
+        )
+    }
+}
+
+/// Safety: `engine` is a live handle, `request` valid for `request_len` bytes, `out_stream` valid for a write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn inference_music_generation_stream_open(
+    engine: *const inference_engine,
+    request: *const c_char,
+    request_len: usize,
+    out_stream: *mut *mut inference_stream,
+) -> inference_status {
+    unsafe {
+        stream_call(
+            engine,
+            request,
+            request_len,
+            out_stream,
+            |engine, request| {
+                engine
+                    .music_generation_stream_json(request)
+                    .map_err(api_failure)
+            },
+        )
+    }
+}
+
 entry_points! {
     /// Safety: as for `inference_chat`.
     json inference_audio_buffer_open => |engine, request| {

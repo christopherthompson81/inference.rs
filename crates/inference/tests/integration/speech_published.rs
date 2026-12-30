@@ -17,9 +17,10 @@ use inference_models_speech::pocket_tts::{
 };
 use inference_models_speech::voxcpm2::VoxCpm2;
 use inference_models_speech::wavtokenizer::WavTokenizer;
+use inference_models_speech::yue2::{VAE_DIR, Written, Yue2, Yue2Sampling};
 use inference_models_speech::zonos3::{CODEC_DIR, Zonos3};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
-use inference_tensor::{DType, Device};
+use inference_tensor::{DType, Device, Tensor};
 use serde::de::DeserializeOwned;
 
 use crate::{
@@ -29,8 +30,8 @@ use crate::{
     outetts_tiny::{self, greedy, in_voice},
     phonon_tiny,
     pocket_tts_tiny::{KEPT_LATENTS, signed},
-    speech_drawn::{samples_off_by, uniform},
-    voxcpm2_tiny, zonos3_tiny,
+    speech_drawn::{noise, samples_off_by, uniform},
+    voxcpm2_tiny, yue2_tiny, zonos3_tiny,
 };
 
 const POCKET_TTS_ENV: &str = "INFERENCE_TEST_POCKET_TTS";
@@ -48,6 +49,8 @@ const OUTETTS_ENV: &str = "INFERENCE_TEST_OUTETTS";
 const VOXCPM2_ENV: &str = "INFERENCE_TEST_VOXCPM2";
 // `Zyphra/ZONOS3-Mini` with `Zyphra/ZAC-1` in it as `ZAC-1`
 const ZONOS3_ENV: &str = "INFERENCE_TEST_ZONOS3";
+// `m-a-p/YuE2-3B` with `m-a-p/YuE2-Vae` in it as `YuE2-Vae`
+const YUE2_ENV: &str = "INFERENCE_TEST_YUE2";
 const GOLDENS: &str = "speech.json";
 // of the largest sample
 const SAMPLES_TOL: f32 = 1e-2;
@@ -64,6 +67,9 @@ const OPENING: usize = 16 * 32;
 const ZONOS3_TOL: f32 = 1e-3;
 // the reference makes the features of the semantic latents in f64
 const ZONOS3_HEARD_TOL: f32 = 5e-3;
+const YUE2_CPU_TOL: f32 = 1e-4;
+// on CUDA the weights are bf16 to fit 16 GB, against goldens in f32
+const YUE2_GPU_TOL: f32 = 5e-2;
 const VOXCPM2_CPU_TOL: f32 = 1e-3;
 const VOXCPM2_GPU_TOL: f32 = 1e-2;
 // the tokens of each part whose logits are compared one by one; the greedy choice is compared to the end
@@ -740,6 +746,93 @@ fn zonos3_speaks_as_transformers_does() -> anyhow::Result<()> {
             let unlike = zonos3_tiny::failures(&model, said, &heard, golden.most, ZONOS3_TOL)?;
             failures.extend(unlike);
         }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct Yue2Part {
+    prompt: Vec<u32>,
+    tokens: Vec<u32>,
+    logits: Vec<f32>,
+    chances: Vec<(u32, f32)>,
+}
+
+#[derive(serde::Deserialize)]
+struct Yue2Strides {
+    logits: usize,
+    samples: usize,
+    latents: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct Yue2Golden {
+    ids: Vec<(String, Vec<u32>)>,
+    abc: Yue2Part,
+    semantic: Yue2Part,
+    seed: u64,
+    times: Vec<f64>,
+    velocities: Vec<Vec<f32>>,
+    latents: Vec<f32>,
+    samples: Vec<f32>,
+    strides: Yue2Strides,
+}
+
+#[test]
+fn yue2_sings_as_its_package() -> anyhow::Result<()> {
+    // the default f16 cache rounds
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Some((root, golden)) = goldens::<Yue2Golden>(YUE2_ENV)? else {
+        return Ok(());
+    };
+    let mut failures = Vec::new();
+    for device in devices() {
+        let (dtype, tol) = if device.is_cpu() {
+            (DType::F32, YUE2_CPU_TOL)
+        } else {
+            (DType::BF16, YUE2_GPU_TOL)
+        };
+        let model = Yue2::load(&root, &root.join(VAE_DIR), dtype, &device)?;
+        let mut checks = yue2_tiny::Checks {
+            device: format!("{device:?}"),
+            tol,
+            failures: Vec::new(),
+        };
+        for (text, ids) in &golden.ids {
+            assert_eq!(&model.reader().ids(text)?, ids, "{text}");
+        }
+        let mut sampling = Yue2Sampling::default();
+        (sampling.score.min_tokens, sampling.codes.min_tokens) = (0, 0);
+        for (kind, part, draw) in [
+            (Written::Score, &golden.abc, sampling.score),
+            (Written::Codes, &golden.semantic, sampling.codes),
+        ] {
+            let logits = yue2_tiny::written(&model, kind, &part.prompt, &part.tokens)?;
+            let name = format!("{kind:?}' logits");
+            checks.values(&name, &logits, golden.strides.logits, &part.logits)?;
+            let chances = kind.chances(logits, &part.tokens, &draw);
+            checks.chances(&format!("{kind:?}' chances"), &chances, &part.chances);
+        }
+        let (prompt, codes) = (&golden.semantic.prompt, &golden.semantic.tokens);
+        let shape = (1, codes.len(), yue2_tiny::LATENT);
+        let xs = noise(golden.seed, codes.len() * yue2_tiny::LATENT, 3f32.sqrt());
+        let xs = Tensor::from_vec(xs, shape, &device)?;
+        for (&time, kept) in golden.times.iter().zip(&golden.velocities) {
+            let velocity = yue2_tiny::values(&model.velocity(prompt, codes, &xs, time)?)?;
+            checks.values(
+                &format!("velocity at {time}"),
+                &velocity,
+                golden.strides.latents,
+                kept,
+            )?;
+        }
+        let latents = model.latents(prompt, codes, &xs, sampling.steps, &|| false)?;
+        checks.values("latents", &yue2_tiny::values(&latents)?, 1, &golden.latents)?;
+        let latents = Tensor::from_vec(golden.latents.clone(), shape, &device)?;
+        let samples = model.vae().decode(&latents, &|| false)?;
+        checks.values("samples", &samples, golden.strides.samples, &golden.samples)?;
+        failures.extend(checks.failures);
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())

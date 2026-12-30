@@ -185,6 +185,7 @@ impl HiggsCodec {
             .collect::<Result<_>>()?;
         let shape = DecoderShape {
             in_c: acoustic.hidden_size,
+            out_c: 1,
             channels: acoustic.decoder_hidden_size,
             rates: &acoustic.upsampling_ratios,
             layout: Layout::Transformers,

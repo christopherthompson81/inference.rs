@@ -6,9 +6,10 @@ use inference_core::{
     AudioInput, Diarization, DiarizationOptions, DiffusionGenerationParams, ImageChoice,
     ImageGenerationResponse, ImageGenerationResponseFormat, InferenceRs, LANGUAGE_ID_MAX_SECONDS,
     LanguageIdentification, MAX_REFERENCE_IMAGES, MAX_SPEECH_RATE, MAX_SPEECH_SECONDS,
-    NormalRequest, ReferenceImages, Request, RequestMessage, Response, SamplingParams,
-    SegmentOptions, SpeakerSegment, SpeechOptions, SpeechReference, TimedText, Transcription,
-    TranscriptionOptions, VoiceActivity, WordTimestampsRequest, speech_utils,
+    MusicOptions, NormalRequest, ReferenceImages, Request, RequestCancellation, RequestMessage,
+    Response, SamplingParams, ScoreMode, SegmentOptions, SpeakerSegment, SpeechOptions,
+    SpeechReference, TimedText, Transcription, TranscriptionOptions, VoiceActivity,
+    WordTimestampsRequest, speech_utils,
 };
 
 use inference_core::{AlignedWord, TimedSegment, TranscriptText};
@@ -26,7 +27,8 @@ use crate::{
     openai::{
         AudioResponseFormat, DiarizationOutput, DiarizationRequest, DiarizationResponse,
         DiarizationResponseFormat, DiarizationSegment, ImageEditRequest, ImageGenerationRequest,
-        LanguageIdRequest, LanguageIdResponse, LanguageScore, SpeechGenerationRequest,
+        LanguageIdRequest, LanguageIdResponse, LanguageScore, MusicFinishReason,
+        MusicGenerationRequest, MusicScoreMode, MusicWithDetails, SpeechGenerationRequest,
         SpeechSegment, SpeechWithTimestamps, SpeechWord, TimestampGranularity, TranscriptionOutput,
         TranscriptionRequest, TranscriptionResponse, TranscriptionResponseFormat,
         TranscriptionSegment, TranscriptionTask, TranscriptionWord, VerboseTranscriptionResponse,
@@ -82,10 +84,12 @@ fn generation_request(
     messages: RequestMessage,
     sampling: SamplingParams,
     tx: tokio::sync::mpsc::Sender<Response>,
+    cancellation: Option<RequestCancellation>,
 ) -> Request {
     let mut request =
         NormalRequest::new_simple(messages, sampling, tx, state.next_request_id(), None, None);
     request.model_id = (model != DEFAULT_MODEL_ID).then(|| model.to_string());
+    request.cancellation = cancellation;
     Request::Normal(Box::new(request))
 }
 
@@ -112,7 +116,7 @@ async fn run_choices(
         n_choices,
         ..SamplingParams::deterministic()
     };
-    dispatch(state, model, messages, sampling).await
+    dispatch(state, model, messages, sampling, None).await
 }
 
 // As `run`, for a request too frequent to log, as a streamed session's pushes are
@@ -121,7 +125,8 @@ pub(crate) async fn run_unlogged(
     model: &str,
     messages: RequestMessage,
 ) -> Result<Response, ApiError> {
-    dispatch(state, model, messages, SamplingParams::deterministic()).await
+    let sampling = SamplingParams::deterministic();
+    dispatch(state, model, messages, sampling, None).await
 }
 
 async fn dispatch(
@@ -129,13 +134,14 @@ async fn dispatch(
     model: &str,
     messages: RequestMessage,
     sampling: SamplingParams,
+    cancellation: Option<RequestCancellation>,
 ) -> Result<Response, ApiError> {
     validate_model_name(model, state.clone())
         .map_err(|error| ApiError::from_error(&error, ApiErrorKind::InvalidRequest))?;
     let (tx, mut rx) = create_response_channel(None);
     send_request(
         state,
-        generation_request(state, model, messages, sampling, tx),
+        generation_request(state, model, messages, sampling, tx, cancellation),
     )
     .await
     .map_err(|error| {
@@ -314,17 +320,7 @@ impl ImageOptions<'_> {
                 Some("n"),
             ));
         }
-        if self
-            .steps
-            .is_some_and(|s| !(1..=MAX_DIFFUSION_STEPS).contains(&s))
-        {
-            return Err(ApiError::new(
-                ApiErrorKind::InvalidRequest,
-                format!("`steps` must be 1 to {MAX_DIFFUSION_STEPS}"),
-                Some("invalid_steps"),
-                Some("steps"),
-            ));
-        }
+        check_steps(self.steps)?;
         if self
             .guidance_scale
             .is_some_and(|g| !g.is_finite() || g < 0.0)
@@ -392,6 +388,125 @@ async fn run_image_request(
     Ok(response)
 }
 
+/// A song and what is known of it.
+pub struct MusicAudio {
+    /// The audio, or with `details` the `MusicWithDetails` JSON carrying it.
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    /// Seconds of audio.
+    pub duration: f64,
+    pub finish_reason: MusicFinishReason,
+    /// The ABC notation it was sung from.
+    pub score: Option<String>,
+}
+
+/// Writes a song with a music model, encoded as WAV or 16-bit PCM. Dropping the future or `cancellation` stops it.
+pub(crate) fn generate_music<'a>(
+    state: &'a SharedInferenceRsState,
+    request: MusicGenerationRequest,
+    cancellation: Option<RequestCancellation>,
+) -> BoxFuture<'a, Result<MusicAudio, ApiError>> {
+    Box::pin(generate_music_inner(state, request, cancellation))
+}
+
+async fn generate_music_inner(
+    state: &SharedInferenceRsState,
+    request: MusicGenerationRequest,
+    cancellation: Option<RequestCancellation>,
+) -> Result<MusicAudio, ApiError> {
+    let format = request.response_format;
+    check_audio_format(format)?;
+    if request.prompt.trim().is_empty() {
+        return Err(ApiError::new(
+            ApiErrorKind::InvalidRequest,
+            "`prompt` must describe the song's style",
+            Some("invalid_prompt"),
+            Some("prompt"),
+        ));
+    }
+    check_steps(request.steps)?;
+    InferenceRs::maybe_log_request(
+        state.clone(),
+        serde_json::to_string(&request).map_err(|_| ApiError::internal())?,
+    );
+    let messages = RequestMessage::MusicGeneration {
+        style: request.prompt,
+        options: MusicOptions {
+            lyrics: request.lyrics,
+            max_duration: request.max_duration,
+            seed: request.seed,
+            guidance_scale: request.guidance_scale,
+            steps: request.steps,
+            score_mode: request.score_mode.map(|mode| match mode {
+                MusicScoreMode::Full => ScoreMode::Full,
+                MusicScoreMode::Melody => ScoreMode::Melody,
+                MusicScoreMode::Off => ScoreMode::Off,
+            }),
+            score: request.score,
+        },
+    };
+    let sampling = SamplingParams::deterministic();
+    let Response::Music(song) =
+        dispatch(state, &request.model, messages, sampling, cancellation).await?
+    else {
+        return Err(unexpected(state));
+    };
+    let (rate, channels) = (song.rate, song.channels);
+    let audio = encode_speech(format, &song.pcm, rate, channels)?;
+    let content_type = format.audio_content_type(rate, channels, PCM_SAMPLE_FORMAT);
+    let duration = song.pcm.len() as f64 / (rate * channels) as f64;
+    let finish_reason = if song.cut {
+        MusicFinishReason::Length
+    } else {
+        MusicFinishReason::Stop
+    };
+    let (bytes, content_type) = if request.details {
+        let body = MusicWithDetails {
+            audio: base64::engine::general_purpose::STANDARD.encode(&audio),
+            content_type,
+            duration,
+            finish_reason,
+            score: song.score.clone(),
+        };
+        let body = serde_json::to_vec(&body).map_err(|_| ApiError::internal())?;
+        (body, JSON_CONTENT_TYPE.to_string())
+    } else {
+        (audio, content_type)
+    };
+    Ok(MusicAudio {
+        bytes,
+        content_type,
+        duration,
+        finish_reason,
+        score: song.score,
+    })
+}
+
+fn check_steps(steps: Option<usize>) -> Result<(), ApiError> {
+    if steps.is_none_or(|s| (1..=MAX_DIFFUSION_STEPS).contains(&s)) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        ApiErrorKind::InvalidRequest,
+        format!("`steps` must be 1 to {MAX_DIFFUSION_STEPS}"),
+        Some("invalid_steps"),
+        Some("steps"),
+    ))
+}
+
+// the formats audio is encoded in
+fn check_audio_format(format: AudioResponseFormat) -> Result<(), ApiError> {
+    if matches!(format, AudioResponseFormat::Wav | AudioResponseFormat::Pcm) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        ApiErrorKind::InvalidRequest,
+        "Only wav and pcm response formats are supported.",
+        Some("invalid_response_format"),
+        Some("response_format"),
+    ))
+}
+
 /// Speaks `input` with a speech model, encoded as WAV or 16-bit PCM.
 pub(crate) fn generate_speech<'a>(
     state: &'a SharedInferenceRsState,
@@ -405,14 +520,7 @@ async fn generate_speech_inner(
     request: SpeechGenerationRequest,
 ) -> Result<SpeechAudio, ApiError> {
     let format = request.response_format;
-    if !matches!(format, AudioResponseFormat::Wav | AudioResponseFormat::Pcm) {
-        return Err(ApiError::new(
-            ApiErrorKind::InvalidRequest,
-            "Only wav and pcm response formats are supported.",
-            Some("invalid_response_format"),
-            Some("response_format"),
-        ));
-    }
+    check_audio_format(format)?;
     let reference = speech_reference(&request)?;
     let repr = serde_json::to_string(&request).map_err(|_| ApiError::internal())?;
     let messages = RequestMessage::SpeechGeneration {
@@ -835,7 +943,8 @@ async fn decode_transcript(
         audios: vec![audio],
     };
     InferenceRs::maybe_log_request(state.clone(), repr);
-    let Response::CompletionDone(done) = dispatch(state, &request.model, message, sampling).await?
+    let Response::CompletionDone(done) =
+        dispatch(state, &request.model, message, sampling, None).await?
     else {
         return Err(unexpected(state));
     };

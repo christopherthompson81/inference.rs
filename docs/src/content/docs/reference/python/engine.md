@@ -420,6 +420,24 @@ speech_generation(
 
 The audio; its MIME type carries the sample rate and channel count.
 
+### `Engine.music_generation`
+
+```text
+music_generation(request: types.MusicGenerationRequest | str) -> Blob
+```
+
+A song; its MIME type carries the sample rate and channel count, or names JSON (`details`).
+
+### `Engine.music_generation_stream`
+
+```text
+music_generation_stream(
+    request: types.MusicGenerationRequest | str,
+) -> Stream
+```
+
+A song that `cancel` stops part way: one event, `done` (a MusicWithDetails), `canceled` or `error`.
+
 ### `Engine.transcription`
 
 ```text
@@ -998,6 +1016,14 @@ speech_generation(request_json: str) -> Blob
 
 Speaks text; the blob's MIME type carries the sample rate and channel count.
 
+### `JsonEngine.music_generation`
+
+```text
+music_generation(request_json: str) -> Blob
+```
+
+Writes a song; the blob's MIME type carries the sample rate and channel count, or names JSON with `details`.
+
 ### `JsonEngine.transcription`
 
 ```text
@@ -1029,6 +1055,14 @@ diarization_stream(
 
 Diarizes a whole recording as `started`, a `progress` after each chunk, and a last `done`, `canceled` or
 `error` event; `audio` bytes, or None with a local file's `path` in the request.
+
+### `JsonEngine.music_generation_stream`
+
+```text
+music_generation_stream(request_json: str) -> Stream
+```
+
+A song that `cancel` stops part way: one `done` (the `details` JSON), `canceled` or `error` event.
 
 ### `JsonEngine.device_snapshots`
 

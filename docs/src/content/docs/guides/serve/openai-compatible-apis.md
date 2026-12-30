@@ -64,6 +64,7 @@ The `api_key` is required by the client; an open server ignores it (any non-empt
 | `POST /v1/images/generations` | Image generation. |
 | `POST /v1/images/edits` | Image editing and subject references (HiDream-O1-Image). |
 | `POST /v1/audio/speech` | Text to speech. |
+| `POST /v1/audio/music` | [Songs from a style and lyrics](/guides/models/use-music-models/) (an inference.rs route). |
 | `POST /v1/audio/transcriptions` | [Speech recognition](/guides/models/use-speech-models/). |
 | `POST /v1/audio/translations` | Speech recognition into English ([Whisper](/guides/models/use-speech-models/#whisper-speech-recognition)). |
 | `GET /v1/realtime` | Realtime transcription sessions over WebSocket ([streamed transcription](/guides/models/use-speech-models/#streamed-transcription)). |

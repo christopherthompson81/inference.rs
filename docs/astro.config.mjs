@@ -123,6 +123,7 @@ export default defineConfig({
                 'guides/models/multimodal-input',
                 'guides/models/video-setup',
                 'guides/models/use-speech-models',
+                'guides/models/use-music-models',
                 'guides/models/use-3d-reconstruction',
                 'guides/models/generate-3d-worlds',
                 'guides/models/use-image-generation',

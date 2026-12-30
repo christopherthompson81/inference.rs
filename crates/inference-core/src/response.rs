@@ -41,6 +41,7 @@ pub enum Response {
     VoiceActivity(inference_models_speech::silero::VoiceActivity),
     Diarization(inference_models_speech::diarization::Diarization),
     LanguageId(inference_models_speech::voxlingua::LanguageIdentification),
+    Music(inference_models_speech::GeneratedMusic),
     // Raw
     Raw {
         logits_chunks: Vec<Tensor>,

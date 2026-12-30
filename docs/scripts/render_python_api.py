@@ -199,6 +199,7 @@ GROUPS = [
                 "ImageEdit",
                 "ImageReference",
                 "ImageChoice",
+                "Music",
                 "SpeechGeneration",
                 "SpeechWithTimestamps",
                 "SpeechWord",

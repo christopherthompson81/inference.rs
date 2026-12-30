@@ -342,6 +342,7 @@ fn category(category: &CoreModelCategory) -> ModelCategory {
         CoreModelCategory::Diarization => ModelCategory::Diarization,
         CoreModelCategory::LanguageId => ModelCategory::LanguageId,
         CoreModelCategory::Speech => ModelCategory::Speech,
+        CoreModelCategory::Music => ModelCategory::Music,
         CoreModelCategory::Embedding => ModelCategory::Embedding,
     }
 }

@@ -11,11 +11,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use inference_audio::mel::resample;
-use inference_nn::decoder::{DecoderSpec, DecoderStack};
-use inference_nn::model::NormalLoadingMetadata;
-use inference_nn::paged_attention::AttentionImplementation;
+use inference_nn::decoder::DecoderStack;
 use inference_nn::utils::tokenizer::tokenizer_from_file;
-use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
+use inference_quant::ShardedSafeTensors;
 use inference_tensor::nn::{Linear, Module};
 use inference_tensor::{D, DType, Device, Result, Tensor};
 use rand::SeedableRng;
@@ -28,7 +26,7 @@ pub use text::{TextReader, prepared};
 pub use vae::AudioVae;
 
 use crate::mimi::linear;
-use crate::stack::StackCache;
+use crate::stack::{self, StackCache};
 use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference};
 
 pub const CONFIG: &str = "config.json";
@@ -110,17 +108,6 @@ pub struct VoxCpm2 {
     device: Device,
 }
 
-fn stack(spec: &DecoderSpec, vb: ShardedVarBuilder, device: &Device) -> Result<DecoderStack> {
-    DecoderStack::new(
-        spec,
-        vb,
-        None,
-        true,
-        NormalLoadingMetadata::single_device(device),
-        &AttentionImplementation::Eager,
-    )
-}
-
 fn last(xs: &Tensor) -> Result<Tensor> {
     xs.narrow(1, xs.dim(1)? - 1, 1)
 }
@@ -147,9 +134,9 @@ impl VoxCpm2 {
             |name: &str, from: usize, to: usize, bias: bool| linear(from, to, bias, &vb.pp(name));
         let encoder = vb.pp("feat_encoder");
         Ok(Self {
-            base: stack(&cfg.base_lm(), vb.pp("base_lm"), device)?,
-            residual: stack(&cfg.residual_lm(), vb.pp("residual_lm"), device)?,
-            patches: stack(
+            base: stack::load(&cfg.base_lm(), vb.pp("base_lm"), device)?,
+            residual: stack::load(&cfg.residual_lm(), vb.pp("residual_lm"), device)?,
+            patches: stack::load(
                 &cfg.local(&cfg.encoder_config, 1 + cfg.patch_size),
                 encoder.pp("encoder"),
                 device,

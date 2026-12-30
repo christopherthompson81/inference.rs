@@ -337,9 +337,10 @@ INFERENCE_API inference_status inference_chat_stream_open_with_media(const infer
 /* Waits up to timeout_ms (< 0 waits indefinitely, 0 polls) for the next event of a stream. On an event, out_event
  * receives {"event": <name>, "data": ...}. Chat streams emit "chunk" (data: a chat.completion.chunk),
  * "agentic_tool_call_progress", "agentic_tool_approval_required", "file_produced" and "error"; completion streams emit
- * "chunk" (data: a text_completion chunk) and "error"; transcription and diarization streams their own (see
- * inference_transcription_stream_open and inference_diarization_stream_open). An error's data is the OpenAI error JSON, and an error event is always the last event. On a timeout out_event is NULL and
- * out_done 0. Once the stream has ended, out_event is NULL and out_done 1. out_event and out_done are required. */
+ * "chunk" (data: a text_completion chunk) and "error"; transcription, diarization and music streams their own (see
+ * inference_transcription_stream_open, inference_diarization_stream_open and inference_music_generation_stream_open).
+ * An error's data is the OpenAI error JSON, and an error event is always the last event. On a timeout out_event is NULL
+ * and out_done 0. Once the stream has ended, out_event is NULL and out_done 1. out_event and out_done are required. */
 INFERENCE_API inference_status inference_stream_next(inference_stream *stream, int64_t timeout_ms,
                                                     inference_string **out_event, int32_t *out_done);
 /* Asks a stream's request to stop on its next sampled token. Keep polling: the stream still ends with its final
@@ -471,6 +472,19 @@ INFERENCE_API inference_status inference_prompt_logits(const inference_engine *e
  * "audio/pcm; codecs=1; format=s16le; rate=44100; channels=1". */
 INFERENCE_API inference_status inference_speech_generation(const inference_engine *engine, const char *request,
                                                           size_t request_len, inference_blob **out_blob);
+/* Writes a song with a music model (the POST /v1/audio/music body; "response_format" is "wav" or "pcm"). out_blob
+ * receives the encoded audio, its MIME type as inference_speech_generation's; with "details": true it is the JSON
+ * {"audio" (base64), "content_type", "duration", "finish_reason": "stop" | "length", "score"}. A field the model has no
+ * use for is INFERENCE_ERR_INVALID_REQUEST. A song takes minutes at the longest and this call waits for it;
+ * inference_music_generation_stream_open can be canceled. */
+INFERENCE_API inference_status inference_music_generation(const inference_engine *engine, const char *request,
+                                                         size_t request_len, inference_blob **out_blob);
+/* As inference_music_generation, as a stream (wait on it with inference_stream_next, stop it with
+ * inference_stream_cancel) of one event: "done" (that JSON), "canceled" or "error" (the error envelope). A cancel takes
+ * effect before the song's next token or step. */
+INFERENCE_API inference_status inference_music_generation_stream_open(const inference_engine *engine,
+                                                                     const char *request, size_t request_len,
+                                                                     inference_stream **out_stream);
 /* Transcribes audio with a speech recognition model. request holds the POST /v1/audio/transcriptions form fields as
  * JSON ({"model"?, "response_format"?: "json" | "text" | "srt" | "verbose_json" | "vtt", "timestamp_granularities"?:
  * ["word", "segment"], "language"?, "beam_size"?}; "language" conditions Nemotron-3.5 and is ignored by Parakeet, as

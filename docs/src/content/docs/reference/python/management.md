@@ -529,6 +529,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `ManagedKind.VOICE_ACTIVITY` | `'voice_activity'` |
 | `ManagedKind.DIARIZATION` | `'diarization'` |
 | `ManagedKind.LANGUAGE_ID` | `'language_id'` |
+| `ManagedKind.MUSIC` | `'music'` |
 | `ManagedKind.LAYOUT` | `'layout'` |
 
 
@@ -642,6 +643,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `ModelCategory.DIARIZATION` | `'diarization'` |
 | `ModelCategory.LANGUAGE_ID` | `'language_id'` |
 | `ModelCategory.SPEECH` | `'speech'` |
+| `ModelCategory.MUSIC` | `'music'` |
 | `ModelCategory.EMBEDDING` | `'embedding'` |
 
 
@@ -743,6 +745,63 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `memory` | `ModelMemory \| None` | optional |
 | `model_id` | `str` | required |
 | `status` | `ModelStatus` | required |
+
+
+## `MusicFinishReason`
+
+Why a song ended.
+
+Members and the names they are sent as; each member is a `str` enum whose `.value` is that name.
+
+| Member | Wire/config name |
+| --- | --- |
+| `MusicFinishReason.STOP` | `'stop'` |
+| `MusicFinishReason.LENGTH` | `'length'` |
+
+
+## `MusicGenerationRequest`
+
+Music generation request. A field the loaded model has no use for is an error.
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `details` | `bool \| None` | optional |
+| `guidance_scale` | `float \| None` | optional |
+| `lyrics` | `str \| None` | optional |
+| `max_duration` | `float \| None` | optional |
+| `model` | `str \| None` | optional |
+| `prompt` | `str` | required |
+| `response_format` | `AudioResponseFormat \| None` | optional |
+| `score` | `str \| None` | optional |
+| `score_mode` | `MusicScoreMode \| None` | optional |
+| `seed` | `int \| None` | optional |
+| `steps` | `int \| None` | optional |
+
+
+## `MusicScoreMode`
+
+The score a music model writes before it sings, in ABC notation.
+
+Members and the names they are sent as; each member is a `str` enum whose `.value` is that name.
+
+| Member | Wire/config name |
+| --- | --- |
+| `MusicScoreMode.FULL` | `'full'` |
+| `MusicScoreMode.MELODY` | `'melody'` |
+| `MusicScoreMode.OFF` | `'off'` |
+
+
+## `MusicWithDetails`
+
+The answer to a music request with `details`.
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `audio` | `str` | required |
+| `content_type` | `str` | required |
+| `duration` | `float` | required |
+| `finish_reason` | `MusicFinishReason` | required |
+| `score` | `str \| None` | optional |
 
 
 ## `PromptInput`

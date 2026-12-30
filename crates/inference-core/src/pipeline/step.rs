@@ -1128,6 +1128,24 @@ impl dyn Pipeline {
                 )
                 .await?;
             }
+            ForwardInputsResult::Music { .. } => {
+                let results = results
+                    .into_iter()
+                    .flat_map(|r| {
+                        let ForwardInputsResult::Music { results } = r else {
+                            unreachable!("All results must have same type, `Music`")
+                        };
+                        results
+                    })
+                    .collect::<Vec<_>>();
+                response::send_analysis_responses(
+                    input_seqs,
+                    results,
+                    Response::Music,
+                    StopReason::GeneratedMusic,
+                )
+                .await?;
+            }
             ForwardInputsResult::BlockGeneration { .. } => {
                 let mut denoise_times = Vec::with_capacity(results.len());
                 let token_blocks = results

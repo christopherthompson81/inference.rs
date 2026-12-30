@@ -42,6 +42,7 @@ bindings over that ABI, so every surface does the same things.
 | **Audio understanding** | Qwen2-Audio, Audio Flamingo 3 and Music Flamingo, MERaLiON-2, Ultravox, LFM2-Audio, Voxtral and Fish Audio Realtime 1 mini: questions about speech, sound and music through chat |
 | **Speaker, language and voice activity** | Nemotron-3 Diarization and Streaming Sortformer (who speaks when), VoxLingua107 (spoken language), Silero VAD |
 | **Speech synthesis** | Kokoro (9 languages), Qwen3-TTS (preset, described and cloned voices, 10 languages; safetensors and GGUF, including audio.cpp's for both), LFM2-Audio and LFM2.5-Audio, and Dia |
+| **Music** | YuE2: whole songs with vocals from a style and lyrics, 48 kHz stereo (weights CC BY-NC 4.0; individuals may sell their songs) |
 | **Image generation** | FLUX.1 and HiDream-O1-Image (text to image, editing and subject references), from safetensors or GGUF |
 | **Embeddings and documents** | EmbeddingGemma, Qwen3 Embedding, BERT-family, ModernBERT, Nomic and LFM2.5 encoders; cross-encoder rerankers; PP-DocLayoutV3, PP-DocLayoutV4 and DocLayout-YOLO document layout detection |
 | **Decisions** | Laya, Julia-1 and d1-omni: typed questions about a text (choose, score, true or false), answered in one forward pass with probabilities over the options |

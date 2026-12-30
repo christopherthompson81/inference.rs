@@ -450,6 +450,28 @@ public sealed unsafe class InferenceEngine : IDisposable
         return Owned.TakeBlob(blob);
     }
 
+    /// <summary>Writes a song; the blob's MIME type carries the sample rate and channel count, or names JSON when the
+    /// request asks for <c>"details"</c>.</summary>
+    public Blob MusicGeneration(string requestJson)
+    {
+        using var engine = Borrow();
+        using var request = new PinnedBytes(requestJson);
+        var status = NativeMethods.inference_music_generation(engine.Handle, request.Pointer, request.Length, out var blob);
+        InferenceException.ThrowIfFailed(status, nameof(NativeMethods.inference_music_generation));
+        return Owned.TakeBlob(blob);
+    }
+
+    /// <summary>Writes a song that can be canceled: a stream of one event, <c>done</c> (the <c>"details"</c> JSON),
+    /// <c>canceled</c> or <c>error</c>. Canceling stops it before its next token or step.</summary>
+    public EngineStream MusicGenerationStream(string requestJson)
+    {
+        using var engine = Borrow();
+        using var request = new PinnedBytes(requestJson);
+        var status = NativeMethods.inference_music_generation_stream_open(
+            engine.Handle, request.Pointer, request.Length, out var stream);
+        return Stream(status, stream, nameof(NativeMethods.inference_music_generation_stream_open));
+    }
+
     /// <summary>Transcribes encoded audio (WAV, MP3, FLAC, ...); the blob's MIME type names the response format.</summary>
     public Blob Transcription(string requestJson, byte[] audio)
     {

@@ -101,14 +101,15 @@ Each document scored against `query` by a cross-encoder or a ColBERT model, most
 
 Through the engine: `transcription(TranscriptionRequest, &[u8])` transcribes encoded audio, as `/v1/audio/transcriptions` does; `transcription_session` opens a streaming session, and `diarization` and `voice_activity` take the same audio. `open_audio_buffer` and `push_audio_buffer` give a chat model a clip while it is recorded, and a request names it with `add_media_url_message`. Guide: [speech models](/guides/models/use-speech-models/).
 
-## Image and speech generation
+## Image, speech and music generation
 
 ```rust
 async fn generate_image(&self, request: ImageGenerationRequest) -> Result<ImageGenerationResponse>
 async fn edit_image(&self, request: ImageEditRequest, images: Vec<DynamicImage>) -> Result<ImageGenerationResponse>
 async fn generate_speech(&self, request: SpeechGenerationRequest) -> Result<SpeechAudio>
+async fn generate_music(&self, request: MusicGenerationRequest) -> Result<MusicAudio>
 ```
-Diffusion image generation and editing, and text to speech, taking the same requests as `/v1/images/generations`, `/v1/images/edits` and `/v1/audio/speech`; `edit_image` attaches the decoded `images` in place of the request's own. Examples: [diffusion](/examples/rust/models/diffusion/), [speech](/examples/rust/models/speech/).
+Diffusion image generation and editing, and text to speech, taking the same requests as `/v1/images/generations`, `/v1/images/edits` and `/v1/audio/speech`; `edit_image` attaches the decoded `images` in place of the request's own. `generate_music` takes `/v1/audio/music`'s and stops its song when its future is dropped ([music models](/guides/models/use-music-models/)). Examples: [diffusion](/examples/rust/models/diffusion/), [speech](/examples/rust/models/speech/).
 
 ## Quantization
 

@@ -9,7 +9,7 @@ use tokio::runtime::Runtime;
 use crate::{
     api_error::ApiError,
     engine::{Engine, EngineCallbacks, EngineLoadError},
-    generation::SpeechAudio,
+    generation::{MusicAudio, SpeechAudio},
     media_source::MediaAttachments,
     openai::{DiarizationOutput, TranscriptionOutput},
     transcription_session::TranscriptionSession,
@@ -200,6 +200,22 @@ impl BlockingEngine {
     ) -> Result<String, ApiError> {
         self.call(request, |engine, request| async move {
             engine.image_edit_json(&request, media).await
+        })
+    }
+
+    pub fn music_generation_json(&self, request: &[u8]) -> Result<MusicAudio, ApiError> {
+        self.call(request, |engine, request| async move {
+            engine.music_generation_json(&request).await
+        })
+    }
+
+    /// [`Engine::music_generation_stream_json`]: a song that can be canceled.
+    pub fn music_generation_stream_json(&self, request: &[u8]) -> Result<BlockingStream, ApiError> {
+        self.stream(request, |engine, request| async move {
+            engine
+                .music_generation_stream_json(&request)
+                .await
+                .map(|stream| (stream.events, stream.cancellation))
         })
     }
 

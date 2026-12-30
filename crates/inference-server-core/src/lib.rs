@@ -103,6 +103,7 @@ pub mod openapi_doc;
 pub mod realtime;
 pub mod responses;
 pub use inference_http::route_registry;
+pub mod music_generation;
 pub mod serve;
 pub mod skills;
 pub mod speech_generation;

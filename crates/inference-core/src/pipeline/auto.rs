@@ -976,6 +976,7 @@ pub enum DetectedModelKind {
     VoiceActivity,
     Diarization,
     LanguageId,
+    Music,
 }
 
 /// A model's kind and, where the kind has several, the loader that serves it.
@@ -992,6 +993,7 @@ impl From<Detected> for DetectedModel {
             Detected::Multimodal(tp) => (DetectedModelKind::Multimodal, Some(tp.to_string())),
             Detected::Embedding(tp) => (DetectedModelKind::Embedding, tp.map(|tp| tp.to_string())),
             Detected::Diffusion(tp) => (DetectedModelKind::ImageGeneration, spec_name(&tp)),
+            Detected::Speech(tp) if tp.writes_music() => (DetectedModelKind::Music, spec_name(&tp)),
             Detected::Speech(tp) => (DetectedModelKind::Speech, spec_name(&tp)),
             Detected::Transcription(tp) => (DetectedModelKind::Transcription, spec_name(&tp)),
             Detected::VoiceActivity => (DetectedModelKind::VoiceActivity, None),

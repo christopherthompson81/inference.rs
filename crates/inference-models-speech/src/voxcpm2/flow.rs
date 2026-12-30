@@ -6,8 +6,8 @@ use inference_tensor::nn::{Linear, Module};
 use inference_tensor::{DType, Device, Result, Tensor};
 
 use super::config::{VoxCpm2Config, VoxCpm2Sampling};
-use super::stack;
 use crate::mimi::linear;
+use crate::stack;
 
 // a time is read as angles up to this many radians, over wavelengths up to this base
 const TIME_SCALE: f64 = 1000.0;
@@ -58,7 +58,7 @@ impl FlowDecoder {
         let positions = STATES + 1 + 2 * cfg.patch_size;
         let spec = cfg.local(&cfg.dit_config, positions);
         let mut flow = Self {
-            stack: stack(&spec, vb.pp("decoder"), device)?,
+            stack: stack::load(&spec, vb.pp("decoder"), device)?,
             input: linear(cfg.feat_dim, width, true, &vb.pp("in_proj"))?,
             previous: linear(cfg.feat_dim, width, true, &vb.pp("cond_proj"))?,
             output: linear(width, cfg.feat_dim, true, &vb.pp("out_proj"))?,

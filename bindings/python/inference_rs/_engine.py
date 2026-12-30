@@ -417,6 +417,10 @@ class JsonEngine:
         """Speaks text; the blob's MIME type carries the sample rate and channel count."""
         return self._blob("inference_speech_generation", request_json)
 
+    def music_generation(self, request_json: str) -> Blob:
+        """Writes a song; the blob's MIME type carries the sample rate and channel count, or names JSON with `details`."""
+        return self._blob("inference_music_generation", request_json)
+
     def transcription(self, request_json: str, audio: bytes) -> Blob:
         """Transcribes encoded audio (WAV, MP3, FLAC, ...); the blob's MIME type names the response format."""
         request = text_arg(request_json)
@@ -444,6 +448,10 @@ class JsonEngine:
             return self._stream("inference_diarization_stream_open", request_json, None, 0)
         data = bytes_arg(audio)
         return self._stream("inference_diarization_stream_open", request_json, data, len(data))
+
+    def music_generation_stream(self, request_json: str) -> Stream:
+        """A song that `cancel` stops part way: one `done` (the `details` JSON), `canceled` or `error` event."""
+        return self._stream("inference_music_generation_stream_open", request_json)
 
     def device_snapshots(self, request_json: str = "{}") -> str:
         """What each CUDA device holds now: free and total bytes, its lease holder and its resident models."""

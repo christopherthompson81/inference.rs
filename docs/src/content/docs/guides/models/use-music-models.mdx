@@ -1,0 +1,145 @@
+---
+title: Music models
+description: Songs with vocals from a style and lyrics, with YuE2 through /v1/audio/music.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+**YuE2-3B** writes whole songs, voice and instruments together, from a style and lyrics: up to six minutes of 48 kHz
+stereo. It first writes a score in ABC notation, then sings it.
+
+```bash
+inference serve -m m-a-p/YuE2-3B
+```
+
+The weights (7.3 GB) and their audio decoder, `m-a-p/YuE2-Vae` (0.5 GB), download the first time. A local checkpoint can
+hold the decoder in a `YuE2-Vae` folder; the spec's `dac_model_id` names another place.
+
+## License: read this first
+
+The code here is ours, but the weights are not free for every use:
+
+- The weights are [CC BY-NC 4.0](https://huggingface.co/m-a-p/YuE2-3B/blob/main/LICENSE): no commercial use.
+- The publisher's [`MODEL_LICENSE`](https://github.com/multimodal-art-projection/YuE/blob/main/MODEL_LICENSE) adds a
+  permission for individuals: personal users, content creators and musicians acting for themselves may generate songs
+  with the weights, and publish and sell those songs. As of 2026-12-29 the copy on Hugging Face does not have it.
+- Companies need a license from the publisher to use the weights commercially, a hosted service included.
+- Songs are not bound by the noncommercial term just for having been made with YuE2, and crediting it is optional.
+
+This is a summary and not legal advice; the two texts are what counts. The audio is not watermarked.
+
+## Ask for a song
+
+<Tabs syncKey="lang">
+<TabItem label="curl">
+
+```bash
+curl http://localhost:1234/v1/audio/music \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "default",
+    "prompt": "indie folk, warm female voice, acoustic guitar, 92 bpm",
+    "lyrics": "[Verse]\nThe tide turns at noon\nThe boats turn with it\n\n[Chorus]\nCome home, come home\n",
+    "max_duration": 60
+  }' \
+  --output song.wav
+```
+
+</TabItem>
+<TabItem label="Python">
+
+```python
+from pathlib import Path
+
+import inference_rs as ir
+from inference_rs import types as t
+
+spec = t.EngineSpec(model=t.ModelSelectedSpeech(model_id="m-a-p/YuE2-3B", arch=t.SpeechLoaderType.YUE2))
+
+with ir.Engine(spec) as engine:
+    song = engine.music_generation(
+        t.MusicGenerationRequest(
+            prompt="indie folk, warm female voice, acoustic guitar, 92 bpm",
+            lyrics="[Verse]\nThe tide turns at noon\nThe boats turn with it\n",
+            max_duration=60,
+        )
+    )
+
+Path("song.wav").write_bytes(song.data)
+```
+
+</TabItem>
+<TabItem label="Rust">
+
+```rust
+use inference::{AudioResponseFormat, ModelBuilder, MusicGenerationRequest};
+
+let model = ModelBuilder::new("m-a-p/YuE2-3B").build().await?;
+let song = model
+    .generate_music(MusicGenerationRequest {
+        lyrics: Some("[Verse]\nThe tide turns at noon\nThe boats turn with it\n".into()),
+        max_duration: Some(60.0),
+        ..MusicGenerationRequest::new(
+            "indie folk, warm female voice, acoustic guitar, 92 bpm",
+            AudioResponseFormat::Wav,
+        )
+    })
+    .await?;
+std::fs::write("song.wav", song.bytes)?;
+```
+
+</TabItem>
+</Tabs>
+
+The answer is the audio. Its `X-Finish-Reason` header is `stop` when the model ended the song and `length` when the song,
+or its score, reached its limit and was cut.
+
+| Field | |
+|---|---|
+| `prompt` | The style: genre, mood, instruments, voice, tempo. |
+| `lyrics` | What to sing, its sections marked (`[Verse]`, `[Chorus]`). Required, though it can be an empty text. |
+| `max_duration` | The most seconds, up to 360, which is also the default. It is a limit and not a target: the model ends a song itself, and nothing makes one longer. |
+| `score_mode` | The score the model writes first: `full` (melody and chords, the default), `melody`, or `off` for none. |
+| `score` | A score of your own to sing, in ABC notation, in place of the model's. |
+| `seed` | Repeats a song. |
+| `guidance_scale` | 0 to 20. The default is 1 (none), or 1.01 with `score_mode` `off`; any value but 1 doubles the work of writing the song. |
+| `steps` | The steps from noise to sound, 32 by default. |
+| `response_format` | `wav` (the default) or `pcm`. |
+| `details` | Answers with JSON: `audio` (base64), `content_type`, `duration`, `finish_reason` and `score`. |
+
+A field the model has no use for, or an unknown one, is an error. A song can be asked for again with changes to its own
+score: take `score` from the `details` answer, edit it and send it back.
+
+## Stop a song
+
+A song takes a while, and the engine writes one at a time. Closing the connection stops it, before its next token or its
+next step to sound, and so does dropping the future in Rust. The bindings can cancel one from a stream, whose one event is
+`done` (the `details` JSON), `canceled` or `error`:
+
+```python
+import threading
+
+request = t.MusicGenerationRequest(prompt="slow ballad, piano", lyrics="[Verse]\nThe tide turns at noon\n")
+with engine.music_generation_stream(request) as stream:
+    threading.Timer(5, stream.cancel).start()
+    for event in stream:
+        print(event.name)
+```
+
+In C these are `inference_music_generation` and `inference_music_generation_stream_open`, in C# `MusicGeneration` and
+`MusicGenerationStream`.
+
+## Speed and memory
+
+Measured on an RTX 5080 (16 GB), one song each at the defaults:
+
+| Song | Took | Peak GPU memory |
+|---|---|---|
+| 38 s | 10 s | 11.4 GiB |
+| 56 s | 15 s | 10.8 GiB |
+| 213 s | 76 s | 11.1 GiB |
+
+The loaded model alone takes 8.0 GiB. A `guidance_scale` other than 1 takes more of both, and was not measured. On a CPU
+a song takes over a minute per second of audio, so use a GPU.
+
+There is no quantized form yet, and a GGUF does not load.

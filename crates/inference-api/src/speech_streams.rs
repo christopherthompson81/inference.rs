@@ -1,5 +1,5 @@
 //! Whole recordings transcribed and diarized as streams of events: a local file decoded as it reads, each window's
-//! words or each chunk's progress as the model finishes it, stoppable between them.
+//! words or each chunk's progress as the model finishes it, stoppable between them. And songs, for being stoppable.
 
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -18,14 +18,14 @@ use tokio::sync::mpsc;
 use crate::{
     api_error::{ApiError, ApiErrorKind},
     generation::{
-        audio_error, check_beam, decode_audio, render_diarization, render_transcript, run,
-        speaker_turns, speech_rate, unexpected,
+        audio_error, check_beam, decode_audio, generate_music, render_diarization,
+        render_transcript, run, speaker_turns, speech_rate, unexpected,
     },
     lora_routing::DEFAULT_MODEL_ID,
     model_inventory::{CancelOnDrop, event},
     openai::{
-        DiarizationRequest, DiarizationResponseFormat, TimestampGranularity, TranscriptionRequest,
-        TranscriptionResponseFormat,
+        DiarizationRequest, DiarizationResponseFormat, MusicGenerationRequest,
+        TimestampGranularity, TranscriptionRequest, TranscriptionResponseFormat,
     },
     overlap_pass::{PassContext, noting_windows, overlap_pass},
     request_body::parse_json,
@@ -199,6 +199,23 @@ pub(crate) fn diarization_events(
     request.response_format = DiarizationResponseFormat::Json;
     Ok(stream_of(|events, canceled| async move {
         diarize(&state, request, source, audio, &events, &canceled).await
+    }))
+}
+
+/// Writes a song as a stream of its last event alone: `done` (data: `MusicWithDetails`), `canceled` or `error`.
+/// Canceling stops it before its next token or step; dropping the stream cancels it.
+pub(crate) fn music_events(
+    state: SharedInferenceRsState,
+    mut request: MusicGenerationRequest,
+) -> Result<SpeechStream, ApiError> {
+    let model = (request.model != DEFAULT_MODEL_ID).then_some(request.model.as_str());
+    state
+        .resolve_alias_or_default(model)
+        .map_err(|error| ApiError::from_error(&error, ApiErrorKind::InvalidRequest))?;
+    request.details = true;
+    Ok(stream_of(|_, canceled| async move {
+        let song = generate_music(&state, request, Some(canceled)).await?;
+        serde_json::from_slice(&song.bytes).map_err(|_| ApiError::internal())
     }))
 }
 

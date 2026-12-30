@@ -13,8 +13,8 @@ use inference_api::{
     media_source::{ATTACHMENT_PREFIX, Media, MediaAttachments},
     openai::{
         EmbeddingInput, EmbeddingRequest, EmbeddingResponse, Grammar, ImageEditRequest,
-        ImageGenerationRequest, ImageReference, RerankRequest, RerankResult,
-        SpeechGenerationRequest,
+        ImageGenerationRequest, ImageReference, MusicGenerationRequest, RerankRequest,
+        RerankResult, SpeechGenerationRequest,
     },
     response::ChatCompletionResponse,
 };
@@ -246,6 +246,14 @@ impl Model {
         request: SpeechGenerationRequest,
     ) -> Result<inference_api::generation::SpeechAudio> {
         Ok(self.engine.speech_generation(request).await?)
+    }
+
+    /// Writes a song; dropping the future stops it.
+    pub async fn generate_music(
+        &self,
+        request: MusicGenerationRequest,
+    ) -> Result<inference_api::generation::MusicAudio> {
+        Ok(self.engine.music_generation(request).await?)
     }
 
     /// Uploads the skill directory at `dir` (its `SKILL.md` at the top) and returns the id requests mount it by.

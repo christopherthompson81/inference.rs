@@ -282,6 +282,7 @@ async fn process_embedding_response(
             | Response::CompletionModelError(_, _)
             | Response::ImageGeneration(_)
             | Response::Speech { .. }
+            | Response::Music(_)
             | Response::Transcription(_)
             | Response::VoiceActivity(_)
             | Response::LanguageId(_)

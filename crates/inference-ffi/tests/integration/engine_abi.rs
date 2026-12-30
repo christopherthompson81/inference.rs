@@ -843,6 +843,58 @@ fn generation_requests_reach_the_engine_and_are_refused_by_a_chat_model() {
         "{error}"
     );
 
+    let sing = |body: &Value| {
+        let request = body.to_string();
+        let mut audio = null_mut();
+        let status = unsafe {
+            inference_music_generation(
+                engine,
+                request.as_ptr().cast::<c_char>(),
+                request.len(),
+                &mut audio,
+            )
+        };
+        assert!(audio.is_null());
+        (
+            status,
+            serde_json::from_str::<Value>(&last_error()).unwrap(),
+        )
+    };
+    let (status, error) = sing(&json!({"prompt": "harp", "key": "C"}));
+    assert_eq!(status, INFERENCE_ERR_INVALID_REQUEST, "{error}");
+    let (status, error) = sing(&json!({"prompt": "harp", "response_format": "mp3"}));
+    assert_eq!(status, INFERENCE_ERR_INVALID_REQUEST, "{error}");
+    assert_eq!(error["error"]["code"], "invalid_response_format", "{error}");
+    let request = json!({"prompt": "harp"}).to_string();
+    let mut song = null_mut();
+    let status = unsafe {
+        inference_music_generation_stream_open(
+            engine,
+            request.as_ptr().cast::<c_char>(),
+            request.len(),
+            &mut song,
+        )
+    };
+    assert_eq!(status, INFERENCE_OK, "{}", last_error());
+    let mut events = Vec::new();
+    loop {
+        let (mut event, mut done) = (null_mut(), 0);
+        let status = unsafe { inference_stream_next(song, -1, &mut event, &mut done) };
+        assert_eq!(status, INFERENCE_OK, "{}", last_error());
+        if done != 0 {
+            break;
+        }
+        events.push(serde_json::from_str::<Value>(&take_string(event)).unwrap());
+    }
+    unsafe { inference_stream_free(song) };
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["event"], "error", "{events:?}");
+    let error = &events[0]["data"]["error"]["message"];
+    assert!(
+        error.as_str().is_some_and(|m| m.contains("incompatible")),
+        "{error}"
+    );
+
     let request = json!({"model": "no-such-model", "prompt": "x"}).to_string();
     let mut response = null_mut();
     let status = unsafe {

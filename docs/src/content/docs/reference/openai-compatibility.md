@@ -203,6 +203,12 @@ JSON body whose `images` are `{"image_url": ...}` entries (`http(s)` or `data:` 
 - `voice`, `speed`: read by Kokoro (a voice it ships, comma-separated to blend; the speaking rate); Dia ignores them. `instructions`: ignored.
 - `phonemes`, `seed`, `timestamps` (inference.rs extensions, Kokoro): a phoneme string spoken in place of `input`; a seed for repeatable audio; a JSON answer with the audio base64-encoded and each word's start, end and IPA. See [speech models guide](/guides/models/use-speech-models/).
 
+### `/v1/audio/music`
+
+An inference.rs route: a song from `prompt` (its style) and `lyrics`, as `wav` or `pcm`, with `X-Finish-Reason` `stop` or
+`length`. A field the model has no use for is an error. See [music models](/guides/models/use-music-models/), which also
+has the license of the weights.
+
 ### `/v1/audio/transcriptions` (speech recognition)
 
 - `file`, `model`: supported; the file may be any format the audio decoder reads (WAV, MP3, FLAC, OGG, ...).

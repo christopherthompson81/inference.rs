@@ -61,6 +61,7 @@ pub enum InventoryKind {
     VoiceActivity,
     Diarization,
     LanguageId,
+    Music,
     /// A multimodal projector (mmproj GGUF), loaded beside a text GGUF rather than on its own.
     Projector,
     /// A document layout detector (PP-DocLayoutV3, DocLayout-YOLO), loaded apart from the engine.
@@ -81,6 +82,7 @@ impl From<DetectedModelKind> for InventoryKind {
             DetectedModelKind::VoiceActivity => Self::VoiceActivity,
             DetectedModelKind::Diarization => Self::Diarization,
             DetectedModelKind::LanguageId => Self::LanguageId,
+            DetectedModelKind::Music => Self::Music,
         }
     }
 }

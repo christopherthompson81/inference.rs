@@ -72,6 +72,7 @@ pub struct DecisionInput {
 pub enum OneShotParams {
     Diffusion(DiffusionGenerationParams),
     Speech(SpeechOptions),
+    Music(inference_models_speech::MusicOptions),
     Transcription(
         inference_models_speech::TranscriptionOptions,
         Option<crate::TranscriptionProgressHook>,
@@ -83,6 +84,20 @@ pub enum OneShotParams {
         Option<crate::DiarizationProgressHook>,
     ),
     Embedding(EmbeddingParams),
+}
+
+/// Tells work that runs within one step that its request was canceled or its caller is gone.
+#[derive(Clone)]
+pub struct Abandonment {
+    responder: Sender<Response>,
+    cancellation: Option<RequestCancellation>,
+}
+
+impl Abandonment {
+    pub fn is_abandoned(&self) -> bool {
+        let canceled = self.cancellation.as_ref();
+        self.responder.is_closed() || canceled.is_some_and(RequestCancellation::is_canceled)
+    }
 }
 
 pub type SeqPreallocatedCache = Vec<Option<(Tensor, Tensor)>>;
@@ -127,6 +142,7 @@ pub enum StopReason {
     Canceled,
     GeneratedImage,
     GeneratedSpeech,
+    GeneratedMusic,
     Transcribed,
     DetectedSpeech,
     Diarized,
@@ -145,6 +161,7 @@ impl Display for StopReason {
             StopReason::Canceled => write!(f, "{FINISH_REASON_CANCELED}"),
             StopReason::GeneratedImage => write!(f, "generated_image"),
             StopReason::GeneratedSpeech => write!(f, "generated_speech"),
+            StopReason::GeneratedMusic => write!(f, "generated_music"),
             StopReason::Transcribed => write!(f, "transcribed"),
             StopReason::DetectedSpeech => write!(f, "detected_speech"),
             StopReason::Diarized => write!(f, "diarized"),
@@ -163,6 +180,7 @@ impl StopReason {
             StopReason::Canceled => FINISH_REASON_CANCELED,
             StopReason::GeneratedImage => "generated_image",
             StopReason::GeneratedSpeech => "generated_speech",
+            StopReason::GeneratedMusic => "generated_music",
             StopReason::Transcribed => "transcribed",
             StopReason::DetectedSpeech => "detected_speech",
             StopReason::Diarized => "diarized",
@@ -1322,6 +1340,13 @@ impl Sequence {
             .is_some_and(RequestCancellation::is_canceled);
     }
 
+    pub(crate) fn abandonment(&self) -> Abandonment {
+        Abandonment {
+            responder: self.responder.clone(),
+            cancellation: self.cancellation.clone(),
+        }
+    }
+
     pub(crate) fn response_is_closed(&self) -> bool {
         self.responder.is_closed()
     }
@@ -1847,6 +1872,13 @@ impl Sequence {
     pub fn diffusion_params(&self) -> Option<DiffusionGenerationParams> {
         match &self.one_shot {
             Some(OneShotParams::Diffusion(params)) => Some(params.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn music_options(&self) -> Option<&inference_models_speech::MusicOptions> {
+        match &self.one_shot {
+            Some(OneShotParams::Music(options)) => Some(options),
             _ => None,
         }
     }

@@ -18,6 +18,7 @@ pub mod ecapa;
 mod hubert;
 pub mod kokoro;
 pub mod mimi;
+mod music;
 pub mod nemo;
 pub mod omnivoice;
 pub mod outetts;
@@ -34,9 +35,11 @@ pub mod voxlingua;
 pub mod wavtokenizer;
 mod weight_norm;
 pub mod whisper;
+pub mod yue2;
 pub mod zonos3;
 
 pub use dia::{DiaConfig, DiaPipeline};
+pub use music::{GeneratedMusic, MUSIC_STOPPED, MusicOptions, ScoreMode, Stopped};
 pub use transcript::{
     ProgressFn, TRANSCRIPTION_STOPPED, TimedText, Transcription, TranscriptionOptions,
     TranscriptionProgress,
@@ -74,6 +77,9 @@ pub enum SpeechGenerationConfig {
     },
     Zonos3 {
         sampling: zonos3::Zonos3Sampling,
+    },
+    Yue2 {
+        sampling: yue2::Yue2Sampling,
     },
     /// the model's own sampling stands for what is `None`
     Lfm2Audio {
@@ -156,6 +162,12 @@ impl SpeechGenerationConfig {
     pub fn zonos3_default() -> Self {
         Self::Zonos3 {
             sampling: zonos3::Zonos3Sampling::default(),
+        }
+    }
+
+    pub fn yue2_default() -> Self {
+        Self::Yue2 {
+            sampling: yue2::Yue2Sampling::default(),
         }
     }
 
