@@ -1,16 +1,13 @@
 //! The 12 Hz codec's decoder: split RVQ dequantization, a sliding-window transformer, ConvNeXt upsampling and a
 //! SnakeBeta vocoder to 24 kHz.
 
-use inference_nn::attention::{FlashParams, SdpaParams};
-use inference_nn::layers::masker::{CausalMaskConfig, CausalMasker, NotACache};
-use inference_nn::layers::{RmsNorm, RotaryEmbedding, Sdpa, apply_rotary_preselected_qk};
+use inference_nn::layers::RmsNorm;
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::nn::{LayerNorm, Linear, Module};
 use inference_tensor::{DType, Device, Result, Tensor};
 
 use super::config::CodecDecoderConfig;
-use crate::layers::Activation;
-use crate::mimi::{CausalConv, CausalTransConv, Rvq, linear};
+use crate::mimi::{self, CausalConv, CausalTransConv, Names, Rvq, TransformerShape, linear};
 use crate::weight_norm::Snake1d;
 
 const CONVNEXT_KERNEL: usize = 7;
@@ -28,7 +25,7 @@ fn snake(channels: usize, vb: &ShardedVarBuilder) -> Result<Snake1d> {
     Snake1d::of_logs(&vb.get(channels, "alpha")?, &vb.get(channels, "beta")?)
 }
 
-struct ConvNeXt {
+pub(crate) struct ConvNeXt {
     dwconv: CausalConv,
     norm: LayerNorm,
     pwconv1: Linear,
@@ -37,7 +34,7 @@ struct ConvNeXt {
 }
 
 impl ConvNeXt {
-    fn new(dim: usize, vb: &ShardedVarBuilder) -> Result<Self> {
+    pub(crate) fn new(dim: usize, vb: &ShardedVarBuilder) -> Result<Self> {
         let hidden = CONVNEXT_EXPANSION * dim;
         let norm = vb.pp("norm");
         Ok(Self {
@@ -59,14 +56,19 @@ impl ConvNeXt {
             gamma: vb.get(dim, "gamma")?,
         })
     }
+
+    /// `forward` over steps that follow those `past` ends with.
+    pub(crate) fn step(&self, xs: &Tensor, past: &mut Option<Tensor>) -> Result<Tensor> {
+        let ys = self.dwconv.step(xs, past)?.transpose(1, 2)?;
+        let ys = self.pwconv1.forward(&self.norm.forward(&ys)?)?.gelu_erf()?;
+        let ys = self.pwconv2.forward(&ys)?.broadcast_mul(&self.gamma)?;
+        xs + ys.transpose(1, 2)?
+    }
 }
 
 impl Module for ConvNeXt {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let ys = self.dwconv.forward(xs)?.transpose(1, 2)?;
-        let ys = self.pwconv1.forward(&self.norm.forward(&ys)?)?.gelu_erf()?;
-        let ys = self.pwconv2.forward(&ys)?.broadcast_mul(&self.gamma)?;
-        xs + ys.transpose(1, 2)?
+        self.step(xs, &mut None)
     }
 }
 
@@ -135,136 +137,42 @@ impl Module for DecoderBlock {
     }
 }
 
-struct TransformerLayer {
-    input_norm: RmsNorm,
-    post_norm: RmsNorm,
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    o: Linear,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
-    attn_scale: Tensor,
-    mlp_scale: Tensor,
-}
-
+// the shared transformer between projections of its own
 struct Transformer {
     input_proj: Linear,
     output_proj: Linear,
-    layers: Vec<TransformerLayer>,
+    inner: mimi::Transformer,
     norm: RmsNorm,
-    rotary: RotaryEmbedding,
-    heads: usize,
-    head_dim: usize,
-    window: usize,
-    act: Activation,
 }
 
 impl Transformer {
     fn new(cfg: &CodecDecoderConfig, vb: &ShardedVarBuilder, device: &Device) -> Result<Self> {
-        let (hidden, inner) = (cfg.hidden_size, cfg.num_attention_heads * cfg.head_dim);
-        let kv = cfg.num_key_value_heads * cfg.head_dim;
-        let layers = (0..cfg.num_hidden_layers)
-            .map(|i| {
-                let vb = vb.pp("layers").pp(i);
-                let attn = vb.pp("self_attn");
-                let mlp = vb.pp("mlp");
-                Ok(TransformerLayer {
-                    input_norm: RmsNorm::new(hidden, cfg.rms_norm_eps, vb.pp("input_layernorm"))?,
-                    post_norm: RmsNorm::new(
-                        hidden,
-                        cfg.rms_norm_eps,
-                        vb.pp("post_attention_layernorm"),
-                    )?,
-                    q: linear(hidden, inner, false, &attn.pp("q_proj"))?,
-                    k: linear(hidden, kv, false, &attn.pp("k_proj"))?,
-                    v: linear(hidden, kv, false, &attn.pp("v_proj"))?,
-                    o: linear(inner, hidden, false, &attn.pp("o_proj"))?,
-                    gate: linear(hidden, cfg.intermediate_size, false, &mlp.pp("gate_proj"))?,
-                    up: linear(hidden, cfg.intermediate_size, false, &mlp.pp("up_proj"))?,
-                    down: linear(cfg.intermediate_size, hidden, false, &mlp.pp("down_proj"))?,
-                    attn_scale: vb.pp("self_attn_layer_scale").get(hidden, "scale")?,
-                    mlp_scale: vb.pp("mlp_layer_scale").get(hidden, "scale")?,
-                })
-            })
-            .collect::<Result<_>>()?;
-        #[allow(clippy::cast_possible_truncation)]
-        let theta = cfg.rope_theta as f32;
+        let hidden = cfg.hidden_size;
+        let shape = TransformerShape {
+            hidden,
+            intermediate: cfg.intermediate_size,
+            layers: cfg.num_hidden_layers,
+            heads: cfg.num_attention_heads,
+            kv_heads: cfg.num_key_value_heads,
+            head_dim: cfg.head_dim,
+            act: cfg.hidden_act,
+            gated: true,
+            eps: cfg.rms_norm_eps,
+            theta: cfg.rope_theta,
+            max_positions: cfg.max_position_embeddings,
+            window: Some(cfg.sliding_window),
+        };
         Ok(Self {
             input_proj: linear(cfg.latent_dim, hidden, true, &vb.pp("input_proj"))?,
             output_proj: linear(hidden, cfg.latent_dim, true, &vb.pp("output_proj"))?,
-            layers,
+            inner: mimi::Transformer::new(&shape, Names::Transformers, vb, device)?,
             norm: RmsNorm::new(hidden, cfg.rms_norm_eps, vb.pp("norm"))?,
-            rotary: RotaryEmbedding::new(
-                theta,
-                cfg.head_dim,
-                cfg.max_position_embeddings,
-                device,
-                true,
-                vb.dtype(),
-            )?,
-            heads: cfg.num_attention_heads,
-            head_dim: cfg.head_dim,
-            window: cfg.sliding_window,
-            act: cfg.hidden_act,
         })
     }
 
     // `(1, frames, latent)` in and out
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let (b, seq, _) = xs.dims3()?;
-        let shape = Tensor::zeros((b, seq), DType::U32, xs.device())?;
-        let mask = CausalMasker.make_causal_mask(
-            &shape,
-            &NotACache,
-            xs.dtype(),
-            &CausalMaskConfig {
-                sliding_window: Some(self.window),
-                force_custom: true,
-            },
-        )?;
-        let (cos, sin) = self.rotary.get_cos_sin()?;
-        let (cos, sin) = (cos.narrow(0, 0, seq)?, sin.narrow(0, 0, seq)?);
-        #[allow(clippy::cast_precision_loss)]
-        let params = SdpaParams {
-            n_kv_groups: 1,
-            sliding_window: None,
-            softcap: None,
-            softmax_scale: 1.0 / (self.head_dim as f32).sqrt(),
-            sinks: None,
-            chunk: None,
-        };
-        let heads = |t: Tensor| -> Result<Tensor> {
-            t.reshape((b, seq, (), self.head_dim))?
-                .transpose(1, 2)?
-                .contiguous()
-        };
-        let mut xs = self.input_proj.forward(xs)?;
-        for layer in &self.layers {
-            let h = layer.input_norm.forward(&xs)?;
-            let (q, k) = apply_rotary_preselected_qk(
-                &heads(layer.q.forward(&h)?)?,
-                &heads(layer.k.forward(&h)?)?,
-                &cos,
-                &sin,
-                true,
-            )?;
-            let v = heads(layer.v.forward(&h)?)?;
-            let attn =
-                Sdpa.run_attention(&q, &k, &v, &mask, Some(&FlashParams::empty(false)), &params)?;
-            let attn = attn
-                .transpose(1, 2)?
-                .reshape((b, seq, self.heads * self.head_dim))?;
-            xs = (xs + layer.o.forward(&attn)?.broadcast_mul(&layer.attn_scale)?)?;
-            let h = layer.post_norm.forward(&xs)?;
-            let gated = (self.act.forward(&layer.gate.forward(&h)?)? * layer.up.forward(&h)?)?;
-            xs = (xs
-                + layer
-                    .down
-                    .forward(&gated)?
-                    .broadcast_mul(&layer.mlp_scale)?)?;
-        }
+        let xs = self.inner.forward(&self.input_proj.forward(xs)?)?;
         self.output_proj.forward(&self.norm.forward(&xs)?)
     }
 }

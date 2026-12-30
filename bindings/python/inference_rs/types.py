@@ -604,6 +604,7 @@ class SpeechLoaderType(str, Enum):
     OUTETTS = "outetts"
     VOXCPM2 = "voxcpm2"
     ZONOS3 = "zonos3"
+    FISH_S2 = "fish_s2"
     YUE2 = "yue2"
     MINIMAX_MUSIC3 = "minimax_music3"
     LFM2_AUDIO = "lfm2_audio"

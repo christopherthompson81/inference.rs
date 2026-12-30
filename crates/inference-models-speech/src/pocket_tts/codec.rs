@@ -54,6 +54,7 @@ fn transformer(act: Activation, vb: &ShardedVarBuilder, device: &Device) -> Resu
             kv_heads: hidden / head_dim,
             head_dim,
             act,
+            gated: false,
             eps: EPS,
             theta: THETA,
             max_positions: MAX_POSITIONS,

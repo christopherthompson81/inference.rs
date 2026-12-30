@@ -221,6 +221,7 @@ impl Stage {
                     kv_heads: heads,
                     head_dim: shape.head_dim,
                     act: Activation::Gelu,
+                    gated: false,
                     eps: shape.eps,
                     theta: shape.theta,
                     max_positions: shape.max_positions,

@@ -16,8 +16,10 @@ mod dac;
 mod dia;
 pub mod diarization;
 pub mod ecapa;
+pub mod fish_s2;
 mod hubert;
 pub mod kokoro;
+mod llama_cpp;
 pub mod mimi;
 pub mod minimax_music3;
 mod music;
@@ -83,6 +85,9 @@ pub enum SpeechGenerationConfig {
     },
     Zonos3 {
         sampling: zonos3::Zonos3Sampling,
+    },
+    FishS2 {
+        sampling: fish_s2::FishS2Sampling,
     },
     Yue2 {
         sampling: yue2::Yue2Sampling,
@@ -174,6 +179,12 @@ impl SpeechGenerationConfig {
         }
     }
 
+    pub fn fish_s2_default() -> Self {
+        Self::FishS2 {
+            sampling: fish_s2::FishS2Sampling::default(),
+        }
+    }
+
     pub fn yue2_default() -> Self {
         Self::Yue2 {
             sampling: yue2::Yue2Sampling::default(),
@@ -216,7 +227,7 @@ pub struct SpeechOptions {
     /// The language to speak, by name (Qwen3-TTS, OmniVoice, multilingual Chatterbox, OuteTTS); unset lets the model pick.
     pub language: Option<String>,
     /// A clip of the voice to speak in, for a model that clones voices (Qwen3-TTS Base, OmniVoice, Chatterbox, VoxCPM2,
-    /// ZONOS3).
+    /// ZONOS3, Fish Audio S2 Pro).
     #[serde(skip)]
     pub reference: Option<Arc<SpeechReference>>,
 }

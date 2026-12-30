@@ -24,6 +24,7 @@ pub use config::{ARCHITECTURE, VoxCpm2Config, VoxCpm2Sampling};
 use flow::{FlowDecoder, Times};
 pub use text::{TextReader, prepared};
 pub use vae::AudioVae;
+pub(crate) use vae::{Pasts, Unit};
 
 use crate::mimi::linear;
 use crate::stack::{self, StackCache};

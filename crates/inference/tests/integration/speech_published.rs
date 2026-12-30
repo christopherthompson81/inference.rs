@@ -7,6 +7,7 @@ use std::sync::Arc;
 use inference_models_speech::chatterbox::{
     Chatterbox, ENGLISH_T3, Edition, FLASH_T3, MULTILINGUAL_T3, NANO_T3, STOP_SPEECH, TURBO_T3,
 };
+use inference_models_speech::fish_s2::{FishS2, gguf as fish_s2_gguf};
 use inference_models_speech::minimax_music3::{MiniMaxMusic3, Solve};
 use inference_models_speech::omnivoice::{
     Codes, OmniVoice, OmniVoiceSampling, Utterance, language, voice_design,
@@ -26,13 +27,14 @@ use serde::de::DeserializeOwned;
 
 use crate::{
     chatterbox_tiny::{Heard, Said, draws, files, tokens_off_by, values},
+    fish_s2_tiny,
     lfm2_bidirectional_tiny::devices,
     minimax_music3_tiny::{self, FrameLogits},
     omnivoice_tiny::differing,
     outetts_tiny::{self, greedy, in_voice},
     phonon_tiny,
     pocket_tts_tiny::{KEPT_LATENTS, signed},
-    speech_drawn::{self, noise, samples_off_by, uniform},
+    speech_drawn::{self, Checks, noise, samples_off_by, uniform},
     voxcpm2_tiny, yue2_tiny, zonos3_tiny,
 };
 
@@ -51,6 +53,10 @@ const OUTETTS_ENV: &str = "INFERENCE_TEST_OUTETTS";
 const VOXCPM2_ENV: &str = "INFERENCE_TEST_VOXCPM2";
 // `Zyphra/ZONOS3-Mini` with `Zyphra/ZAC-1` in it as `ZAC-1`
 const ZONOS3_ENV: &str = "INFERENCE_TEST_ZONOS3";
+// `fishaudio/s2-pro`, and llama.cpp's F32 pair in it as `gguf` when kept; 40 GB of memory at the peak
+const FISH_S2_ENV: &str = "INFERENCE_TEST_FISH_S2";
+const FISH_S2_GGUF: &str = "gguf";
+const FISH_S2_TOL: f32 = 1e-4;
 // `m-a-p/YuE2-3B` with `m-a-p/YuE2-Vae` in it as `YuE2-Vae`
 const YUE2_ENV: &str = "INFERENCE_TEST_YUE2";
 // `MiniMaxAI/MiniMax-Music3`, 74 GB of memory at the peak in f32
@@ -751,6 +757,62 @@ fn zonos3_speaks_as_transformers_does() -> anyhow::Result<()> {
             let unlike = zonos3_tiny::failures(&model, said, &heard, golden.most, ZONOS3_TOL)?;
             failures.extend(unlike);
         }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct FishS2Golden {
+    clip: FishS2Clip,
+    strides: fish_s2_tiny::Strides,
+    said: Vec<fish_s2_tiny::Said>,
+}
+
+#[derive(serde::Deserialize)]
+struct FishS2Clip {
+    samples: Vec<f32>,
+    rate: u32,
+    text: String,
+    codes: Vec<u32>,
+}
+
+/// On the CPU alone: in f32 the model takes 20 GB, and a draw from slightly other logits says something else.
+#[test]
+fn fish_s2_speaks_as_llama_cpp_does() -> anyhow::Result<()> {
+    // the default f16 cache rounds
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let Some((root, golden)) = goldens::<FishS2Golden>(FISH_S2_ENV)? else {
+        return Ok(());
+    };
+    let setting = fish_s2_tiny::Setting {
+        clip: Arc::new(SpeechReference {
+            pcm: golden.clip.samples,
+            sample_rate: golden.clip.rate,
+            text: Some(golden.clip.text),
+        }),
+        codes: &golden.clip.codes,
+        strides: &golden.strides,
+    };
+    let mut failures = Vec::new();
+    let pair = fish_s2_gguf::files(&root.join(FISH_S2_GGUF));
+    for pair in std::iter::once(None).chain(pair.as_ref().map(Some)) {
+        let form = if pair.is_some() { "GGUF" } else { "published" };
+        let model = if let Some((text, mmproj)) = pair {
+            FishS2::load_gguf(text, mmproj, DType::F32, &Device::Cpu)?
+        } else {
+            let shards = [1, 2].map(|i| root.join(format!("model-0000{i}-of-00002.safetensors")));
+            FishS2::load(&root, &shards, DType::F32, &Device::Cpu)?
+        };
+        let mut checks = Checks {
+            device: form.to_string(),
+            tol: FISH_S2_TOL,
+            failures: Vec::new(),
+        };
+        for said in &golden.said {
+            fish_s2_tiny::say(&model, said, &setting, None, &mut checks)?;
+        }
+        failures.extend(checks.failures);
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())

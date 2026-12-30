@@ -1131,6 +1131,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `SpeechLoaderType.OUTETTS` | `'outetts'` |
 | `SpeechLoaderType.VOXCPM2` | `'voxcpm2'` |
 | `SpeechLoaderType.ZONOS3` | `'zonos3'` |
+| `SpeechLoaderType.FISH_S2` | `'fish_s2'` |
 | `SpeechLoaderType.YUE2` | `'yue2'` |
 | `SpeechLoaderType.MINIMAX_MUSIC3` | `'minimax_music3'` |
 | `SpeechLoaderType.LFM2_AUDIO` | `'lfm2_audio'` |

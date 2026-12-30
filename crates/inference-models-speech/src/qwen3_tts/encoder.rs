@@ -100,6 +100,7 @@ impl CodecEncoder {
                     kv_heads: cfg.num_key_value_heads,
                     head_dim: cfg.head_dim,
                     act: Activation::Gelu,
+                    gated: false,
                     eps: cfg.norm_eps,
                     theta: cfg.rope_theta,
                     max_positions: cfg.max_position_embeddings,

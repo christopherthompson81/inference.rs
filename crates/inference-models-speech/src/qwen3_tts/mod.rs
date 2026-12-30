@@ -27,11 +27,13 @@ use crate::{
     capabilities::names, utils::sample_token,
 };
 use codec::CodecDecoder;
+pub(crate) use codec::ConvNeXt;
 pub use config::CodecConfig;
 pub use config::Qwen3TtsConfig;
 use encoder::CodecEncoder;
 use speaker::SpeakerEncoder;
 use talker::Talker;
+pub(crate) use tokenizer::bpe;
 
 pub const CONFIG: &str = "config.json";
 const WEIGHTS: &str = "model.safetensors";
