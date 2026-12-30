@@ -809,3 +809,16 @@ Audio rows, median distance relative to the row's norm:
 Implication: no change here. Our resampler agrees with librosa's and not with ffmpeg's or torchaudio's. Its cutoff
 stays at 0.95: every audio model shares it, and one clip on one encoder is no reason to move it. Parity runs with audio should use 16 kHz clips, and a
 torn question's answer is only good to about 0.12 in either program. This is a separate cause from Run 33's.
+
+## Run 35 - 2026-12-30 15:22
+
+Question: why does Clef Omni's 12 s clip fail on CUDA when the prompt is read in chunks of 32 tokens?
+
+Command: `clef_tiny::questions_are_answered_in_chunks`, printing the lengths that the memory check before a step assumes and
+those the step's attention has.
+
+Finding: "prompt KV gather requires 2826416 bytes, exceeding its preflight workspace limit of 2481152 bytes". The check
+assumes no piece is longer than a chunk (32 tokens); a clip goes in whole, here 156. Clips of 11200 samples fit a chunk.
+
+Implication: a bug of every model with images or clips, not of Clef: a medium that takes more tokens than the prompt's
+chunk could be refused in a type that has no in-place kernel (F32). The check now reads the lengths off the chunk plan.
