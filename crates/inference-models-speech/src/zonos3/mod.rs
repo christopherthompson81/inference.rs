@@ -224,8 +224,7 @@ impl Zonos3 {
             SPEEDS.end()
         );
         if let Some(clip) = &options.reference {
-            #[allow(clippy::cast_precision_loss)]
-            let seconds = clip.pcm.len() as f32 / clip.sample_rate as f32;
+            let seconds = clip.seconds();
             anyhow::ensure!(
                 seconds >= SHORTEST_CLIP_SECONDS,
                 "ZONOS3 needs a reference clip of half a second or more, not {seconds:.2}"

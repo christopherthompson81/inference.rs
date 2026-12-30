@@ -10,6 +10,8 @@ const CLIP: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../examples/assets/sample_speech.wav"
 );
+// as much as the one that asks for most needs
+const CLIP_MILLISECONDS: usize = 6000;
 const CLIP_TEXT: &str = "Hello there.";
 const INSTRUCTIONS: &str = "slowly";
 const NOBODY: &str = "nobody";
@@ -18,11 +20,12 @@ const FASTER: f32 = 1.5;
 // a list of names is tried this far
 const TRIED: usize = 3;
 
-/// Short, since a tiny codec makes a frame of a few samples and its talker holds few thousand.
-fn second_of_speech() -> anyhow::Result<AudioInput> {
+/// The first milliseconds of the clip, as a request has it.
+pub fn clip_of(milliseconds: usize) -> anyhow::Result<String> {
     let mut clip = AudioInput::from_bytes(&std::fs::read(CLIP)?)?;
-    clip.samples.truncate(clip.sample_rate as usize);
-    Ok(clip)
+    clip.samples
+        .truncate(clip.sample_rate as usize * milliseconds / 1000);
+    Ok(BASE64_STANDARD.encode(wav(&clip)))
 }
 
 struct Asked<'a> {
@@ -60,11 +63,19 @@ pub async fn keeps_its_word(
     model: &Model,
     plain: SpeechGenerationRequest,
 ) -> anyhow::Result<SpeechCapabilities> {
+    keeps_its_word_after(model, plain, clip_of(CLIP_MILLISECONDS)?).await
+}
+
+/// `keeps_its_word` with a `clip` of its own, for a model that needs a short one.
+pub async fn keeps_its_word_after(
+    model: &Model,
+    plain: SpeechGenerationRequest,
+    clip: String,
+) -> anyhow::Result<SpeechCapabilities> {
     use SpeechOptionUse::{Optional, Required, Unused};
     let cards = model.models()?.data;
     let takes = cards.into_iter().find_map(|card| card.speech);
     let takes = takes.ok_or_else(|| anyhow::anyhow!("no card says what the model takes"))?;
-    let clip = BASE64_STANDARD.encode(wav(&second_of_speech()?));
     let words = (takes.reference_text == Required).then(|| CLIP_TEXT.to_string());
     let instructions = takes.instruction_tags.first().cloned();
     let instructions = instructions.unwrap_or_else(|| INSTRUCTIONS.to_string());

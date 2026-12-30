@@ -61,6 +61,8 @@ const MIN_FRAMES: usize = 2;
 const LANGUAGE_AUTO: &str = "auto";
 const CHINESE: &str = "chinese";
 const CUSTOM_VOICE: &str = "custom_voice";
+// the speaker encoder's reflected edges need a few frames of 11 ms
+const SHORTEST_CLIP_SECONDS: f32 = 0.1;
 const VOICE_DESIGN: &str = "voice_design";
 const BASE: &str = "base";
 // the 0.6B checkpoints take no instruction
@@ -274,7 +276,10 @@ impl Qwen3Tts {
                 "a Base model clones a voice: send `reference_audio`, and `reference_text` for the closest copy"
             ),
             (BASE, Some(clip)) => {
-                anyhow::ensure!(!clip.pcm.is_empty(), "the reference audio has no samples");
+                anyhow::ensure!(
+                    clip.seconds() >= SHORTEST_CLIP_SECONDS,
+                    "the reference audio is under {SHORTEST_CLIP_SECONDS} s long"
+                );
                 let continues = clip.text.as_deref().is_some_and(|t| !t.trim().is_empty());
                 let encoder = self.cloner.as_ref().and_then(|c| c.encoder.as_ref());
                 anyhow::ensure!(

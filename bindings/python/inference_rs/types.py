@@ -609,6 +609,14 @@ class SpeechLoaderType(str, Enum):
     LFM2_AUDIO = "lfm2_audio"
 
 
+class SpeechOptionUse(str, Enum):
+    """What a model makes of one option of a request."""
+
+    UNUSED = "unused"
+    OPTIONAL = "optional"
+    REQUIRED = "required"
+
+
 class SplatImageMode(str, Enum):
     """How an image-to-splat job crops its image around the object."""
 
@@ -2439,6 +2447,7 @@ class ModelObject:
     owned_by: str
     parent: str | None = None
     root: str | None = None
+    speech: SpeechCapabilities | None = None
     status: str | None = None
     tools_available: bool | None = None
 
@@ -3917,6 +3926,24 @@ class SpeculativeUsageResponse:
     accepted_tokens: int
     proposed_tokens: int
     steps: int
+
+
+@dataclass(kw_only=True)
+class SpeechCapabilities:
+    """What a loaded speech model takes beyond a speech request's `input`, each field named for the request's."""
+
+    blends_voices: bool
+    default_voice: str | None = None
+    instruction_tags: list[str]
+    instructions: SpeechOptionUse
+    invents_voice: bool
+    languages: list[str]
+    reference_audio: SpeechOptionUse
+    reference_text: SpeechOptionUse
+    seed: bool
+    speed: bool
+    voice: SpeechOptionUse
+    voices: list[str]
 
 
 @dataclass(kw_only=True)

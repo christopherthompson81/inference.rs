@@ -228,6 +228,13 @@ pub struct SpeechReference {
     pub text: Option<String>,
 }
 
+impl SpeechReference {
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn seconds(&self) -> f32 {
+        self.pcm.len() as f32 / self.sample_rate as f32
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SpeechGenerationOutput {
     pub pcm: Arc<Vec<f32>>,
