@@ -218,7 +218,7 @@ macro_rules! normal_loader_table {
                 model_type: "glm4_moe_lite",
                 loader: GLM4MoeLiteLoader, feature: "models-deepseek",
             },
-            GLM4Moe { cli: "glm4moe", hf: "Glm4MoeForCausalLM", model_type: "glm4_moe", loader: GLM4MoeLoader, feature: "models-deepseek" },
+            GLM4Moe { cli: "glm4moe", hf: "Glm4MoeForCausalLM" | "SolarOpenForCausalLM", model_type: "glm4_moe" | "solar_open", loader: GLM4MoeLoader, feature: "models-deepseek" },
             GlmMoeDsa {
                 cli: "glm_moe_dsa",
                 hf: "GlmMoeDsaForCausalLM",

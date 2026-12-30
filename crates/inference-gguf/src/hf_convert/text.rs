@@ -1012,7 +1012,7 @@ pub(super) fn convert(
         vocab::write_glm_vocab(
             &checkpoint.dir,
             vocab_size,
-            false,
+            vocab::GLM_SPECIALS,
             options.tokenizer_pre.as_deref(),
             &mut w,
         )?;

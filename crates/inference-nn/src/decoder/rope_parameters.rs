@@ -27,6 +27,8 @@ pub struct RopeParameters {
     pub truncate: Option<bool>,
     /// The part of each head that rotates.
     pub partial_rotary_factor: Option<f32>,
+    /// The position planes' shares of each head, in a multimodal model's text config.
+    pub mrope_section: Option<Vec<usize>>,
 }
 
 /// The `rope_parameters` of a model whose two kinds of layer rotate differently.

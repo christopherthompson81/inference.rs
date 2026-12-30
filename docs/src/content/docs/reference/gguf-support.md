@@ -33,7 +33,7 @@ Fine-tunes and model sizes within a family use the same entry.
 | StarCoder2 | `starcoder2` |
 | DeepSeek-V2, DeepSeek-V3, DeepSeek-R1 (non-distill), GLM-4 MoE Lite | `deepseek2` |
 | GLM-4 dense | `glm4` |
-| GLM-4 MoE | `glm4moe` |
+| GLM-4 MoE, Solar Open | `glm4moe` |
 | SmolLM3 | `smollm3` |
 | Granite dense | `granite` |
 | Granite MoE | `granitemoe` |

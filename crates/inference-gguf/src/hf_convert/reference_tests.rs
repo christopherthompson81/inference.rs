@@ -205,6 +205,7 @@ fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
             "published_tiny/relic",
             "published_tiny/mimo_v2",
             "published_tiny/mimo_v2_flash",
+            "published_tiny/solar_open",
             "published_tiny/spark2_5",
             "published_tiny/stablelm",
             "published_tiny/stablelm_12b",

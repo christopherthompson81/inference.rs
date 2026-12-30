@@ -45,7 +45,7 @@ fn gate(patch: Value, bias: bool) -> Result<MoeGate> {
         base_config(),
         patched(json!({"hidden_size": EXPERTS}), patch),
     ))?;
-    Ok(MoeGate::new(&cfg.family(), router_vb(bias)?, EXPERTS)?)
+    Ok(MoeGate::new(&cfg.family()?, router_vb(bias)?, EXPERTS)?)
 }
 
 #[test]

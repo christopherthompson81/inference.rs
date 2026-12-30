@@ -6145,7 +6145,6 @@ fn build_glm4_moe_lite(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue
 }
 
 fn build_glm4_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    reject_unsupported_rope_scaling(metadata, "GLM4 MoE")?;
     let fields = StandardFields::read(metadata, None)?;
     let partial_rotary_factor = ratio_f64(
         metadata,
@@ -6181,6 +6180,11 @@ fn build_glm4_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         fields.rope_theta,
     )? {
         config.insert("rope_parameters".into(), params);
+    } else {
+        config.insert(
+            "rope_scaling".into(),
+            decoder_rope_scaling(metadata, "GLM4 MoE")?,
+        );
     }
     if let Some(nextn) = metadata.optional_usize("nextn_predict_layers")? {
         config.insert("num_nextn_predict_layers".into(), json!(nextn));

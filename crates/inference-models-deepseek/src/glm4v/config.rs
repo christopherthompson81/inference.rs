@@ -6,8 +6,8 @@
 use inference_nn::vision::glm4v::Glm4vVisionConfig;
 use inference_quant::QuantizedConfig;
 
-use crate::decoder::{DecoderSpec, MlpKind, ModuleNames, RopeKind};
-use crate::glm4::{Glm4RopeParameters, SANDWICH_NORMS};
+use crate::decoder::{DecoderSpec, MlpKind, ModuleNames, RopeKind, RopeParameters};
+use crate::glm4::SANDWICH_NORMS;
 use crate::glm4_moe::Glm4MoeConfig;
 use crate::layers::Activation;
 use crate::serde_default_fn;
@@ -66,7 +66,7 @@ pub struct Glm4vVisionJsonConfig {
     #[serde(default)]
     pub rope_theta: Option<f64>,
     #[serde(default)]
-    pub rope_parameters: Option<Glm4RopeParameters>,
+    pub rope_parameters: Option<RopeParameters>,
     // Explicit overrides emitted by native GGUF config synthesis.
     #[serde(default)]
     pub mlp_intermediate_size: Option<usize>,
@@ -84,7 +84,11 @@ impl Glm4vVisionJsonConfig {
     pub fn to_vision_config(&self, is_glm_ocr: bool) -> Glm4vVisionConfig {
         let rope_theta = self
             .rope_theta
-            .or_else(|| self.rope_parameters.as_ref().and_then(|r| r.rope_theta))
+            .or_else(|| {
+                self.rope_parameters
+                    .as_ref()
+                    .and_then(|r| r.rope_theta.map(f64::from))
+            })
             .unwrap_or_else(Glm4vVisionConfig::default_rope_theta);
 
         let (mlp_inter, proj_inter, attn_bias, proj_bias, mlp_bias, has_pos_emb) = if is_glm_ocr {
@@ -171,9 +175,9 @@ pub struct Glm4vTextConfig {
     #[serde(default)]
     pub partial_rotary_factor: Option<f32>,
     #[serde(default)]
-    pub rope_parameters: Option<Glm4RopeParameters>,
+    pub rope_parameters: Option<RopeParameters>,
     #[serde(default)]
-    pub rope_scaling: Option<Glm4RopeParameters>,
+    pub rope_scaling: Option<RopeParameters>,
     #[serde(default = "default_max_position_embeddings")]
     pub max_position_embeddings: usize,
     #[serde(default)]
@@ -198,8 +202,16 @@ impl Glm4vTextConfig {
 
     pub fn effective_rope_theta(&self) -> f64 {
         self.rope_theta
-            .or_else(|| self.rope_parameters.as_ref().and_then(|r| r.rope_theta))
-            .or_else(|| self.rope_scaling.as_ref().and_then(|r| r.rope_theta))
+            .or_else(|| {
+                self.rope_parameters
+                    .as_ref()
+                    .and_then(|r| r.rope_theta.map(f64::from))
+            })
+            .or_else(|| {
+                self.rope_scaling
+                    .as_ref()
+                    .and_then(|r| r.rope_theta.map(f64::from))
+            })
             .unwrap_or(10_000.0)
     }
 

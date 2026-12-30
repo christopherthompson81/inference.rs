@@ -877,7 +877,7 @@ DOTS1 = {
 
 
 def dots1_weights(c):
-    head = c["hidden_size"] // c["num_attention_heads"]
+    head = c.get("head_dim", c["hidden_size"] // c["num_attention_heads"])
     tensors = llama_weights(c | {"head_dim": head}, mlp=("gate_proj", "up_proj", "down_proj"))
     for layer in range(c["num_hidden_layers"]):
         p = f"model.layers.{layer}"
@@ -3515,7 +3515,28 @@ def pangu_model(checkpoint):
     return model
 
 
+SOLAR_OPEN = IDS | {
+    "architectures": ["SolarOpenForCausalLM"], "first_k_dense_replace": 0, "head_dim": 16, "hidden_size": HIDDEN,
+    "intermediate_size": 96, "max_position_embeddings": 128, "model_type": "solar_open", "moe_intermediate_size": 48,
+    "n_routed_experts": 6, "n_shared_experts": 1, "norm_topk_prob": True, "num_attention_heads": 4,
+    "num_experts_per_tok": 2, "num_hidden_layers": 2, "num_key_value_heads": 2, "partial_rotary_factor": 1.0,
+    "rms_norm_eps": 1e-05,
+    # half its published reach, scaled to the prompt
+    "rope_scaling": {"type": "yarn", "factor": 2.0, "original_max_position_embeddings": 16},
+    "rope_theta": 1000000, "routed_scaling_factor": 1.0, "tie_word_embeddings": False, "torch_dtype": "bfloat16",
+    "use_cache": True,
+}
+# the tokens its converter looks up by name, in place of ones it does not
+SOLAR_OPEN_TOKENS = {"[gMASK]": "<unk>", "<|user|>": "<|startoftext|>"}
+
+
+def solar_open_weights(c):
+    tensors = dots1_weights(c)
+    return {name: tensor for name, tensor in tensors.items() if "q_norm" not in name and "k_norm" not in name}
+
+
 CASES = {
+    "solar_open": (SOLAR_OPEN, solar_open_weights, transformers_model, "llama-bpe"),
     "pangu": (PANGU, pangu_weights, pangu_model, "llama-bpe"),
     "kormo": (KORMO, kormo_weights, list_cache_model, "llama-bpe"),
     "iquest_coder": (IQUEST, gated_llama_weights, iquest_model, "llama-bpe"),
@@ -3630,7 +3651,7 @@ LLAMA_CPP_DROPS_MTP = {"hy4", "dots3"}
 RAW_CONFIG = {"gpt_neox", "gpt_neox_sequential", "dots3", "step3p5", "mimo_v2_flash"}
 # whose seed is the first where no token's last chosen expert is this close to the next one: half-precision attention moves
 # the router's logits by about a tenth of it, and the other expert's answer is another answer
-CLEAR_ROUTES = {"dbrx", "arctic", "grok", "cohere2_moe", "dots3", "afmoe", "kolibri", "flint", "mellum", "laguna", "laguna_m", "k2_horizon_moe",
+CLEAR_ROUTES = {"solar_open", "dbrx", "arctic", "grok", "cohere2_moe", "dots3", "afmoe", "kolibri", "flint", "mellum", "laguna", "laguna_m", "k2_horizon_moe",
                 "k2_horizon_mova", "smallthinker", "smallthinker_4b", "grove_moe", "kolibri_fp8", "laguna_fp8", "qwen3_moe_fp8",
                 "qwen3_moe_modelopt_fp8",
                 "hy3", "hy4", "step3p5", "ling", "ling2", "sarvam_mla", "ling3", "ling3_flash", "ling3_fp8",
@@ -3968,6 +3989,12 @@ def main():
             if name == "grok":
                 for beside in (checkpoint, out):
                     (beside / "chat_template.jinja").write_text("{{ messages[0].content }}")
+            if name == "solar_open":
+                tokenizer = (FIXTURES / "tokenizer.json").read_text()
+                for token, named in SOLAR_OPEN_TOKENS.items():
+                    tokenizer = tokenizer.replace(json.dumps(token), json.dumps(named))
+                for beside in (checkpoint, out):
+                    (beside / "tokenizer.json").write_text(tokenizer)
             # what the converter multiplies in (muP scales, the norms of Ling's logits) takes a weight past bf16's digits
             if name not in NO_GGUF:
                 outtype = "f32" if name in ["jais", "ling"] else "auto" if name in FP8_GGUF else "bf16"

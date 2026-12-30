@@ -261,6 +261,12 @@ openPangu Embedded (`PanguEmbeddedForCausalLM`, e.g. `FreedomIntelligence/openPa
 
 Read its license before using it: it does not allow use in the European Union, and products based on the model must show "Powered by openPangu" and Huawei's trademark notice.
 
+## Solar Open
+
+Upstage's Solar Open (`SolarOpenForCausalLM`, e.g. `upstage/Solar-Open-100B`) is GLM-4.5's MoE decoder with YaRN. It loads through auto-detection, from safetensors or from llama.cpp's `glm4moe` GGUFs. The published model is too large to have been run here: a tiny model in its layout gives the logits of transformers and of llama.cpp.
+
+- Its thinking and tool calls come back as part of the answer's text: no reasoning or tool call parser reads its markers yet.
+
 ## T5
 
 T5 v1.0 and v1.1, FLAN-T5, mT5 and UMT5 (`T5ForConditionalGeneration`, `MT5ForConditionalGeneration`, `UMT5ForConditionalGeneration`, e.g. `google/flan-t5-small`) load through auto-detection, from safetensors or a PyTorch `.bin`, with `tokenizer.json` or the `spiece.model` some of them have alone. These are encoder-decoders: the prompt goes to the encoder and the reply is the decoder's. They have no chat template, so use `/v1/completions`. The usage counts one prompt token more than the text has, the decoder's start token.

@@ -778,12 +778,14 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             ignore_merges: false,
             normalize_nfc: false,
         },
-        "qwen2" | "deepseek-r1-qwen" | "stablelm2" | "kormo" => BpePreTokenizerSpec {
-            kind: BpePreTokenizerKind::Qwen2,
-            regexes: &[QWEN2_REGEX],
-            ignore_merges: false,
-            normalize_nfc: false,
-        },
+        "qwen2" | "deepseek-r1-qwen" | "stablelm2" | "kormo" | "solar-open" => {
+            BpePreTokenizerSpec {
+                kind: BpePreTokenizerKind::Qwen2,
+                regexes: &[QWEN2_REGEX],
+                ignore_merges: false,
+                normalize_nfc: false,
+            }
+        }
         "qwen35" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Qwen2,
             regexes: &[QWEN35_REGEX],
@@ -2113,6 +2115,7 @@ mod tests {
             ("dbrx", BpePreTokenizerKind::Dbrx, false, false, 1),
             ("qwen2", BpePreTokenizerKind::Qwen2, false, false, 1),
             ("kormo", BpePreTokenizerKind::Qwen2, false, false, 1),
+            ("solar-open", BpePreTokenizerKind::Qwen2, false, false, 1),
             ("qwen35", BpePreTokenizerKind::Qwen2, false, true, 1),
             ("qwen4", BpePreTokenizerKind::Qwen2, true, false, 1),
             ("bailingmoe", BpePreTokenizerKind::Qwen2, false, true, 1),

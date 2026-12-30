@@ -817,7 +817,9 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         | "GlmOcrForConditionalGeneration" => {
             Some(Architecture::Decoder(moe_decoders::DecoderFamily::Glm4))
         }
-        "Glm4MoeForCausalLM" | "Glm4vMoeForConditionalGeneration" => {
+        "Glm4MoeForCausalLM"
+        | "Glm4vMoeForConditionalGeneration"
+        | moe_decoders::SOLAR_OPEN_CLASS => {
             Some(Architecture::Decoder(moe_decoders::DecoderFamily::Glm4Moe))
         }
         "DeepseekV2ForCausalLM"

@@ -651,6 +651,7 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "iquest_coder",
         "kormo",
         "pangu",
+        "solar_open",
         "stablelm",
         "stablelm_12b",
         "chatglm",
@@ -2614,6 +2615,24 @@ async fn xverse() -> anyhow::Result<()> {
         paged: true,
         gguf_alone: true,
         wrong: vec![adjacent_rope(), json!({"rope_theta": 500.0})],
+    })
+    .await
+}
+
+/// GLM-4.5's decoder with YaRN, a whole head rotated and no dense layer.
+#[tokio::test]
+async fn solar_open() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "solar_open",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            adjacent_rope(),
+            json!({"rope_scaling": null}),
+            json!({"partial_rotary_factor": 0.5}),
+            json!({"norm_topk_prob": false}),
+            json!({"num_experts_per_tok": 3}),
+        ],
     })
     .await
 }

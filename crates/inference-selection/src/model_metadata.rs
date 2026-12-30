@@ -222,9 +222,12 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[ex!("zai-org/GLM-4.7-Flash")],
             },
             Self::GLM4Moe => ArchMetadata {
-                families: &["GLM-4.7"],
+                families: &["GLM-4.7", "Solar Open"],
                 modalities: m,
-                examples: &[ex!("zai-org/GLM-4.7")],
+                examples: &[
+                    ex!("zai-org/GLM-4.7"),
+                    ex!("upstage/Solar-Open-100B", "Solar Open"),
+                ],
             },
             Self::GlmMoeDsa => ArchMetadata {
                 families: &["GLM-5"],

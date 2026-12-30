@@ -18,6 +18,7 @@ use super::{
 
 const QUANTIZATION_VERSION: usize = 2;
 const EXPERT_GATING_SIGMOID: usize = 2;
+pub(super) const SOLAR_OPEN_CLASS: &str = "SolarOpenForCausalLM";
 const F32_ROLES: [&str; 4] = [
     "ffn_gate_inp",
     "ffn_gate_inp_shexp",
@@ -836,16 +837,20 @@ pub(super) fn convert(
             vocab::write_glm_vocab(
                 &checkpoint.dir,
                 vocab_size,
-                false,
+                vocab::GLM_SPECIALS,
                 options.tokenizer_pre.as_deref(),
                 &mut w,
             )?;
         }
         DecoderFamily::Glm4Moe => {
+            let specials = match class.as_str() {
+                SOLAR_OPEN_CLASS => vocab::SOLAR_OPEN_SPECIALS,
+                _ => vocab::GLM_MOE_SPECIALS,
+            };
             vocab::write_glm_vocab(
                 &checkpoint.dir,
                 vocab_size,
-                true,
+                specials,
                 options.tokenizer_pre.as_deref(),
                 &mut w,
             )?;

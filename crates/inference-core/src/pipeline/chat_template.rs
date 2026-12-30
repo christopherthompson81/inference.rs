@@ -21,11 +21,13 @@ const GGUF_END_TOKENS: &[&str] = &[
     "tokenizer.ggml.eom_token_id",
 ];
 
-// a Flint reply stops at the next turn's role, which its GGUFs do not list beside EOS; llama.cpp goes by the split's name
 const GGUF_PRE_TOKENIZER: &str = "tokenizer.ggml.pre";
 const GGUF_TOKENS: &str = "tokenizer.ggml.tokens";
-const FLINT_PRE_TOKENIZER: &str = "flint";
-const FLINT_TURN_ENDS: &[&str] = &["<|user|>", "<|observation|>"];
+// what ends a reply beside the EOS these GGUFs list, by the split's name; Flint's stops at the next turn's role
+const GGUF_TURN_ENDS: [(&str, &[&str]); 2] = [
+    ("flint", &["<|user|>", "<|observation|>"]),
+    ("solar-open", SOLAR_OPEN_EOS),
+];
 
 const SUPPORTED_ALTERNATE_EOS: &[&str] = &[
     "<|im_end|>",       // Handle ChatML case
@@ -41,7 +43,9 @@ const SUPPORTED_ALTERNATE_EOS: &[&str] = &[
 // a Harmony turn ends on its return or a tool call, as llama.cpp's and the checkpoints' generation configs end it;
 // its other markers, `<|end|>` (a message's end) among them, come mid-reply
 const HARMONY_EOS: &[&str] = &["<|return|>", "<|call|>"];
-const HARMONY_MESSAGE_END: &str = "<|end|>";
+// Solar Open's likewise
+const SOLAR_OPEN_EOS: &[&str] = &["<|flush|>", "<|calls|>"];
+const MESSAGE_END: &str = "<|end|>";
 
 pub fn calculate_eos_tokens(
     chat_template: &ChatTemplate,
@@ -108,8 +112,11 @@ pub fn calculate_eos_tokens(
         }
     }
 
-    if chat_template.is_harmony_format() {
-        eos_tok_ids.retain(|tok| tok != HARMONY_MESSAGE_END);
+    let solar_open = SOLAR_OPEN_EOS
+        .iter()
+        .all(|end| tokenizer.token_to_id(end).is_some());
+    if chat_template.is_harmony_format() || solar_open {
+        eos_tok_ids.retain(|tok| tok != MESSAGE_END);
     }
     eos_tok_ids = eos_tok_ids.into_iter().dedup().collect::<Vec<_>>();
     bos_tok_ids = bos_tok_ids.into_iter().dedup().collect::<Vec<_>>();
@@ -254,12 +261,15 @@ impl GenerationConfig {
             }
         }
         let text_key = |key: &str| metadata.get(key).and_then(|value| value.to_string().ok());
-        if text_key(GGUF_PRE_TOKENIZER).is_some_and(|pre| pre == FLINT_PRE_TOKENIZER)
+        let pre = text_key(GGUF_PRE_TOKENIZER);
+        if let Some((_, turn_ends)) = GGUF_TURN_ENDS
+            .iter()
+            .find(|(name, _)| pre.is_some_and(|pre| pre == name))
             && let Some(Ok(tokens)) = metadata.get(GGUF_TOKENS).map(|tokens| tokens.to_vec())
         {
             let turn_end = |token: &inference_tensor::quantized::gguf_file::Value| {
                 let token = token.to_string();
-                token.is_ok_and(|token| FLINT_TURN_ENDS.contains(&token.as_str()))
+                token.is_ok_and(|token| turn_ends.contains(&token.as_str()))
             };
             let ids = (0u32..).zip(tokens).filter(|(_, token)| turn_end(token));
             ends.extend(ids.map(|(id, _)| id));
@@ -396,6 +406,19 @@ mod tests {
             Value::String("glm4".into()),
         );
         assert_eq!(ends(&flint), Some(either::Either::Right(vec![0])));
+
+        let solar = std::collections::HashMap::from([
+            ("tokenizer.ggml.eos_token_id".to_string(), Value::U32(0)),
+            (
+                "tokenizer.ggml.pre".to_string(),
+                Value::String("solar-open".into()),
+            ),
+            (
+                "tokenizer.ggml.tokens".to_string(),
+                texts(&["<|endoftext|>", "<|end|>", "<|flush|>", "<|calls|>"]),
+            ),
+        ]);
+        assert_eq!(ends(&solar), Some(either::Either::Right(vec![0, 2, 3])));
 
         let none = std::collections::HashMap::from([(
             "general.name".to_string(),
@@ -536,6 +559,31 @@ mod tests {
         assert_eq!(
             calculate_eos_tokens(&template, Some(&gen_conf), &tokenizer).unwrap(),
             vec![5, 6]
+        );
+    }
+
+    // a Solar Open reply runs its thinking, `<|end|>`, then its content
+    #[test]
+    fn a_solar_open_turn_ends_on_flush_or_calls_only() {
+        use ahash::AHashMap;
+        use tokenizers::models::wordlevel::WordLevel;
+
+        let markers = ["<|endoftext|>", "<|end|>", "<|flush|>", "<|calls|>"];
+        let vocab = (0u32..).zip(markers).map(|(id, token)| (token.into(), id));
+        let words = WordLevel::builder()
+            .vocab(vocab.collect::<AHashMap<_, _>>())
+            .unk_token("<|endoftext|>".to_string());
+        let template: ChatTemplate = serde_json::from_value(serde_json::json!({
+            "eos_token": "<|endoftext|>",
+            "chat_template": "<|begin|>assistant<|think|>{{ x }}<|end|><|calls|>"
+        }))
+        .unwrap();
+        let gen_conf: GenerationConfig =
+            serde_json::from_value(serde_json::json!({ "eos_token_id": [0, 2, 3] })).unwrap();
+        let tokenizer = Tokenizer::new(words.build().unwrap());
+        assert_eq!(
+            calculate_eos_tokens(&template, Some(&gen_conf), &tokenizer).unwrap(),
+            vec![0, 2, 3]
         );
     }
 
