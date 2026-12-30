@@ -12703,14 +12703,14 @@
               "null"
             ],
             "format": "float",
-            "description": "Classifier-free guidance strength, 1 having none (YuE2: 0 to 20). Any but 1 takes twice the work."
+            "description": "Classifier-free guidance strength from 0 to 20, 1 having none (MiniMax-Music3: 1.7 when unset). Any but 1 takes\ntwice the work."
           },
           "lyrics": {
             "type": [
               "string",
               "null"
             ],
-            "description": "What to sing, with its sections marked (`[Verse]`, `[Chorus]`). YuE2 needs it.",
+            "description": "What to sing, with its sections marked (`[Verse]`, `[Chorus]`). YuE2 and MiniMax-Music3 need it.",
             "example": "[Verse]\nThe tide turns at noon\nThe boats turn with it\n"
           },
           "max_duration": {
@@ -12719,7 +12719,7 @@
               "null"
             ],
             "format": "double",
-            "description": "The most seconds of audio, up to the model's limit (YuE2: 360), which it is when unset. The model ends a song\nitself; one that reaches this first is cut there, and its finish reason is `length`."
+            "description": "The most seconds of audio, up to the model's limit, which it is when unset (YuE2: 360; MiniMax-Music3: 360, or\nless after a long prompt). The model ends a song itself; one that reaches this first is cut there, and its finish reason is `length`."
           },
           "model": {
             "type": "string",
@@ -12749,7 +12749,7 @@
               },
               {
                 "$ref": "#/components/schemas/MusicScoreMode",
-                "description": "The score the model writes first, `full` when unset."
+                "description": "The score the model writes first, `full` when unset. MiniMax-Music3 writes none."
               }
             ]
           },
@@ -12767,7 +12767,7 @@
               "integer",
               "null"
             ],
-            "description": "The steps from noise to sound (YuE2: 32 when unset).",
+            "description": "The steps from noise to sound (YuE2: 32 when unset; MiniMax-Music3: 30).",
             "minimum": 0
           }
         },
@@ -17712,7 +17712,7 @@
               "integer",
               "null"
             ],
-            "description": "Dia's audio tokens, OuteTTS's for each part of a text, Chatterbox's 40 ms ones, Qwen3-TTS's and LFM2-Audio's 80 ms frames, or\nVoxCPM2's 160 ms ones, or YuE2's 40 ms ones.",
+            "description": "Dia's audio tokens, OuteTTS's for each part of a text, Chatterbox's 40 ms ones, Qwen3-TTS's and LFM2-Audio's 80 ms frames, or\nVoxCPM2's 160 ms ones, or YuE2's and MiniMax-Music3's 40 ms ones.",
             "minimum": 0
           },
           "speed": {
@@ -17728,7 +17728,7 @@
               "integer",
               "null"
             ],
-            "description": "OmniVoice's passes over the utterance, Pocket TTS's, Phonon's or VoxCPM2's steps for a frame, Chatterbox's for the mels, or\nYuE2's for the song.",
+            "description": "OmniVoice's passes over the utterance, Pocket TTS's, Phonon's or VoxCPM2's steps for a frame, Chatterbox's for the mels, or\nYuE2's and MiniMax-Music3's for the song.",
             "minimum": 0
           },
           "temperature": {
@@ -17768,6 +17768,7 @@
           "voxcpm2",
           "zonos3",
           "yue2",
+          "minimax_music3",
           "lfm2_audio"
         ]
       },

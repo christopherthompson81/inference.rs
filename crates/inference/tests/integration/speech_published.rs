@@ -53,7 +53,7 @@ const VOXCPM2_ENV: &str = "INFERENCE_TEST_VOXCPM2";
 const ZONOS3_ENV: &str = "INFERENCE_TEST_ZONOS3";
 // `m-a-p/YuE2-3B` with `m-a-p/YuE2-Vae` in it as `YuE2-Vae`
 const YUE2_ENV: &str = "INFERENCE_TEST_YUE2";
-// `MiniMaxAI/MiniMax-Music3`, 57 GB of memory in f32
+// `MiniMaxAI/MiniMax-Music3`, 74 GB of memory at the peak in f32
 const MINIMAX_MUSIC3_ENV: &str = "INFERENCE_TEST_MINIMAX_MUSIC3";
 const GOLDENS: &str = "speech.json";
 // of the largest sample
@@ -74,7 +74,7 @@ const ZONOS3_HEARD_TOL: f32 = 5e-3;
 const YUE2_CPU_TOL: f32 = 1e-4;
 // on CUDA the weights are bf16 to fit 16 GB, against goldens in f32
 const YUE2_GPU_TOL: f32 = 5e-2;
-const MINIMAX_MUSIC3_TOL: f32 = 1e-3;
+const MINIMAX_MUSIC3_TOL: f32 = 1e-4;
 const VOXCPM2_CPU_TOL: f32 = 1e-3;
 const VOXCPM2_GPU_TOL: f32 = 1e-2;
 // the tokens of each part whose logits are compared one by one; the greedy choice is compared to the end

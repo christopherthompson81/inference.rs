@@ -414,3 +414,28 @@ goes past it, as it checks no such thing; the fixture asks for 280.
 
 audio.cpp's package of the same weights loads from its five GGUFs. In F32 its song is 2.3e-4 off the checkpoint's in 16 bits
 (another matrix product), in Q8_0 0.64: with random weights the rounding changes the codes.
+
+## Run 19 - 2026-12-29 19:06
+
+Command: `scripts/minimax_music3_reference.py --diffusers DIR --published DIR`, then
+`speech_published::minimax_music3_sings_as_in_diffusers`, one after the other, both in f32 on the CPU.
+
+Question: do the published weights give the same in both, in full precision?
+
+Finding: the prompts of five texts are equal, by our tokenizer, by the `tokenizers` package and by diffusers' own. For nine
+frames that diffusers drew from an invented verse and chorus, as a part of the largest value:
+
+| Stage | Off by |
+|---|---|
+| logits of the Qwen3, and which codes guidance leaves | 8.2e-6, equal |
+| logits of the small decoder, seven a frame | 2.1e-5 |
+| states | 8.9e-7 |
+| condition of the flow | 3.5e-6 |
+| one evaluation of the flow, three times | 2.0e-6 |
+| latents after two steps | 1.6e-6 |
+| sound | 1.1e-5 |
+
+The reference took 100 s and 51 GB (its parts loaded in turn), ours 105 s and 74 GB (all at once).
+
+Implication: whatever a song sounds like is the weights' and the sampling's doing, not the port's. Eight frames are a third
+of a second in one window; the joins of windows are checked on the tiny checkpoint only.
