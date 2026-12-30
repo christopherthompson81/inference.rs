@@ -231,3 +231,28 @@ Finding:
 
 Implies: the tab's items always say `title: none`; a real title has to be written into the item prompt, for all items.
 Per-item titles and shorter vectors are features to decide on, not faults.
+
+## Run 13 - 2026-12-30 06:24
+
+Question: with a title field for each item in the tab, is the posted text exact, and does a title move the vector as in the
+reference? And should a caption join its picture with a space?
+
+Command: the tab in the browser on the published weights (CPU, `INFERENCE_CPU_EXACT=1`, F32), comparing every posted text;
+then the vectors it downloads against Transformers. Again at 06:26, with two expected lists of the check corrected: they
+missed that the tab reuses the vector of a picture it already sent.
+
+| Item | Posted |
+|---|---|
+| Titled | `title: {title} \| text: ...` |
+| Untitled, or a title of spaces | `title: none \| text: ...` |
+| Title `Returns \| text: and $& refunds` | as typed, nothing escaped (the README names no escape) |
+| Caption with a picture | `title: none \| text: {caption}`, then the picture |
+| The same items with the Nomic, BGE and Gemma similarity prompts | prefix and text as before, no titles |
+
+Finding: all exact. The titled vector is within 2.5e-7 of the reference, the untitled one within 1.3e-7; their cosine is
+0.8769 in both. A search saved before titles opens and runs as it did; a new one keeps them.
+
+The space before a picture is an accident of one example. The README's rule is only that the placeholder marks the position,
+and the checkpoint's chat template, which writes mixed items, puts nothing between a text and the next part.
+
+Implies: titles stay, captions stay as they are.
