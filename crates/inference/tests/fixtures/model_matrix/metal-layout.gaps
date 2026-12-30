@@ -1,5 +1,7 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+pp_doclayout_v3 f32 cpu:model::topk_rows
 pp_doclayout_v3 bf16 error
 pp_doclayout_v3 f16 error
+pp_doclayout_v4 f32 cpu:model::forward,model::topk_rows
 pp_doclayout_v4 bf16 error
 pp_doclayout_v4 f16 error

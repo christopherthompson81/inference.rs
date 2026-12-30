@@ -1,1 +1,24 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+gemma3_paged f32 cpu:text::forward_embeds
+gemma3_paged bf16 cpu:text::forward_embeds
+flash_next_paged f32 cpu:hybrid_cache::scatter_conv_state
+flash_next_paged bf16 cpu:hybrid_cache::scatter_conv_state
+flash_next_paged f16 cpu:hybrid_cache::scatter_conv_state
+nemotron_h_paged f32 cpu:ungated::forward_grouped
+nemotron_h_paged bf16 cpu:ungated::forward_grouped
+nemotron_h_paged f16 cpu:ungated::forward_grouped
+kimi_linear_paged f32 cpu:kda::kda
+kimi_linear_paged bf16 cpu:kda::kda
+kimi_linear_paged f16 cpu:kda::kda
+rwkv7_paged f32 cpu:rwkv::rwkv7_wkv_cpu
+rwkv7_paged bf16 cpu:rwkv::rwkv7_wkv_cpu
+rwkv7_paged f16 cpu:rwkv::rwkv7_wkv_cpu
+rwkv6_paged f32 cpu:rwkv::rwkv6_time_mix
+rwkv6_paged bf16 cpu:rwkv::rwkv6_time_mix
+rwkv6_paged f16 cpu:rwkv::rwkv6_time_mix
+arwkv_paged f32 cpu:rwkv::rwkv7_wkv_cpu
+arwkv_paged bf16 cpu:rwkv::rwkv7_wkv_cpu
+arwkv_paged f16 cpu:rwkv::rwkv7_wkv_cpu
+qrwkv6_paged f32 cpu:rwkv::qrwkv6_time_mix
+qrwkv6_paged bf16 cpu:rwkv::qrwkv6_time_mix
+qrwkv6_paged f16 cpu:rwkv::qrwkv6_time_mix

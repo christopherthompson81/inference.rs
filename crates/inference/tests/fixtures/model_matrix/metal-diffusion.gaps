@@ -1,1 +1,4 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
+hidream_o1_edit f32 cpu:qwen3_vl::build_cu_seqlens,qwen3_vl::fast_pos_embed_interpolate,qwen3_vl::rot_pos_emb
+hidream_o1_edit bf16 cpu:qwen3_vl::build_cu_seqlens,qwen3_vl::fast_pos_embed_interpolate,qwen3_vl::rot_pos_emb
+hidream_o1_edit f16 cpu:qwen3_vl::build_cu_seqlens,qwen3_vl::fast_pos_embed_interpolate,qwen3_vl::rot_pos_emb

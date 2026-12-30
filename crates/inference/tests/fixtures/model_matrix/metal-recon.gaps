@@ -1,2 +1,2 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-
+splatting_gsplat f32 cpu:cpu::flat_f32,cpu::flat_i32
