@@ -147,6 +147,7 @@ files when the repository and GGUF metadata identify them unambiguously. The dir
 | Audio Flamingo 3 and Music Flamingo | `qwen2` (projector `musicflamingo`) |
 | GLM-ASR | `llama` (projector `glma`) |
 | Fish Audio Realtime 1 mini | `qwen35moe` (projector `fish_rt_a`) |
+| Fish Audio Drama 3 (text to speech) | `qwen35moe` (projector `drama3_gen`) |
 | Higgs Audio v3 STT | `qwen3` (projector `higgs_audio`) |
 | MERaLiON-2 | `gemma2` (projector `meralion`) |
 | Qwen2-Audio | `qwen2` (projector `qwen2a`) |

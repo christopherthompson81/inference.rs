@@ -1248,7 +1248,7 @@ async fn a_converted_gguf_streams_a_base_as_its_checkpoint() -> anyhow::Result<(
 }
 
 // a requantize plan that writes every tensor at its source type
-fn float_plan() -> inference_quant::requantize::RequantizePlan {
+pub fn float_plan() -> inference_quant::requantize::RequantizePlan {
     inference_quant::requantize::RequantizePlan {
         rules: Vec::new(),
         imatrix: None,

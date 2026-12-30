@@ -4,16 +4,16 @@
 
 mod codec;
 mod config;
+mod ear;
 pub mod gguf;
 mod model;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
-use inference_audio::mel::resample;
 use inference_nn::prompt_text::{PromptPiece, encode_prompt_pieces};
 use inference_nn::utils::tokenizer::tokenizer_from_file;
-use inference_quant::{GgufArchive, ShardedSafeTensors};
+use inference_quant::ShardedSafeTensors;
 use inference_tensor::{DType, Device, Result};
 use rand::{Rng, SeedableRng};
 use rand_isaac::Isaac64Rng;
@@ -21,6 +21,7 @@ use tokenizers::Tokenizer;
 
 pub use codec::{CodecWeights, Decoded, Decoder, Encoder, Frame, SAMPLE_RATE};
 pub use config::{FishS2Config, FishS2Sampling, Layout, MODEL_TYPE};
+pub(crate) use ear::Ear;
 pub use model::{Drawn, Part, Speaker, Thought};
 
 use crate::utils::penalize;
@@ -39,7 +40,6 @@ const VOICE: &str = "<|voice|>";
 const TASK: &str = "convert the provided text to speech reference to the following:\n\nText:\n";
 const SPEAKER_TAG: &str = "<|speaker:";
 const FIRST_SPEAKER: &str = "<|speaker:0|>";
-const LONGEST_CLIP_SECONDS: usize = 30;
 // frames looked back on for the penalty, and those whose repeats make the draw bolder
 const PENALIZED: usize = 16;
 const REPEATS: usize = 4;
@@ -50,19 +50,10 @@ const SPARE_FRAMES: usize = 215;
 /// Draws from 0 to 1.
 pub type Uniform<'a> = &'a mut dyn FnMut() -> f64;
 
-type HeardClip = (Arc<SpeechReference>, Vec<Frame>);
-
-enum CodecSource {
-    File(PathBuf),
-    Gguf(Box<GgufArchive>),
-}
-
 pub struct FishS2 {
     speaker: Speaker,
     decoder: Decoder,
-    codec: CodecSource,
-    // the clip heard last, with its codes: a request often comes again with the same one
-    heard: Mutex<Option<HeardClip>>,
+    ear: Ear,
     tokenizer: Tokenizer,
     cfg: FishS2Config,
     device: Device,
@@ -163,7 +154,7 @@ impl FishS2 {
             cfg,
             Layout::Fish,
             &vb,
-            (decoder, CodecSource::File(codec)),
+            (decoder, Ear::of_file(codec, device)),
             tokenizer_from_file(&dir.join(TOKENIZER))?,
             device,
         )
@@ -182,7 +173,7 @@ impl FishS2 {
             read.config,
             Layout::Llama,
             &read.weights,
-            (decoder, CodecSource::Gguf(Box::new(read.mmproj))),
+            (decoder, Ear::of_gguf(read.mmproj, device)),
             read.tokenizer,
             device,
         )
@@ -192,7 +183,7 @@ impl FishS2 {
         cfg: FishS2Config,
         layout: Layout,
         vb: &inference_quant::ShardedVarBuilder,
-        (decoder, codec): (Decoder, CodecSource),
+        (decoder, ear): (Decoder, Ear),
         tokenizer: Tokenizer,
         device: &Device,
     ) -> anyhow::Result<Self> {
@@ -205,8 +196,7 @@ impl FishS2 {
         Ok(Self {
             speaker: Speaker::new(&cfg, layout, decoder.residual_codes()?, vb, device)?,
             decoder,
-            codec,
-            heard: Mutex::new(None),
+            ear,
             tokenizer,
             cfg,
             device: device.clone(),
@@ -229,21 +219,14 @@ impl FishS2 {
         &self.decoder
     }
 
-    /// The codec's other half, four times the size of the decoder and only for clips, so it is loaded when one is heard.
+    /// The codec's other half.
     pub fn encoder(&self) -> Result<Encoder> {
-        let weights = match &self.codec {
-            CodecSource::File(path) => CodecWeights::open(path, Encoder::reads, &self.device)?,
-            CodecSource::Gguf(mmproj) => gguf::encoder(mmproj, &self.device)?,
-        };
-        Encoder::new(&weights)
+        self.ear.encoder()
     }
 
     /// What a request may ask of it.
     pub fn capabilities(&self) -> SpeechCapabilities {
-        let clones = match &self.codec {
-            CodecSource::File(_) => true,
-            CodecSource::Gguf(mmproj) => gguf::hears(mmproj),
-        };
+        let clones = self.ear.hears();
         SpeechCapabilities {
             voice: OptionUse::Unused,
             voices: Vec::new(),
@@ -279,32 +262,14 @@ impl FishS2 {
             "Fish Audio S2 does not take `speed`; ask for a pace in the text, as in `[speaking slowly]`"
         );
         if let Some(clip) = &options.reference {
-            anyhow::ensure!(!clip.pcm.is_empty(), "the reference clip is empty");
-            anyhow::ensure!(
-                self.capabilities().reference_audio != OptionUse::Unused,
-                "this mmproj was made without the codec's encoder and cannot clone a voice; convert it again"
-            );
+            self.ear.check(clip)?;
         }
         Ok(())
     }
 
     /// The frames of a clip's first half minute.
     pub fn heard(&self, clip: &Arc<SpeechReference>) -> anyhow::Result<Vec<Frame>> {
-        let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((last, codes)) = heard.as_ref()
-            && last == clip
-        {
-            return Ok(codes.clone());
-        }
-        let rate = u32::try_from(SAMPLE_RATE)?;
-        let mut samples = resample(&clip.pcm, clip.sample_rate, rate)?.into_owned();
-        if samples.len() > LONGEST_CLIP_SECONDS * SAMPLE_RATE {
-            tracing::warn!("Fish Audio S2 hears the first {LONGEST_CLIP_SECONDS} s of the clip");
-            samples.truncate(LONGEST_CLIP_SECONDS * SAMPLE_RATE);
-        }
-        let codes = self.encoder()?.encode(&samples)?;
-        *heard = Some((clip.clone(), codes.clone()));
-        Ok(codes)
+        self.ear.heard(clip)
     }
 
     // each piece alone, as the model was trained to read them

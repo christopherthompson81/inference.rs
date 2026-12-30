@@ -47,6 +47,7 @@ pub(crate) use prompt_chunks::CheckpointHints;
 mod response;
 pub(crate) mod sampling;
 mod speech;
+mod speech_backbone;
 mod step;
 pub(crate) mod tokenizer;
 mod tokens;

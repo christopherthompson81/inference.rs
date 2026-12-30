@@ -36,6 +36,8 @@ const POSITIONS: usize = 32_768;
 const FRAME_STRIDE: usize = 2;
 // frames decoded at once, three seconds: the widest layers hold 96 channels at 44.1 kHz
 const DECODED: usize = 64;
+// and heard at once: thirty seconds in one piece took 5 GB
+const ENCODED: usize = 64;
 pub(super) const ENCODER_LAYERS: &str = "encoder.block.4.block.5.";
 pub(super) const PRE_LAYERS: &str = "quantizer.pre_module.";
 pub(super) const POST_LAYERS: &str = "quantizer.post_module.";
@@ -485,21 +487,28 @@ impl Encoder {
         })
     }
 
-    /// The latents `(frames, width)` of samples, silence filling up the last frame.
-    pub fn latents(&self, samples: &[f32]) -> Result<Tensor> {
+    /// The latents `(frames, width)` of samples, silence filling up the last frame. The convolutions at the samples' rate
+    /// read `piece` frames at once, which changes the memory they take and not what they hear.
+    pub fn latents(&self, samples: &[f32], piece: usize) -> Result<Tensor> {
         let mut samples = samples.to_vec();
         samples.resize(samples.len().next_multiple_of(self.hop), 0.0);
-        let len = samples.len();
-        let mut xs = self
-            .first
-            .forward(&Tensor::from_vec(samples, (1, 1, len), &self.device)?)?;
-        for block in &self.blocks {
-            for unit in &block.units {
-                xs = unit.step(&xs, &mut Pasts::default())?;
+        let mut pasts = Pasts::default();
+        let mut pieces = Vec::new();
+        for some in samples.chunks(piece * self.hop) {
+            pasts.rewind();
+            let xs = Tensor::from_vec(some.to_vec(), (1, 1, some.len()), &self.device)?;
+            let mut xs = self.first.step(&xs, pasts.next())?;
+            for block in &self.blocks {
+                for unit in &block.units {
+                    xs = unit.step(&xs, &mut pasts)?;
+                }
+                xs = block.conv.step(&block.act.forward(&xs)?, pasts.next())?;
             }
-            xs = block.conv.forward(&block.act.forward(&xs)?)?;
+            pieces.push(xs);
         }
-        let xs = self.transformer.run(&xs, None)?;
+        let xs = self
+            .transformer
+            .run(&Tensor::cat(&pieces, D::Minus1)?, None)?;
         let mut xs = self.last.forward(&self.act.forward(&xs)?)?;
         for (conv, block) in &self.frames {
             xs = block.forward(&conv.forward(&xs)?)?;
@@ -525,6 +534,6 @@ impl Encoder {
     }
 
     pub fn encode(&self, samples: &[f32]) -> Result<Vec<Frame>> {
-        self.quantize(&self.latents(samples)?)
+        self.quantize(&self.latents(samples, ENCODED)?)
     }
 }

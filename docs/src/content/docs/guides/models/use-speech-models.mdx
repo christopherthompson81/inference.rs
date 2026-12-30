@@ -1,6 +1,6 @@
 ---
 title: Speech models
-description: Parakeet, Whisper, Cohere Transcribe 1 and 2, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, Phonon, OuteTTS, Qwen3-TTS, OmniVoice, Chatterbox, VoxCPM2, ZONOS3-Mini and Fish Audio S2 Pro (the last six with voice cloning) for text-to-speech.
+description: Parakeet, Whisper, Cohere Transcribe 1 and 2, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, Phonon, OuteTTS, Qwen3-TTS, OmniVoice, Chatterbox, VoxCPM2, ZONOS3-Mini and Fish Audio S2 Pro and Drama 3 (the last seven with voice cloning) for text-to-speech.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
@@ -66,11 +66,13 @@ inference.rs supports these speech-related model families:
   also served via `/v1/audio/speech`.
 - **Fish Audio S2 Pro**: Fish Audio's 44.1 kHz text-to-speech in over 80 languages, directed by notes in the text and
   cloned from a clip, from the release or llama.cpp's GGUFs, also served via `/v1/audio/speech` (noncommercial licence).
+- **Fish Audio Drama 3**: its larger successor, a 35B mixture of experts for scenes of several speakers, from llama.cpp's
+  GGUFs, also served via `/v1/audio/speech` (free below a yearly revenue, and not for a hosted speech service).
 - **OuteTTS**: OuteAI's text-to-speech in English, German and French over the WavTokenizer codec, also served via
   `/v1/audio/speech`.
 
 VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime are classified as multimodal models because audio is an input modality. Parakeet,
-Whisper and Cohere Transcribe (1 and 2) are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Phonon, Qwen3-TTS, OmniVoice, Chatterbox, VoxCPM2, ZONOS3-Mini, Fish Audio S2 Pro and OuteTTS are dedicated speech models.
+Whisper and Cohere Transcribe (1 and 2) are dedicated transcription models, and Dia, Kokoro, Pocket TTS, Phonon, Qwen3-TTS, OmniVoice, Chatterbox, VoxCPM2, ZONOS3-Mini, Fish Audio S2 Pro, Fish Audio Drama 3 and OuteTTS are dedicated speech models.
 
 ## Parakeet: speech recognition
 
@@ -1697,6 +1699,73 @@ clip and speech share 32768 positions).
 On an RTX 3090 it takes about 0.55 seconds for each second of audio, and 11.5 GB of memory (12.3 GB while it hears a
 clip); with the text model as Q4_K_M, 0.45 seconds and 6 GB. A desktop CPU needs some 25 seconds for each second of audio.
 The first request with a new clip loads the codec's encoder, about a second more.
+
+The audio is not watermarked.
+
+## Fish Audio Drama 3: scenes of several speakers
+
+:::caution[Licence]
+The weights are under the [Fish Audio Community License](https://huggingface.co/fishaudio/drama-3/blob/main/LICENSE), not
+an open-source licence.
+
+- Research and non-commercial use are free. Commercial use is free only while your yearly revenue, affiliates' included,
+  is below USD 500,000.
+- Offering others speech from it as a service, where they send their own text or voices through an API or a site, needs a
+  separate licence at any size, free of charge or not.
+- Who offers others the weights, or a product or service that uses them, must include the licence and its notice and
+  prominently show "Built with Fish Audio".
+- It may not speak as a real person who has not agreed to it, and its speech may not train a generative model.
+
+This is a summary: read the licence before you use the model.
+:::
+
+```bash
+hf download ggml-org/drama-3-GGUF --local-dir drama-3
+inference serve -m drama-3
+```
+
+Drama 3 loads from the two GGUFs of `ggml-org/drama-3-GGUF` in one directory, the text model (`drama-3-Q4_K_M.gguf`, 20.6 GB)
+and its `mmproj` (3.4 GB). The published safetensors (`fishaudio/drama-3`) are not supported. A Qwen3.5 mixture of experts
+says the first of ten codes for each 46 ms, thirteen more layers the other nine, and the codec of S2 Pro turns them into
+44.1 kHz audio.
+
+It speaks over 80 languages and tells which from the text. Notes in square brackets direct it where they stand:
+`[sighs]`, `[laughs]`, `[whispering]`. Begin each turn of a scene with its speaker, `<|speaker:0|>` to `<|speaker:15|>`:
+
+```bash
+curl http://localhost:1234/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "default",
+    "input": "<|speaker:0|>Did you lock the door? <|speaker:1|>[sighs] Twice.",
+    "response_format": "wav"
+  }' \
+  --output scene.wav
+```
+
+Request fields Drama 3 reads:
+
+- `reference_audio`: a clip of the voice to clone; the first 30 seconds are heard. It is the voice of the first speaker
+  `reference_text` names, else of `<|speaker:0|>`.
+- `reference_text`: what the clip says. The clip works without it, but the model was trained with it.
+- `seed`: repeats a request's audio.
+
+Without a clip each seed speaks in voices of its own. `language`, `instructions`, `speed` and `phonemes` are refused. The
+text, the clip and the speech share 4096 positions, at most three minutes in all; send a longer text in parts.
+
+Experts that do not fit on the GPU stay in host memory, as many as fit cached beside the rest. The plan fills the GPU and
+keeps room for the largest request, a clip of 30 seconds with a full context. When the GPU drives a display too, leave room
+with `--moe-expert-cache`, which sets how many of each layer's 256 experts are cached. Measured with Q4_K_M:
+
+| GPU | experts cached | memory at the largest request | time for a second of speech |
+|---|---|---|---|
+| RTX 5080, 16 GB | 112 (planned) | 15.3 GiB | 0.66 to 0.89 s |
+| RTX 3090, 24 GB | 180 (set) | 20.0 GiB | 0.41 to 0.52 s, 0.78 at the largest |
+
+The process showed 41 GiB of host memory, the pages it maps of the GGUF among them.
+
+The spec's `generation` sets `temperature` (1.0), `top_k` (30, for the last nine codes), `top_p` (0.9) and `max_tokens`
+(the frames of 46 ms).
 
 The audio is not watermarked.
 

@@ -776,6 +776,11 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         return Ok(Detected::Speech(crate::pipeline::SpeechLoaderType::FishS2));
     }
 
+    if artifacts.contents.is_none() && super::speech::local_drama3_gguf(model_id).is_some() {
+        info!("Detected a Drama 3 GGUF; routing as Drama 3.");
+        return Ok(Detected::Speech(crate::pipeline::SpeechLoaderType::Drama3));
+    }
+
     if artifacts.contents.is_none() && super::speech::local_kokoro_gguf(model_id).is_some() {
         info!("Detected a Kokoro GGUF; routing as Kokoro.");
         return Ok(Detected::Speech(crate::pipeline::SpeechLoaderType::Kokoro));

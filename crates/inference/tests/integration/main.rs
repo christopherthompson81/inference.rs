@@ -40,6 +40,8 @@ mod ergo_tiny;
 mod ernie4_5_tiny;
 mod exaone_tiny;
 mod falcon_h1_tiny;
+mod fish_drama3_tiny;
+mod fish_ggufs;
 mod fish_realtime_tiny;
 mod fish_s2_tiny;
 mod gemma3_tiny;

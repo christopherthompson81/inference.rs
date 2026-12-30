@@ -315,6 +315,7 @@ impl EmbeddingLoader {
                 weight_target: self.load_context.weight_target(),
                 embeddings_on_host: false,
                 moe_expert_cache: None,
+                beside_bytes: 0,
             },
             &mut paged_attn_config,
         )?;

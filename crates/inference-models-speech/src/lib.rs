@@ -15,6 +15,7 @@ pub mod cohere_asr_v2;
 mod dac;
 mod dia;
 pub mod diarization;
+pub mod drama3;
 pub mod ecapa;
 pub mod fish_s2;
 mod hubert;
@@ -88,6 +89,9 @@ pub enum SpeechGenerationConfig {
     },
     FishS2 {
         sampling: fish_s2::FishS2Sampling,
+    },
+    Drama3 {
+        sampling: drama3::Drama3Sampling,
     },
     Yue2 {
         sampling: yue2::Yue2Sampling,
@@ -185,6 +189,12 @@ impl SpeechGenerationConfig {
         }
     }
 
+    pub fn drama3_default() -> Self {
+        Self::Drama3 {
+            sampling: drama3::Drama3Sampling::default(),
+        }
+    }
+
     pub fn yue2_default() -> Self {
         Self::Yue2 {
             sampling: yue2::Yue2Sampling::default(),
@@ -227,7 +237,7 @@ pub struct SpeechOptions {
     /// The language to speak, by name (Qwen3-TTS, OmniVoice, multilingual Chatterbox, OuteTTS); unset lets the model pick.
     pub language: Option<String>,
     /// A clip of the voice to speak in, for a model that clones voices (Qwen3-TTS Base, OmniVoice, Chatterbox, VoxCPM2,
-    /// ZONOS3, Fish Audio S2 Pro).
+    /// ZONOS3, Fish Audio S2 Pro and Drama 3).
     #[serde(skip)]
     pub reference: Option<Arc<SpeechReference>>,
 }
