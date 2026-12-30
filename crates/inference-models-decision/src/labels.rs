@@ -1782,10 +1782,14 @@ pub fn check_media(
         if audios > 0 && (audios > 1 || images > 0) {
             return fail("a request takes images or one audio clip, not both");
         }
-        if profile.image_placeholder.is_none() {
-            return fail(NO_PROJECTOR);
-        }
-        return Ok(());
+        let placeholder = match audios {
+            0 => &profile.image_placeholder,
+            _ => &profile.audio_placeholder,
+        };
+        return match placeholder {
+            Some(_) => Ok(()),
+            None => fail(NO_PROJECTOR),
+        };
     }
     if audios > 0 && profile.audio_placeholder.is_none() {
         return fail("this decision model does not take audio");
@@ -2206,6 +2210,18 @@ mod tests {
         let order = [MediaKind::Image, MediaKind::Audio, MediaKind::Image];
         let placed = media_placeholders(&d3, &order);
         assert_eq!(placed, json!(["<img>", "<sound>", "<img>"]));
+    }
+
+    #[test]
+    fn d1_omni_takes_the_media_its_projector_reads() {
+        let mut omni = profile(LabelFamily::Lfm2D1Omni, "");
+        assert!(check_media(&omni, 1, 0).is_err() && check_media(&omni, 0, 1).is_err());
+        omni.audio_placeholder = Some("<media>".into());
+        assert!(check_media(&omni, 0, 1).is_ok() && check_media(&omni, 1, 0).is_err());
+        omni.image_placeholder = omni.audio_placeholder.take();
+        assert!(check_media(&omni, 2, 0).is_ok() && check_media(&omni, 0, 1).is_err());
+        omni.audio_placeholder = omni.image_placeholder.clone();
+        assert!(check_media(&omni, 1, 1).is_err() && check_media(&omni, 0, 2).is_err());
     }
 
     // the text of `build_prompt` in MiniCPM-OCR's `infer_vllm.py`, which scores are only comparable with

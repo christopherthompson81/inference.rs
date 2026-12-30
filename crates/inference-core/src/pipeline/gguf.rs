@@ -1628,7 +1628,9 @@ impl GGUFLoader {
         if has_vision || has_audio {
             source.label_decision = source.label_decision.map(|decision| {
                 let mut decision = (*decision).clone();
-                decision.image_placeholder = Some(D1_OMNI_MEDIA_MARKER.to_string());
+                let marker = |loaded: bool| loaded.then(|| D1_OMNI_MEDIA_MARKER.to_string());
+                decision.image_placeholder = marker(has_vision);
+                decision.audio_placeholder = marker(has_audio);
                 Arc::new(decision)
             });
         }
