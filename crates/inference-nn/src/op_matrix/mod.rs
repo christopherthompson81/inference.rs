@@ -493,17 +493,32 @@ fn check(device: &Device, backend: &str) {
         }
         entries
     };
-    check_gaps(&run(all()), &gap_list(backend));
-    if crate::utils::paged_attn_supported_on(device) {
+    let plain = || {
+        check_gaps(&run(all()), &gap_list(backend));
+        Ok(())
+    };
+    let paged = || {
+        if crate::utils::paged_attn_supported_on(device) {
+            check_gaps(
+                &sweep(device, &paged::paged_cases()),
+                &gap_list(&format!("{backend}-paged")),
+            );
+        }
+        Ok(())
+    };
+    let loaders = || {
         check_gaps(
-            &sweep(device, &paged::paged_cases()),
-            &gap_list(&format!("{backend}-paged")),
+            &run(loaders::loader_cases()),
+            &gap_list(&format!("{backend}-loaders")),
         );
-    }
-    check_gaps(
-        &run(loaders::loader_cases()),
-        &gap_list(&format!("{backend}-loaders")),
-    );
+        Ok(())
+    };
+    // a list that differs does not keep the next one's cases from running
+    inference_tensor::gpu_cases::run(&[
+        ("plain", &plain),
+        ("paged", &paged),
+        ("loaders", &loaders),
+    ]);
 }
 
 #[test]
