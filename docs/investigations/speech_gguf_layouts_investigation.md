@@ -56,3 +56,14 @@ With that, twelve texts in as many languages give the same ids as the published 
 Dead ends: the speech tables were first cut at a fixed 8,194 or 6,563 rows, which the tiny models do not have; the file's own
 vocabulary says where the speech begins. Kokoro's tiny pair is off by 2 of 32,767 at most: the converter adds the token type
 into the positions, so the three embeddings add in another order.
+
+## Run 4 - 2026-12-30 17:18 (Cohere Transcribe 2: does the shared type read the published files?)
+
+Question: the shared type refuses a tensor that no rule reads, where the old loader left it out. Does a published file have
+any? Command: the first 12 MB of six files of `ggml-org` and `handy-computer`, their tensors' names against the rules.
+
+- llama.cpp's four files: every tensor is read.
+- transcribe.cpp's two: `frontend.mel_filterbank` and `frontend.window` were not, so both would have been refused. The fixture
+  has neither. They are set aside now, with a test.
+
+Implication: a fixture does not show what a real file has beside the weights; check a published header for each layout.

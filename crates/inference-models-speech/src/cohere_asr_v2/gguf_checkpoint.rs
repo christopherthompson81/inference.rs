@@ -78,7 +78,7 @@ pub static SINGLE_FILE: GgufLayout = GgufLayout {
         architecture: "cohere_v2",
         told: Told::Architecture,
         rules: &SINGLE_FILE_RULES,
-        aside: &[TIMING_HEAD],
+        aside: &[TIMING_HEAD, "frontend."],
     }],
 };
 pub static LLAMA_CPP: GgufLayout = GgufLayout {

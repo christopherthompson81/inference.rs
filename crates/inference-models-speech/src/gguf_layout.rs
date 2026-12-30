@@ -437,4 +437,35 @@ mod tests {
         assert_eq!(rule.published("blk.x.res.1.norm.bias"), None);
         assert_eq!(rule.published("blk.3.other"), None);
     }
+
+    // the published files have the features' tables, which the fixture lacks
+    #[test]
+    fn a_file_may_have_what_is_set_aside_and_nothing_unknown() -> anyhow::Result<()> {
+        use inference_tensor::Tensor;
+        use inference_tensor::quantized::{GgmlDType, QTensor, gguf_file};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tiny.gguf");
+        let open = |names: &[&str]| -> anyhow::Result<Opened> {
+            let ones = Tensor::ones(4, DType::F32, &Device::Cpu)?;
+            let ones = QTensor::quantize(&ones, GgmlDType::F32)?;
+            let tensors = names.iter().map(|name| (*name, &ones)).collect::<Vec<_>>();
+            let architecture = Value::String("cohere_v2".into());
+            let metadata = [("general.architecture", &architecture)];
+            gguf_file::write(&mut std::fs::File::create(&path)?, &metadata, &tensors)?;
+            find(&path)?.expect("transcribe.cpp's").open()
+        };
+        let known = [
+            "frontend.mel_filterbank",
+            "frontend.window",
+            "enc.final_norm.weight",
+        ];
+        let read = open(&known)?;
+        let names = read.bindings.keys().collect::<Vec<_>>();
+        assert_eq!(names, ["encoder.final_norm.weight"]);
+
+        let refused = format!("{:#}", open(&["enc.unheard_of"]).err().expect("unknown"));
+        assert!(refused.contains("enc.unheard_of"), "{refused}");
+        Ok(())
+    }
 }
