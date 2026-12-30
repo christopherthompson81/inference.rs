@@ -143,7 +143,11 @@ cleanup() {
 }
 # What the wheels bundle: the default model set, fat LTO, stripped, no host-specific codegen (build_wheels.py). Its
 # fat LTO runs mostly on one core under target/bundle's own lock, so it builds while the suites run.
-size_build() { RUSTFLAGS= cargo build --profile bundle -p inference-ffi --features cuda; }
+# set for the build too: cargo's config may name more archs than the one the baseline is for
+if [[ $size -eq 1 && $OSTYPE == linux* ]]; then
+    compute_cap=${CUDA_COMPUTE_CAP:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1)}
+fi
+size_build() { CUDA_COMPUTE_CAP=$compute_cap RUSTFLAGS= cargo build --profile bundle -p inference-ffi --features cuda; }
 start_size_build() {
     if [[ $size -eq 1 && -z $size_pid && $OSTYPE == linux* ]]; then
         size_log=$(mktemp)
@@ -402,7 +406,6 @@ if [[ $failed -ne 0 ]]; then
 fi
 if [[ $size -eq 1 ]]; then
     if [[ $OSTYPE != linux* ]]; then echo "--size measures the Linux CUDA library" >&2; exit 2; fi
-    compute_cap=${CUDA_COMPUTE_CAP:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1)}
     # the toolkit decides which kernels build (cuTile from 13.2), so the baseline holds for one
     cuda_version=$(nvcc --version | grep -o 'release [0-9.]*' | cut -d' ' -f2)
     if [[ -n $size_pid ]]; then
