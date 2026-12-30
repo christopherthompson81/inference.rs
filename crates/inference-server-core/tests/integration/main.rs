@@ -44,6 +44,12 @@ mod fish_support;
 #[path = "../../../inference/tests/support/qwen3_tts_tiny.rs"]
 #[allow(clippy::duplicate_mod)]
 mod qwen3_tts_support;
+// The tiny YuE2 the music routes load, and what draws its weights.
+#[path = "../../../inference/tests/integration/speech_drawn.rs"]
+#[allow(dead_code)]
+mod speech_drawn;
+#[path = "../../../inference/tests/support/yue2_tiny.rs"]
+mod yue2_support;
 
 mod audio_buffers;
 mod cancel;
@@ -55,6 +61,7 @@ mod jobs_route;
 mod keyed;
 mod mcp;
 mod model_manager;
+mod music_route;
 mod realtime_route;
 mod speech_route;
 mod tool_definitions;

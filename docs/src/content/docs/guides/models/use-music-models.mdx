@@ -147,24 +147,61 @@ or its score, reached its limit and was cut.
 A field the model has no use for, or an unknown one, is an error. A song can be asked for again with changes to its own
 score: take `score` from the `details` answer, edit it and send it back.
 
-## Stop a song
+## Follow a song
 
-A song takes a while, and the engine writes one at a time. Closing the connection stops it, before its next token or its
-next step to sound, and so does dropping the future in Rust. The bindings can cancel one from a stream, whose one event is
-`done` (the `details` JSON), `canceled` or `error`:
+`POST /v1/audio/music/stream` takes the same request and answers with server-sent events while the model works:
+
+```bash
+curl -N http://localhost:1234/v1/audio/music/stream \
+  -H "Content-Type: application/json" \
+  -d '{"model": "default", "prompt": "slow ballad, piano", "lyrics": "[Verse]\nThe tide turns at noon\n"}'
+```
+
+| Event | Data |
+|---|---|
+| `progress` | `{"stage": "writing", "seconds_written": 12.0}`: at the start, at every second of song written, and at its end. |
+| `progress` | `{"stage": "rendering", "done": 5, "total": 97}`: at the start of the way to sound, and after each step of it. |
+| `done` | The song as the `details` JSON above, whatever the request's `details`. |
+| `error` | The error body of the other routes. |
+
+The model ends a song itself, so nobody knows how long it will be while it is written: there is no total to show, and
+`max_duration` is only its limit. YuE2 writes its score first, during which `seconds_written` stays 0. The steps of
+`rendering` are counted, but they are not equally long. A `done` or an `error` is always the last event.
+
+A request that is not valid JSON, has an unknown field or names an unknown model is refused with an HTTP error. Once the
+stream is open an error is an event, also for an option the model refuses.
+
+The bindings' stream has the same events, and `canceled` if it was:
 
 ```python
-import threading
-
 request = t.MusicGenerationRequest(prompt="slow ballad, piano", lyrics="[Verse]\nThe tide turns at noon\n")
 with engine.music_generation_stream(request) as stream:
-    threading.Timer(5, stream.cancel).start()
     for event in stream:
-        print(event.name)
+        if event.name == "progress":
+            print(event.data)
+        elif event.name == "done":
+            print(event.data.duration)
 ```
 
 In C these are `inference_music_generation` and `inference_music_generation_stream_open`, in C# `MusicGeneration` and
 `MusicGenerationStream`.
+
+## Stop a song
+
+A song takes a while, and the engine writes one at a time. Closing the connection of either route stops it, before its
+next token or its next step to sound. So do the `cancel` of the bindings' stream and dropping the future in Rust.
+
+## What the loaded model takes
+
+`GET /v1/models` describes a loaded music model in the `music` section of its entry, so a client need not know the models:
+
+| Field | |
+|---|---|
+| `name` | What its publisher calls it, to show beside its songs. |
+| `empty_lyrics` | Whether `lyrics` can be an empty text. |
+| `max_duration` | The longest song, in seconds. A long prompt can leave room for less. |
+| `guidance_scale`, `steps` | The values of a request without them, as the model was loaded. |
+| `score_modes` | What `score_mode` can be, the first being the default. Empty for a model that writes no score, which refuses `score` too. |
 
 ## Speed and memory
 

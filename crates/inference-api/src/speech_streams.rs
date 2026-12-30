@@ -1,5 +1,5 @@
 //! Whole recordings transcribed and diarized as streams of events: a local file decoded as it reads, each window's
-//! words or each chunk's progress as the model finishes it, stoppable between them. And songs, for being stoppable.
+//! words or each chunk's progress as the model finishes it, stoppable between them. And songs, the same way.
 
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use futures::Stream;
 use inference_core::{
     AudioInput, Diarization, DiarizationOptions, DiarizationProgressHook, MAX_SPEECH_SECONDS,
-    RequestCancellation, RequestMessage, Response, SPEECH_SAMPLE_RATE, TranscriptionOptions,
-    TranscriptionProgress, TranscriptionProgressHook,
+    MusicProgressHook, RequestCancellation, RequestMessage, Response, SPEECH_SAMPLE_RATE,
+    TranscriptionOptions, TranscriptionProgress, TranscriptionProgressHook,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -202,7 +202,8 @@ pub(crate) fn diarization_events(
     }))
 }
 
-/// Writes a song as a stream of its last event alone: `done` (data: `MusicWithDetails`), `canceled` or `error`.
+/// Writes a song as a stream: a `progress` (data: `MusicProgress`) at the start, for each second written and for each
+/// step to sound, and last `done` (data: `MusicWithDetails`), `canceled` or `error`.
 /// Canceling stops it before its next token or step; dropping the stream cancels it.
 pub(crate) fn music_events(
     state: SharedInferenceRsState,
@@ -213,8 +214,12 @@ pub(crate) fn music_events(
         .resolve_alias_or_default(model)
         .map_err(|error| ApiError::from_error(&error, ApiErrorKind::InvalidRequest))?;
     request.details = true;
-    Ok(stream_of(|_, canceled| async move {
-        let song = generate_music(&state, request, Some(canceled)).await?;
+    Ok(stream_of(|events, canceled| async move {
+        let progress = MusicProgressHook(Arc::new(move |progress| {
+            let data = serde_json::to_value(progress).expect("numbers and a name");
+            let _ = events.send(event("progress", data));
+        }));
+        let song = generate_music(&state, request, Some(canceled), Some(progress)).await?;
         serde_json::from_slice(&song.bytes).map_err(|_| ApiError::internal())
     }))
 }

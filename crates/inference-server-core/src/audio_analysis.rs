@@ -11,7 +11,7 @@ use axum::{
     },
 };
 use futures::StreamExt;
-use inference_api::api_error::ApiError;
+use inference_api::{api_error::ApiError, speech_streams::SpeechStream};
 
 use crate::{
     form::{Field, invalid, multipart_payload, read_form},
@@ -168,15 +168,17 @@ pub async fn transcription_stream(
         return openai_error_response(ApiError::internal());
     };
     match engine.transcription_stream_json(&body, Some(audio)).await {
-        Ok(stream) => Sse::new(
-            stream
-                .events
-                .map(|raw| Ok::<_, Infallible>(stream_event(&raw))),
-        )
-        .keep_alive(KeepAlive::default())
-        .into_response(),
+        Ok(stream) => event_stream(stream),
         Err(error) => openai_error_response(error),
     }
+}
+
+/// An engine stream as server-sent events, with keep-alives while it is silent.
+pub(crate) fn event_stream(stream: SpeechStream) -> Response {
+    let events = stream.events;
+    Sse::new(events.map(|raw| Ok::<_, Infallible>(stream_event(&raw))))
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 // an engine stream's `{"event": name, "data": ...}` as the SSE event `name` carrying `data`

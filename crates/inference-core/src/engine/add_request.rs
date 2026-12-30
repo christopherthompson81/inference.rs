@@ -257,9 +257,11 @@ impl MessageExtras {
                 extras.seq_step_type = SeqStepType::OneShot;
                 extras.one_shot = Some(OneShotParams::Speech(options.clone()));
             }
-            RequestMessage::MusicGeneration { options, .. } => {
+            RequestMessage::MusicGeneration {
+                options, progress, ..
+            } => {
                 extras.seq_step_type = SeqStepType::OneShot;
-                extras.one_shot = Some(OneShotParams::Music(options.clone()));
+                extras.one_shot = Some(OneShotParams::Music(options.clone(), progress.clone()));
             }
             RequestMessage::Transcription {
                 audio,

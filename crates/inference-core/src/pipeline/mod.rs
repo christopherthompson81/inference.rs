@@ -2044,6 +2044,11 @@ pub trait Pipeline:
         None
     }
 
+    /// What a music model takes in a request; `None` for any other model.
+    fn music_capabilities(&self) -> Option<crate::MusicCapabilities> {
+        None
+    }
+
     /// Rejects image parameters this model refuses, as [`Pipeline::validate_speech_options`] does for speech.
     fn validate_image_params(&self, _params: &DiffusionGenerationParams) -> Result<(), String> {
         Ok(())

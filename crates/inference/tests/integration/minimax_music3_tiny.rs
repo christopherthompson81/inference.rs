@@ -1,12 +1,11 @@
 //! A tiny MiniMax-Music3 in the published layout with the weights the script drew, against diffusers: each part alone and
 //! whole songs from the same noise (scripts/minimax_music3_reference.py regenerates the fixture).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use futures::StreamExt;
 use inference::{
     AudioResponseFormat, ModelBuilder, MusicFinishReason, MusicGenerationRequest, MusicScoreMode,
     SpeechGenerationSpec, SpeechLoaderType, SpeechModelBuilder,
@@ -17,7 +16,7 @@ use inference_models_speech::minimax_music3::{
     CONFIG, FRAMES_PER_SECOND, MiniMaxMusic3, MiniMaxMusic3Sampling, PARTS, Solve, SongReader,
     TOKENIZER, clean_caption, normalize_lyrics, unasked,
 };
-use inference_models_speech::{MUSIC_STOPPED, MusicOptions};
+use inference_models_speech::{MUSIC_STOPPED, MusicOptions, MusicProgress, Watch};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use inference_tensor::quantized::GgmlDType;
 use inference_tensor::{DType, Device, Tensor, safetensors};
@@ -26,6 +25,7 @@ use rand_isaac::Isaac64Rng;
 
 use crate::{
     lfm2_bidirectional_tiny::devices,
+    music_report,
     speech_drawn::{Checks, Weight, drawn, noise, values},
 };
 
@@ -378,7 +378,7 @@ fn songs_off(model: &MiniMaxMusic3, golden: &Golden, checks: &mut Checks) -> any
         };
         let frames = if model.device().is_cpu() {
             let rng = &mut Isaac64Rng::seed_from_u64(0);
-            let written = model.write(&prompt, &sampling, rng, &|| false)?;
+            let written = model.write(&prompt, &sampling, rng, &Watch::stopping(&|| false))?;
             assert_eq!(written.codes, said.codes, "{what}");
             assert_eq!(written.cut, said.cut, "{what}");
             written.frames
@@ -388,7 +388,7 @@ fn songs_off(model: &MiniMaxMusic3, golden: &Golden, checks: &mut Checks) -> any
         let how = Solve {
             steps: said.steps,
             guidance: said.guidance,
-            stopped: &|| false,
+            watch: &Watch::stopping(&|| false),
         };
         let windows = model.latents(&frames, &mut normal(said.seed), &how)?;
         let lens = windows.iter().map(|xs| xs.dim(1));
@@ -397,7 +397,7 @@ fn songs_off(model: &MiniMaxMusic3, golden: &Golden, checks: &mut Checks) -> any
         let latents = values(&Tensor::cat(&windows, 1)?)?;
         let stride = golden.strides.latents;
         checks.values(&format!("{what} latents"), &latents, stride, &said.latents)?;
-        let samples = model.play(&windows, &|| false)?;
+        let samples = model.play(&windows, &Watch::stopping(&|| false))?;
         assert_eq!(samples.len(), said.len, "{what}");
         let stride = golden.strides.samples;
         checks.values(&format!("{what} audio"), &samples, stride, &said.samples)?;
@@ -476,7 +476,12 @@ fn a_song_stops_wherever_it_is_asked_to() -> anyhow::Result<()> {
             asked.set(asked.get() + 1);
             asked.get() > stop_at
         };
-        model.generate(&golden.captions[0], &options, &sampling, &stopped)
+        model.generate(
+            &golden.captions[0],
+            &options,
+            &sampling,
+            &Watch::stopping(&stopped),
+        )
     };
     let whole = generate(usize::MAX)?;
     assert!(whole.pcm.iter().any(|x| *x != 0.0));
@@ -489,6 +494,20 @@ fn a_song_stops_wherever_it_is_asked_to() -> anyhow::Result<()> {
         assert_eq!(err.to_string(), MUSIC_STOPPED);
         assert_eq!(asked.get(), stop_at + 1);
     }
+
+    // told of at the start, each second and the end, then of each step and window
+    let told = RefCell::new(Vec::new());
+    let tell = |progress| told.borrow_mut().push(progress);
+    let watch = Watch::new(&|| false, &tell);
+    model.generate(&golden.captions[0], &options, &sampling, &watch)?;
+    let seconds = (0..=8).map(f64::from).chain([8.04]);
+    let written = seconds.map(|seconds_written| MusicProgress::Writing { seconds_written });
+    let total = 2 * (steps + 1);
+    let rendered = (0..=total).map(|done| MusicProgress::Rendering { done, total });
+    assert_eq!(
+        told.into_inner(),
+        written.chain(rendered).collect::<Vec<_>>()
+    );
     Ok(())
 }
 
@@ -516,6 +535,14 @@ async fn it_is_detected_and_sings_through_the_engine() -> anyhow::Result<()> {
     let model = ModelBuilder::new(&*path).with_force_cpu().build().await?;
     let listed = model.models()?;
     assert_eq!(listed.data[0].category, Some(ModelCategory::Music));
+
+    music_report::tells_how_far(&model, &asked(&golden, 4), 0.16).await?;
+    let takes = music_report::keeps_its_word(&model, asked(&golden, 4)).await?;
+    let default = MiniMaxMusic3Sampling::default();
+    assert_eq!(
+        (takes.name.as_str(), takes.steps),
+        ("MiniMax-Music3", default.steps)
+    );
 
     // the shortest song there is, then one of a few frames
     for (frames, latents) in [(1, 3), (4, 13)] {
@@ -654,13 +681,9 @@ async fn a_dropped_or_canceled_song_leaves_the_engine_to_the_next() -> anyhow::R
     assert!(dropped.is_err(), "the song ended");
     assert!(!next().await?.bytes.is_empty());
 
-    let body = serde_json::to_vec(&long)?;
-    let mut song = model.music_generation_stream_json(&body).await?;
-    let early = tokio::time::timeout(Duration::from_secs(1), song.events.next()).await;
-    assert!(early.is_err(), "the song ended: {early:?}");
+    let mut song = tokio::time::timeout(PATIENCE, music_report::rendering(&model, &long)).await??;
     song.cancellation.cancel();
-    let last = tokio::time::timeout(PATIENCE, song.events.next()).await?;
-    let last: serde_json::Value = serde_json::from_str(&last.expect("a last event"))?;
+    let last = tokio::time::timeout(PATIENCE, music_report::last(&mut song)).await??;
     assert_eq!(last["event"], "canceled", "{last}");
     assert!(!next().await?.bytes.is_empty());
     Ok(())

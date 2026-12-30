@@ -72,7 +72,10 @@ pub struct DecisionInput {
 pub enum OneShotParams {
     Diffusion(DiffusionGenerationParams),
     Speech(SpeechOptions),
-    Music(inference_models_speech::MusicOptions),
+    Music(
+        inference_models_speech::MusicOptions,
+        Option<crate::MusicProgressHook>,
+    ),
     Transcription(
         inference_models_speech::TranscriptionOptions,
         Option<crate::TranscriptionProgressHook>,
@@ -1878,7 +1881,14 @@ impl Sequence {
 
     pub fn music_options(&self) -> Option<&inference_models_speech::MusicOptions> {
         match &self.one_shot {
-            Some(OneShotParams::Music(options)) => Some(options),
+            Some(OneShotParams::Music(options, _)) => Some(options),
+            _ => None,
+        }
+    }
+
+    pub fn music_progress(&self) -> Option<&crate::MusicProgressHook> {
+        match &self.one_shot {
+            Some(OneShotParams::Music(_, progress)) => progress.as_ref(),
             _ => None,
         }
     }

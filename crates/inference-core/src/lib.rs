@@ -232,9 +232,10 @@ pub use inference_mcp::{
 };
 pub use inference_mcp::{McpClient, McpClientConfig, McpServerConfig, McpServerSource};
 pub use inference_models_speech::{
-    GeneratedMusic, Lfm2AudioSampling, MUSIC_STOPPED, MusicOptions, OptionUse, ProgressFn,
-    ScoreMode, SpeechCapabilities, SpeechGenerationConfig, SpeechOptions, SpeechReference,
-    TimedText, Transcription, TranscriptionOptions, TranscriptionProgress,
+    GeneratedMusic, Lfm2AudioSampling, MUSIC_STOPPED, MusicCapabilities, MusicOptions,
+    MusicProgress, OptionUse, ProgressFn, ScoreMode, SpeechCapabilities, SpeechGenerationConfig,
+    SpeechOptions, SpeechReference, TimedText, Transcription, TranscriptionOptions,
+    TranscriptionProgress,
     diarization::{Diarization, DiarizationOptions, SpeakerSegment},
     parakeet::{PRESETS as ASR_QUANT_PRESETS, QuantPolicy as AsrQuantPolicy},
     qwen3_tts::Sampling as Qwen3TtsSampling,
@@ -301,12 +302,12 @@ pub use request::{
     ControlVectorRequest, DetokenizationRequest, DiarizationProgressHook, EmbeddingPart,
     FINISH_REASON_CANCELED, FINISH_REASON_LENGTH, HearAudioOp, HearAudioRequest, HeardAudio,
     ImageGenerationResponseFormat, JointDecisionRequest, LlguidanceGrammar, MessageContent,
-    NormalRequest, PagedCacheLayersRequest, PagedCacheLayersState, ReasoningEffort,
-    RequantizeRequest, Request, RequestCancellation, RequestMessage, SearchContextSize,
-    TeacherForcing, TokenizationRequest, TokenizedText, TranscriptionProgressHook,
-    TranscriptionStreamOp, TranscriptionStreamRequest, TranscriptionStreamUpdate,
-    WebSearchContentType, WebSearchFilters, WebSearchImageSettings, WebSearchOptions,
-    WebSearchReturnTokenBudget, WebSearchUserLocation, WordTimestampsRequest,
+    MusicProgressHook, NormalRequest, PagedCacheLayersRequest, PagedCacheLayersState,
+    ReasoningEffort, RequantizeRequest, Request, RequestCancellation, RequestMessage,
+    SearchContextSize, TeacherForcing, TokenizationRequest, TokenizedText,
+    TranscriptionProgressHook, TranscriptionStreamOp, TranscriptionStreamRequest,
+    TranscriptionStreamUpdate, WebSearchContentType, WebSearchFilters, WebSearchImageSettings,
+    WebSearchOptions, WebSearchReturnTokenBudget, WebSearchUserLocation, WordTimestampsRequest,
     resolve_reasoning_controls,
 };
 pub use response::*;

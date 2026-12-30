@@ -6,9 +6,9 @@ use inference_core::{
     AudioInput, Diarization, DiarizationOptions, DiffusionGenerationParams, ImageChoice,
     ImageGenerationResponse, ImageGenerationResponseFormat, InferenceRs, LANGUAGE_ID_MAX_SECONDS,
     LanguageIdentification, MAX_REFERENCE_IMAGES, MAX_SPEECH_RATE, MAX_SPEECH_SECONDS,
-    MusicOptions, NormalRequest, ReferenceImages, Request, RequestCancellation, RequestMessage,
-    Response, SamplingParams, ScoreMode, SegmentOptions, SpeakerSegment, SpeechOptions,
-    SpeechReference, TimedText, Transcription, TranscriptionOptions, VoiceActivity,
+    MusicOptions, MusicProgressHook, NormalRequest, ReferenceImages, Request, RequestCancellation,
+    RequestMessage, Response, SamplingParams, ScoreMode, SegmentOptions, SpeakerSegment,
+    SpeechOptions, SpeechReference, TimedText, Transcription, TranscriptionOptions, VoiceActivity,
     WordTimestampsRequest, speech_utils,
 };
 
@@ -405,14 +405,16 @@ pub(crate) fn generate_music<'a>(
     state: &'a SharedInferenceRsState,
     request: MusicGenerationRequest,
     cancellation: Option<RequestCancellation>,
+    progress: Option<MusicProgressHook>,
 ) -> BoxFuture<'a, Result<MusicAudio, ApiError>> {
-    Box::pin(generate_music_inner(state, request, cancellation))
+    Box::pin(generate_music_inner(state, request, cancellation, progress))
 }
 
 async fn generate_music_inner(
     state: &SharedInferenceRsState,
     request: MusicGenerationRequest,
     cancellation: Option<RequestCancellation>,
+    progress: Option<MusicProgressHook>,
 ) -> Result<MusicAudio, ApiError> {
     let format = request.response_format;
     check_audio_format(format)?;
@@ -444,6 +446,7 @@ async fn generate_music_inner(
             }),
             score: request.score,
         },
+        progress,
     };
     let sampling = SamplingParams::deterministic();
     let Response::Music(song) =

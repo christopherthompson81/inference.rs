@@ -7,9 +7,8 @@ use inference_tensor::{DType, Device, Tensor};
 
 use super::config::VaeConfig;
 use super::{CONFIG, WEIGHTS};
-use crate::Stopped;
+use crate::Watch;
 use crate::dac::{Decoder, DecoderShape, Layout};
-use crate::music::unless;
 
 // latents decoded at once
 const TILE: usize = 256;
@@ -55,7 +54,7 @@ impl AudioVae {
     }
 
     /// The samples of `latents` `(1, frames, latent)`, each channel's in turn, decoded `tile` frames at once.
-    fn tiled(&self, latents: &Tensor, tile: usize, stopped: Stopped) -> anyhow::Result<Vec<f32>> {
+    fn tiled(&self, latents: &Tensor, tile: usize, watch: &Watch) -> anyhow::Result<Vec<f32>> {
         let latents = latents
             .to_dtype(DType::F32)?
             .transpose(1, 2)?
@@ -65,7 +64,7 @@ impl AudioVae {
         let total = self.samples(frames);
         let mut samples = Vec::with_capacity(total * self.out_channels());
         for start in (0..frames).step_by(tile) {
-            unless(stopped)?;
+            watch.go_on()?;
             let end = (start + tile).min(frames);
             let (left, right) = (start.saturating_sub(halo), (end + halo).min(frames));
             let around = latents.narrow(2, left, right - left)?.contiguous()?;
@@ -73,11 +72,17 @@ impl AudioVae {
             let len = (end * hop).min(total) - start * hop;
             let spoken = spoken.narrow(2, (start - left) * hop, len)?;
             samples.extend(spoken.transpose(1, 2)?.flatten_all()?.to_vec1::<f32>()?);
+            watch.rendered();
         }
         Ok(samples)
     }
 
-    pub fn decode(&self, latents: &Tensor, stopped: Stopped) -> anyhow::Result<Vec<f32>> {
-        self.tiled(latents, TILE, stopped)
+    /// The steps `decode` takes for so many latents.
+    pub(super) fn steps(frames: usize) -> usize {
+        frames.div_ceil(TILE)
+    }
+
+    pub fn decode(&self, latents: &Tensor, watch: &Watch) -> anyhow::Result<Vec<f32>> {
+        self.tiled(latents, TILE, watch)
     }
 }
