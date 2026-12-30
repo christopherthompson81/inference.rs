@@ -38,14 +38,21 @@ The chat panel provides:
 - Tool approval cards when approval mode is `ask`.
 - [Spoken replies](#spoken-replies) from a model that speaks, such as LFM3-Audio.
 - Multimodal attachments when the loaded model supports images, audio, or video; an attached audio file reaches the model as an `audio_url` part.
+- [Recorded messages](#recorded-messages) to a model that takes audio.
 
 ### Spoken replies
 
 A model that [speaks its replies](/guides/models/use-speech-models/#spoken-chat-replies) adds a speaker button beside **Send**. With it on, a reply plays while it streams, its words are the message, and the audio stays with the chat to play again. **Stop speaking** silences a reply without ending it. The prompt these models were trained to speak with goes ahead of your system prompt, and the tools are off, since the server takes none beside audio.
 
+### Recorded messages
+
+With a model that takes audio, **Record a message** is under the message box. **Stop recording** attaches the recording, to send with text or files; **Send** while recording stops and sends it at once. The recording stays with the chat like an attached clip, and starting one silences a spoken reply. If you leave the Chat tab, the recording stops, and is still attached when you come back.
+
+A model that takes [audio buffers](/guides/models/use-speech-models/#audio-buffers), such as Fish Audio Realtime, encodes the recording while you talk. Any other model gets the clip whole when you send it, as does a browser that records at a rate other than the model's.
+
 ### Recording from the microphone
 
-**Record** in Speech to text and **Record a clip** in Text to speech use the browser's microphone, with its level shown. A recording stops when you press the button again, leave the tab or unplug the microphone. One made in Speech to text is kept in the history before it is transcribed, even with no model loaded.
+**Record a message** in Chat, **Record** in Speech to text and **Record a clip** in Text to speech use the browser's microphone, with its level shown. A recording stops when you press the button again, leave the tab or unplug the microphone. One made in Speech to text is kept in the history before it is transcribed, even with no model loaded.
 
 Browsers give a page the microphone only over https and at `localhost`, so the UI opened at another machine's plain `http://` address says that recording is off. Put https in front of the server, or forward its port and open it at `localhost`:
 

@@ -1,4 +1,5 @@
 import { authedFetch } from "./auth";
+import { lineEndings } from "./lineEndings";
 
 /** One OpenAI chat message as a Code session stores it. */
 /** A content part of a message that shows the model images. */
@@ -215,11 +216,12 @@ async function readEvents(res: Response, onEvent: (event: CodeEvent) => void): P
   const reader = res.body?.getReader();
   if (!reader) throw new Error("no response body");
   const decoder = new TextDecoder();
+  const lf = lineEndings();
   let buffer = "";
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+    buffer += lf(decoder.decode(value, { stream: true }));
     let end;
     while ((end = buffer.indexOf("\n\n")) >= 0) {
       const event = buffer.slice(0, end);
