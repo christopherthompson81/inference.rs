@@ -23,6 +23,7 @@ pub mod conv;
 mod convert;
 pub mod cpu;
 pub mod cpu_backend;
+pub mod cpu_fallback;
 #[cfg(unix)]
 mod cpu_lease;
 // lock-file slots need `flock`; elsewhere every op takes the workers it asks for

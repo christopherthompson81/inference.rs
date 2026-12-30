@@ -363,12 +363,15 @@ impl Pipeline for DiffusionPipeline {
             let (_b, c, h, w) = img.dims4()?;
             for b_img in img.chunk(img.dim(0)?, 0)? {
                 let flattened = b_img.squeeze(0)?.permute((1, 2, 0))?.flatten_all()?;
+                let flattened = inference_tensor::cpu_fallback::ForwardScope::outside(|| {
+                    flattened.to_vec1::<u8>()
+                })?;
                 if c != 3 {
                     inference_tensor::bail!("Expected 3 channels in image output");
                 }
                 #[allow(clippy::cast_possible_truncation)]
                 images.push(DynamicImage::ImageRgb8(
-                    RgbImage::from_raw(w as u32, h as u32, flattened.to_vec1::<u8>()?).ok_or(
+                    RgbImage::from_raw(w as u32, h as u32, flattened).ok_or(
                         inference_tensor::Error::Msg("RgbImage has invalid capacity.".to_string()),
                     )?,
                 ));

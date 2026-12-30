@@ -19,7 +19,7 @@ use inference_quant::dequantize_rows;
 use inference_quant::requantize::{
     DEFAULT_GPTQ_DAMP, Quantizer, RequantizePlan, requantize_source, writable_type,
 };
-use inference_tensor::op_matrix::{Case, Entry, Inputs, check_gaps, sweep};
+use inference_tensor::op_matrix::{Case, Entry, Inputs, check_gaps, sweep_models};
 use inference_tensor::quantized::cpu_exact;
 use inference_tensor::quantized::gguf_file::Header;
 use inference_tensor::{DType, Device, Tensor};
@@ -861,7 +861,7 @@ fn check(device: &Device, backend: &str) {
 fn check_drafters(device: &Device, backend: &str, rt: &Arc<tokio::runtime::Runtime>) {
     let (plain_cases, drafter_cases) = drafter_case_pairs(rt);
     let drafters = if updating_limits() {
-        let drafter_baseline = sweep(&Device::Cpu, &plain_cases);
+        let drafter_baseline = sweep_models(&Device::Cpu, &plain_cases);
         let drafters = with_baseline(drafter_cases, &drafter_baseline);
         write_limits(&drafters, "drafters");
         drafters
@@ -875,7 +875,7 @@ fn check_drafters(device: &Device, backend: &str, rt: &Arc<tokio::runtime::Runti
         )
     };
     check_gaps(
-        &sweep(device, &drafters),
+        &sweep_models(device, &drafters),
         &gap_list(&format!("{backend}-drafters")),
     );
 }

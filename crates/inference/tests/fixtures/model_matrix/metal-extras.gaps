@@ -1,2 +1,7 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-
+granite_moe f32 cpu:granite::forward,granite::grouped_routes
+granite_moe bf16 cpu:granite::forward,granite::grouped_routes
+granite_moe f16 cpu:granite::forward,granite::grouped_routes
+nemotron_omni f32 cpu:media::place_token_features,ungated::forward_grouped
+nemotron_omni bf16 cpu:media::place_token_features,ungated::forward_grouped
+nemotron_omni f16 cpu:media::place_token_features,ungated::forward_grouped

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use inference_nn::prompt_text::{PromptPiece, encode_prompt_pieces};
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
+use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::{DType, Device, Tensor};
 use rand::SeedableRng;
 use rand_isaac::Isaac64Rng;
@@ -573,7 +574,8 @@ impl Qwen3Tts {
     }
 
     fn logits_vec(logits: &Tensor) -> inference_tensor::Result<Vec<f32>> {
-        logits.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()
+        let logits = logits.flatten_all()?.to_dtype(DType::F32)?;
+        ForwardScope::outside(|| logits.to_vec1::<f32>())
     }
 
     /// The frames' codes `(frames, groups)`, row-major.

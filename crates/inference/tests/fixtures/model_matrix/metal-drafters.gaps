@@ -1,2 +1,13 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-
+eagle3_llama f32 cpu:sampler::sample_topk_on_device_metal
+eagle3_llama bf16 cpu:sampler::sample_topk_on_device_metal
+eagle3_llama f16 cpu:sampler::sample_topk_on_device_metal
+eagle3_llama_gguf f32 cpu:sampler::sample_topk_on_device_metal
+eagle3_llama_gguf bf16 cpu:sampler::sample_topk_on_device_metal
+eagle3_llama_gguf f16 cpu:sampler::sample_topk_on_device_metal
+qwen3_5_builtin_mtp f32 cpu:sampler::sample_topk_on_device_metal,speculative::capture_view
+qwen3_5_builtin_mtp bf16 cpu:sampler::sample_topk_on_device_metal,speculative::capture_view
+qwen3_5_builtin_mtp f16 cpu:sampler::sample_topk_on_device_metal,speculative::capture_view
+dflash2_glimmer f32 cpu:dflash::host_candidates,dflash::topk_rows
+dflash2_glimmer bf16 cpu:dflash::host_candidates,dflash::topk_rows
+dflash2_glimmer f16 cpu:dflash::host_candidates,dflash::topk_rows

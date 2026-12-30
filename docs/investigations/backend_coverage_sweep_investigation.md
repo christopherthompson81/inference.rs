@@ -1481,3 +1481,20 @@ Results:
 
 Remaining ~1.5-2.2 us on `Q4_K` (1.09-1.13x CUDA) is the residual cost of per-subgroup shared staging (`sh_a`/`sh_b` +
 `coopMatLoad`, since SPIR-V cannot pass packed `uint32`s directly to `mma.m16n8k32` without element-wise `bitfieldExtract`).
+
+## Run 56 - 2026-12-30: Metal's host work in the gap lists (#1896)
+
+Metal has no fallback dispatch to count: an op without a kernel reads its inputs back, computes and uploads. Every such
+read goes through `MetalStorage::to_cpu`, so that one place counts them, into the map Vulkan's fallbacks use
+(`inference_tensor::cpu_fallback`, which `vulkan` re-exports). A gap line has the same form, `cpu:<module>::<function>`,
+named after the function that asked for the read (from a backtrace, taken only while a matrix runs).
+
+- A read counts while its thread is in a `ForwardScope`: an engine step (`InFlight` holds one), a drafter's proposal, an
+  op case, or what a model case wraps in `Inputs::forward`. Loading, input processing, the sampler and the harness's own
+  comparison are outside it.
+- Speech, transcription and image models run their whole generation loop in one engine step. Where such a loop reads
+  what its model answered (a token to sample, the samples of a clip), the read is wrapped in `ForwardScope::outside`.
+- `sweep` takes a case's whole run as the op, `sweep_models` only the forwards in it.
+- The table prints each function's reads (`x140`), and `INFERENCE_VULKAN_TRACE_FALLBACKS=1` the callers of the first.
+- Not counted: reads on a thread a forward spawns (no Metal forward in the matrices makes any), a wait for the GPU
+  without a read, and CUDA, whose lists stay as they are.

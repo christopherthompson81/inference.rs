@@ -142,7 +142,7 @@ fn run_doclayout_yolo(ckpt: &HashMap<String, Tensor>, i: &Inputs) -> Result<Tens
     let vb = VarBuilder::from_tensors(tensors, dtype, &dev);
     let model = DocLayoutYolo::new(vb)?;
     let input = seeded_unit_input(&[1, 3, 96, 64], 0xD101, dtype, &dev)?;
-    let out = model.forward(&input)?;
+    let out = i.forward(|| model.forward(&input))?;
     let boxes = out.boxes.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
     let scores = out.scores.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
     Tensor::cat(&[&boxes, &scores], 1)?.squeeze(0)
@@ -197,7 +197,7 @@ fn run_pp_doclayout_v3(i: &Inputs) -> Result<Tensor> {
     let vb = VarBuilder::from_backend(Box::new(SeededWeights::default()), dtype, dev.clone());
     let model = PPDocLayoutV3::new(tiny_v3_config(), (LAYOUT_INPUT, LAYOUT_INPUT), vb)?;
     let px = seeded_unit_input(&[1, 3, LAYOUT_INPUT, LAYOUT_INPUT], 0xD102, dtype, &dev)?;
-    let (out, inter) = model.forward_with_intermediates(&px)?;
+    let (out, inter) = i.forward(|| model.forward_with_intermediates(&px))?;
     let q = out.logits.dim(1)?;
     let perm = align_by_source(&inter.query_sources.to_device(&Device::Cpu)?, q)?;
     let logits = out
@@ -261,7 +261,7 @@ fn run_pp_doclayout_v4(i: &Inputs) -> Result<Tensor> {
     let vb = VarBuilder::from_backend(Box::new(SeededWeights::default()), dtype, dev.clone());
     let model = PPDocLayoutV4::new(tiny_v4_config(), (LAYOUT_INPUT, LAYOUT_INPUT), vb)?;
     let px = seeded_unit_input(&[1, 3, LAYOUT_INPUT, LAYOUT_INPUT], 0xD103, dtype, &dev)?;
-    let (out, inter) = model.forward_with_intermediates(&px)?;
+    let (out, inter) = i.forward(|| model.forward_with_intermediates(&px))?;
     let q = out.logits.dim(1)?;
     let perm = align_by_source(&inter.query_sources.to_device(&Device::Cpu)?, q)?;
     let logits = out
@@ -291,7 +291,7 @@ fn run_msda(i: &Inputs) -> Result<Tensor> {
     let loc = seeded_unit_input(&[1, 8, 4, 2, 4, 2], 0xD105, dtype, &dev)?;
     let raw_attn = seeded_input(&[1, 8, 4, 8], 0xD106, dtype, &dev)?;
     let attn = inference_tensor::nn::ops::softmax_last_dim(&raw_attn)?.reshape((1, 8, 4, 2, 4))?;
-    ms_deform_attn_for_device(&value, &loc, &attn, &shapes)?
+    i.forward(|| ms_deform_attn_for_device(&value, &loc, &attn, &shapes))?
         .to_dtype(DType::F32)?
         .to_device(&Device::Cpu)?
         .squeeze(0)

@@ -1,2 +1,10 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-
+silero_vad f32 cpu:silero::encode
+silero_vad bf16 cpu:silero::encode
+silero_vad f16 cpu:silero::encode
+kokoro_tts f32 cpu:istftnet::forward,prosody::durations
+kokoro_tts bf16 cpu:istftnet::forward,prosody::durations
+kokoro_tts f16 cpu:istftnet::forward,prosody::durations
+kokoro_gguf f32 cpu:istftnet::forward,prosody::durations
+kokoro_gguf bf16 cpu:istftnet::forward,prosody::durations
+kokoro_gguf f16 cpu:istftnet::forward,prosody::durations

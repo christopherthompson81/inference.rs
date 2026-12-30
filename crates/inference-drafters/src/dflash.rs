@@ -19,6 +19,7 @@ use inference_quant::{
     IsqType, NVFP4_BLOCK_SIZE, QuantMethod, QuantMethodConfig, QuantizeOntoGuard,
     ShardedVarBuilder, UnquantLinear,
 };
+use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::{D, DType, Device, IndexOp, Module, Result, Tensor};
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 use inference_tensor::{Var, cuda_backend::cudarc::driver::CudaStream};
@@ -6328,7 +6329,7 @@ impl DFlashDraftModel {
                 if picks.device().is_cuda() {
                     return Ok(DFlashProposalBatch::DeviceTokens(picks.contiguous()?));
                 }
-                picks.to_vec2::<u32>()?
+                ForwardScope::outside(|| picks.to_vec2::<u32>())?
             }
         };
         Ok(DFlashProposalBatch::Tokens(tokens_per_seq))
@@ -6389,7 +6390,8 @@ impl DFlashDraftModel {
             norm: &self.norm,
             lm_head: &**lm_head,
         })?;
-        Ok(DFlashProposalBatch::Tokens(tokens.to_vec2::<u32>()?))
+        let tokens = ForwardScope::outside(|| tokens.to_vec2::<u32>())?;
+        Ok(DFlashProposalBatch::Tokens(tokens))
     }
 
     /// Greedy drafts `[batch, drafts]` without a selector: DSpark chains its Markov bias, DFlash takes the argmax.

@@ -1,2 +1,4 @@
 # case dtype gaps (error, off, cpu:ops, widened:kernels); written with INFERENCE_OP_MATRIX_UPDATE=1
-
+embedding_gemma2_media f32 cpu:ops::nonzero
+embedding_gemma2_media bf16 cpu:ops::nonzero
+embedding_gemma2_media f16 cpu:ops::nonzero

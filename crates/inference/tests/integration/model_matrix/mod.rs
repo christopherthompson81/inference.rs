@@ -1,7 +1,7 @@
 //! The op matrix (`inference_tensor::op_matrix`) over whole models: each architecture's tiny random-weight checkpoint
 //! loaded on a backend in F32, BF16 and F16, scoring one prompt through a prefill (row 0) and through decode steps from
 //! `DECODE_FROM` (row 1), against the CPU's F32 scores. On Vulkan the entries also list the kernels a real model
-//! dispatched and the ops it ran on the host.
+//! dispatched and the ops it ran on the host, and on Metal the functions that read the GPU back during a forward.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -13,7 +13,7 @@ use inference::{
 };
 use inference_tensor::op_matrix::{
     Case, Entry, Inputs, LIMITS_UPDATE_ENV, apply_tolerances, check_gaps, cpu_gemm_sums_in_f16,
-    sweep,
+    sweep_models,
 };
 use inference_tensor::quantized::cpu_exact;
 use inference_tensor::{DType, Device, Tensor};
@@ -358,17 +358,17 @@ pub(super) fn check_matrix(
     gap_name: &str,
 ) {
     let entries = if updating_limits() {
-        let baseline = sweep(&Device::Cpu, &cases);
+        let baseline = sweep_models(&Device::Cpu, &cases);
         let held = with_baseline(cases, &baseline);
         write_limits(&held, suite);
         if device.is_cpu() {
             apply_tolerances(baseline, &held)
         } else {
-            sweep(device, &held)
+            sweep_models(device, &held)
         }
     } else {
         let held = held_to_limits(device, cases, with_baseline, suite, str::to_string);
-        sweep(device, &held)
+        sweep_models(device, &held)
     };
     check_gaps(&entries, &gap_list(gap_name));
 }
@@ -564,14 +564,14 @@ fn check(device: &Device, backend: &str) {
     let (eager_cases, paged_cases) = case_pairs(&rt);
     let paged_supported = inference_nn::utils::paged_attn_supported_on(device);
     let (eager_entries, paged) = if updating_limits() {
-        let baseline = sweep(&Device::Cpu, &eager_cases);
+        let baseline = sweep_models(&Device::Cpu, &eager_cases);
         let eager = with_baseline(eager_cases, &baseline);
         write_limits(&eager, "model");
         let paged = paged_supported.then(|| with_baseline(paged_cases, &baseline));
         let eager_entries = if device.is_cpu() {
             apply_tolerances(baseline, &eager)
         } else {
-            sweep(device, &eager)
+            sweep_models(device, &eager)
         };
         (eager_entries, paged)
     } else {
@@ -582,12 +582,12 @@ fn check(device: &Device, backend: &str) {
                 format!("{model}_eager")
             })
         });
-        (sweep(device, &eager), paged)
+        (sweep_models(device, &eager), paged)
     };
     check_gaps(&eager_entries, &gap_list(backend));
     if let Some(paged) = paged {
         check_gaps(
-            &sweep(device, &paged),
+            &sweep_models(device, &paged),
             &gap_list(&format!("{backend}-paged")),
         );
     }

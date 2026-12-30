@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use inference_audio::nemo::{NemoFeatureReader, NemoMel, NemoMelConfig};
 use inference_quant::QuantMethod;
+use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::nn::{LayerNorm, Linear, Module, VarBuilder, layer_norm, linear, ops};
 use inference_tensor::{D, DType, Device, Error, Result, Tensor};
 
@@ -774,8 +775,8 @@ impl Nemotron3Diarizer {
             let probs = ops::sigmoid(&logits.to_dtype(DType::F32)?)?
                 .reshape((logits.dim(0)? / factor, factor, self.num_speakers()))?
                 .mean(1)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
+                .flatten_all()?;
+            let probs = ForwardScope::outside(|| probs.to_vec1::<f32>())?;
             cache.update(&input.squeeze(0)?, &probs, 0, frames_here)?;
             out.push(logits.narrow(0, cached_len * factor, frames_here * factor)?);
             super::chunk_done(
@@ -813,10 +814,8 @@ impl Nemotron3Diarizer {
         let logits = self
             .logits_reporting(&mut features, progress)?
             .narrow(0, 0, frames)?;
-        let probabilities = ops::sigmoid(&logits)?
-            .to_dtype(DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
+        let probabilities = ops::sigmoid(&logits)?.to_dtype(DType::F32)?.flatten_all()?;
+        let probabilities = ForwardScope::outside(|| probabilities.to_vec1::<f32>())?;
         let s = self.num_speakers();
         let segments = speaker_segments(
             &probabilities,

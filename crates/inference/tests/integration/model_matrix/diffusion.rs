@@ -164,7 +164,7 @@ fn run_flux_autoencoder(i: &Inputs) -> inference_tensor::Result<Tensor> {
     let vb = ShardedSafeTensors::wrap(NarrowPosterior(cfg.latent_channels), dtype, dev.clone());
     let ae = AutoEncoder::new(&cfg, vb)?;
     let x = seeded_input(&[1, 3, 16, 16], 0xF101, dtype, &dev)?;
-    ae.forward(&x)?
+    i.forward(|| ae.forward(&x))?
         .to_dtype(DType::F32)?
         .to_device(&Device::Cpu)?
         .reshape((3, 256))
@@ -190,7 +190,7 @@ fn run_wan_image_encoder(i: &Inputs) -> inference_tensor::Result<Tensor> {
     let vb = ShardedSafeTensors::wrap(SeededWeights::default(), dtype, dev.clone());
     let enc = WanImageEncoder::new(vb, &cfg, dtype)?;
     let px = seeded_input(&[1, 3, 16, 16], 0xF102, DType::F32, &dev)?;
-    let out = enc.forward(&px)?.to_device(&Device::Cpu)?;
+    let out = i.forward(|| enc.forward(&px))?.to_device(&Device::Cpu)?;
     let (_, tokens, hidden) = out.dims3()?;
     out.reshape((tokens, hidden))
 }
@@ -276,8 +276,7 @@ fn run_wan_transformer(i: &Inputs) -> inference_tensor::Result<Tensor> {
         reference_latent: Some(&ref_latent),
         ref_index: &[0],
     };
-    model
-        .forward(&inputs, &cond)?
+    i.forward(|| model.forward(&inputs, &cond))?
         .to_dtype(DType::F32)?
         .to_device(&Device::Cpu)?
         .reshape((16, f * h * w))

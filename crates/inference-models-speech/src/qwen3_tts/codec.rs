@@ -3,6 +3,7 @@
 
 use inference_nn::layers::RmsNorm;
 use inference_quant::ShardedVarBuilder;
+use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::nn::{LayerNorm, Linear, Module};
 use inference_tensor::{DType, Device, Result, Tensor};
 
@@ -312,11 +313,10 @@ impl CodecDecoder {
             let wav =
                 self.decode_chunk(&codes.narrow(1, start - context, end - start + context)?)?;
             let skip = context * self.upsample_rate;
-            out.extend(
-                wav.narrow(0, skip, wav.dim(0)? - skip)?
-                    .to_dtype(DType::F32)?
-                    .to_vec1::<f32>()?,
-            );
+            let wav = wav
+                .narrow(0, skip, wav.dim(0)? - skip)?
+                .to_dtype(DType::F32)?;
+            out.extend(ForwardScope::outside(|| wav.to_vec1::<f32>())?);
             start = end;
         }
         Ok(out)

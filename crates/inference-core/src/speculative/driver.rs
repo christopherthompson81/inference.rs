@@ -148,6 +148,7 @@ pub trait SpeculativePipelineExt: Pipeline {
         &mut self,
         ctx: SpeculativeProposeBatchCtx<'_>,
     ) -> Result<Option<SpeculativeProposalBatch>> {
+        let _forward = inference_tensor::cpu_fallback::ForwardScope::enter();
         self.speculative_target_mut().speculative_propose(ctx)
     }
 

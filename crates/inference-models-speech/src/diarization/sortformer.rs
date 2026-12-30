@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use inference_audio::nemo::{NemoFeatureReader, NemoMel};
+use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::nn::{LayerNorm, Linear, Module, VarBuilder, layer_norm, linear, ops};
 use inference_tensor::{DType, Device, Error, Result, Tensor};
 
@@ -286,9 +287,8 @@ impl SortformerDiarizer {
         let logits = self
             .to_speakers
             .forward(&self.hidden.forward(&hs.relu()?)?.relu()?)?;
-        ops::sigmoid(&logits.to_dtype(DType::F32)?)?
-            .flatten_all()?
-            .to_vec1::<f32>()
+        let probs = ops::sigmoid(&logits.to_dtype(DType::F32)?)?.flatten_all()?;
+        ForwardScope::outside(|| probs.to_vec1::<f32>())
     }
 
     /// `(frames, speakers)` row-major speech probabilities of mono `pcm` at the model's rate, as NeMo's

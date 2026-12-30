@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use inference_tensor::cpu::HalfRowWeights;
+use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::nn::{Embedding, Linear, Module, VarBuilder, embedding, linear, ops};
 use inference_tensor::{D, DType, Error, IndexOp, Result, Tensor};
 
@@ -320,11 +321,8 @@ fn ctc_greedy_from(
     offset: usize,
     previous: &mut Option<u32>,
 ) -> Result<Vec<Emission>> {
-    let best = projection
-        .forward(encoded)?
-        .squeeze(0)?
-        .argmax(D::Minus1)?
-        .to_vec1::<u32>()?;
+    let best = projection.forward(encoded)?.squeeze(0)?.argmax(D::Minus1)?;
+    let best = ForwardScope::outside(|| best.to_vec1::<u32>())?;
     let mut out: Vec<Emission> = Vec::new();
     for (frame, &token) in best.iter().enumerate() {
         if token != blank && *previous != Some(token) {
@@ -456,8 +454,8 @@ impl Transducer<'_> {
                     .narrow(0, self.vocab, self.durations.len())?
                     .argmax_keepdim(0)?;
                 Tensor::cat(&[token_pick, duration_pick], 0)?
-            }
-            .to_vec1::<u32>()?;
+            };
+            let picks = ForwardScope::outside(|| picks.to_vec1::<u32>())?;
             let token = picks[0];
             let mut step = match picks.get(1) {
                 Some(&d) => self.durations[d as usize],
