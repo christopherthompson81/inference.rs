@@ -498,7 +498,7 @@
                   >
                     <option value={NOTHING}>None of the model's own</option>
                     {#if own === OWN}<option value={OWN}>As written below</option>{/if}
-                    {#each listed.choices as { name } (name)}<option value={name}>{name}</option>{/each}
+                    {#each listed.choices as { name, also } (name)}<option value={name}>{name}{also.length > 0 ? ` (also ${also.join(", ")})` : ""}</option>{/each}
                   </select>
                 {/if}
                 <label class="flex flex-col gap-1">
