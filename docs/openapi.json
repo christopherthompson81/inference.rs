@@ -6790,6 +6790,49 @@
           }
         }
       },
+      "DecisionCapabilities": {
+        "type": "object",
+        "description": "What a loaded model takes in a decision request, each option named for the request's.",
+        "required": [
+          "types",
+          "multiple",
+          "score_readout",
+          "abstain_below",
+          "set_size",
+          "images",
+          "audio"
+        ],
+        "properties": {
+          "abstain_below": {
+            "type": "boolean"
+          },
+          "audio": {
+            "type": "boolean",
+            "description": "The state may come with audio clips; false as for `images`"
+          },
+          "images": {
+            "type": "boolean",
+            "description": "The state may come with pictures; false when the model loaded without the projector that reads them"
+          },
+          "multiple": {
+            "type": "boolean",
+            "description": "A `choice` may set `multiple`"
+          },
+          "score_readout": {
+            "type": "boolean"
+          },
+          "set_size": {
+            "type": "boolean"
+          },
+          "types": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DecisionQuestionType"
+            },
+            "description": "The types of question it answers"
+          }
+        }
+      },
       "DecisionFoundBox": {
         "type": "object",
         "description": "One of the instances a `boxes` question found.",
@@ -10842,6 +10885,17 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "decision": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DecisionCapabilities",
+                "description": "What a loaded model that answers decisions takes in a decision request"
+              }
+            ]
           },
           "default": {
             "type": [

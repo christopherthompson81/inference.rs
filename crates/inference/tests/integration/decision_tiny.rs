@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use inference::{DecisionAnswer, DecisionRequest, EmbeddingModelBuilder, Model, ModelDType};
+use inference::{
+    DecisionAnswer, DecisionCapabilities, DecisionRequest, EmbeddingModelBuilder, Model, ModelDType,
+};
 use inference_tensor::{Device, Tensor};
 use rand::{SeedableRng, rngs::StdRng};
 
@@ -125,6 +127,10 @@ async fn model(dir: &Path) -> anyhow::Result<Model> {
         .await?)
 }
 
+fn card(model: &Model) -> anyhow::Result<Option<DecisionCapabilities>> {
+    Ok(model.models()?.data.swap_remove(0).decision)
+}
+
 fn request(questions: serde_json::Value) -> anyhow::Result<DecisionRequest> {
     Ok(serde_json::from_value(serde_json::json!({
         "state": {"ticket": "the app closes on upload", "plan": "pro"},
@@ -152,6 +158,9 @@ fn choice_probabilities(answer: &DecisionAnswer) -> Vec<f64> {
 async fn a_decision_checkpoint_answers_each_question_type() -> anyhow::Result<()> {
     let (dir, _encoder) = tiny_decision_checkpoint(serde_json::json!({}))?;
     let model = model(dir.path()).await?;
+    let takes = card(&model)?.expect("the card says what the model takes");
+    assert_eq!(takes.types.len(), 3);
+    assert!(!takes.multiple && !takes.set_size && !takes.images && !takes.audio);
     let response = model.decide(request(questions())?).await?;
     let ids = response
         .answers
@@ -326,6 +335,7 @@ async fn malformed_questions_and_non_decision_models_are_refused() -> anyhow::Re
     }
     // the same encoder loaded as an embedder answers no questions
     let embedder = self::model(encoder.path()).await?;
+    assert!(card(&embedder)?.is_none());
     let error = embedder.decide(request(questions())?).await.unwrap_err();
     assert!(
         error.to_string().contains("not a decision model"),

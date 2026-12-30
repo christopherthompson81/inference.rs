@@ -74,7 +74,9 @@ pub use embedding::{EmbeddingLoader, EmbeddingLoaderBuilder, EmbeddingSpecificCo
 pub use execution::{StepLookahead, StepSubmission};
 use futures::future::BoxFuture;
 pub use ggml::{GGMLLoader, GGMLLoaderBuilder, GGMLSpecificConfig};
-pub use gguf::{GGUFLoader, GGUFLoaderBuilder, GGUFSpecificConfig, gguf_tensor_names};
+pub use gguf::{
+    GGUFLoader, GGUFLoaderBuilder, GGUFSpecificConfig, gguf_answers_decisions, gguf_tensor_names,
+};
 pub use hf_config::HfConfigOverrides;
 use image::DynamicImage;
 pub use inference_nn::loaders::{Modalities, MultimodalPromptPrefixer, SupportedModality};
@@ -100,6 +102,7 @@ pub(crate) use loaders::MultimodalProcessorFactory;
 pub use loaders::Qwen2Loader;
 #[cfg(feature = "models-other")]
 pub use loaders::Starcoder2Loader;
+pub use loaders::checkpoint_answers_decisions;
 pub use loaders::{
     AutoDeviceMapParams, AutoEmbeddingLoader, AutoMultimodalLoader, AutoNormalLoader,
     DeviceMappedModelLoader, DiffusionLoaderType, DiffusionModel, DiffusionModelLoader,

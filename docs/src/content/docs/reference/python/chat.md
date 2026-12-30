@@ -509,6 +509,21 @@ The edges of a box, as fractions of the picture's height and width from its top 
 | `top` | `float` |
 
 
+## `DecisionCapabilities`
+
+What a loaded model takes in a decision request, each option named for the request's.
+
+| Field | Type |
+| --- | --- |
+| `abstain_below` | `bool` |
+| `audio` | `bool` |
+| `images` | `bool` |
+| `multiple` | `bool` |
+| `score_readout` | `bool` |
+| `set_size` | `bool` |
+| `types` | `list[DecisionQuestionType]` |
+
+
 ## `DecisionFoundBox`
 
 One of the instances a `boxes` question found.

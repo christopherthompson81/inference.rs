@@ -109,6 +109,8 @@ pub struct InferenceRsConfig {
     /// The sampling options a block-diffusion model applies; `None` for every other model.
     pub denoiser_sampling: Option<crate::model::DenoiserSampling>,
     pub label_decision: Option<Arc<crate::decision::LabelDecision>>,
+    /// An encoder whose head scores a decision question's options (laya, Julia-1).
+    pub decision_head: bool,
     /// The length of the vector a late-interaction model gives each token.
     pub token_vector_width: Option<usize>,
     pub audio_transcriber: Option<inference_nn::loaders::AudioTranscriber>,

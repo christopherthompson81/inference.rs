@@ -25,6 +25,7 @@ pub use kv_cache::HOST_BACKED_GPU_PREFIXES;
 pub use pipeline::CalibrationStatus;
 pub use pipeline::ModelCategory;
 pub use pipeline::Pipeline;
+pub use pipeline::{checkpoint_answers_decisions, gguf_answers_decisions};
 pub use prefix_store::{PrefixStoreSettings, local_weight_stamps};
 use speculative::SpeculativeConfig;
 use std::collections::{HashMap, HashSet};

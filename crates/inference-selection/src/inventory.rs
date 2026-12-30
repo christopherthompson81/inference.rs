@@ -9,7 +9,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use inference_core::{DetectedModelKind, default_hf_cache_dir, detect_local_model};
+use inference_core::{
+    DetectedModelKind, checkpoint_answers_decisions, default_hf_cache_dir, detect_local_model,
+    gguf_answers_decisions,
+};
 use inference_gguf::base_model::source_hf_base_model_id;
 use inference_gguf::embedding_gguf::EmbeddingGgufArchitecture;
 use inference_nn::paged_attention::{KvFingerprint, kv_profile_name};
@@ -134,6 +137,8 @@ pub struct InventoryModel {
     pub loop_passes: Option<u64>,
     /// A looped model trained over several pass counts (TML's varloop), so a load may run more than `loop_passes`.
     pub loop_varying: bool,
+    /// Whether it answers decisions (`/v1/decisions`), beside what its `kind` does or in place of it.
+    pub decision: bool,
     /// Why it could not be fully inspected.
     pub error: Option<String>,
 }
@@ -481,6 +486,7 @@ struct GgufFacts {
     kv_profile: Option<String>,
     loop_passes: Option<u64>,
     loop_varying: bool,
+    decision: bool,
 }
 
 // a GGUF's shape as the loaded model reports it: block_count counts the MTP layers, a hybrid may list KV heads per
@@ -590,6 +596,7 @@ fn gguf_facts(shards: &[PathBuf]) -> Result<GgufFacts> {
         dominant_dtype,
         loop_passes,
         loop_varying,
+        decision: gguf_answers_decisions(metadata),
     })
 }
 
@@ -715,6 +722,7 @@ fn gguf_models_in(
             model.kv_profile = facts.kv_profile;
             model.loop_passes = facts.loop_passes;
             model.loop_varying = facts.loop_varying;
+            model.decision = facts.decision;
             model
         })
         .collect()
@@ -800,6 +808,7 @@ fn dir_model(dir: &Path, origin: Origin<'_>) -> InventoryModel {
             return model;
         }
     }
+    model.decision = checkpoint_answers_decisions(dir);
     apply_detection(&mut model, dir);
     if model.kind.is_none()
         && let Some(arch) = &model.architecture
@@ -842,6 +851,7 @@ fn base_model_entry(path: PathBuf, format: ModelFormat, origin: Origin<'_>) -> I
         recipe_vision: false,
         loop_passes: None,
         loop_varying: false,
+        decision: false,
         error: None,
     }
 }
@@ -1175,7 +1185,83 @@ mod tests {
             let model = by_name(&scan, name);
             assert_eq!(model.kind, Some(InventoryKind::Embedding), "{model:?}");
             assert_eq!(model.error, None);
+            assert_eq!(model.decision, name.starts_with("Decider"));
         }
+    }
+
+    #[test]
+    fn ggufs_that_answer_decisions_are_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, arch, kind, decides) in [
+            ("d1.gguf", "lfm3", Some("lfm3-d1"), true),
+            ("switch.gguf", "granite", Some("granite-switch"), true),
+            ("unknown.gguf", "llama", Some("some-other-type"), false),
+            // it reads its prompt both ways, which this architecture does not
+            ("causal.gguf", "llama", Some("lfm3-d1"), false),
+            ("chat.gguf", "llama", None, false),
+        ] {
+            let key = format!("{arch}.decision.type");
+            let mut metadata = vec![("general.architecture", text(arch))];
+            metadata.extend(kind.map(|kind| (key.as_str(), text(kind))));
+            write_gguf(&dir.path().join(name), &metadata);
+            let model = inspect_model(&dir.path().join(name)).unwrap();
+            assert_eq!(model.decision, decides, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn checkpoints_that_answer_decisions_are_marked() {
+        use inference_tensor::{DType, Device, Tensor};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |file: &str, content: serde_json::Value| {
+            let path = dir.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content.to_string()).unwrap();
+        };
+        let weights = |folder: &str, tensor: &str| {
+            let tensor_of = Tensor::zeros((2, 4), DType::F32, &Device::Cpu).unwrap();
+            let tensors = HashMap::from([(tensor.to_string(), tensor_of)]);
+            let path = dir.path().join(folder).join("model.safetensors");
+            inference_tensor::safetensors::save(&tensors, path).unwrap();
+        };
+        let classifier = json!({"model_type": "qwen3_5", "problem_type": "single_label_classification", "text_config": {}});
+        write(
+            "nemotron/config.json",
+            json!({"architectures": ["NemotronForDecision"]}),
+        );
+        write("jev/config.json", classifier.clone());
+        write("headless/config.json", classifier);
+        write(
+            "laya/encoder/config.json",
+            json!({"model_type": "modernbert"}),
+        );
+        write("laya/rl_agent_config.json", json!({"head_layers": 2}));
+        write(
+            "encoder/encoder/config.json",
+            json!({"model_type": "modernbert"}),
+        );
+        write(
+            "chat/config.json",
+            json!({"architectures": ["LlamaForCausalLM"]}),
+        );
+        for folder in ["nemotron", "headless", "laya", "encoder", "chat"] {
+            weights(folder, "model.norm.weight");
+        }
+        weights("jev", "score.weight");
+        for (folder, decides) in [
+            ("nemotron", true),
+            ("jev", true),
+            ("headless", false),
+            ("laya", true),
+            ("encoder", false),
+            ("chat", false),
+        ] {
+            let found = checkpoint_answers_decisions(&dir.path().join(folder));
+            assert_eq!(found, decides, "{folder}");
+        }
+        let entry = inspect_model(&dir.path().join("nemotron")).unwrap();
+        assert!(entry.decision, "{entry:?}");
     }
 
     #[test]

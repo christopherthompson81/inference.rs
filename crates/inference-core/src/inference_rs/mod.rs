@@ -452,6 +452,7 @@ impl InferenceRs {
             ),
         };
         let generation_defaults = pipeline_guard.generation_defaults();
+        let decision_head = pipeline_guard.decision_spec().is_some();
         let speech_capabilities = pipeline_guard.speech_capabilities().map(Arc::new);
         let denoiser_sampling = pipeline_guard.denoiser_sampling();
         let encoder_cache_counters = pipeline_guard.encoder_cache_counters();
@@ -478,6 +479,7 @@ impl InferenceRs {
             generation_defaults,
             denoiser_sampling,
             label_decision,
+            decision_head,
             token_vector_width,
             audio_transcriber,
             speech_sample_rate,

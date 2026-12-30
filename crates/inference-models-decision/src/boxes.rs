@@ -16,7 +16,7 @@ pub(crate) const SLOTS: usize = 1 + EDGES.len();
 const EDGES: [&str; 4] = ["top", "bottom", "left", "right"];
 const PRESENT: &str = "present";
 // an edge is a whole number of these parts of the picture, where the tokenizer has each as one token
-const PARTS: usize = 1000;
+pub(crate) const PARTS: usize = 1000;
 // else one of this many codes
 const CODES: usize = 128;
 const FOUND: f64 = 0.5;

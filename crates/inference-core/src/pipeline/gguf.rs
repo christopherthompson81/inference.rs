@@ -56,7 +56,7 @@ use hf_hub::{Repo, RepoType};
 use inference_models_speech::cohere_asr_v2::is_cohere_asr_v2_gguf;
 use inference_nn::loaders::DeviceMappedModelLoader;
 use inference_nn::utils::normal::{ModelAutoDType, TryIntoDType};
-use inference_tensor::{DType, Device};
+use inference_tensor::{DType, Device, quantized::gguf_file};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -883,41 +883,61 @@ fn d1_omni_vision(archive: &inference_quant::GgufArchive) -> Result<serde_json::
     }))
 }
 
-/// The label-coded decision profile a GGUF carries (`<arch>.decision.*` and its `systemone` template), if any.
-fn label_decision(
-    metadata: &HashMap<String, inference_tensor::quantized::gguf_file::Value>,
-    tokenizer: &tokenizers::Tokenizer,
-) -> Result<Option<LabelDecision>> {
-    let Some(architecture) = metadata
-        .get("general.architecture")
-        .and_then(|value| value.to_string().ok())
-    else {
-        return Ok(None);
-    };
-    let prefix = format!("{architecture}.decision.");
-    let Some(kind) = metadata
-        .get(&format!("{prefix}type"))
-        .and_then(|value| value.to_string().ok())
-    else {
-        return Ok(None);
-    };
-    let Some(family) = LabelFamily::from_name(kind) else {
-        warn!("GGUF decision type `{kind}` is not supported; the model loads without decisions");
-        return Ok(None);
-    };
+/// The `<arch>.decision.type` a GGUF names, with its architecture.
+fn decision_type(metadata: &HashMap<String, gguf_file::Value>) -> Option<(&str, &str)> {
+    let architecture = metadata.get("general.architecture")?.to_string().ok()?;
+    let kind = metadata.get(&format!("{architecture}.decision.type"))?;
+    Some((architecture, kind.to_string().ok()?))
+}
+
+/// The family of a decision type, or why the model loads without decisions.
+fn decision_family(
+    metadata: &HashMap<String, gguf_file::Value>,
+    architecture: &str,
+    kind: &str,
+) -> std::result::Result<LabelFamily, String> {
+    let family = LabelFamily::from_name(kind).ok_or_else(|| {
+        format!("GGUF decision type `{kind}` is not supported; the model loads without decisions")
+    })?;
     let causal = metadata
         .get(&format!("{architecture}.attention.causal"))
         .and_then(|value| value.to_bool().ok());
     // d1-omni's encoder reads its prompt both ways by construction
     if (causal == Some(false) || family.non_causal())
-        && !BIDIRECTIONAL_ARCHITECTURES.contains(&architecture.as_str())
+        && !BIDIRECTIONAL_ARCHITECTURES.contains(&architecture)
         && !family.scores_markers()
     {
-        warn!(
+        return Err(format!(
             "GGUF decision type `{kind}` needs non-causal attention, which `{architecture}` does not run; it loads without decisions"
-        );
-        return Ok(None);
+        ));
     }
+    Ok(family)
+}
+
+/// Whether a GGUF with this metadata answers decisions once loaded.
+pub fn gguf_answers_decisions(metadata: &HashMap<String, gguf_file::Value>) -> bool {
+    decision_type(metadata).is_some_and(|(architecture, kind)| {
+        (architecture == LAYA_ARCHITECTURE && kind == LAYA_TYPE)
+            || decision_family(metadata, architecture, kind).is_ok()
+    })
+}
+
+/// The label-coded decision profile a GGUF carries (`<arch>.decision.*` and its `systemone` template), if any.
+fn label_decision(
+    metadata: &HashMap<String, inference_tensor::quantized::gguf_file::Value>,
+    tokenizer: &tokenizers::Tokenizer,
+) -> Result<Option<LabelDecision>> {
+    let Some((architecture, kind)) = decision_type(metadata) else {
+        return Ok(None);
+    };
+    let prefix = format!("{architecture}.decision.");
+    let family = match decision_family(metadata, architecture, kind) {
+        Ok(family) => family,
+        Err(reason) => {
+            warn!("{reason}");
+            return Ok(None);
+        }
+    };
     let template = metadata
         .get(DECISION_TEMPLATE_KEY)
         .and_then(|value| value.to_string().ok())

@@ -1470,6 +1470,19 @@ class DecisionBox:
 
 
 @dataclass(kw_only=True)
+class DecisionCapabilities:
+    """What a loaded model takes in a decision request, each option named for the request's."""
+
+    abstain_below: bool
+    audio: bool
+    images: bool
+    multiple: bool
+    score_readout: bool
+    set_size: bool
+    types: list[DecisionQuestionType]
+
+
+@dataclass(kw_only=True)
 class DecisionFoundBox:
     """One of the instances a `boxes` question found."""
 
@@ -2434,6 +2447,7 @@ class ModelObject:
     adapter_generation: str | None = None
     category: ModelCategory | None = None
     created: int
+    decision: DecisionCapabilities | None = None
     default: bool | None = None
     generation_defaults: GenerationDefaults | None = None
     id: str

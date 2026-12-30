@@ -1,7 +1,11 @@
 //! MiniCPM-OCR-Jev's safetensors: a Qwen3.5 vision model whose class head takes the LM head's place. Its config keeps
 //! the base model's class and names no head, so the weights tell it.
 
-use std::{collections::HashMap, convert::Infallible, path::PathBuf};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use inference_nn::decision::{
@@ -46,6 +50,29 @@ pub(super) fn with_class_head(config: String, weights: &[PathBuf]) -> Result<Str
     );
     set_class_head(&mut value);
     Ok(value.to_string())
+}
+
+/// Whether the checkpoint in `dir` is a classifier [`with_class_head`] finds a head in.
+pub(super) fn is_decision_checkpoint(config: String, dir: &Path) -> bool {
+    let has_head = |config: &str| {
+        serde_json::from_str::<Value>(config).is_ok_and(|config| {
+            is_classifier(&config) && !config["text_config"][HEAD_SIZE_KEY].is_null()
+        })
+    };
+    // the weights are opened for a classifier alone
+    if !serde_json::from_str(&config).is_ok_and(|config| is_classifier(&config)) {
+        return false;
+    }
+    let Ok(files) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let weights = files
+        .filter_map(|file| Some(file.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "safetensors"))
+        .collect::<Vec<_>>();
+    has_head(&config)
+        || (!weights.is_empty()
+            && with_class_head(config, &weights).is_ok_and(|config| has_head(&config)))
 }
 
 /// Notes the head in the config, and has the vision tower compute in full: the score is all the model answers.

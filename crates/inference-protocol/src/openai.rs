@@ -1491,6 +1491,9 @@ pub struct ModelObject {
     /// What a loaded speech synthesis model takes in a speech request
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speech: Option<SpeechCapabilities>,
+    /// What a loaded model that answers decisions takes in a decision request
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionCapabilities>,
     /// True on the model a request without `model`, or naming `default`, goes to
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<bool>,
@@ -2166,6 +2169,22 @@ pub enum DecisionQuestionType {
     Box,
     /// As `box`, for every instance of something.
     Boxes,
+}
+
+/// What a loaded model takes in a decision request, each option named for the request's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, inference_json::FromJson, ToSchema)]
+pub struct DecisionCapabilities {
+    /// The types of question it answers
+    pub types: Vec<DecisionQuestionType>,
+    /// A `choice` may set `multiple`
+    pub multiple: bool,
+    pub score_readout: bool,
+    pub abstain_below: bool,
+    pub set_size: bool,
+    /// The state may come with pictures; false when the model loaded without the projector that reads them
+    pub images: bool,
+    /// The state may come with audio clips; false as for `images`
+    pub audio: bool,
 }
 
 /// Whether a JSON object lacks the field's key, for a model that reads a null there and refuses an absent one.

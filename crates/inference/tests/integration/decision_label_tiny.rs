@@ -126,6 +126,8 @@ fn assert_close(got: &[f64], want: &[f64], what: &str) {
 #[tokio::test]
 async fn a_gguf_decision_profile_answers_by_label_logits() -> anyhow::Result<()> {
     let (model, _dirs) = model("nimble").await?;
+    let takes = model.models()?.data.swap_remove(0).decision;
+    assert!(takes.is_some_and(|takes| takes.types.len() == 3 && !takes.multiple && !takes.images));
     let request: DecisionRequest = serde_json::from_value(serde_json::json!({
         "state": STATE,
         "questions": {

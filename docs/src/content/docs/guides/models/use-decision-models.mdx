@@ -95,6 +95,8 @@ A request takes up to 8. A model may calibrate its answers on images apart (h2o-
 
 `lfm3-d1-omni` reads images and clips together, sent the same ways, in the order the request gives them; the order can change the answer. Spoken questions and videos, which LiquidAI's own code also takes, are not part of the API here.
 
+`GET /v1/models` lists under `decision` which question types and options a loaded model takes. The web UI's [Decisions tab](/guides/serve/with-web-ui/) shows a form for them.
+
 ## Asking questions
 
 `POST /v1/decisions` takes a `state` and `questions`, a map of question ids to questions. The request and answer follow TypeSafe's System One API, which `/v1/systemone` also serves, so a client of that API (or of llama.cpp's server, or laya's own) only changes its base URL.

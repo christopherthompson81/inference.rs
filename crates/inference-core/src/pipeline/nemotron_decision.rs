@@ -70,6 +70,10 @@ fn is_decision(config: &Value) -> bool {
     config["architectures"][0] == CLASS
 }
 
+pub(super) fn is_decision_config(config: &str) -> bool {
+    serde_json::from_str(config).is_ok_and(|config| is_decision(&config))
+}
+
 fn directory(config_path: &Path) -> Result<&Path> {
     config_path
         .parent()
