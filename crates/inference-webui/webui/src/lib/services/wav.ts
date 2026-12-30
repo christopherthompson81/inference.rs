@@ -1,5 +1,8 @@
 const RIFF_HEADER_BYTES = 12;
 const CHUNK_HEADER_BYTES = 8;
+const PCM16_MAX = 0x7fff;
+const PCM16_BYTES = 2;
+const PCM16_FORMAT_BYTES = 16;
 
 interface Wav {
   format: Uint8Array<ArrayBuffer>;
@@ -30,7 +33,14 @@ export async function joinWavs(parts: Blob[]): Promise<Blob> {
   const format = wavs[0].format;
   const same = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((byte, i) => byte === b[i]);
   if (!wavs.every((wav) => same(wav.format, format))) throw new Error("the parts have different audio formats");
-  const dataBytes = wavs.reduce((sum, wav) => sum + wav.data.length, 0);
+  return wavOf(
+    format,
+    wavs.map((wav) => wav.data),
+  );
+}
+
+function wavOf(format: Uint8Array<ArrayBuffer>, data: ArrayBufferView<ArrayBuffer>[]): Blob {
+  const dataBytes = data.reduce((sum, part) => sum + part.byteLength, 0);
   const header = new ArrayBuffer(RIFF_HEADER_BYTES + CHUNK_HEADER_BYTES * 2 + format.length);
   const view = new DataView(header);
   const text = (at: number, value: string) => [...value].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
@@ -43,5 +53,24 @@ export async function joinWavs(parts: Blob[]): Promise<Blob> {
   const dataAt = 20 + format.length;
   text(dataAt, "data");
   view.setUint32(dataAt + 4, dataBytes, true);
-  return new Blob([header, ...wavs.map((wav) => wav.data)], { type: "audio/wav" });
+  return new Blob([header, ...data], { type: "audio/wav" });
+}
+
+/** Samples of -1 to 1 as 16-bit ones, louder ones clipped. */
+export function pcm16(samples: Float32Array): Int16Array<ArrayBuffer> {
+  const pcm = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i++) pcm[i] = Math.round(Math.max(-1, Math.min(1, samples[i])) * PCM16_MAX);
+  return pcm;
+}
+
+/** 16-bit mono samples as one WAV. */
+export function pcmWav(parts: Int16Array<ArrayBuffer>[], rate: number): Blob {
+  const format = new DataView(new ArrayBuffer(PCM16_FORMAT_BYTES));
+  format.setUint16(0, 1, true);
+  format.setUint16(2, 1, true);
+  format.setUint32(4, rate, true);
+  format.setUint32(8, rate * PCM16_BYTES, true);
+  format.setUint16(12, PCM16_BYTES, true);
+  format.setUint16(14, 8 * PCM16_BYTES, true);
+  return wavOf(new Uint8Array(format.buffer), parts);
 }
