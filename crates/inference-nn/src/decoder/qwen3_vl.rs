@@ -3,7 +3,10 @@
 use inference_quant::QuantizedConfig;
 use inference_tensor::{DType, Result, Tensor};
 
-use super::{DecoderSpec, MLP, MoeRouting, MoeSpec, NormKind, QkNorm, RopeKind};
+use super::{
+    DecisionHeadConfig, DecoderSpec, MLP, MoeRouting, MoeSpec, NormKind, QkNorm, RopeKind,
+};
+use crate::joint_head::JointHeadConfig;
 use crate::layers::Activation;
 use crate::moe::ExpertProjNames;
 use crate::serde_default_fn;
@@ -46,6 +49,8 @@ pub struct TextConfig {
     pub decoder_sparse_step: usize,
     #[serde(default = "default_norm_topk_prob")]
     pub norm_topk_prob: bool,
+    #[serde(default)]
+    pub joint_head: Option<JointHeadConfig>,
 }
 
 impl TextConfig {
@@ -120,6 +125,7 @@ impl TextConfig {
             norm: NormKind::F32Rms,
             qk_norm_kind: Some(NormKind::Rms),
             moe,
+            decision_head: self.joint_head.clone().map(DecisionHeadConfig::Joint),
             ..Default::default()
         }
     }

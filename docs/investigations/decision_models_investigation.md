@@ -676,3 +676,191 @@ Finding:
 Implication: pplx-decider is verified. llama.cpp's `PplxDeciderModel` conversion should write `causal = false`, as
 its `VllmD3Model` subclass does: a report for the user to file upstream. With laya and Julia-1 from GGUF (Run 27) and
 lev (Run 28), #660's listed items are all checked.
+
+## Run 30 - 2026-12-30 09:18
+
+Question: do Clef 2 and Clef Omni, over Qwen4 MoE and the Qwen3-Omni thinker, answer as llama.cpp does on tiny random
+weights, as Clef does?
+
+Command: `scripts/clef_tiny_reference.py` (llama.cpp 6e5718293 converts each checkpoint; `llama-server` answers from the
+F32-widened pair on the CPU) and `tests/integration/clef_tiny.rs`; then the published `joint_schema_model.py` of
+clef-omni over transformers' thinker, on the same text requests.
+
+Finding:
+- Clef: within 1.6e-5 of llama.cpp at once, from safetensors, from llama.cpp's pair and from ours.
+- Clef 2 and Clef Omni: apart by 2e-4 to 1.6e-2, more with a longer prompt. The published code gives our numbers (1e-6),
+  not llama.cpp's.
+- `llama-eval-callback` against a hand-written first layer: everything before the rotation is equal, and the rotated
+  queries are not. Not the F16 keys and values of flash attention (`-fa off` moves nothing), nor the frequencies'
+  repeated products: at `rope_theta` 256, where those are exact, the gap grows to 0.33.
+- llama.cpp's interleaved rotation gives a frequency that no section claims the fourth position, which is 0 for text;
+  transformers gives it the time position. The tiny sections `[4, 2, 2]` leave one frequency of eight so, the published
+  `[24, 20, 20]` two of 64 (the 62nd and 63rd, 1e6^-0.95 and 1e6^-0.97: a turn of 0.016 at position 8192).
+- With the sections `[3, 3, 2]`, which claim all eight, llama.cpp and the published code agree to 4e-8.
+- A request that spells `<<clef:` reads differently in the published code, which has no markers to protect: ours and
+  llama.cpp's put a space for the colon.
+
+Implication: the fixtures use sections that claim every frequency. On the real models the gap is llama.cpp's and small.
+
+## Run 31 - 2026-12-30 09:39
+
+Question: what is left of the gap for pictures and clips, and why does a UQFF of a Clef answer 0.002 to 0.04 apart from
+the model that wrote it?
+
+Command: the tiny tests again, the published `joint_schema_model.py` on every request with media, and a listing of the
+written UQFF's tensors.
+
+Finding:
+- llama.cpp is up to 0.06 from the published code on Clef Omni's clips, in tiny weights; ours is within 5e-6 of it on every
+  request whose media fit the model's sizes. The Clef Omni fixture therefore holds the published code's answers.
+- A picture that must be resized: within 3e-3 for Clef Omni (each library resamples in its own way), 7e-3 for Clef 2.
+- Two clips of different lengths: 0.054. transformers pads the shorter to the longer before the mel, so the shorter's last
+  frame differs (0.69 at that frame, nothing elsewhere). Ours reads each clip alone, as llama.cpp does.
+- The UQFF: a published head was quantized under its published names and also written in full under llama.cpp's, and the
+  loader preferred the full ones. The writing model ran the quantized head, the reloaded one the full head.
+- Clef and Clef 2 with pictures of the model's own sizes: 4e-4 and 1e-3 from llama.cpp. The published Clef Omni, whose
+  tower is the same code here, agrees with ours to 1e-6 on such pictures, so this gap is taken to be llama.cpp's.
+
+Implication: a head's layers now go by llama.cpp's names whatever file they came from; the written and reloaded models
+agree within the test's 1e-3, and the file has the head once.
+
+## Run 32 - 2026-12-30 10:36
+
+Question: does the published Clef Omni answer as in llama.cpp, with pictures and clips?
+
+Command: `scripts/decision_parity.py` on a third party's Q4_K_M GGUF and BF16 projector (made by an older converter: type
+`clef`, no pixel budget), with drawn pictures, a synthesized sentence and a tone; then sharper questions about the same
+media in F32 and BF16. llama.cpp 6e5718293 on the CPU (its build has no code for this GPU), ours on an RTX 5080 with the
+experts in host memory.
+
+Finding:
+- Prompts have the same number of tokens in every request.
+- Text: within 0.05, 0.002 on the longest. Pictures: within 0.015.
+- Clips: up to 0.12, and 0.32 for the sentence with a picture ("what does the file hold?", torn between speech and text).
+  Questions with one right answer about the same media agree to 0.01: what the speaker talks about, whether they want
+  their money back, how late the order was, whether there is a house. The torn ones move as much between our own F32 and
+  BF16 (0.075) as between ours and llama.cpp's (0.17 and 0.10).
+- The audio encoder, tiny, against the published code: clips of 4 to 13 s, so with a second attention window, within 1e-5,
+  but for 9 s (8e-4) and 10 s (0.014). A choice of experts that flips on a tie would do that; not looked into.
+- llama.cpp pads a clip under one second to a full chunk before its convolutions and the published code does not, which
+  explains the tiny gap of Run 31. Ours follows the published code.
+
+Implication: the port answers as its references do. The pinned clips now include one of 12 s.
+
+## Run 33 - 2026-12-30 13:02
+
+Question: is the tiny 10 s clip's 0.014 a choice of experts that flips on a tie?
+
+Command: the published code on the CPU, on the tiny Clef Omni, printing each layer's margin between the last expert chosen
+and the first left out; again with noise of 1e-5 (relative) on the audio embeddings.
+
+Finding: yes.
+
+| Clip | Smallest margin | With the noise | Answer moves |
+|---|---|---|---|
+| 9 s | 1.5e-5 (token 761) | flips | 7.6e-4 |
+| 10 s | 1.3e-5 (layer 1, token 358) | flips | 1.4e-2 |
+| 11 s | larger | no flip | 2.5e-5 |
+
+These are the gaps of Run 32. Other questions about the 10 s clip have no tie and no jump.
+
+Implication: nothing to fix. Random weights of this size leave routers near ties; pinned requests need a clear margin.
+
+## Run 34 - 2026-12-30 13:36
+
+Question: where does the 0.32 of Run 32 (a sentence with a picture, "what does the file hold?") open?
+
+Command: the input embeddings and every layer's output dumped from both programs on the same Q4_K_M GGUF, for the sentence
+at 22.05 kHz (the clip of Run 32) and as a 16 kHz copy. Ours on an RTX 5080 (BF16, F32) and on the exact CPU path;
+llama.cpp 525dba565 on the CPU, with and without its repacked kernels. The published audio encoder, given this projector's
+weights, on the same clips after several resamplers.
+
+Finding:
+
+Audio rows, median distance relative to the row's norm:
+
+| Clip, pair | Embeddings | Layer 0 | Layer 5 | Layer 24 | Layer 47 |
+|---|---|---|---|---|---|
+| 16 kHz, ours exact - llama.cpp | 0.003 | 0.007 | 0.037 | 0.070 | 0.172 |
+| 16 kHz, llama.cpp repacked - not | 0 | 0.000 | 0.017 | 0.069 | 0.174 |
+| 16 kHz, ours F32 - ours exact | 0.0003 | 0.004 | 0.017 | 0.062 | 0.173 |
+| 22 kHz, ours exact - llama.cpp | 0.128 | 0.166 | 0.156 | 0.169 | 0.277 |
+
+- It opens before the encoder, in the resampler. On the 16 kHz copy our embeddings are the published encoder's to 1e-4.
+- On the 22 kHz clip ours are 0.011 from the published encoder's after soxr HQ, librosa's default; llama.cpp's are 0.126
+  from it (it lets miniaudio resample). Both soxr and ours take out the band just under 8 kHz, whose mel bins then sit
+  at their floor. With our filter's cutoff at 0.99 of the band in place of 0.95, the distance to torchaudio's resampler
+  falls from 0.114 to 0.014 and the one to soxr rises to 0.110. So the clip's top band is nearly all of it.
+- The references split the same way: transformers loads audio with librosa or, when it is installed, torchcodec, which is
+  ffmpeg. From the encoder's rows after ffmpeg (the 16 kHz copy is its), ours are 0.105, soxr's 0.103, llama.cpp's 0.052.
+- What is left at 16 kHz grows through the layers as rounding does. llama.cpp differs from itself as much, by the choice of
+  kernels alone, and its "speech" moves from 0.628 to 0.751 with it.
+
+"Speech" in the answer to "what does the file hold?":
+
+| | 16 kHz | 22 kHz | 16 kHz with the picture |
+|---|---|---|---|
+| ours, exact | 0.666 | 0.477 | 0.414 |
+| ours, F32 | 0.729 | 0.559 | 0.358 |
+| ours, BF16 | 0.741 | 0.570 | 0.295 |
+| llama.cpp | 0.628 | 0.723 | 0.314 |
+| llama.cpp, not repacked | 0.751 | 0.691 | 0.359 |
+
+Implication: no change here. Our resampler agrees with librosa's and not with ffmpeg's or torchaudio's. Its cutoff
+stays at 0.95: every audio model shares it, and one clip on one encoder is no reason to move it. Parity runs with audio should use 16 kHz clips, and a
+torn question's answer is only good to about 0.12 in either program. This is a separate cause from Run 33's.
+
+## Run 35 - 2026-12-30 15:22
+
+Question: why does Clef Omni's 12 s clip fail on CUDA when the prompt is read in chunks of 32 tokens?
+
+Command: `clef_tiny::questions_are_answered_in_chunks`, printing the lengths that the memory check before a step assumes and
+those the step's attention has.
+
+Finding: "prompt KV gather requires 2826416 bytes, exceeding its preflight workspace limit of 2481152 bytes". The check
+assumes no piece is longer than a chunk (32 tokens); a clip goes in whole, here 156. Clips of 11200 samples fit a chunk.
+
+Implication: a bug of every model with images or clips, not of Clef: a medium that takes more tokens than the prompt's
+chunk could be refused in a type that has no in-place kernel (F32). The check now reads the lengths off the chunk plan.
+
+## Run 36 - 2026-12-30 15:36
+
+Question: does the published Clef 2 (Q4_K_M, BF16 projector) answer as llama.cpp does, with the documented command?
+
+Command: `scripts/decision_parity.py` on the pair with four texts, a drawing of a house and a picture of a note (ours on
+the 5080, experts partly on the host; llama.cpp on the CPU). Then the same requests to our F32 and to llama.cpp with
+`--no-repack`.
+
+Finding: the documented command did not start: the GGUF names no base model, so no config was found. It does with
+`--tok-model-id`. Token counts agree everywhere. The largest difference of any answer's value:
+
+| | default - llama.cpp | F32 - llama.cpp | default - F32 | llama.cpp - not repacked |
+|---|---|---|---|---|
+| short | 0.043 | 0.014 | 0.053 | 0.008 |
+| chat | 0.004 | 0.004 | 0.004 | 0.005 |
+| object | 0.019 | 0.021 | 0.010 | 0.040 |
+| long | 0.014 | 0.043 | 0.030 | 0.026 |
+| house | 0.225 | 0.042 | 0.195 | 0.090 |
+| note | 0.027 | 0.009 | 0.037 | 0.020 |
+
+"Photo" for the house: F32 0.593, default 0.411 (text 0.414), llama.cpp 0.635, not repacked 0.545.
+
+Implication: the images are read alike, since F32 is within 0.05 of llama.cpp. The house is a drawing that is neither a
+photo nor a page of text, and llama.cpp moves by 0.09 on it by itself; our default's rounding moves it by 0.2, more than
+that. Only this torn question shows it. A pair without a base model now gets its config from its own metadata.
+The documented command now starts, and its answers are within 0.04 of those with `--tok-model-id`.
+
+## Run 37 - 2026-12-30 15:50
+
+Question: why does the exact CPU (`INFERENCE_CPU_EXACT=1`) answer Run 36's requests with an internal error?
+
+Command: each request alone, then "long" (2115 tokens) with the refused check's values printed, on the exact and the
+ordinary CPU.
+
+Finding: only "long" fails: "QSA gather takes a contiguous paged cache", with room for 33 pages of 32 cells (1056) where a
+row keeps 2051. The ordinary CPU answers it. The exact CPU's cache is `(pages, heads, parts, block_size, run)`, and the
+page count was divided by `parts` (64) instead of the block size (32).
+
+Implication: a bug of Qwen4's sparse attention on the exact CPU, not of Clef: prompts past the indexer's budget (2048) fail.
+The tiny test's budget of 8 needs one page by either number, so it could not see it; it now also runs one that needs two.
+That test fails without the fix and passes with it, and the real model answers the long prompt on the exact CPU (300 s).

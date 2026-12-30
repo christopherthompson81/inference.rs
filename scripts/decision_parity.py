@@ -9,12 +9,14 @@ runs the checkpoint's own Python, --set-size questions a prompt; read it first.
 
 usage: decision_parity.py MODEL.gguf MMPROJ.gguf (--llama-server BINARY | --published CHECKPOINT) [--inference BINARY]
          [--port 18494] [--image FILE]... [--audio FILE.wav]... [--dtype auto] [--tolerance 0.06] [--mixed] [--alone]
+         [--media-state TEXT] [--llama-args=ARGS] [--inference-args=ARGS]
          [--multiple] [--number] [--box] [--value] [--set-size N] [--score-readout median|mean|argmax] [--abstain-below SHARE]
          [--tok-model-id REPO --ocr PAGE.png RENDER.png TEXT.txt...]   (MiniCPM-OCR-Jev, which answers nothing else)
 """
 
 import argparse
 import base64
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -218,15 +220,18 @@ def main():
     parser.add_argument("--tok-model-id")
     parser.add_argument("--dtype", default="auto")
     parser.add_argument("--tolerance", type=float, default=0.06)
+    parser.add_argument("--media-state", help="the state beside images and audio, none by default (Clef needs one)")
+    parser.add_argument("--llama-args", default="", help="more arguments for llama-server, in one string")
+    parser.add_argument("--inference-args", default="", help="more arguments for `inference serve`, in one string")
     args = parser.parse_args()
     requests = {name: {"state": state, "questions": QUESTIONS} for name, state in STATES.items()}
     for kind, files in (("image", args.image), ("audio", args.audio)):
         for i, file in enumerate(files):
-            requests[f"{kind} {i}"] = {"state": None, "files": [data_url(file, kind)], "questions": MEDIA_QUESTIONS}
+            requests[f"{kind} {i}"] = {"state": args.media_state, "files": [data_url(file, kind)], "questions": MEDIA_QUESTIONS}
     if args.mixed:
         files = [data_url(args.audio[0], "audio"), data_url(args.image[0], "image")]
-        requests["clip, image"] = {"state": None, "files": files, "questions": MEDIA_QUESTIONS}
-        requests["image, clip"] = {"state": None, "files": files[::-1], "questions": MEDIA_QUESTIONS}
+        requests["clip, image"] = {"state": args.media_state, "files": files, "questions": MEDIA_QUESTIONS}
+        requests["image, clip"] = {"state": args.media_state, "files": files[::-1], "questions": MEDIA_QUESTIONS}
     if args.ocr:
         requests = {f"ocr {i}": {"state": Path(text).read_text(), "files": [data_url(page, "image"), data_url(render, "image")],
                                  "questions": {"match": {"type": "noul"}}}
@@ -259,9 +264,9 @@ def main():
     else:
         reference = answers([args.llama_server, "-m", str(args.model), "--mmproj", str(args.mmproj), "-np", "1",
                              "-ngl", "99", "-b", str(BATCH), "-ub", str(BATCH), "-c", str(BATCH), "--port",
-                             str(args.port)], args.port, requests)
+                             str(args.port), *shlex.split(args.llama_args)], args.port, requests)
     ours = answers([args.inference, "serve", "--format", "gguf", "-m", str(args.model.parent), "-f", args.model.name,
-                    "--mmproj", args.mmproj.name, "-p", str(args.port), "--no-ui", "--dtype", args.dtype]
+                    "--mmproj", args.mmproj.name, "-p", str(args.port), "--no-ui", "--dtype", args.dtype, *shlex.split(args.inference_args)]
                    + (["--tok-model-id", args.tok_model_id] if args.tok_model_id else []),
                    args.port, requests)
     failed, parts = False, {}

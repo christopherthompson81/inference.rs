@@ -465,8 +465,12 @@ impl Engine {
             // a prompt without scheduled chunks is split inside its step, its last chunk attending over the others
             if let (None, Some(chunk)) = (&output.scheduled_prompt_chunks, output.prompt_chunk_size)
             {
-                for query in &mut query_lens {
-                    *query = (*query).min(chunk.max(1));
+                for (query, seq) in query_lens.iter_mut().zip(&output.scheduled) {
+                    let widest = crate::pipeline::prompt_chunks::widest_prompt_chunk(
+                        &*get_mut_arcmutex!(seq),
+                        chunk.max(1),
+                    );
+                    *query = (*query).min(widest);
                 }
             }
             let max_pages_per_sequence = {

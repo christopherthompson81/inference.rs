@@ -161,6 +161,9 @@ fn assert_same(models: &[&str], differences: fn(&str) -> Result<Vec<String>>) {
 fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
     assert_same(
         &[
+            "clef_tiny/clef",
+            "clef_tiny/clef2",
+            "clef_tiny/clef_omni",
             "nemochonk_tiny/native",
             "published_tiny/baichuan",
             "published_tiny/baichuan_13b",
@@ -226,6 +229,8 @@ fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
 #[test]
 fn a_tiny_projector_is_written_as_llama_cpp_writes_it() {
     let models = [
+        "clef_tiny/clef",
+        "clef_tiny/clef2",
         "nemochonk_tiny/native",
         "nemochonk_tiny/score",
         "small_vlm_tiny/glm5v",

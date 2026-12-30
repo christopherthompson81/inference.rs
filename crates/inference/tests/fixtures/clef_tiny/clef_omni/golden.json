@@ -1,0 +1,309 @@
+{
+ "cases": [
+  {
+   "state": {
+    "zeta": [
+     1,
+     2.5,
+     null
+    ],
+    "alpha": {
+     "note": "it came late",
+     "id": 7
+    }
+   },
+   "questions": {
+    "topic": {
+     "type": "choice",
+     "instructions": "What is it about?",
+     "criteria": {
+      "delivery": "a parcel or an order",
+      "weather": "rain or storms",
+      "sport": null
+     }
+    },
+    "severity": {
+     "type": "score",
+     "instructions": "How bad is it?",
+     "criteria": [
+      "fine",
+      "a small annoyance",
+      "very bad"
+     ]
+    },
+    "late": {
+     "type": "noul",
+     "instructions": {
+      "ask": "Was it late?"
+     }
+    }
+   },
+   "media": [],
+   "tokens": 1065,
+   "probabilities": {
+    "topic": [
+     0.4130512773990631,
+     0.25086963176727295,
+     0.3360791504383087
+    ],
+    "severity": [
+     0.23317210376262665,
+     0.35086318850517273,
+     0.41596469283103943
+    ],
+    "late": [
+     0.5685393214225769
+    ]
+   }
+  },
+  {
+   "state": "A short note.",
+   "questions": {
+    "late": {
+     "type": "noul",
+     "instructions": {
+      "ask": "Was it late?"
+     }
+    }
+   },
+   "media": [],
+   "tokens": 509,
+   "probabilities": {
+    "late": [
+     0.5654774308204651
+    ]
+   }
+  },
+  {
+   "state": "See the picture.",
+   "questions": {
+    "topic": {
+     "type": "choice",
+     "instructions": "What is it about?",
+     "criteria": {
+      "delivery": "a parcel or an order",
+      "weather": "rain or storms",
+      "sport": null
+     }
+    },
+    "late": {
+     "type": "noul",
+     "instructions": {
+      "ask": "Was it late?"
+     }
+    }
+   },
+   "media": [
+    [
+     320,
+     256
+    ]
+   ],
+   "tokens": 852,
+   "probabilities": {
+    "topic": [
+     0.3743622601032257,
+     0.3483670949935913,
+     0.2772705852985382
+    ],
+    "late": [
+     0.5514014959335327
+    ]
+   }
+  },
+  {
+   "state": {
+    "seen": true
+   },
+   "questions": {
+    "severity": {
+     "type": "score",
+     "instructions": "How bad is it?",
+     "criteria": [
+      "fine",
+      "a small annoyance",
+      "very bad"
+     ]
+    },
+    "topic": {
+     "type": "choice",
+     "instructions": "What is it about?",
+     "criteria": {
+      "delivery": "a parcel or an order",
+      "weather": "rain or storms",
+      "sport": null
+     }
+    }
+   },
+   "media": [
+    [
+     288,
+     416
+    ],
+    [
+     320,
+     256
+    ]
+   ],
+   "tokens": 947,
+   "probabilities": {
+    "severity": [
+     0.31479528546333313,
+     0.4160885512828827,
+     0.2691161334514618
+    ],
+    "topic": [
+     0.2724616229534149,
+     0.2813705801963806,
+     0.44616779685020447
+    ]
+   }
+  },
+  {
+   "state": "See the picture.",
+   "questions": {
+    "topic": {
+     "type": "choice",
+     "instructions": "What is it about?",
+     "criteria": {
+      "delivery": "a parcel or an order",
+      "weather": "rain or storms",
+      "sport": null
+     }
+    },
+    "late": {
+     "type": "noul",
+     "instructions": {
+      "ask": "Was it late?"
+     }
+    }
+   },
+   "media": [
+    [
+     150,
+     90
+    ]
+   ],
+   "tokens": 849,
+   "probabilities": {
+    "topic": [
+     0.25146374106407166,
+     0.4639192819595337,
+     0.28461694717407227
+    ],
+    "late": [
+     0.5599747896194458
+    ]
+   }
+  },
+  {
+   "state": "Listen.",
+   "questions": {
+    "topic": {
+     "type": "choice",
+     "instructions": "What is it about?",
+     "criteria": {
+      "delivery": "a parcel or an order",
+      "weather": "rain or storms",
+      "sport": null
+     }
+    },
+    "late": {
+     "type": "noul",
+     "instructions": {
+      "ask": "Was it late?"
+     }
+    }
+   },
+   "media": [
+    11200
+   ],
+   "tokens": 773,
+   "probabilities": {
+    "topic": [
+     0.6313714385032654,
+     0.1320730298757553,
+     0.23655550181865692
+    ],
+    "late": [
+     0.7659249901771545
+    ]
+   }
+  },
+  {
+   "state": "Listen.",
+   "questions": {
+    "topic": {
+     "type": "choice",
+     "instructions": "What is it about?",
+     "criteria": {
+      "delivery": "a parcel or an order",
+      "weather": "rain or storms",
+      "sport": null
+     }
+    },
+    "late": {
+     "type": "noul",
+     "instructions": {
+      "ask": "Was it late?"
+     }
+    }
+   },
+   "media": [
+    192000
+   ],
+   "tokens": 920,
+   "probabilities": {
+    "topic": [
+     0.2565726041793823,
+     0.36204901337623596,
+     0.3813784122467041
+    ],
+    "late": [
+     0.6404663324356079
+    ]
+   }
+  },
+  {
+   "state": {
+    "seen": true
+   },
+   "questions": {
+    "severity": {
+     "type": "score",
+     "instructions": "How bad is it?",
+     "criteria": [
+      "fine",
+      "a small annoyance",
+      "very bad"
+     ]
+    },
+    "late": {
+     "type": "noul",
+     "instructions": {
+      "ask": "Was it late?"
+     }
+    }
+   },
+   "media": [
+    11200,
+    [
+     320,
+     256
+    ],
+    11200
+   ],
+   "tokens": 868,
+   "probabilities": {
+    "severity": [
+     0.25764694809913635,
+     0.5883839726448059,
+     0.15396906435489655
+    ],
+    "late": [
+     0.4509975016117096
+    ]
+   }
+  }
+ ]
+}

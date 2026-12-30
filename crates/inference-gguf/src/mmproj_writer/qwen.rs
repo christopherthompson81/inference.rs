@@ -12,6 +12,7 @@ use super::{
     push_vision_header, req_usize, require_all_written, text_hidden_size,
 };
 use crate::fish_realtime_bindings;
+use crate::hf_convert::clef::HEAD_CONFIG;
 
 const QWEN2_FAMILY: &str = "Qwen2-VL";
 const QWEN3_FAMILY: &str = "Qwen3-VL";
@@ -24,6 +25,8 @@ const DEFAULT_QWEN3_NUM_POS: usize = 2304;
 const DEFAULT_QWEN3_PATCH_SIZE: usize = 16;
 const DEFAULT_RMS_EPS: f64 = 1e-6;
 const DEFAULT_AUDIO_EPS: f64 = 1e-5;
+// the least and most of an image in Clef Omni's modeling code, which its processor config does not tell
+const CLEF_OMNI_IMAGE_PIXELS: [u32; 2] = [65_536, 1_048_576];
 const SINUSOID_LEN: usize = 1500;
 const SINUSOID_MAX_TIMESCALE: f64 = 10_000.0;
 
@@ -1029,6 +1032,13 @@ pub fn qwen3_omni_mmproj_spec(checkpoint: &Checkpoint) -> Result<MmprojSpec> {
             Value::String("qwen3a".into()),
         ),
     ]);
+    if checkpoint.dir.join(HEAD_CONFIG).is_file() {
+        let [fewest, most] = CLEF_OMNI_IMAGE_PIXELS;
+        spec.metadata.extend([
+            ("clip.vision.image_min_pixels".into(), Value::U32(fewest)),
+            ("clip.vision.image_max_pixels".into(), Value::U32(most)),
+        ]);
+    }
 
     let v_root = if checkpoint.contains("thinker.visual.patch_embed.proj.weight") {
         "thinker.visual"

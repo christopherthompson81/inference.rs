@@ -119,7 +119,8 @@ pub(crate) fn load_model_config(
         }
         _ => {
             let config = super::nemotron_decision::checkpoint_config(config, config_path)?;
-            super::d1_decision::checkpoint_config(config)?
+            let config = super::d1_decision::checkpoint_config(config)?;
+            super::joint_decision::checkpoint_config(config, config_path)?
         }
     };
     if !use_checkpoint_quantization {
@@ -191,7 +192,7 @@ pub(crate) fn decision_config(files: &[String]) -> Option<&'static str> {
 }
 
 /// Whether the checkpoint directory `dir` answers decisions once loaded: an encoder with a head (laya, Julia-1),
-/// Nemotron 3.5 Decision, MiniCPM-OCR-Jev, or LiquidAI's d1 over LFM3.
+/// Nemotron 3.5 Decision, MiniCPM-OCR-Jev, LiquidAI's d1 over LFM3, or a Clef.
 pub fn checkpoint_answers_decisions(dir: &std::path::Path) -> bool {
     if dir.join(DECISION_ENCODER_CONFIG).is_file()
         && DECISION_CONFIGS.iter().any(|name| dir.join(name).is_file())
@@ -203,6 +204,7 @@ pub fn checkpoint_answers_decisions(dir: &std::path::Path) -> bool {
     };
     super::nemotron_decision::is_decision_config(&config)
         || super::d1_decision::is_decision_config(&config)
+        || super::joint_decision::is_decision_config(&config, &dir.join(CONFIG))
         || super::class_head::is_decision_checkpoint(config, dir)
 }
 

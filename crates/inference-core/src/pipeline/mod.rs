@@ -10,6 +10,7 @@ pub(crate) mod cuda_graph;
 mod d1_decision;
 mod decoder;
 mod decoder_core;
+mod joint_decision;
 #[cfg(feature = "vulkan")]
 mod vulkan_replay;
 #[cfg(feature = "cuda")]

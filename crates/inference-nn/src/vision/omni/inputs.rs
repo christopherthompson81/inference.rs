@@ -116,12 +116,21 @@ pub enum MediaPositions {
     Counted,
 }
 
+/// The fewest and most pixels of an image.
+#[derive(Clone, Copy)]
+pub enum PixelLimits {
+    /// Where the checkpoint's config of its image processor names none.
+    Default((usize, usize)),
+    /// Whatever that config names.
+    Fixed((usize, usize)),
+}
+
 /// How an image's or a frame's pixels are made.
 pub enum OmniPixels {
-    /// As Qwen2-VL's image processor makes them, by the checkpoint's own config of it; the pixel limits are defaults.
+    /// As Qwen2-VL's image processor makes them, by the checkpoint's own config of it.
     Preprocessor {
         defaults: PixelDefaults,
-        limits: (usize, usize),
+        limits: PixelLimits,
         video: VideoPixels,
     },
     /// PyTorch's plain bilinear interpolation, whatever the checkpoint's config of an image processor says.
@@ -680,7 +689,14 @@ impl OmniSpec {
             given.or(size.map(|&edge| edge as usize)).unwrap_or(default)
         };
         match &self.pixels {
-            OmniPixels::Preprocessor { limits, .. } => (
+            OmniPixels::Preprocessor {
+                limits: PixelLimits::Fixed(limits),
+                ..
+            } => *limits,
+            OmniPixels::Preprocessor {
+                limits: PixelLimits::Default(limits),
+                ..
+            } => (
                 side(config.min_pixels, "shortest_edge", limits.0),
                 side(config.max_pixels, "longest_edge", limits.1),
             ),

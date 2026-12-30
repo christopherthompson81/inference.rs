@@ -99,6 +99,8 @@ const DFLASH_WINDOW: usize = 32;
 pub(crate) const DENSE_BUDGET: usize = 1024;
 // two blocks of 4: QSA selects from the 12th token on
 const SPARSE_BUDGET: usize = 8;
+// a row keeps more cells than one page of the cache holds
+const TWO_PAGE_BUDGET: usize = 36;
 // a reference coded from the model's own logits diverges from them by the code's rounding alone
 const REFERENCE_ROUNDING_KLD: f32 = 1e-4;
 // the scorer's log-probabilities against the returned logits' (both f32 from the same head output)
@@ -436,8 +438,12 @@ async fn flash_next_gathered_prefill_scores_as_decode() -> anyhow::Result<()> {
 #[tokio::test]
 async fn flash_next_exact_cpu_gathered_prefill_scores_as_decode() -> anyhow::Result<()> {
     crate::deepseek_v4_published_tiny::exact_cpu();
-    let checkpoint = tiny_flash_next_shaped(SPARSE_BUDGET, false, &QWEN4_SHAPE)?;
-    cpu_gathered_prefill_scores_as_decode(&checkpoint, &EXACT_CPU_STEP_LOGPROB_TOLERANCES).await
+    for budget in [SPARSE_BUDGET, TWO_PAGE_BUDGET] {
+        let checkpoint = tiny_flash_next_shaped(budget, false, &QWEN4_SHAPE)?;
+        cpu_gathered_prefill_scores_as_decode(&checkpoint, &EXACT_CPU_STEP_LOGPROB_TOLERANCES)
+            .await?;
+    }
+    Ok(())
 }
 
 // Several prompts' steps together, so the few that near ties move stand apart from a fault's many.

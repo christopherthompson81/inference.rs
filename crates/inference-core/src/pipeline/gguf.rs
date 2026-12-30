@@ -82,9 +82,12 @@ const GGUF_EMBEDDING: &str = "token_embd.weight";
 const GGUF_HEAD: &str = "output.weight";
 // the architectures whose full-attention layers can read a prompt bidirectionally
 const BIDIRECTIONAL_ARCHITECTURES: [&str; 3] = ["qwen35", "lfm3", "mistral3"];
-// clef's GGUF is Qwen3.5 under its own name, with a joint decision head after the trunk
-const CLEF_ARCHITECTURE: &str = "clef";
-const CLEF_TRUNK: &str = "qwen35";
+// a Clef's GGUF is its trunk (Qwen3.5, Qwen4 MoE, Qwen3-Omni) under its own name, with a joint decision head after it
+const CLEF_TRUNKS: [(&str, &str); 3] = [
+    ("clef", "qwen35"),
+    ("clef2", "qwen4exp"),
+    ("clef-omni", "qwen3vlmoe"),
+];
 const JOINT_WIDTH_TENSOR: &str = "decision.proj_memory.weight";
 const JOINT_FEEDFORWARD_TENSOR: &str = "dec.blk.0.ffn_up.weight";
 // vllm-decision2's GGUF is Qwen3 under its own name, with an option head after the trunk
@@ -579,8 +582,6 @@ pub(super) fn bidirectional_config(config: &str) -> Result<String> {
     Ok(serde_json::to_string(&config)?)
 }
 
-/// A decision model's GGUF filed under its trunk's architecture (clef is Qwen3.5, vllm-decision2 is Qwen3), so the
-/// trunk loads as that model does.
 /// granite-switch's control tokens and router gain, from the `<arch>.adapters.*` keys its aliased GGUF keeps.
 fn switch_routing(
     archive: &inference_quant::GgufArchive,
@@ -609,12 +610,13 @@ fn switch_routing(
     )?))
 }
 
+/// A decision model's GGUF filed under its trunk's architecture (clef is Qwen3.5, vllm-decision2 is Qwen3), so the
+/// trunk loads as that model does.
 fn alias_decision_architecture(archive: &mut inference_quant::GgufArchive) -> Result<()> {
-    for (architecture, trunk) in [
-        (CLEF_ARCHITECTURE, CLEF_TRUNK),
+    for (architecture, trunk) in CLEF_TRUNKS.into_iter().chain([
         (DECISION2_ARCHITECTURE, DECISION2_TRUNK),
         (SWITCH_ARCHITECTURE, SWITCH_TRUNK),
-    ] {
+    ]) {
         if is_architecture(archive, architecture) {
             archive.rename_architecture(trunk)?;
         }
@@ -625,8 +627,12 @@ fn alias_decision_architecture(archive: &mut inference_quant::GgufArchive) -> Re
 /// The config with clef's joint head: its block and head counts and norm epsilon from the metadata, its widths from
 /// the tensors (the converter writes no keys for them).
 fn joint_head_config(config: &str, archive: &inference_quant::GgufArchive) -> Result<String> {
+    let trunk = archive
+        .metadata_value(ARCHITECTURE_KEY)
+        .context("decision model names no architecture")?
+        .to_string()?;
     let key = |name: &str| {
-        let key = format!("{CLEF_TRUNK}.{name}");
+        let key = format!("{trunk}.{name}");
         archive
             .metadata_value(&key)
             .with_context(|| format!("decision model has no `{key}`"))
@@ -639,11 +645,7 @@ fn joint_head_config(config: &str, archive: &inference_quant::GgufArchive) -> Re
             .with_context(|| format!("`{name}` has no shape"))?)
     };
     let mut config: serde_json::Value = serde_json::from_str(config)?;
-    let text = match config.get_mut("text_config") {
-        Some(text) => text,
-        None => &mut config,
-    };
-    text["joint_head"] = serde_json::json!({
+    super::joint_decision::text_config(&mut config)["joint_head"] = serde_json::json!({
         "width": rows(JOINT_WIDTH_TENSOR)?,
         "feedforward": rows(JOINT_FEEDFORWARD_TENSOR)?,
         "heads": key("decision.head_count")?.to_u32()?,
@@ -1846,7 +1848,20 @@ impl GGUFLoader {
                 )
             }
         };
-        let config = if !paths.get_config_filename().as_os_str().is_empty() {
+        let config_missing = paths.get_config_filename().as_os_str().is_empty();
+        let mut synthesized_preprocessor = None;
+        let synthesized_config = match synthesized_config {
+            None if config_missing && self.model_id.is_none() && !has_own_tower => {
+                qwen_multimodal_bindings::synthesize_qwen35_vl_configs(&archive)?.map(
+                    |[config, preprocessor]| {
+                        synthesized_preprocessor = Some(preprocessor);
+                        config
+                    },
+                )
+            }
+            config => config,
+        };
+        let config = if !config_missing {
             inference_nn::loaders::encode_non_finite_floats(&fs::read_to_string(
                 paths.get_config_filename(),
             )?)
@@ -1954,7 +1969,8 @@ impl GGUFLoader {
             .get_preprocessor_config()
             .as_ref()
             .map(fs::read_to_string)
-            .transpose()?;
+            .transpose()?
+            .or(synthesized_preprocessor);
         let mut source_weight_files = paths.get_weight_filenames().to_vec();
         source_weight_files.extend_from_slice(mmproj_paths);
         source_weight_files.extend(speech_paths.into_iter().flatten());
@@ -2103,7 +2119,12 @@ impl GGUFLoader {
             }
         };
         let Some(inferred_model_id) = inferred_model_id else {
-            if config_missing {
+            let synthesized = projects(
+                &model_archive,
+                &projector_archives,
+                qwen_multimodal_bindings::needs_no_base_model,
+            );
+            if config_missing && !synthesized {
                 bail!(
                     "multimodal GGUF requires its original `config.json`, but the GGUF files do \
                      not identify one unambiguous Hugging Face base model; pass \
@@ -2389,6 +2410,18 @@ fn describes_own_config(
     model: &inference_quant::GgufArchive,
     projectors: &[inference_quant::GgufArchive],
 ) -> bool {
+    projects(model, projectors, |architecture, projector| {
+        multimodal_vision_registry::describes_own_config(architecture, projector)
+            || qwen_multimodal_bindings::describes_own_config(architecture, projector)
+    })
+}
+
+/// Whether `is` holds of the text model's architecture and a projector's type.
+fn projects(
+    model: &inference_quant::GgufArchive,
+    projectors: &[inference_quant::GgufArchive],
+    is: impl Fn(&str, &str) -> bool,
+) -> bool {
     let text = |archive: &inference_quant::GgufArchive, key: &str| match archive.metadata_value(key)
     {
         Some(inference_tensor::quantized::gguf_file::Value::String(value)) => Some(value.clone()),
@@ -2402,10 +2435,7 @@ fn describes_own_config(
         PROJECTOR_TYPE_KEYS
             .iter()
             .filter_map(|key| text(projector, key))
-            .any(|projector| {
-                multimodal_vision_registry::describes_own_config(&architecture, &projector)
-                    || qwen_multimodal_bindings::describes_own_config(&architecture, &projector)
-            })
+            .any(|projector| is(&architecture, &projector))
     })
 }
 

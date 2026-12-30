@@ -57,7 +57,7 @@ mod tests {
     use super::*;
     use crate::{boxes::PARTS, check_options, labels};
 
-    const NAMES: [&str; 15] = [
+    const NAMES: [&str; 16] = [
         "openjev",
         "lev",
         "nimble",
@@ -68,6 +68,7 @@ mod tests {
         "lfm2-d1",
         "lfm3-d1",
         "clef",
+        "cloudflare-clef-omni",
         "vllm-decision2",
         "lfm2-d1-omni",
         "granite-switch",

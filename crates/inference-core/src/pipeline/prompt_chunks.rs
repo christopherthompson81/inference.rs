@@ -320,6 +320,23 @@ pub(crate) fn build_prompt_chunk_plan(
     chunks
 }
 
+/// The most tokens of `seq` one forward reads when its prompt is split by `chunk_size`: an image or a clip that takes
+/// more goes in whole.
+#[cfg(all(feature = "cuda", target_family = "unix"))]
+pub(crate) fn widest_prompt_chunk(seq: &crate::sequence::Sequence, chunk_size: usize) -> usize {
+    let chunks = build_prompt_chunk_plan(
+        seq.get_toks().len(),
+        seq.num_computed_tokens(),
+        chunk_size,
+        None,
+        SpeculativePrefixReplay::NotRequired,
+        seq.mm_features(),
+        CheckpointHints::default(),
+    );
+    let lens = chunks.iter().map(|chunk| chunk.end - chunk.start);
+    lens.max().unwrap_or(chunk_size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

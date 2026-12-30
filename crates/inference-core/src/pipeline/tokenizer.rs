@@ -98,18 +98,18 @@ fn repair_tokenizer_json(raw: Vec<u8>) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&tokenizer)?)
 }
 
-/// The tokenizer files a checkpoint may ship in place of `tokenizer.json`: Mistral's, Qwen 1's and Kimi's tiktoken
-/// ranks, RWKV's world vocabulary and PLaMo's scored one.
+/// The tokenizer files a checkpoint may ship in place of `tokenizer.json`: Mistral's, Qwen 1's, Kimi's and Qwen4's
+/// tiktoken ranks, RWKV's world vocabulary and PLaMo's scored one.
 pub(crate) const TEKKEN_TOKENIZER: &str = TEKKEN_FILE;
 pub(crate) const QWEN_TIKTOKEN_TOKENIZER: &str = "qwen.tiktoken";
-pub(crate) const KIMI_TIKTOKEN_TOKENIZER: &str = "tiktoken.model";
+pub(crate) const TIKTOKEN_MODEL_TOKENIZER: &str = "tiktoken.model";
 // a slow tokenizer's files: the vocabulary, with its merges and config beside it
 pub(crate) const BPE_VOCAB: &str = "vocab.json";
 pub(crate) const BPE_MERGES: &str = "merges.txt";
 pub(crate) const NATIVE_TOKENIZERS: [&str; 8] = [
     TEKKEN_TOKENIZER,
     QWEN_TIKTOKEN_TOKENIZER,
-    KIMI_TIKTOKEN_TOKENIZER,
+    TIKTOKEN_MODEL_TOKENIZER,
     inference_gguf::rwkv_tokenizer::RWKV_VOCAB_FILE,
     inference_gguf::plamo_tokenizer::PLAMO_VOCAB_FILE,
     BPE_VOCAB,
@@ -122,6 +122,9 @@ const QWEN2_TOKENIZER_CLASSES: [&str; 3] =
 const MERGES_HEADER: &str = "#version";
 // tokenization_kimi.py: the specials follow the ranks, two past its reserved count
 const KIMI_SPECIALS: usize = 256 + 2;
+// tokenization_qwen4.py: the ranks and these fill the model's vocabulary
+const QWEN4_TOKENIZER_CLASS: &str = "Qwen4Tokenizer";
+const QWEN4_SPECIALS: usize = 276;
 // the embedding's rows when a vocabulary file's config does not say
 const RWKV_DEFAULT_VOCAB: usize = 65_536;
 const RWKV_ADDED_TOKENS: &str = "added_tokens.json";
@@ -139,33 +142,29 @@ fn load_tekken_tokenizer(path: &Path) -> Result<Tokenizer> {
     bpe_from_ranks(&ranks, num_special, specials, tekken.pattern)
 }
 
-// Kimi's specials take the tokenizer config's names, `<|reserved_token_N|>` where it gives none
-fn load_kimi_tiktoken(path: &Path) -> Result<Tokenizer> {
+// Kimi's or Qwen4's: the specials take the tokenizer config's names, `<|reserved_token_N|>` where it gives none
+fn load_tiktoken_model(path: &Path) -> Result<Tokenizer> {
     let bpe_ranks = tiktoken_ranks(path)?;
-    let names = std::fs::read_to_string(path.with_file_name(TOKENIZER_CONFIG))
+    let config = std::fs::read_to_string(path.with_file_name(TOKENIZER_CONFIG))
         .ok()
-        .and_then(|config| serde_json::from_str::<serde_json::Value>(&config).ok())
-        .and_then(|config| config.get(ADDED_TOKENS_DECODER).cloned())
-        .and_then(|decoder| decoder.as_object().cloned())
+        .and_then(|config| serde_json::from_str::<Value>(&config).ok())
         .unwrap_or_default();
+    let (num_specials, pattern) = if config["tokenizer_class"] == QWEN4_TOKENIZER_CLASS {
+        (QWEN4_SPECIALS, inference_gguf::QWEN35_REGEX)
+    } else {
+        (KIMI_SPECIALS, inference_gguf::KIMI_K2_REGEX)
+    };
     #[allow(clippy::cast_possible_truncation)]
     let first_special = bpe_ranks.len() as u32;
     #[allow(clippy::cast_possible_truncation)]
-    let specials = (first_special..first_special + KIMI_SPECIALS as u32)
+    let specials = (first_special..first_special + num_specials as u32)
         .map(|id| {
-            let name = names
-                .get(&id.to_string())
-                .and_then(|token| token.get("content")?.as_str().map(str::to_string))
-                .unwrap_or_else(|| format!("<|reserved_token_{id}|>"));
+            let name = config[ADDED_TOKENS_DECODER][id.to_string()]["content"].as_str();
+            let name = name.map_or_else(|| format!("<|reserved_token_{id}|>"), str::to_string);
             (name, id)
         })
         .collect();
-    bpe_from_ranks(
-        &bpe_ranks,
-        0,
-        specials,
-        inference_gguf::KIMI_K2_REGEX.to_string(),
-    )
+    bpe_from_ranks(&bpe_ranks, 0, specials, pattern.to_string())
 }
 
 // transformers' conversion of `Qwen2Tokenizer`, whose code Dream's copies: NFC, Qwen's split, byte-level BPE over
@@ -328,7 +327,7 @@ pub(crate) fn get_tokenizer<P: AsRef<Path> + Clone>(
     let native = match p.as_ref().file_name().and_then(|name| name.to_str()) {
         Some(TEKKEN_TOKENIZER) => Some(load_tekken_tokenizer(p.as_ref())?),
         Some(QWEN_TIKTOKEN_TOKENIZER) => Some(load_qwen_tiktoken(p.as_ref())?),
-        Some(KIMI_TIKTOKEN_TOKENIZER) => Some(load_kimi_tiktoken(p.as_ref())?),
+        Some(TIKTOKEN_MODEL_TOKENIZER) => Some(load_tiktoken_model(p.as_ref())?),
         Some(inference_gguf::rwkv_tokenizer::RWKV_VOCAB_FILE) => Some(load_rwkv_vocab(p.as_ref())?),
         Some(inference_gguf::plamo_tokenizer::PLAMO_VOCAB_FILE) => {
             Some(load_plamo_vocab(p.as_ref())?)
@@ -379,7 +378,7 @@ pub(crate) fn get_tokenizer<P: AsRef<Path> + Clone>(
 #[cfg(test)]
 mod tests {
     use super::{
-        load_kimi_tiktoken, load_qwen2_vocab, merge_config_added_tokens, repair_tokenizer_json,
+        load_qwen2_vocab, load_tiktoken_model, merge_config_added_tokens, repair_tokenizer_json,
         tokenizer_from_bytes,
     };
     use base64::Engine;
@@ -473,14 +472,14 @@ mod tests {
         }
         let (han_id, first_special) = (base + 1, base + 3);
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join(super::KIMI_TIKTOKEN_TOKENIZER);
+        let path = dir.path().join(super::TIKTOKEN_MODEL_TOKENIZER);
         std::fs::write(&path, ranks.join("\n"))?;
         std::fs::write(
             dir.path().join(super::TOKENIZER_CONFIG),
             json!({"added_tokens_decoder": {first_special.to_string(): {"content": "[BOS]"}}})
                 .to_string(),
         )?;
-        let tokenizer = load_kimi_tiktoken(&path)?;
+        let tokenizer = load_tiktoken_model(&path)?;
         assert_eq!(tokenizer.token_to_id("[BOS]"), Some(first_special));
         assert_eq!(
             tokenizer.token_to_id(&format!("<|reserved_token_{}|>", first_special + 1)),
@@ -490,6 +489,34 @@ mod tests {
             .encode(std::str::from_utf8(&han_a)?, false)
             .map_err(anyhow::Error::msg)?;
         assert_eq!(encoding.get_ids(), [han_id, u32::from(b'a')]);
+        Ok(())
+    }
+
+    // Clef 2's repository has no other tokenizer; its split reads a number digit by digit, Kimi's by threes
+    #[test]
+    fn a_qwen4_tiktoken_file_splits_as_its_class_does() -> anyhow::Result<()> {
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let mut ranks = (0..=u8::MAX)
+            .map(|byte| format!("{} {byte}", encode(&[byte])))
+            .collect::<Vec<_>>();
+        ranks.push(format!("{} 256", encode(b"12")));
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(super::TIKTOKEN_MODEL_TOKENIZER);
+        std::fs::write(&path, ranks.join("\n"))?;
+        let digits = [u32::from(b'1'), u32::from(b'2')];
+        for (class, ids, size) in [
+            ("Qwen4Tokenizer", &digits[..], 257 + 276),
+            ("TikTokenTokenizer", &[256][..], 257 + 258),
+        ] {
+            let config = json!({"tokenizer_class": class,
+                "added_tokens_decoder": {"259": {"content": "<|im_end|>"}}});
+            std::fs::write(dir.path().join(super::TOKENIZER_CONFIG), config.to_string())?;
+            let tokenizer = load_tiktoken_model(&path)?;
+            assert_eq!(tokenizer.get_vocab_size(true), size);
+            assert_eq!(tokenizer.token_to_id("<|im_end|>"), Some(259));
+            let encoding = tokenizer.encode("12", false).map_err(anyhow::Error::msg)?;
+            assert_eq!(encoding.get_ids(), ids, "{class}");
+        }
         Ok(())
     }
 

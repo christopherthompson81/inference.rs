@@ -17,6 +17,7 @@ use crate::{
     attention::{AttentionDispatch, AttentionMask, FlashParams, Sdpa, SdpaParams},
     device_map::{DeviceMappedMask, DeviceMapper},
     gdn::RecurrentBatchKind,
+    joint_head::{JointHead, JointHeadConfig},
     kv_cache::{EitherCache, KvCache, NormalCache, NormalCacheType},
     layers::{
         Activation, CausalMasker, F32RmsNorm, FusedGateUpMlp, Gemma3RopeScalingConfig,
@@ -30,6 +31,7 @@ use crate::{
     mhc::{HyperConnection, HyperHead, StreamHead, StreamSpec},
     model::{IsqModel, ModelForwardContext, NormalLoadingMetadata, NormalModel},
     moe::ExpertProjNames,
+    option_head::{OptionHead, OptionHeadConfig},
     paged_attention::{
         AttentionImplementation, KvCacheLayout, ModelConfigMetadata, PagedAttention,
     },
@@ -651,8 +653,8 @@ pub struct DecoderSpec {
     pub lm_head_name: Option<&'static str>,
     pub lm_head_bias: bool,
     pub head_weights: HeadWeights,
-    /// A decision head after the stack (vllm-decision2); the model then outputs the normed hidden states.
-    pub option_head: Option<crate::option_head::OptionHeadConfig>,
+    /// A decision head after the stack; the model then outputs the normed hidden states.
+    pub decision_head: Option<DecisionHeadConfig>,
     /// A multi-token prediction head to draft with, when the checkpoint has one and `--mtp` asked for it.
     pub mtp: Option<MtpSpec>,
     /// Eager attention runs in f32 whatever the model's dtype.
@@ -3697,11 +3699,24 @@ impl<A: LayerAttention, F: LayerFfn> DecoderStack<A, F> {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub enum DecisionHeadConfig {
+    /// vllm-decision2's, over one question a prompt.
+    Option(OptionHeadConfig),
+    /// Clef's, over every question of a prompt.
+    Joint(JointHeadConfig),
+}
+
+enum DecisionHead {
+    Option(OptionHead),
+    Joint(Box<JointHead>),
+}
+
 /// A [`DecoderStack`] under `model.` with an `lm_head`, as the engine runs a text model.
 pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     stack: DecoderStack<A, F>,
     lm_head: Arc<dyn QuantMethod>,
-    option_head: Option<crate::option_head::OptionHead>,
+    decision_head: Option<DecisionHead>,
     final_logit_softcap: Option<f32>,
     logit_scale: Option<f64>,
     lm_head_gain: Option<((&'static str, &'static str), Tensor)>,
@@ -3763,15 +3778,29 @@ impl CausalLm {
             model.logit_scale = Some(f64::from(gain));
             model.lm_head_gain = Some(((module, tensor), gain_tensor));
         }
-        if let Some(head) = &spec.option_head {
-            let vb = model.stack.mapper.set_nm_device(vb.pp("decision"), false);
-            model.option_head = Some(crate::option_head::OptionHead::new(
-                head,
-                spec.hidden_size,
-                vb,
-            )?);
-        }
+        model.load_decision_head(spec, &vb)?;
         Ok(model)
+    }
+
+    /// Loads the decision head `spec` names from the checkpoint's root, for a model [`CausalLm::new_inner`] built.
+    pub fn load_decision_head(
+        &mut self,
+        spec: &DecoderSpec,
+        root: &ShardedVarBuilder,
+    ) -> Result<()> {
+        let Some(head) = &spec.decision_head else {
+            return Ok(());
+        };
+        let vb = self.stack.mapper.set_nm_device(root.clone(), false);
+        self.decision_head = Some(match head {
+            DecisionHeadConfig::Option(cfg) => {
+                DecisionHead::Option(OptionHead::new(cfg, spec.hidden_size, vb.pp("decision"))?)
+            }
+            DecisionHeadConfig::Joint(cfg) => {
+                DecisionHead::Joint(Box::new(JointHead::new(cfg, spec.hidden_size, vb)?))
+            }
+        });
+        Ok(())
     }
 
     /// As [`CausalLm::new`] with the stack and head under the prefixes a multimodal checkpoint gives them.
@@ -4048,7 +4077,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         Ok(Self {
             stack,
             lm_head,
-            option_head: None,
+            decision_head: None,
             final_logit_softcap: shape.final_logit_softcap,
             logit_scale: None,
             lm_head_gain: None,
@@ -4390,7 +4419,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
             let prompt = ctx.recurrent_batch_kind() == Some(RecurrentBatchKind::Prefill);
             external.record(taps, prompt, &|tap| ctx.logits(tap))?;
         }
-        if self.option_head.is_some() {
+        if self.decision_head.is_some() {
             return Ok(xs);
         }
         let logits = ctx.lm_head(&*self.lm_head, &xs)?;
@@ -4446,6 +4475,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
     /// The tensors ISQ leaves alone, under `uvb_m`, the stack's prefix.
     pub fn residual_tensors_m(&self, uvb_m: UnVarBuilder) -> Vec<(String, Tensor)> {
         self.stack.residual_uvb(&uvb_m, false);
+        self.decision_residual(&uvb_m.root());
         uvb_m.to_safetensors()
     }
 
@@ -4459,7 +4489,14 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         if let Some(mtp) = &self.mtp {
             mtp.add_residual(if mtp.at_root() { &uvb } else { &uvb_m });
         }
+        self.decision_residual(&uvb);
         uvb
+    }
+
+    fn decision_residual(&self, root: &UnVarBuilder) {
+        if let Some(DecisionHead::Joint(head)) = &self.decision_head {
+            head.residual_tensors(root);
+        }
     }
 }
 
@@ -4780,8 +4817,9 @@ impl<A: LayerAttention, F: LayerFfn> NormalModel for CausalLm<A, F> {
         hidden: &Tensor,
         layout: &crate::decision::JointLayout,
     ) -> Result<Vec<f32>> {
-        match &self.option_head {
-            Some(head) => head.forward(hidden, layout),
+        match &self.decision_head {
+            Some(DecisionHead::Option(head)) => head.forward(hidden, layout),
+            Some(DecisionHead::Joint(head)) => head.decide(hidden, &*self.lm_head, layout),
             None => inference_tensor::bail!("this model has no joint decision head"),
         }
     }

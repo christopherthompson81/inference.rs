@@ -50,7 +50,14 @@ d1-2B also loads from its safetensors, projector included, and answers as its GG
 inference serve -m LiquidAI/d1-2B
 ```
 
-`clef` (its own `clef` architecture over Qwen3.5) decides every question of a request together: one prompt lists them all, and a joint head scores each option from the question and option spans of that prompt. Like `kev`, it answers decisions only.
+`clef` (its own `clef` architecture over Qwen3.5) decides every question of a request together: one prompt lists them all, and a joint head scores each option from the question and option spans of that prompt. Like `kev`, it answers decisions only. Clef 2 has the same head over Qwen4 MoE (architecture `clef2`, the same `clef` profile), and Clef Omni, `cloudflare-clef-omni`, over the Qwen3-Omni thinker (architecture `clef-omni`), which also hears audio clips. All three are Cloudflare's, under Apache 2.0.
+
+The Clefs also load from their safetensors, projector included: the head is in `joint_head.safetensors`, its sizes in `joint_head_config.json`, and the engine has the prompt. A UQFF or a GGUF written from them keeps the head.
+
+```bash
+inference serve -m Cloudflare/clef-omni
+inference serve --format gguf -m ggml-org/Clef-2-GGUF -f Clef-2-Q4_K_M.gguf --mmproj mmproj-Clef-2-BF16.gguf
+```
 
 `vllm-decision2` (its own architecture over Qwen3) scores each question in its own prompt with an option head at the end of each option and of the question, and checks requests as its reference does (a state, instructions and descriptions that are text, an object or an array; at least two choice options). Load it from llama.cpp's conversion of the safetensors checkpoint (`convert_hf_to_gguf.py`): the GGUFs vllm-sr publishes use another layout, which llama.cpp does not load either. Like `kev` and `clef`, it answers decisions only.
 
@@ -86,7 +93,7 @@ inference serve --format gguf -m ggml-org/NVIDIA-Nemotron-3.5-Decision-8B-GGUF -
 
 ### Images and audio
 
-`openjev`, `pplx-decider`, `vllm-d3`, `lfm2-d1`, `lfm3-d1`, `lfm3-d1-omni`, `h2o-lightning`, `clef` and `lfm2-d1-omni` read images when the model loads with its projector (an `mmproj*.gguf` beside the model, or `--mmproj`; safetensors hold it already). Send them as data URLs in `files` (or `images`), or as `image_url` parts of a chat-message `state`, which leave the state (MiniCPM-OCR-Jev requires its two, as above):
+`openjev`, `pplx-decider`, `vllm-d3`, `lfm2-d1`, `lfm3-d1`, `lfm3-d1-omni`, `h2o-lightning`, `clef`, `cloudflare-clef-omni` and `lfm2-d1-omni` read images when the model loads with its projector (an `mmproj*.gguf` beside the model, or `--mmproj`; safetensors hold it already). Send them as data URLs in `files` (or `images`), or as `image_url` parts of a chat-message `state`, which leave the state (MiniCPM-OCR-Jev requires its two, as above):
 
 ```json
 {"state": "A photo from the street.",
@@ -96,6 +103,8 @@ inference serve --format gguf -m ggml-org/NVIDIA-Nemotron-3.5-Decision-8B-GGUF -
 ```
 
 A request takes up to 8. A model may calibrate its answers on images apart (h2o-lightning's `image` temperature).
+
+`cloudflare-clef-omni` reads images and audio clips together. Its prompt lists the images first, then the clips, whatever order the request has them in. It reads an image at 65536 to 1048576 pixels, scaled to fit, as its reference does.
 
 `lfm2-d1-omni` also reads one audio clip (a WAV, MP3, FLAC or OGG data URL in `files`, or an `input_audio` part of a chat-message `state`), resampled to 16 kHz, padded to half a second and cut at 30 s. A request has images or one clip, not both. The media go ahead of the prompt, which is then cut to 896 tokens beside images and 15360 beside audio, and its answers with media are uncalibrated (temperature 1), as llama.cpp's are. Where many large images leave the prompt no room in the 16384 positions, the request is refused (llama.cpp would cut the prompt further).
 

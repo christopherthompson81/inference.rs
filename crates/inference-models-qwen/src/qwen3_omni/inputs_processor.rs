@@ -12,7 +12,7 @@ use crate::vision::omni::{
     OmniClip,
     inputs::{
         Interleave, MediaPositions, OmniInputsProcessor, OmniPixels, OmniSpec, PatchShape,
-        VideoPrompt,
+        PixelLimits, VideoPrompt,
     },
 };
 
@@ -20,6 +20,8 @@ use super::{Config, MODEL};
 
 // the published processor's rate for a video whose caller names none, though its authors sample two frames a second
 const VIDEO_FPS: f64 = 1.0;
+// the pixels of an image in Clef Omni's modeling code, which its processor config does not tell
+const CLEF_IMAGE_PIXELS: (usize, usize) = (65_536, 1_048_576);
 
 fn clip(audio: &AudioConfig, samples: &[f32]) -> anyhow::Result<OmniClip> {
     let clip = log_mel_chunks(audio, samples, &Device::Cpu)?;
@@ -57,7 +59,10 @@ pub fn inputs_processor(config: &Config, max_edge: Option<u32>) -> OmniInputsPro
                     std: [0.5; 3],
                     filter: PilFilter::Bicubic,
                 },
-                limits: IMAGE_PIXELS,
+                limits: match thinker.text_config.joint_head {
+                    Some(_) => PixelLimits::Fixed(CLEF_IMAGE_PIXELS),
+                    None => PixelLimits::Default(IMAGE_PIXELS),
+                },
                 video: video_pixels(vision.patch_size * vision.spatial_merge_size),
             },
             positions: MediaPositions::Planes {

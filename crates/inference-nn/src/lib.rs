@@ -36,6 +36,7 @@ pub mod flashinfer;
 pub mod gdn;
 pub mod gguf;
 pub mod gsplat;
+pub mod joint_head;
 pub mod kv_cache;
 pub mod layers;
 pub mod loaders;

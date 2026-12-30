@@ -10,7 +10,7 @@ use crate::vision::omni::{
     OmniClip,
     inputs::{
         Interleave, MediaPositions, OmniInputsProcessor, OmniPixels, OmniSpec, PatchShape,
-        VideoPrompt,
+        PixelLimits, VideoPrompt,
     },
 };
 
@@ -78,7 +78,7 @@ pub fn inputs_processor(config: &Config, max_edge: Option<u32>) -> OmniInputsPro
                     std: [0.26862954, 0.26130258, 0.27577711],
                     filter: PilFilter::Bicubic,
                 },
-                limits: IMAGE_PIXELS,
+                limits: PixelLimits::Default(IMAGE_PIXELS),
                 video: video_pixels(vision.patch_size * vision.spatial_merge_size),
             },
             positions: MediaPositions::Planes {

@@ -252,6 +252,14 @@ impl<A: LayerAttention, F: LayerFfn> MultimodalModel for OmniModel<A, F> {
             })
     }
 
+    fn joint_decision(
+        &self,
+        hidden: &Tensor,
+        layout: &crate::decision::JointLayout,
+    ) -> Result<Vec<f32>> {
+        self.text.joint_decision(hidden, layout)
+    }
+
     fn supports_packed_prefill(&self) -> bool {
         self.text.supports_packed_prefill()
     }

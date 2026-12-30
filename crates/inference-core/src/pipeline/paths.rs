@@ -532,6 +532,9 @@ fn native_or_hf_tokenizer(repo: &RepoFiles<'_>) -> Result<PathBuf> {
             repo.get(super::tokenizer::BPE_MERGES)?;
             repo.get("tokenizer_config.json")?;
         }
+        if native == super::tokenizer::TIKTOKEN_MODEL_TOKENIZER {
+            repo.get_listed("tokenizer_config.json")?;
+        }
         if native == inference_gguf::plamo_tokenizer::PLAMO_VOCAB_FILE
             || native == inference_gguf::sentencepiece_tokenizer::SENTENCEPIECE_FILE
             || native == inference_gguf::sentencepiece_tokenizer::SPIECE_FILE
@@ -759,6 +762,15 @@ pub(crate) fn get_paths(
         };
     if !request.loading_uqff && repo.merged_audio_codec()?.is_some() {
         filenames.extend(repo.get_listed(inference_nn::loaders::AUDIO_CODEC_WEIGHTS_FILE)?);
+    }
+    if repo
+        .get_listed(super::joint_decision::HEAD_CONFIG)?
+        .is_some()
+        && !request.loading_uqff
+    {
+        let head = repo.get_listed(super::joint_decision::HEAD_WEIGHTS)?;
+        // a directory without an index lists it among the shards
+        filenames.extend(head.filter(|head| !filenames.contains(head)));
     }
     // found beside config.json by the loader
     repo.fetch_audio_detokenizer()?;

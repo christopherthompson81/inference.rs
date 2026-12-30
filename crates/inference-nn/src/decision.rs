@@ -84,6 +84,51 @@ pub const D1_LFM3_TEMPLATE: &str = concat!(
     "{{ '<|im_end|>\\n<|im_start|>assistant\\n' }}<think></think>"
 );
 
+// Clef's prompt (`joint_schema_model.py`), as llama.cpp's converter writes the template (MIT; `third_party/README.md`)
+macro_rules! clef_template {
+    ($media:literal) => {
+        concat!(
+            "{{ \"<|im_start|>system\\nRead the complete state and schema. Decide every field jointly. Each answer must be exactly one of that field's allowed options.<|im_end|>\\n<|im_start|>user\\nSTATE:\\n\" }}",
+            "{% if images %}{{ sep }}",
+            $media,
+            "{% endif %}",
+            "{{ sep }}{{ state if state is string else state | tojson(separators=[',', ':']) }}",
+            "{{ sep }}{{ \"\\n\\nSCHEMA FIELDS:\\n\" }}",
+            "{% for q in questions %}",
+            "{{ sep }}{{ \"\\nFIELD \" }}{{ loop.index }}{{ \"\\nID: \" }}{{ q.id }}",
+            "{{ \"\\nTYPE: \" }}{{ q.type }}{{ \"\\nINSTRUCTION: \" }}",
+            "{{ sep }}{{ mark_question }}{{ q.instructions if q.instructions is string else q.instructions | tojson(separators=[',', ':']) }}",
+            "{{ sep }}{{ \"\\nALLOWED OPTIONS:\\n\" }}",
+            "{% for o in q.options %}",
+            "{{ sep }}{{ \"OPTION \" }}{{ loop.index }}{{ \": \" }}",
+            "{{ sep }}{{ mark_option }}{% set d = o.description %}",
+            "{% if q.type == 'noul' and d is none %}",
+            "{% set d = 'The proposition is true or the answer is yes.' if o.key == 'true' ",
+            "else 'The proposition is false or the answer is no.' %}{% endif %}",
+            "{{ ({'option_id': o.key} if d is none else {'description': d, 'option_id': o.key}) ",
+            "| tojson(separators=[',', ':']) }}",
+            "{{ sep }}{{ \"\\n\" }}",
+            "{% endfor %}",
+            "{{ sep }}{{ \"END FIELD\\n\" }}",
+            "{% endfor %}",
+            "{{ sep }}{{ \"\\n<|im_end|>\\n<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\nJOINT SCHEMA DECISIONS:\" }}",
+        )
+    };
+}
+
+/// Clef's and Clef 2's prompt: one line break after all the images.
+pub const CLEF_TEMPLATE: &str =
+    clef_template!("{% for image in images %}{{ image }}{% endfor %}{{ \"\\n\" }}");
+
+/// Clef Omni's: a line break after each image or clip.
+pub const CLEF_OMNI_TEMPLATE: &str =
+    clef_template!("{% for image in images %}{{ image }}{{ \"\\n\" }}{% endfor %}");
+
+/// The `<arch>.decision.type` of Clef and Clef 2.
+pub const CLEF: &str = "clef";
+/// The `<arch>.decision.type` of Clef Omni.
+pub const CLEF_OMNI: &str = "cloudflare-clef-omni";
+
 /// The spans a joint decision head reads, as prompt token positions: each question's type and span, each option's
 /// question and span, in prompt order; with the prompt's tokens, whose output embeddings the option spans also read.
 #[derive(Clone, Debug, Default)]
@@ -415,7 +460,7 @@ impl LabelFamily {
             "h2o-lightning" => Self::H2oLightning,
             "lfm2-d1" => Self::Lfm2D1,
             "lfm3-d1" | "lfm3-d1-omni" => Self::Lfm3D1,
-            "clef" => Self::Clef,
+            CLEF | CLEF_OMNI => Self::Clef,
             "vllm-decision2" => Self::VllmDecision2,
             "lfm2-d1-omni" => Self::Lfm2D1Omni,
             "granite-switch" => Self::GraniteSwitch,

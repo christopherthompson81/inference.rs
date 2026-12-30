@@ -4,8 +4,13 @@ use anyhow::{Context, Result, bail};
 use inference_quant::{GgufArchive, GgufBindingMap, GgufTensorBinding};
 use inference_tensor::quantized::gguf_file::Value;
 
-use inference_nn::{gdn::GDN_V_HEAD_LAYOUT_CONFIG_KEY, loaders::MultimodalLoaderType};
+use inference_nn::{
+    gdn::GDN_V_HEAD_LAYOUT_CONFIG_KEY,
+    loaders::{MultimodalLoaderType, NormalLoaderType},
+};
+use serde_json::json;
 
+use super::normal_config::synthesize_normal_config_value;
 use super::qwen_omni_config::{synthesize_qwen3_omni_config, synthesize_qwen25_omni_config};
 
 const GENERAL_ARCHITECTURE: &str = "general.architecture";
@@ -13,6 +18,13 @@ const PROJECTOR_TYPE: &str = "clip.projector_type";
 const VISION_PROJECTOR_TYPE: &str = "clip.vision.projector_type";
 const AUDIO_PROJECTOR_TYPE: &str = "clip.audio.projector_type";
 const DEEPSTACK_LAYERS: &str = "clip.vision.is_deepstack_layers";
+const SPATIAL_MERGE: &str = "clip.vision.spatial_merge_size";
+const POSITION_EMBEDDING: &str = "v.position_embd.weight";
+// Qwen3.5's and Qwen4's published image processors
+const PATCHES_MERGED: usize = 2;
+const FRAMES_MERGED: usize = 2;
+const IMAGE_PIXELS: [usize; 2] = [65_536, 16_777_216];
+const IMAGE_NORM: [f32; 3] = [0.5; 3];
 
 const QWEN2VL_PROJECTOR: &str = "qwen2vl_merger";
 const QWEN25VL_PROJECTOR: &str = "qwen2.5vl_merger";
@@ -561,6 +573,89 @@ pub fn describes_own_config(architecture: &str, projector: &str) -> bool {
         qwen_family_from_names(architecture, Some(projector)),
         Ok(QwenMultimodalFamily::Qwen25Omni | QwenMultimodalFamily::Qwen3OmniMoe)
     )
+}
+
+/// The text model of a family whose config [`synthesize_qwen35_vl_configs`] makes, with its class in transformers.
+fn qwen35_text(family: QwenMultimodalFamily) -> Option<(NormalLoaderType, &'static str)> {
+    match family {
+        QwenMultimodalFamily::Qwen35 => {
+            Some((NormalLoaderType::Qwen3_5, "Qwen3_5ForConditionalGeneration"))
+        }
+        QwenMultimodalFamily::Qwen35Moe => Some((
+            NormalLoaderType::Qwen3_5Moe,
+            "Qwen3_5MoeForConditionalGeneration",
+        )),
+        QwenMultimodalFamily::Qwen4Exp => Some((
+            NormalLoaderType::Qwen4Exp,
+            "Qwen4MoeForConditionalGeneration",
+        )),
+        _ => None,
+    }
+}
+
+/// Whether [`synthesize_qwen35_vl_configs`] can stand in for the base repository of these GGUFs, when they name none.
+pub fn needs_no_base_model(architecture: &str, projector: &str) -> bool {
+    qwen_family_from_names(architecture, Some(projector))
+        .is_ok_and(|family| qwen35_text(family).is_some())
+}
+
+/// `config.json` and `preprocessor_config.json` of a Qwen3.5 or Qwen4 whose merged GGUFs name no base repository, with
+/// the published models' pixel limits where the projector has none.
+pub fn synthesize_qwen35_vl_configs(archive: &GgufArchive) -> Result<Option<[String; 2]>> {
+    // the caller has any architecture's
+    let Some((text, class)) = qwen_family(archive).ok().and_then(qwen35_text) else {
+        return Ok(None);
+    };
+    let names = archive.tensors().keys().cloned().collect::<Vec<_>>();
+    let mut text = synthesize_normal_config_value(&text, archive.metadata(), &names)?;
+    let tied = !archive.contains_tensor("output.weight");
+    text["tie_word_embeddings"] = tied.into();
+    let vision = |key: &str| metadata_usize(archive, &format!("clip.vision.{key}"));
+    let positions = archive.tensors().get(POSITION_EMBEDDING);
+    let positions = positions.and_then(|info| info.shape().first().copied());
+    let positions = positions.with_context(|| format!("GGUF has no `{POSITION_EMBEDDING}`"))?;
+    let merge = match archive.metadata_value(SPATIAL_MERGE) {
+        Some(_) => metadata_usize(archive, SPATIAL_MERGE)?,
+        None => PATCHES_MERGED,
+    };
+    let patch = vision("patch_size")?;
+    let token = |token| super::whisper_audio_bindings::token_id(archive.metadata(), token, class);
+    let config = json!({
+        "architectures": [class],
+        "image_token_id": token("<|image_pad|>")?,
+        "text_config": text,
+        "tie_word_embeddings": tied,
+        "video_token_id": token("<|video_pad|>")?,
+        "vision_config": {
+            "deepstack_visual_indexes": metadata_bool_indices(archive, DEEPSTACK_LAYERS)?.unwrap_or_default(),
+            "depth": vision("block_count")?,
+            "hidden_act": "gelu_pytorch_tanh",
+            "hidden_size": vision("embedding_length")?,
+            "in_channels": 3,
+            "intermediate_size": vision("feed_forward_length")?,
+            "num_heads": vision("attention.head_count")?,
+            "num_position_embeddings": positions,
+            "out_hidden_size": vision("projection_dim")?,
+            "patch_size": patch,
+            "spatial_merge_size": merge,
+            "temporal_patch_size": FRAMES_MERGED,
+        },
+        "vision_end_token_id": token("<|vision_end|>")?,
+        "vision_start_token_id": token("<|vision_start|>")?,
+    });
+    let [fewest, most] = IMAGE_PIXELS;
+    let preprocessor = json!({
+        "image_mean": IMAGE_NORM,
+        "image_std": IMAGE_NORM,
+        "merge_size": merge,
+        "patch_size": patch,
+        "size": {
+            "longest_edge": vision("image_max_pixels").unwrap_or(most),
+            "shortest_edge": vision("image_min_pixels").unwrap_or(fewest),
+        },
+        "temporal_patch_size": FRAMES_MERGED,
+    });
+    Ok(Some([config.to_string(), preprocessor.to_string()]))
 }
 
 /// The config the merged GGUFs describe, for the families that need no base repository.
