@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use inference_nn::prompt_text::{PromptPiece, encode_prompt_pieces};
+use inference_nn::utils::tokenizer::tokenizer_from_file;
 use regex::{Captures, Regex};
 use tokenizers::Tokenizer;
 
@@ -112,8 +113,7 @@ pub struct SongReader(Tokenizer);
 
 impl SongReader {
     pub fn load(tokenizer: &Path) -> anyhow::Result<Self> {
-        let tokenizer = Tokenizer::from_file(tokenizer).map_err(anyhow::Error::msg)?;
-        Ok(Self(tokenizer))
+        Ok(Self(tokenizer_from_file(tokenizer)?))
     }
 
     /// What a song's codes are written after.
