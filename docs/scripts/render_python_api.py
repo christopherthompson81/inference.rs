@@ -201,6 +201,8 @@ GROUPS = [
                 "ImageChoice",
                 "Music",
                 "SpeechGeneration",
+                "SpeechCapabilities",
+                "SpeechOptionUse",
                 "SpeechWithTimestamps",
                 "SpeechWord",
                 "AudioResponseFormat",

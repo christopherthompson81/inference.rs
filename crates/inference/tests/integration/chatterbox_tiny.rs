@@ -23,6 +23,7 @@ use crate::{
     lfm2_bidirectional_tiny::devices,
     pocket_tts_tiny::signed,
     speech_drawn::{Weight, clip, drawn, samples_off_by},
+    speech_report::{clip_of, keeps_its_word},
 };
 
 #[path = "../support/audiocpp_package.rs"]
@@ -46,6 +47,7 @@ const SPEECH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../examples/assets/sample_speech.wav"
 );
+const TOO_SHORT_MILLISECONDS: usize = 500;
 const CHINESE_TEXT: &str = "今天天气很好，我们一起去公园散步吧。";
 const JAPANESE_TEXT: &str = "学校へ花を持って行く。";
 const UNREAD: &str = "\u{2a6a5}";
@@ -517,6 +519,15 @@ async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
         assert!(!said.bytes.is_empty());
         let again = model.generate_speech(heard(spoken)).await?;
         assert_eq!(said.bytes, again.bytes);
+        let short = SpeechGenerationRequest {
+            reference_audio: Some(clip_of(TOO_SHORT_MILLISECONDS)?),
+            ..request(None)
+        };
+        let short = model.generate_speech(short).await;
+        let short = short.err().map(|err| err.to_string()).unwrap_or_default();
+        assert!(short.contains("is under"), "{short}");
+        let takes = keeps_its_word(&model, request(None)).await?;
+        assert_eq!(takes.languages.len() > 1, spoken == "fr");
         assert!(model.generate_speech(heard(refused)).await.is_err());
         let voiceless = model.generate_speech(request(Some(spoken))).await;
         assert_eq!(voiceless.is_ok(), own_voice);
@@ -744,5 +755,6 @@ async fn an_audiocpp_turbo_speaks_as_its_checkpoint() -> anyhow::Result<()> {
         .expect("nothing hears a clip")
         .to_string();
     assert!(why.contains("built-in voice"), "{why}");
+    keeps_its_word(&ours, asked(None, None)).await?;
     Ok(())
 }

@@ -6,6 +6,8 @@ use inference::{
     SpeechLoaderType, SpeechModelBuilder,
 };
 
+use crate::speech_report::{clip_of, keeps_its_word_after};
+
 #[path = "../support/audiocpp_package.rs"]
 mod package;
 #[path = "../support/qwen3_tts_tiny.rs"]
@@ -194,6 +196,24 @@ async fn qwen3_tts_follows_instructions() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn qwen3_tts_takes_what_its_card_says() -> anyhow::Result<()> {
+    for (kind, size) in [
+        (CUSTOM_VOICE, SMALL),
+        (CUSTOM_VOICE, LARGE),
+        (VOICE_DESIGN, LARGE),
+        (BASE, SMALL),
+    ] {
+        let checkpoint = tiny_qwen3_tts_checkpoint(kind, size)?;
+        let model = load(checkpoint.path()).await?;
+        let takes =
+            keeps_its_word_after(&model, request(None), clip_of(TINY_CLIP_MILLISECONDS)?).await;
+        let takes = takes.map_err(|err| err.context(format!("{kind} {size}")))?;
+        assert_eq!(takes.invents_voice, kind == VOICE_DESIGN);
+    }
+    Ok(())
+}
+
 // No architecture named: the auto loader reads config.json and picks Qwen3-TTS
 #[tokio::test]
 async fn qwen3_tts_is_detected_from_its_config() -> anyhow::Result<()> {
@@ -211,6 +231,9 @@ async fn qwen3_tts_is_detected_from_its_config() -> anyhow::Result<()> {
 const BASE: &str = "base";
 const CLIP_RATE: u32 = 16_000;
 const CLIP_SAMPLES: usize = 9_600;
+// the tiny codec makes 3000 frames of a second, and the tiny talker holds 4096
+const TINY_CLIP_MILLISECONDS: usize = 1000;
+const TOO_SHORT_MILLISECONDS: usize = 50;
 const CLIP_TEXT: &str = "Hello there.";
 const WAV_HEADER_BYTES: u32 = 36;
 const PCM16_BITS: u16 = 16;
@@ -310,6 +333,9 @@ async fn qwen3_tts_cloning_refuses_bad_requests() -> anyhow::Result<()> {
             .await,
     );
     assert!(not_base64.contains("not base64"), "{not_base64}");
+    let short = clone_request(Some(clip_of(TOO_SHORT_MILLISECONDS)?), None);
+    let short = error_text(model.generate_speech(short).await);
+    assert!(short.contains("is under"), "{short}");
     let not_audio = error_text(
         model
             .generate_speech(clone_request(Some("bm90IGF1ZGlv".to_string()), None))

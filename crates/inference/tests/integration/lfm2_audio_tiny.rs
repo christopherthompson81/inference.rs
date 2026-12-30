@@ -17,6 +17,7 @@ use inference_tensor::{DType, Device, Tensor, safetensors};
 use crate::{
     lfm2_bidirectional_tiny::{device_name, devices},
     speech_drawn::{Weight, drawn, samples_off_by},
+    speech_report::keeps_its_word,
     tiny_harness::control_tokens,
 };
 
@@ -415,6 +416,7 @@ async fn speech_is_what_the_published_code_says() -> anyhow::Result<()> {
         "off by {off}"
     );
 
+    keeps_its_word(&model, request("nobody")).await?;
     let refused = model.generate_speech(request("nobody")).await;
     let refused = refused.err().map(|err| err.to_string()).unwrap_or_default();
     assert!(

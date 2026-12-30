@@ -5,6 +5,8 @@ use inference::{
     SpeechModelBuilder,
 };
 
+use crate::speech_report::keeps_its_word;
+
 #[path = "../support/audiocpp_package.rs"]
 mod package;
 #[path = "../support/kokoro_tiny.rs"]
@@ -110,6 +112,9 @@ async fn kokoro_speaks_phonemes_with_voices_speeds_and_seeds() -> anyhow::Result
         model.generate_speech(wav).await?.bytes.len(),
         base.bytes.len() + WAV_HEADER
     );
+
+    let takes = keeps_its_word(&model, request(Some(PHONEMES))).await?;
+    assert_eq!(takes.voices.len(), VOICES.len());
 
     let unknown = SpeechGenerationRequest {
         voice: Some("no_such_voice".into()),

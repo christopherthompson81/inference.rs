@@ -20,6 +20,7 @@ use crate::{
     audio_clips::wav,
     lfm2_bidirectional_tiny::devices,
     speech_drawn::{Weight, clip, drawn, noise, samples_off_by},
+    speech_report::keeps_its_word,
 };
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/voxcpm2_tiny");
@@ -342,6 +343,7 @@ async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
     };
     let plain = model.generate_speech(request()).await?;
     assert_eq!(plain.bytes, model.generate_speech(request()).await?.bytes);
+    keeps_its_word(&model, request()).await?;
     let clip = heard(&golden.clip);
     let (audio, text) = (Some(encoded(&clip)), Some(golden.clip.text.clone()));
     let heard = [

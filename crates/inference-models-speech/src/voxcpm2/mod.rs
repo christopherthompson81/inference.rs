@@ -27,7 +27,9 @@ pub use vae::AudioVae;
 
 use crate::mimi::linear;
 use crate::stack::{self, StackCache};
-use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference};
+use crate::{
+    OptionUse, SpeechCapabilities, SpeechGenerationOutput, SpeechOptions, SpeechReference,
+};
 
 pub const CONFIG: &str = "config.json";
 pub const WEIGHTS: &str = "model.safetensors";
@@ -189,6 +191,24 @@ impl VoxCpm2 {
         Caches {
             base: cache(self.cfg.lm_config.num_hidden_layers),
             residual: cache(self.cfg.residual_lm_num_layers),
+        }
+    }
+
+    /// What a request may ask of it.
+    pub fn capabilities() -> SpeechCapabilities {
+        SpeechCapabilities {
+            voice: OptionUse::Unused,
+            voices: Vec::new(),
+            default_voice: None,
+            blends_voices: false,
+            invents_voice: true,
+            languages: Vec::new(),
+            reference_audio: OptionUse::Optional,
+            reference_text: OptionUse::Optional,
+            instructions: OptionUse::Optional,
+            instruction_tags: Vec::new(),
+            speed: false,
+            seed: true,
         }
     }
 

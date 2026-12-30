@@ -19,7 +19,10 @@ use tracing::info;
 
 use crate::{dac, ops::apply_triangular};
 
-use super::{SpeechGenerationConfig, SpeechGenerationOutput, utils::normalize_loudness};
+use super::{
+    OptionUse, SpeechCapabilities, SpeechGenerationConfig, SpeechGenerationOutput,
+    utils::normalize_loudness,
+};
 
 /// Aggregated outputs for generation preparation.
 pub struct PrepareGenerationOutput {
@@ -362,6 +365,24 @@ impl DiaPipeline {
         let pcm = pcm.to_vec1::<f32>()?;
 
         Ok(pcm)
+    }
+
+    /// What a request may ask of it: nothing but the text, which it reads with one fixed seed.
+    pub fn capabilities() -> SpeechCapabilities {
+        SpeechCapabilities {
+            voice: OptionUse::Unused,
+            voices: Vec::new(),
+            default_voice: None,
+            blends_voices: false,
+            invents_voice: true,
+            languages: Vec::new(),
+            reference_audio: OptionUse::Unused,
+            reference_text: OptionUse::Unused,
+            instructions: OptionUse::Unused,
+            instruction_tags: Vec::new(),
+            speed: false,
+            seed: false,
+        }
     }
 
     pub fn generate(

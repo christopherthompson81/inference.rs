@@ -4,7 +4,7 @@
   import JobHistory from "../components/JobHistory.svelte";
   import SlotBar from "../components/SlotBar.svelte";
   import { jobsStore } from "../stores/jobs.svelte";
-  import { managerStore, SLOTS, type SlotId } from "../stores/manager.svelte";
+  import { managerStore, type SlotId } from "../stores/manager.svelte";
   import { detectLayout, readImage } from "../services/manager";
   import { blobOf, jobFileUrl, type Job } from "../services/jobs";
   import { openPdf, renderPage } from "../services/pdfPages";
@@ -341,7 +341,7 @@
           try {
             const blob = await ensureImage(index);
             if (layout) {
-              const result = await detectLayout(SLOTS.layout.id, await dataUrl(blob), undefined, straighten);
+              const result = await detectLayout(managerStore.idIn("layout"), await dataUrl(blob), undefined, straighten);
               p.regions = result.regions.map(({ crop: _, ...region }) => ({ ...region, text: "" }));
               result.regions.forEach((region, i) => region.crop && regionCrops.set(p.regions[i], region.crop));
               p.text = "";
@@ -390,7 +390,7 @@
         }
         try {
           const cut = (job.region && regionCrops.get(job.region)) || crop(job.image, job.box);
-          const text = await readImage(SLOTS.ocr.id, cut, job.prompt, signal);
+          const text = await readImage(managerStore.idIn("ocr"), cut, job.prompt, signal);
           if (!remaining.has(job.index)) continue;
           if (job.region) job.region.text = text;
           else pages[job.index].text = text;

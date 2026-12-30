@@ -27,6 +27,11 @@ const LANGUAGES: &[(&str, &[&str])] = &[
     ("Chinese", &["zh"]),
 ];
 
+/// The names `language` takes.
+pub fn languages() -> impl Iterator<Item = &'static str> {
+    LANGUAGES.iter().map(|(name, _)| *name)
+}
+
 /// The system prompt for the voice and language `options` ask for.
 pub fn system(options: &SpeechOptions) -> anyhow::Result<String> {
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b.trim());
@@ -53,7 +58,7 @@ pub fn system(options: &SpeechOptions) -> anyhow::Result<String> {
                 })
                 .map(|(name, _)| *name)
                 .ok_or_else(|| {
-                    let names = LANGUAGES.iter().map(|(name, _)| *name);
+                    let names = languages();
                     anyhow::anyhow!(
                         "unknown language `{asked}`; this model speaks {}",
                         names.collect::<Vec<_>>().join(", ")

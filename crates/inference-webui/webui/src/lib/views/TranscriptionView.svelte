@@ -4,7 +4,7 @@
   import JobHistory from "../components/JobHistory.svelte";
   import SlotBar from "../components/SlotBar.svelte";
   import { jobsStore } from "../stores/jobs.svelte";
-  import { managerStore, SLOTS } from "../stores/manager.svelte";
+  import { managerStore } from "../stores/manager.svelte";
   import { transcribeStream, type TranscriptionProgress } from "../services/manager";
   import { compactAudio } from "../services/audioUpload";
   import { jobFile, jobFileUrl, keptExtension, type Job } from "../services/jobs";
@@ -188,16 +188,16 @@
       progress = { stage: "Decoding the audio", done: 0, total: 0 };
       let reply;
       try {
-        reply = await transcribeStream(SLOTS.transcription.id, upload, {
+        reply = await transcribeStream(managerStore.idIn("transcription"), upload, {
           ...options,
-          diarizationModel: diarizer ? SLOTS.diarization.id : undefined,
+          diarizationModel: diarizer ? managerStore.idIn("diarization") : undefined,
           onProgress: counting(Boolean(diarizer)),
         });
       } catch (e) {
         if (signal.aborted || !diarizer) throw e;
         speakersFailed = e instanceof Error ? e.message : String(e);
         progress = { stage: "Decoding the audio", done: 0, total: 0 };
-        reply = await transcribeStream(SLOTS.transcription.id, upload, { ...options, onProgress: counting(false) });
+        reply = await transcribeStream(managerStore.idIn("transcription"), upload, { ...options, onProgress: counting(false) });
       }
       segments = segmentsOf(reply);
       progress = null;

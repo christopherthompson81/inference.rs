@@ -43,7 +43,10 @@ pub use voice_encoder::VoiceEncoder;
 pub use watermark::Watermark;
 
 use crate::bpe::{self, BpeFiles};
-use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference};
+use crate::{
+    OptionUse, SpeechCapabilities, SpeechGenerationOutput, SpeechOptions, SpeechReference,
+    capabilities::names,
+};
 
 pub const SAMPLE_RATE: usize = 24_000;
 const RATE_24K: u32 = 24_000;
@@ -96,7 +99,7 @@ pub enum Edition {
 
 /// How an edition hears a clip.
 struct Hearing {
-    least_seconds: usize,
+    least_seconds: f32,
     /// How much of it T3 hears, and as how many tokens at most.
     prompt_seconds: usize,
     prompt_tokens: usize,
@@ -142,13 +145,13 @@ impl Edition {
     fn hearing(self) -> Hearing {
         match self {
             Self::English | Self::Multilingual | Self::Flash => Hearing {
-                least_seconds: 1,
+                least_seconds: 1.0,
                 prompt_seconds: 6,
                 prompt_tokens: 150,
                 loudness: None,
             },
             Self::Turbo => Hearing {
-                least_seconds: 5,
+                least_seconds: 5.0,
                 prompt_seconds: 15,
                 prompt_tokens: 375,
                 loudness: Some(-27.0),
@@ -404,6 +407,31 @@ impl Chatterbox {
         &self.watermark
     }
 
+    /// What a request may ask of this checkpoint.
+    pub fn capabilities(&self) -> SpeechCapabilities {
+        SpeechCapabilities {
+            // its built-in voice has no name
+            voice: OptionUse::Unused,
+            voices: Vec::new(),
+            default_voice: None,
+            blends_voices: false,
+            invents_voice: false,
+            languages: match self.edition {
+                Edition::Multilingual => names(LANGUAGES.map(|(_, name)| name)),
+                _ => names(["English"]),
+            },
+            reference_audio: match self.built_in {
+                None => OptionUse::Required,
+                Some(_) => OptionUse::optional_if(self.ears.is_some()),
+            },
+            reference_text: OptionUse::Unused,
+            instructions: OptionUse::Unused,
+            instruction_tags: Vec::new(),
+            speed: false,
+            seed: true,
+        }
+    }
+
     /// Checks a request's options without generating.
     pub fn validate(&self, options: &SpeechOptions) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -432,6 +460,13 @@ impl Chatterbox {
             }
         }
         anyhow::ensure!(options.reference.is_none() || self.ears.is_some(), DEAF);
+        if let Some(clip) = &options.reference {
+            let least = self.edition.hearing().least_seconds;
+            anyhow::ensure!(
+                clip.seconds() >= least,
+                "the reference clip is under {least} s long; Chatterbox hears a voice best in 10 s"
+            );
+        }
         anyhow::ensure!(
             options.reference.is_some() || self.built_in.is_some(),
             "this checkpoint has no `{BUILT_IN_VOICE}`, so it needs a clip of the voice to speak in"
@@ -475,11 +510,6 @@ impl Chatterbox {
         let ears = self.ears.as_ref().ok_or_else(|| anyhow::anyhow!(DEAF))?;
         let wide = resample_poly(&reference.pcm, reference.sample_rate, RATE_24K);
         let hearing = self.edition.hearing();
-        anyhow::ensure!(
-            wide.len() >= hearing.least_seconds * SAMPLE_RATE,
-            "the reference clip is under {} s long; Chatterbox hears a voice best in 10 s",
-            hearing.least_seconds
-        );
         let wide = match hearing.loudness {
             Some(target) => loudness::normalized(&wide, RATE_24K, target).into(),
             None => wide,

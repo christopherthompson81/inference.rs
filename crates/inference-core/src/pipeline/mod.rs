@@ -2036,6 +2036,11 @@ pub trait Pipeline:
         Ok(())
     }
 
+    /// What a speech model takes in a request; `None` for any other model.
+    fn speech_capabilities(&self) -> Option<crate::SpeechCapabilities> {
+        None
+    }
+
     /// Rejects image parameters this model refuses, as [`Pipeline::validate_speech_options`] does for speech.
     fn validate_image_params(&self, _params: &DiffusionGenerationParams) -> Result<(), String> {
         Ok(())

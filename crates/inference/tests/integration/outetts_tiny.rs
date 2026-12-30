@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use crate::{
     lfm2_bidirectional_tiny::devices,
     speech_drawn::{Weight, drawn, samples_off_by},
+    speech_report::keeps_its_word,
 };
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/outetts_tiny");
@@ -312,6 +313,8 @@ async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
         assert!(!said.bytes.is_empty());
         let again = model.generate_speech(request("Boats.", spoken)).await?;
         assert_eq!(said.bytes, again.bytes);
+        let takes = keeps_its_word(&model, request("Boats.", spoken)).await?;
+        assert_eq!(takes.default_voice.as_deref(), Some("en_male_1"));
         assert!(
             model
                 .generate_speech(request("Boats.", refused))

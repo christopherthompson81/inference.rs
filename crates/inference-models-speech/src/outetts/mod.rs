@@ -21,7 +21,9 @@ use tokenizers::Tokenizer;
 use crate::stack::StackCache;
 use crate::utils::{penalize, sample_token};
 use crate::wavtokenizer::{SAMPLE_RATE, WavTokenizer};
-use crate::{SpeechGenerationOutput, SpeechOptions};
+use crate::{
+    OptionUse, SpeechCapabilities, SpeechGenerationOutput, SpeechOptions, capabilities::names,
+};
 pub use text::{Word, chunks, punctuated_words, words};
 
 pub const CONFIG: &str = "config.json";
@@ -61,6 +63,10 @@ struct Config {
     rms_norm_eps: f64,
     rope_theta: f64,
     hidden_act: Activation,
+}
+
+fn default_voice(language: &str) -> String {
+    format!("{language}_male_1")
 }
 
 /// Whether a checkpoint's `added_tokens.json` is OuteTTS's.
@@ -300,6 +306,26 @@ impl OuteTts {
         &self.codec
     }
 
+    /// What a request may ask of this checkpoint.
+    pub fn capabilities(&self) -> SpeechCapabilities {
+        let languages = self.version.languages();
+        let default = default_voice(languages[0].0);
+        SpeechCapabilities {
+            voice: OptionUse::Optional,
+            voices: self.voices.keys().cloned().collect(),
+            default_voice: self.voices.contains_key(&default).then_some(default),
+            blends_voices: false,
+            invents_voice: false,
+            languages: names(languages.iter().map(|(_, name)| *name)),
+            reference_audio: OptionUse::Unused,
+            reference_text: OptionUse::Unused,
+            instructions: OptionUse::Unused,
+            instruction_tags: Vec::new(),
+            speed: false,
+            seed: true,
+        }
+    }
+
     /// Checks a request's options without generating.
     pub fn validate(&self, options: &SpeechOptions) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -340,7 +366,7 @@ impl OuteTts {
             })?;
         let name = match &options.voice {
             Some(name) => name.trim().to_lowercase(),
-            None => format!("{code}_male_1"),
+            None => default_voice(code),
         };
         self.voices.get(&name).ok_or_else(|| {
             let names = self.voices.keys().cloned().collect::<Vec<_>>().join(", ");

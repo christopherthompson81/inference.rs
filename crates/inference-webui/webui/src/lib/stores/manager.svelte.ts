@@ -47,7 +47,7 @@ export const SLOTS = {
     id: "speech",
     title: "Speech synthesis model",
     kinds: ["speech"],
-    hint: "Kokoro or Dia",
+    hint: "Kokoro, Qwen3-TTS, Chatterbox, VoxCPM2, ZONOS3 or another: a directory, GGUF or repo",
   },
   images: {
     id: "images",
@@ -382,6 +382,11 @@ class ManagerStore {
     return this.served.find((model) => !slotIds.has(model.model_id) && spec.kinds.includes(model.kind));
   }
 
+  /** The id a request to the slot's model names. */
+  idIn(slot: SlotId): string {
+    return this.servedIn(slot)?.model_id ?? SLOTS[slot].id;
+  }
+
   form(slot: SlotId): SlotForm {
     return this.forms[slot];
   }
@@ -469,7 +474,7 @@ class ManagerStore {
   async unload(slot: SlotId) {
     this.activity[slot] = { busy: true, progress: null, error: null };
     try {
-      await manager.unloadModel(this.servedIn(slot)?.model_id ?? SLOTS[slot].id);
+      await manager.unloadModel(this.idIn(slot));
       this.activity[slot] = { busy: false, progress: null, error: null };
     } catch (e) {
       this.activity[slot] = { busy: false, progress: null, error: e instanceof Error ? e.message : String(e) };

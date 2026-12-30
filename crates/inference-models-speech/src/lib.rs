@@ -8,6 +8,7 @@ use inference_nn::{attention, layers, ops, utils as nn_utils};
 mod bidirectional;
 mod bpe;
 mod bs1770;
+mod capabilities;
 pub mod chatterbox;
 pub mod cohere_asr;
 pub mod cohere_asr_v2;
@@ -39,6 +40,7 @@ pub mod whisper;
 pub mod yue2;
 pub mod zonos3;
 
+pub use capabilities::{OptionUse, SpeechCapabilities};
 pub use dia::{DiaConfig, DiaPipeline};
 pub use music::{GeneratedMusic, MUSIC_STOPPED, MusicOptions, Noise, ScoreMode, Stopped};
 pub use transcript::{
@@ -224,6 +226,13 @@ pub struct SpeechReference {
     pub sample_rate: u32,
     /// The clip's transcript; with it the model continues the clip, without it it takes the voice alone.
     pub text: Option<String>,
+}
+
+impl SpeechReference {
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn seconds(&self) -> f32 {
+        self.pcm.len() as f32 / self.sample_rate as f32
+    }
 }
 
 #[derive(Clone, Debug)]

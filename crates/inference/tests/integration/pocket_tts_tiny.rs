@@ -18,6 +18,7 @@ use tokenizers::Tokenizer;
 use crate::{
     lfm2_bidirectional_tiny::devices,
     speech_drawn::{Weight, clip, drawn, noise, samples_off_by},
+    speech_report::keeps_its_word,
 };
 
 const FIXTURES: &str = concat!(
@@ -270,6 +271,7 @@ async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
     assert!(!said.bytes.is_empty());
     let again = model.generate_speech(request(None)).await?;
     assert_eq!(said.bytes, again.bytes);
+    keeps_its_word(&model, request(None)).await?;
     let refused = model.generate_speech(request(Some("nobody"))).await;
     let refused = refused.err().map(|err| err.to_string()).unwrap_or_default();
     assert!(refused.contains("unknown Pocket TTS voice"), "{refused}");

@@ -1,11 +1,14 @@
 <script lang="ts">
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import AudioTransport from "../components/AudioTransport.svelte";
   import JobHistory from "../components/JobHistory.svelte";
   import SlotBar from "../components/SlotBar.svelte";
+  import VoiceOptions from "../components/VoiceOptions.svelte";
   import { jobsStore } from "../stores/jobs.svelte";
-  import { managerStore, SLOTS } from "../stores/manager.svelte";
-  import { speakTimed, type SpokenWord } from "../services/manager";
+  import { managerStore } from "../stores/manager.svelte";
+  import { speakTimed, speechCapabilities, type SpeechCapabilities, type SpokenWord } from "../services/manager";
+  import { defaultSettings, problem, requestOptions, settingsKey, type SpeechSettings, type VoiceClip } from "../services/speech";
+  import { clipOf, hash, keptClip, readClip, withBytes, type KeptClip } from "../services/voiceClip";
   import { jobFile, jobFileUrl, type Job } from "../services/jobs";
   import { markdownBlocks, type TextBlock } from "../services/markdownBlocks";
   import { joinWavs } from "../services/wav";
@@ -17,14 +20,16 @@
   const REPARSE_DELAY_MS = 400;
   const IPA_KEY = "inference-rs-tts-ipa";
   const SKIPPED_TITLE = "Nothing here to read aloud";
-  const HASH_OFFSET = 0x811c9dc5;
-  const HASH_PRIME = 0x01000193;
+  // about ten seconds of speech, as much of a voice as the cloning models make use of
+  const MODEL_TEXT_LENGTH = 150;
+  // a paragraph this short has too little of a voice to clone
+  const MODEL_MIN_SECONDS = 1;
 
   // a skipped block has nothing to read aloud (a rule, a lone symbol), so playback passes over it
   type Status = "pending" | "changed" | "generating" | "ready" | "skipped" | "failed";
 
   interface Block extends TextBlock {
-    /** What the audio depends on: the spoken text, the voice and the speed. */
+    /** What the audio depends on: the spoken text and the settings. */
     key: string;
     status: Status;
     audio: Blob | null;
@@ -36,10 +41,24 @@
     error: string;
   }
 
+  /** A paragraph spoken in a voice the model made up, which the others are cloned from to keep it. */
+  interface MadeVoice {
+    /** The settings it was made with; others make another voice. */
+    settings: string;
+    clip: VoiceClip;
+    text: string;
+  }
+
   interface SpeechJob {
     markdown: string;
     voice: string;
     speed: number;
+    language?: string;
+    instructions?: string;
+    seed?: number;
+    clip?: KeptClip | null;
+    clipText?: string;
+    made?: { settings: string; clip: KeptClip; text: string } | null;
     /** The audio kept for each block key, by job file. */
     clips?: { key: string; file: string; duration: number; words: SpokenWord[] }[];
     /** The keys of blocks with nothing to read aloud. */
@@ -47,8 +66,9 @@
   }
 
   let markdown = $state(SAMPLE);
-  let voice = $state("af_heart");
-  let speed = $state(1.0);
+  let settings = $state<SpeechSettings>(defaultSettings());
+  let made = $state<MadeVoice | null>(null);
+  let takes = $state<SpeechCapabilities | null>(null);
   let blocks = $state<Block[]>([]);
   let editing = $state(true);
   let ipa = $state(readIpa());
@@ -69,7 +89,12 @@
   // a seek asked for before a paragraph's audio has loaded
   let pendingSeek: number | null = null;
 
-  let ready = $derived(managerStore.servedIn("speech") != null);
+  let model = $derived(managerStore.servedIn("speech"));
+  let ready = $derived(model != null);
+  let wrong = $derived(takes ? problem(settings, takes) : "");
+  let drifts = $derived(takes?.invents_voice && takes.reference_audio === "unused" && !settings.voice && blocks.length > 1);
+  // the store lists the models anew at every poll, so what is served is compared by name
+  let serving = $derived(model && `${model.model_id} ${model.source} ${model.status} ${managerStore.changes}`);
   let generated = $derived(blocks.filter((block) => block.status === "ready").length);
   // paragraphs needing no more work: those with audio and those with nothing to read aloud
   let finished = $derived(generated + blocks.filter((block) => block.status === "skipped").length);
@@ -97,19 +122,28 @@
     }
   }
 
-  function hash(text: string): string {
-    let h = HASH_OFFSET;
-    for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), HASH_PRIME) >>> 0;
-    return h.toString(16).padStart(8, "0");
-  }
+  $effect(() => {
+    void serving;
+    const id = untrack(() => model?.model_id);
+    let stale = false;
+    takes = null;
+    if (id) {
+      speechCapabilities(id)
+        .then((found) => {
+          if (!stale) takes = found;
+        })
+        .catch((e) => console.error("Failed to read what the speech model takes:", e));
+    }
+    return () => (stale = true);
+  });
 
-  const keyOf = (block: TextBlock) => JSON.stringify([block.speech, voice.trim(), speed]);
+  const keyOf = (block: TextBlock) => settingsKey(block.speech, settings);
 
   function release(block: Block) {
     if (block.audioUrl?.startsWith("blob:")) URL.revokeObjectURL(block.audioUrl);
   }
 
-  // the blocks of the text now, keeping the audio of every block whose speech, voice and speed are unchanged
+  // the blocks of the text now, keeping the audio of every block whose speech and settings are unchanged
   function reparse(kept: Map<string, Partial<Block>> = new Map()) {
     const previous = new Map(
       blocks.filter((b) => b.status === "ready" || b.status === "skipped").map((b) => [b.key, b]),
@@ -157,6 +191,7 @@
     for (const block of blocks) release(block);
     blocks = [];
     markdown = text;
+    made = null;
     jobsStore.current.speech = null;
     status = "";
     reparse();
@@ -172,23 +207,41 @@
     status = file.name;
   }
 
+  const currentJob = () => jobsStore.lists.speech.find((entry) => entry.id === jobsStore.current.speech);
+
+  // the paragraphs still to speak; before a made-up voice is settled, first the one that shows it best
+  function pendingBlocks(settle: boolean): number[] {
+    const pending = blocks.flatMap((block, i) => (block.status === "ready" || block.status === "skipped" ? [] : [i]));
+    if (!settle) return pending;
+    const off = (i: number) => Math.abs(blocks[i].speech.length - MODEL_TEXT_LENGTH);
+    const best = pending.reduce((a, b) => (off(b) < off(a) ? b : a), pending[0]);
+    return best === undefined ? [] : [best, ...pending.filter((i) => i !== best)];
+  }
+
   async function generate() {
+    if (!model || !takes || wrong) return;
+    const id = model.model_id;
+    const accepts = takes;
     busy = true;
     status = "";
     controller = new AbortController();
     const signal = controller.signal;
     const started = performance.now();
-    let made = 0;
+    let count = 0;
     let skipped = 0;
     try {
-      for (const [index, block] of blocks.entries()) {
-        if (block.status === "ready" || block.status === "skipped") continue;
+      if (settings.clip) settings.clip = await withBytes(settings.clip);
+      const options = requestOptions(settings, accepts);
+      const keeps = accepts.invents_voice && accepts.reference_audio !== "unused" && !options.voice && !options.reference_audio;
+      const look = settingsKey("", settings);
+      if (!keeps || made?.settings !== look) made = null;
+      else made.clip = await withBytes(made.clip);
+      for (const index of pendingBlocks(keeps && !made)) {
+        const block = blocks[index];
         blocks[index].status = "generating";
         try {
-          const spoken = await speakTimed(
-            { model: SLOTS.speech.id, input: block.speech, voice: voice.trim() || undefined, speed },
-            signal,
-          );
+          const voice = made && { reference_audio: made.clip.data!, reference_text: reference(made.text, accepts) };
+          const spoken = await speakTimed({ model: id, input: block.speech, ...options, ...voice }, signal);
           // the text may have been split again while this block was speaking
           const current = blocks[index];
           if (!current || current.key !== block.key) continue;
@@ -203,7 +256,11 @@
           current.words = spoken.words;
           current.file = null;
           current.status = "ready";
-          made++;
+          count++;
+          if (keeps && !made && spoken.duration >= MODEL_MIN_SECONDS) {
+            const clip = await clipOf(new File([spoken.audio], "made-up.wav", { type: "audio/wav" }));
+            made = { settings: look, clip, text: block.speech };
+          }
           // playback waiting at the edge of what was generated carries on
           const waiting =
             playing >= 0 && playing < index && blocks.slice(playing + 1, index).every((b) => b.status === "skipped");
@@ -214,8 +271,10 @@
           blocks[index].error = e instanceof Error ? e.message : String(e);
         }
       }
-      status = made > 0 ? `${made} generated in ${((performance.now() - started) / 1000).toFixed(1)} s` : "";
-      if (made > 0 || skipped > 0) await keep();
+      const failed = blocks.filter((block) => block.status === "failed").length;
+      const done = count > 0 ? `${count} generated in ${((performance.now() - started) / 1000).toFixed(1)} s` : "";
+      status = [done, failed > 0 ? `${failed} failed` : ""].filter(Boolean).join(", ");
+      if (count > 0 || skipped > 0) await keep();
     } catch (e) {
       status = signal.aborted ? "Canceled" : e instanceof Error ? e.message : String(e);
       for (const block of blocks) if (block.status === "generating") block.status = "pending";
@@ -225,14 +284,29 @@
     }
   }
 
+  // the made-up voice's words, for a model that clones by them
+  const reference = (text: string, accepts: SpeechCapabilities) =>
+    accepts.reference_text === "required" ? text : undefined;
+
+  function anotherVoice() {
+    stop();
+    made = null;
+    for (const block of blocks) if (block.status === "ready") block.status = "changed";
+  }
+
   async function keep() {
     const fresh = blocks.filter((block) => block.status === "ready" && !block.file && block.audio);
     const files = fresh.map((block) => ({ name: `clip-${hash(block.key)}.wav`, blob: block.audio! }));
     for (const block of fresh) block.file = `clip-${hash(block.key)}.wav`;
+    const kept = currentJob()?.files ?? [];
+    const { clip, voice, ...plain } = $state.snapshot(settings);
+    const voices = [clip, made?.clip].filter((entry) => entry != null);
     const data: SpeechJob = {
-      markdown,
+      ...plain,
       voice: voice.trim(),
-      speed,
+      markdown,
+      clip: clip && clipRecord(clip),
+      made: made && { settings: made.settings, text: made.text, clip: clipRecord(made.clip) },
       clips: blocks
         .filter((block) => block.status === "ready" && block.file)
         .map((block) => ({ key: block.key, file: block.file!, duration: block.duration, words: block.words })),
@@ -240,6 +314,9 @@
     };
     const title = blocks[0]?.text ?? "Speech";
     try {
+      for (const entry of voices) {
+        if (!kept.includes(entry.file)) files.push({ name: entry.file, blob: await readClip(entry) });
+      }
       await jobsStore.save(
         { id: jobsStore.current.speech ?? undefined, kind: "speech", title, slot: "speech", data },
         files,
@@ -250,12 +327,17 @@
     }
   }
 
+  const clipRecord = ({ id, name, file }: VoiceClip): KeptClip => ({ id, name, file });
+
   async function open(job: Job) {
     const data = $state.snapshot(job.data) as unknown as SpeechJob & { text?: string };
     stop();
     markdown = data.markdown ?? data.text ?? "";
-    voice = data.voice ?? voice;
-    speed = data.speed ?? speed;
+    const { voice, speed, language, instructions, seed, clipText } = { ...defaultSettings(), ...data };
+    const clip = data.clip ? keptClip(job, data.clip) : null;
+    settings = { voice, speed, language, instructions, seed, clip, clipText };
+    const madeClip = data.made && keptClip(job, data.made.clip);
+    made = data.made && madeClip ? { ...data.made, clip: madeClip } : null;
     jobsStore.current.speech = job.id;
     status = "";
     for (const block of blocks) release(block);
@@ -276,8 +358,7 @@
   // a kept clip is fetched only when something needs its bytes
   async function audioOf(block: Block): Promise<Blob | null> {
     if (block.audio) return block.audio;
-    const id = jobsStore.current.speech;
-    const job = jobsStore.lists.speech.find((entry) => entry.id === id);
+    const job = currentJob();
     return job && block.file ? jobFile(job, block.file) : null;
   }
 
@@ -431,15 +512,11 @@
     <div class="mx-auto flex w-full max-w-4xl flex-col gap-3 p-4">
       <SlotBar slot="speech" />
 
+      {#if takes}
+        <VoiceOptions bind:settings {takes} disabled={busy} onChange={() => reparse()} />
+      {/if}
+
       <div class="flex flex-wrap items-end gap-2">
-        <label class="flex flex-col gap-1">
-          <span class="text-[11px] text-gray-500" title="Kokoro: af_heart, bm_george, ...; comma-separated voices blend">Voice</span>
-          <input class="w-36 {field}" bind:value={voice} onchange={() => reparse()} disabled={busy} />
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-[11px] text-gray-500">Speed</span>
-          <input type="number" min="0.5" max="2" step="0.1" class="w-20 {field}" bind:value={speed} onchange={() => reparse()} disabled={busy} />
-        </label>
         <label class="cursor-pointer {plain}">
           Open text...
           <input type="file" accept=".md,.markdown,.txt,text/markdown,text/plain" class="hidden" disabled={busy} onchange={(e) => chooseFile(e.currentTarget)} />
@@ -451,7 +528,7 @@
           <button
             class="rounded-md bg-blue-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
             onclick={generate}
-            disabled={!ready || finished === total}
+            disabled={!takes || wrong !== "" || finished === total}
           >
             Generate
           </button>
@@ -464,7 +541,15 @@
 
       <div class="flex flex-wrap items-center gap-2 text-xs text-gray-500">
         <span>{ready ? `${finished} of ${total} paragraphs generated` : "Load a speech synthesis model first"}</span>
+        {#if wrong}<span class="text-amber-700 dark:text-amber-300">{wrong}</span>{/if}
         {#if status}<span>{status}</span>{/if}
+        {#if made && !busy && takes && takes.reference_audio !== "unused"}
+          <span>
+            The model made this voice up.
+            <button class="underline hover:text-blue-600" onclick={anotherVoice}>Make up another</button>
+          </span>
+        {/if}
+        {#if drifts}<span>This model makes its voice up and can't clone one, so the voice may change between paragraphs.</span>{/if}
         <span class="ml-auto flex gap-1.5">
           <button class="{plain} px-2 py-1 text-xs" onclick={() => exportAs("wav")} disabled={generated === 0 || busy}>WAV</button>
           <button class="{plain} px-2 py-1 text-xs" onclick={() => exportAs("json")} disabled={generated === 0}>Timings (JSON)</button>
@@ -538,6 +623,9 @@
                 {block.text}
               {/if}
             </p>
+            {#if block.status === "failed" && block.error}
+              <p class="mt-1 text-xs text-red-700 dark:text-red-300">{block.error}</p>
+            {/if}
           </div>
         {/each}
       </div>

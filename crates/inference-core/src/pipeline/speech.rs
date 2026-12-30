@@ -34,7 +34,9 @@ use inference_models_speech::voxcpm2::{self, VoxCpm2, VoxCpm2Config};
 use inference_models_speech::wavtokenizer::is_wavtokenizer_gguf;
 use inference_models_speech::yue2::{self, Yue2, Yue2Config};
 use inference_models_speech::zonos3::{self, Zonos3, Zonos3Config};
-use inference_models_speech::{DiaConfig, DiaPipeline, MusicOptions, SpeechOptions};
+use inference_models_speech::{
+    DiaConfig, DiaPipeline, MusicOptions, SpeechCapabilities, SpeechOptions,
+};
 #[cfg(feature = "models-ssm")]
 use inference_models_ssm::lfm2_audio::speech::{self as lfm2_speech, Lfm2AudioSpeaker};
 use inference_quant::IsqType;
@@ -1863,6 +1865,23 @@ impl Pipeline for SpeechPipeline {
             _ => Ok(()),
         }
         .map_err(|err| err.to_string())
+    }
+
+    fn speech_capabilities(&self) -> Option<SpeechCapabilities> {
+        Some(match &self.model {
+            SpeechModel::Dia(_) => DiaPipeline::capabilities(),
+            SpeechModel::Kokoro(model) => model.capabilities(),
+            SpeechModel::Qwen3Tts(model) => model.capabilities(),
+            SpeechModel::PocketTts(model) => model.capabilities(),
+            SpeechModel::OmniVoice(_) => OmniVoice::capabilities(),
+            SpeechModel::Chatterbox(model) => model.capabilities(),
+            SpeechModel::OuteTts(model) => model.capabilities(),
+            SpeechModel::VoxCpm2(_) => VoxCpm2::capabilities(),
+            SpeechModel::Zonos3(model) => model.capabilities(),
+            SpeechModel::Yue2(_) | SpeechModel::MiniMaxMusic3(_) => return None,
+            #[cfg(feature = "models-ssm")]
+            SpeechModel::Lfm2Audio(model) => model.capabilities(),
+        })
     }
 
     fn validate_speech_options(&self, options: &SpeechOptions) -> std::result::Result<(), String> {

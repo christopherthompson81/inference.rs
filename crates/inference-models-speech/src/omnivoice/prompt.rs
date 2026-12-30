@@ -60,10 +60,34 @@ pub fn language(asked: &str) -> anyhow::Result<Option<&'static str>> {
         })
 }
 
+/// The English names `language` takes.
+pub fn languages() -> impl Iterator<Item = &'static str> {
+    LANGUAGES
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(_, name)| name)
+}
+
 struct Attribute {
     kind: &'static str,
     english: &'static str,
     chinese: &'static str,
+}
+
+impl Attribute {
+    // a dialect has no English name
+    fn name(&self) -> &'static str {
+        if self.english.is_empty() {
+            self.chinese
+        } else {
+            self.english
+        }
+    }
+}
+
+/// The words `voice_design` takes, in English where they have it.
+pub fn voice_attributes() -> impl Iterator<Item = &'static str> {
+    attributes().map(|a| a.name())
 }
 
 fn attributes() -> impl Iterator<Item = Attribute> {
@@ -89,15 +113,7 @@ pub fn voice_design(asked: &str, text: &str) -> anyhow::Result<Option<String>> {
         let attribute = attributes()
             .find(|a| a.english == name || a.chinese == name)
             .ok_or_else(|| {
-                let known = attributes()
-                    .map(|a| {
-                        if a.english.is_empty() {
-                            a.chinese
-                        } else {
-                            a.english
-                        }
-                    })
-                    .collect::<Vec<_>>();
+                let known = voice_attributes().collect::<Vec<_>>();
                 anyhow::anyhow!(
                     "unknown voice attribute `{item}`; give some of these, separated by commas: {}",
                     known.join(", ")
@@ -105,14 +121,9 @@ pub fn voice_design(asked: &str, text: &str) -> anyhow::Result<Option<String>> {
             })?;
         if let Some(other) = chosen.iter().find(|a| a.kind == attribute.kind) {
             anyhow::bail!(
-                "a voice has one {}, not both `{}{}` and `{item}`",
+                "a voice has one {}, not both `{}` and `{item}`",
                 attribute.kind,
-                other.english,
-                if other.english.is_empty() {
-                    other.chinese
-                } else {
-                    ""
-                },
+                other.name()
             );
         }
         chosen.push(attribute);

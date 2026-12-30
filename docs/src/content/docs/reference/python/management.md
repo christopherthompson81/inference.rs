@@ -687,6 +687,7 @@ Model information metadata about an available mode
 | `owned_by` | `str` | required |
 | `parent` | `str \| None` | optional |
 | `root` | `str \| None` | optional |
+| `speech` | `SpeechCapabilities \| None` | optional |
 | `status` | `str \| None` | optional |
 | `tools_available` | `bool \| None` | optional |
 
@@ -990,6 +991,26 @@ Speculative decoding counters for each loaded model, counted since it loaded; al
 | `object` | `str` |
 
 
+## `SpeechCapabilities`
+
+What a loaded speech model takes beyond a speech request's `input`, each field named for the request's.
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `blends_voices` | `bool` | required |
+| `default_voice` | `str \| None` | optional |
+| `instruction_tags` | `list[str]` | required |
+| `instructions` | `SpeechOptionUse` | required |
+| `invents_voice` | `bool` | required |
+| `languages` | `list[str]` | required |
+| `reference_audio` | `SpeechOptionUse` | required |
+| `reference_text` | `SpeechOptionUse` | required |
+| `seed` | `bool` | required |
+| `speed` | `bool` | required |
+| `voice` | `SpeechOptionUse` | required |
+| `voices` | `list[str]` | required |
+
+
 ## `SpeechGenerationRequest`
 
 Speech generation request
@@ -1024,6 +1045,19 @@ Speech sampling for every generation of the loaded model; an unset field keeps t
 | `temperature` | `float \| None` | optional |
 | `top_k` | `int \| None` | optional |
 | `top_p` | `float \| None` | optional |
+
+
+## `SpeechOptionUse`
+
+What a model makes of one option of a request.
+
+Members and the names they are sent as; each member is a `str` enum whose `.value` is that name.
+
+| Member | Wire/config name |
+| --- | --- |
+| `SpeechOptionUse.UNUSED` | `'unused'` |
+| `SpeechOptionUse.OPTIONAL` | `'optional'` |
+| `SpeechOptionUse.REQUIRED` | `'required'` |
 
 
 ## `SpeechSegment`

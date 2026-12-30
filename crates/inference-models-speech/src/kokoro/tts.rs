@@ -9,7 +9,10 @@ use super::chunker::chunk_for_synthesis;
 use super::g2p;
 use super::gguf::{GGUF_EXTENSION, read_kokoro_gguf};
 use super::{KokoroConfig, KokoroModel, SAMPLE_RATE, SourceNoise, VoicePack, pth_var_builder};
-use crate::{SpeechGenerationOutput, SpeechOptions, SpokenWord};
+use crate::{
+    OptionUse, SpeechCapabilities, SpeechGenerationOutput, SpeechOptions, SpokenWord,
+    capabilities::names,
+};
 
 // the reference pipeline's default voice, used when the request names none and the model ships it
 const DEFAULT_VOICE: &str = "af_heart";
@@ -146,6 +149,25 @@ impl KokoroTts {
         g2p::voice_language(self.first_voice(options))
             .ok()
             .filter(|lang| g2p::supported(lang).is_ok())
+    }
+
+    /// What a request may ask of this checkpoint.
+    pub fn capabilities(&self) -> SpeechCapabilities {
+        SpeechCapabilities {
+            voice: OptionUse::Optional,
+            voices: names(self.voices()),
+            default_voice: Some(self.default_voice.clone()),
+            blends_voices: true,
+            invents_voice: false,
+            // the voice's own
+            languages: Vec::new(),
+            reference_audio: OptionUse::Unused,
+            reference_text: OptionUse::Unused,
+            instructions: OptionUse::Unused,
+            instruction_tags: Vec::new(),
+            speed: true,
+            seed: true,
+        }
     }
 
     /// The request errors `generate` would hit, found before any synthesis and without loading data.

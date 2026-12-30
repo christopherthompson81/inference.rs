@@ -27,7 +27,10 @@ pub use config::{MODEL_TYPE, OmniVoiceConfig, OmniVoiceSampling};
 pub use prompt::{language, voice_design};
 
 use crate::stack::Qwen3Stack;
-use crate::{SpeechGenerationOutput, SpeechOptions, SpeechReference};
+use crate::{
+    OptionUse, SpeechCapabilities, SpeechGenerationOutput, SpeechOptions, SpeechReference,
+    capabilities::names,
+};
 
 /// What a repo must hold beside `config.json`.
 pub const FILES: [&str; 4] = [
@@ -190,6 +193,24 @@ impl OmniVoice {
 
     pub fn codec(&self) -> &HiggsCodec {
         &self.codec
+    }
+
+    /// What a request may ask of it.
+    pub fn capabilities() -> SpeechCapabilities {
+        SpeechCapabilities {
+            voice: OptionUse::Unused,
+            voices: Vec::new(),
+            default_voice: None,
+            blends_voices: false,
+            invents_voice: true,
+            languages: names(prompt::languages()),
+            reference_audio: OptionUse::Optional,
+            reference_text: OptionUse::Required,
+            instructions: OptionUse::Optional,
+            instruction_tags: names(prompt::voice_attributes()),
+            speed: true,
+            seed: true,
+        }
     }
 
     /// Checks a request's options without generating.

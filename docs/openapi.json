@@ -10935,6 +10935,17 @@
             ],
             "description": "Public source identifier for this model card."
           },
+          "speech": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SpeechCapabilities",
+                "description": "What a loaded speech synthesis model takes in a speech request"
+              }
+            ]
+          },
           "status": {
             "type": [
               "string",
@@ -17600,6 +17611,82 @@
           }
         }
       },
+      "SpeechCapabilities": {
+        "type": "object",
+        "description": "What a loaded speech model takes beyond a speech request's `input`, each field named for the request's.",
+        "required": [
+          "voice",
+          "voices",
+          "blends_voices",
+          "invents_voice",
+          "languages",
+          "reference_audio",
+          "reference_text",
+          "instructions",
+          "instruction_tags",
+          "speed",
+          "seed"
+        ],
+        "properties": {
+          "blends_voices": {
+            "type": "boolean",
+            "description": "Several of `voices` separated by commas are blended"
+          },
+          "default_voice": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The one of `voices` that speaks when a request names no `voice` and no `language`"
+          },
+          "instruction_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The only words `instructions` may hold, separated by commas; empty when it is free text"
+          },
+          "instructions": {
+            "$ref": "#/components/schemas/SpeechOptionUse"
+          },
+          "invents_voice": {
+            "type": "boolean",
+            "description": "Given neither `voice` nor `reference_audio`, the model makes a voice up, another one for each request"
+          },
+          "languages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names `language` takes; empty when the model takes none"
+          },
+          "reference_audio": {
+            "$ref": "#/components/schemas/SpeechOptionUse"
+          },
+          "reference_text": {
+            "$ref": "#/components/schemas/SpeechOptionUse",
+            "description": "`required` holds for a request with `reference_audio`"
+          },
+          "seed": {
+            "type": "boolean",
+            "description": "False when a request repeats exactly whatever it gives"
+          },
+          "speed": {
+            "type": "boolean"
+          },
+          "voice": {
+            "$ref": "#/components/schemas/SpeechOptionUse",
+            "description": "`required` holds for a request without `reference_audio`"
+          },
+          "voices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The model's own voices, by the names `voice` takes"
+          }
+        }
+      },
       "SpeechGenerationRequest": {
         "type": "object",
         "description": "Speech generation request",
@@ -17624,7 +17711,7 @@
               "string",
               "null"
             ],
-            "description": "The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS, OmniVoice, multilingual Chatterbox, OuteTTS).\nUnset, the model picks it."
+            "description": "The language to speak, by name (`english`, `chinese`, ...; Qwen3-TTS, OmniVoice, multilingual Chatterbox, OuteTTS,\nLFM3). Unset, the model picks it."
           },
           "model": {
             "type": "string",
@@ -17643,14 +17730,14 @@
               "string",
               "null"
             ],
-            "description": "A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base,\nOmniVoice, Chatterbox, VoxCPM2, ZONOS3)."
+            "description": "A clip of the voice to clone, as a base64-encoded audio file (WAV, FLAC, MP3, OGG; Qwen3-TTS Base,\nOmniVoice, Chatterbox, Pocket TTS, VoxCPM2, ZONOS3)."
           },
           "reference_text": {
             "type": [
               "string",
               "null"
             ],
-            "description": "What `reference_audio` says. With it the model continues the clip, which copies the voice most closely;\nwithout it the model takes the voice alone. OmniVoice needs it."
+            "description": "What `reference_audio` says. With it the model continues the clip, which copies the voice most closely\n(Qwen3-TTS Base, VoxCPM2); without it the model takes the voice alone. OmniVoice needs it, and others ignore it."
           },
           "response_format": {
             "$ref": "#/components/schemas/AudioResponseFormat",
@@ -17671,7 +17758,7 @@
               "null"
             ],
             "format": "float",
-            "description": "Speaking rate, 1.0 being the model's own (Kokoro, OmniVoice). Other models ignore it."
+            "description": "Speaking rate, 1.0 being the model's own (Kokoro, OmniVoice, ZONOS3)."
           },
           "timestamps": {
             "type": "boolean",
@@ -17682,7 +17769,7 @@
               "string",
               "null"
             ],
-            "description": "A voice the model ships (Kokoro: e.g. `af_heart`, several comma-separated are blended; Qwen3-TTS CustomVoice:\ne.g. `ryan`). Dia ignores it.",
+            "description": "A voice the model ships (Kokoro: e.g. `af_heart`, several comma-separated are blended; Qwen3-TTS CustomVoice:\ne.g. `ryan`). A loaded model's card lists its voices, and what else it takes, under `speech`.",
             "example": "af_heart"
           }
         }
@@ -17770,6 +17857,15 @@
           "yue2",
           "minimax_music3",
           "lfm2_audio"
+        ]
+      },
+      "SpeechOptionUse": {
+        "type": "string",
+        "description": "What a model makes of one option of a request.",
+        "enum": [
+          "unused",
+          "optional",
+          "required"
         ]
       },
       "SpeechSegment": {
