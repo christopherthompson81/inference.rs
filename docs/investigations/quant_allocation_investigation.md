@@ -1449,3 +1449,65 @@ Not measured: decode speed with more experts; the KLD against a BF16 35B; Qwen3.
 recipe, whose drift is smaller; long contexts; experts offloaded to the host, where each extra expert is also a
 possible miss. The hook runs only in the streamed scorer, on the CPU or CUDA, for routers without a selection bias.
 It is not on master: the `INFERENCE_SOFT_ROUTES` and `INFERENCE_ROUTER_LOGITS_DUMP` settings above are an experiment's.
+
+## Blended expert Hessians (rules written 2026-12-30 03:40, before any result)
+
+An expert's own Hessian fits the few rows it saw, and the pooled one is no expert's. Blend them by the rows: expert e with
+n rows gets `(n H_e + m H_pooled) / (n + m)`, one m over all layers. The pooled one is over all the stack's routed rows,
+which for gate and up is the Hessian of every token. A down expert's inputs are its own hidden units, so its stack's
+pooled Hessian has no such meaning and is only something to shrink toward.
+
+- OLMoE-1B-7B-0125, Run 43's recipe (experts IQ4_KS, the rest Q6_K, routers and norms F32), GPTQ from the Hessians of the
+  whole calibration mix, each expert's collected once. Every arm is the same bytes in size and differs in m alone.
+- The extremes: `recipe` (gate and up pooled, down each its own: what the 35B recipe does), `pooled` (all pooled) and
+  `own` (m = 0).
+- The blends: m = 4096, 16384 and 65536 rows, over all three stacks, and over gate and up alone with down its own. Six
+  files, no other value.
+- The choice: the blend with the lowest KLD on a text that is neither scored nor in the mix (equal parts of WikiText's
+  test past the scored part, documentation and Rust from other files; 60 chunks of 512).
+- A win: the chosen blend's KLD against `recipe`'s, over the three scored texts of Run 43 (80 chunks each), lower on all
+  three, each by more than two standard errors of the difference paired by chunk, and by 5% or more on average; and lower
+  than `own` and `pooled` on all three by more than two standard errors, or it is no more than one of the extremes.
+- Only after a win: the same on an eighth of the mix, about two rows an input for gate and up as the 35B had in Run 16.
+  With the whole mix an OLMoE expert sees several times that, which favors its own Hessian.
+
+## Run 47 - 2026-12-30 04:01: blended expert Hessians on OLMoE
+
+Question: does an expert's Hessian blended with its stack's by its rows beat the pooled one at the same bytes?
+
+`quantize hessians -m <checkpoint> --calibration-file <mix> --per-expert` once (36 s, 289K tokens), its routes dumped to
+count each expert's rows and pool each stack; then `quantize gguf --checkpoint <OLMoE> --hessians <dir>` an arm (43 s) with
+`INFERENCE_BLEND_HESSIANS=<m gate and up>,<m down>`, and `quantize kld`. An expert saw 29,463 rows at the median (5 to 95%:
+10,595 to 86,250; the least 3,549), 14 for each of gate and up's 2,048 inputs. The 35B's had about two (Run 16).
+
+The choosing text (60 chunks), change against `recipe` (0.02452), +- one standard error:
+
+```
+own                    -5.3% +- 1.7
+pooled                 +4.2% +- 1.7
+m                      4096            16384           65536
+all three stacks       -3.3% +- 1.8    -4.6% +- 1.8    -1.4% +- 1.9
+gate and up alone      -2.6% +- 1.7    -2.6% +- 1.5    -1.5% +- 1.8
+```
+
+So m = 16384 over all three stacks goes to the scored texts:
+
+```
+KLD (change, paired by chunk)     WikiText                 documentation            Rust
+no Hessians (Run 43)              0.05821                  0.03437                  0.02271
+recipe                            0.04623                  0.02479                  0.01616
+pooled                            0.04792 +3.7% (3.8 se)   0.02590 +4.5% (4.4 se)   0.01654 +2.4% (1.3 se)
+own                               0.04382 -5.2% (4.5 se)   0.02341 -5.6% (5.3 se)   0.01597 -1.2% (0.6 se)
+blend, m = 16384                  0.04473 -3.3% (3.4 se)   0.02379 -4.0% (3.7 se)   0.01538 -4.8% (2.6 se)
+blend against own                 +2.0% (1.8 se)           +1.6% (1.4 se)           -3.7% (2.1 se)
+```
+
+- By the rule it loses, on both counts: 4.0% under `recipe` on average, short of 5%, and not under `own`, which is lower on
+  two of the three texts.
+- It is under `pooled` (all three stacks pooled) by 7 to 8% on each text, but `own` does that too, so the rows' weighting
+  earns nothing by itself.
+- With this many rows an expert's own Hessian is as good as any: pooling costs 1 to 6% a text, in the down experts as in gate
+  and up. That is the opposite of the 35B's Run 16, whose experts saw a seventh of the rows an input.
+- It stops here, as the rules say. Not tested: the blend where rows are few, as on the 35B, which is where an expert's own
+  Hessian lost. There its loss to the pooled one was 1% (Run 16), so there is little to win back.
+- `INFERENCE_BLEND_HESSIANS` is the experiment's own setting and is not on master.
