@@ -82,9 +82,12 @@ const GGUF_EMBEDDING: &str = "token_embd.weight";
 const GGUF_HEAD: &str = "output.weight";
 // the architectures whose full-attention layers can read a prompt bidirectionally
 const BIDIRECTIONAL_ARCHITECTURES: [&str; 3] = ["qwen35", "lfm3", "mistral3"];
-// clef's GGUF is Qwen3.5 under its own name, with a joint decision head after the trunk
-const CLEF_ARCHITECTURE: &str = "clef";
-const CLEF_TRUNK: &str = "qwen35";
+// a Clef's GGUF is its trunk (Qwen3.5, Qwen4 MoE, Qwen3-Omni) under its own name, with a joint decision head after it
+const CLEF_TRUNKS: [(&str, &str); 3] = [
+    ("clef", "qwen35"),
+    ("clef2", "qwen4exp"),
+    ("clef-omni", "qwen3vlmoe"),
+];
 const JOINT_WIDTH_TENSOR: &str = "decision.proj_memory.weight";
 const JOINT_FEEDFORWARD_TENSOR: &str = "dec.blk.0.ffn_up.weight";
 // vllm-decision2's GGUF is Qwen3 under its own name, with an option head after the trunk
@@ -579,8 +582,6 @@ pub(super) fn bidirectional_config(config: &str) -> Result<String> {
     Ok(serde_json::to_string(&config)?)
 }
 
-/// A decision model's GGUF filed under its trunk's architecture (clef is Qwen3.5, vllm-decision2 is Qwen3), so the
-/// trunk loads as that model does.
 /// granite-switch's control tokens and router gain, from the `<arch>.adapters.*` keys its aliased GGUF keeps.
 fn switch_routing(
     archive: &inference_quant::GgufArchive,
@@ -609,12 +610,13 @@ fn switch_routing(
     )?))
 }
 
+/// A decision model's GGUF filed under its trunk's architecture (clef is Qwen3.5, vllm-decision2 is Qwen3), so the
+/// trunk loads as that model does.
 fn alias_decision_architecture(archive: &mut inference_quant::GgufArchive) -> Result<()> {
-    for (architecture, trunk) in [
-        (CLEF_ARCHITECTURE, CLEF_TRUNK),
+    for (architecture, trunk) in CLEF_TRUNKS.into_iter().chain([
         (DECISION2_ARCHITECTURE, DECISION2_TRUNK),
         (SWITCH_ARCHITECTURE, SWITCH_TRUNK),
-    ] {
+    ]) {
         if is_architecture(archive, architecture) {
             archive.rename_architecture(trunk)?;
         }
@@ -625,8 +627,12 @@ fn alias_decision_architecture(archive: &mut inference_quant::GgufArchive) -> Re
 /// The config with clef's joint head: its block and head counts and norm epsilon from the metadata, its widths from
 /// the tensors (the converter writes no keys for them).
 fn joint_head_config(config: &str, archive: &inference_quant::GgufArchive) -> Result<String> {
+    let trunk = archive
+        .metadata_value(ARCHITECTURE_KEY)
+        .context("decision model names no architecture")?
+        .to_string()?;
     let key = |name: &str| {
-        let key = format!("{CLEF_TRUNK}.{name}");
+        let key = format!("{trunk}.{name}");
         archive
             .metadata_value(&key)
             .with_context(|| format!("decision model has no `{key}`"))
@@ -639,11 +645,7 @@ fn joint_head_config(config: &str, archive: &inference_quant::GgufArchive) -> Re
             .with_context(|| format!("`{name}` has no shape"))?)
     };
     let mut config: serde_json::Value = serde_json::from_str(config)?;
-    let text = match config.get_mut("text_config") {
-        Some(text) => text,
-        None => &mut config,
-    };
-    text["joint_head"] = serde_json::json!({
+    super::joint_decision::text_config(&mut config)["joint_head"] = serde_json::json!({
         "width": rows(JOINT_WIDTH_TENSOR)?,
         "feedforward": rows(JOINT_FEEDFORWARD_TENSOR)?,
         "heads": key("decision.head_count")?.to_u32()?,

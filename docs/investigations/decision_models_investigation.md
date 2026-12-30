@@ -676,3 +676,50 @@ Finding:
 Implication: pplx-decider is verified. llama.cpp's `PplxDeciderModel` conversion should write `causal = false`, as
 its `VllmD3Model` subclass does: a report for the user to file upstream. With laya and Julia-1 from GGUF (Run 27) and
 lev (Run 28), #660's listed items are all checked.
+
+## Run 30 - 2026-12-30 09:18
+
+Question: do Clef 2 and Clef Omni, over Qwen4 MoE and the Qwen3-Omni thinker, answer as llama.cpp does on tiny random
+weights, as Clef does?
+
+Command: `scripts/clef_tiny_reference.py` (llama.cpp 6e5718293 converts each checkpoint; `llama-server` answers from the
+F32-widened pair on the CPU) and `tests/integration/clef_tiny.rs`; then the published `joint_schema_model.py` of
+clef-omni over transformers' thinker, on the same text requests.
+
+Finding:
+- Clef: within 1.6e-5 of llama.cpp at once, from safetensors, from llama.cpp's pair and from ours.
+- Clef 2 and Clef Omni: apart by 2e-4 to 1.6e-2, more with a longer prompt. The published code gives our numbers (1e-6),
+  not llama.cpp's.
+- `llama-eval-callback` against a hand-written first layer: everything before the rotation is equal, and the rotated
+  queries are not. Not the F16 keys and values of flash attention (`-fa off` moves nothing), nor the frequencies'
+  repeated products: at `rope_theta` 256, where those are exact, the gap grows to 0.33.
+- llama.cpp's interleaved rotation gives a frequency that no section claims the fourth position, which is 0 for text;
+  transformers gives it the time position. The tiny sections `[4, 2, 2]` leave one frequency of eight so, the published
+  `[24, 20, 20]` two of 64 (the 62nd and 63rd, 1e6^-0.95 and 1e6^-0.97: a turn of 0.016 at position 8192).
+- With the sections `[3, 3, 2]`, which claim all eight, llama.cpp and the published code agree to 4e-8.
+- A request that spells `<<clef:` reads differently in the published code, which has no markers to protect: ours and
+  llama.cpp's put a space for the colon.
+
+Implication: the fixtures use sections that claim every frequency. On the real models the gap is llama.cpp's and small.
+
+## Run 31 - 2026-12-30 09:39
+
+Question: what is left of the gap for pictures and clips, and why does a UQFF of a Clef answer 0.002 to 0.04 apart from
+the model that wrote it?
+
+Command: the tiny tests again, the published `joint_schema_model.py` on every request with media, and a listing of the
+written UQFF's tensors.
+
+Finding:
+- llama.cpp is up to 0.06 from the published code on Clef Omni's clips, in tiny weights; ours is within 5e-6 of it on every
+  request whose media fit the model's sizes. The Clef Omni fixture therefore holds the published code's answers.
+- A picture that must be resized: within 3e-3 for Clef Omni (each library resamples in its own way), 7e-3 for Clef 2.
+- Two clips of different lengths: 0.054. transformers pads the shorter to the longer before the mel, so the shorter's last
+  frame differs (0.69 at that frame, nothing elsewhere). Ours reads each clip alone, as llama.cpp does.
+- The UQFF: a published head was quantized under its published names and also written in full under llama.cpp's, and the
+  loader preferred the full ones. The writing model ran the quantized head, the reloaded one the full head.
+- Clef and Clef 2 with pictures of the model's own sizes: 4e-4 and 1e-3 from llama.cpp. The published Clef Omni, whose
+  tower is the same code here, agrees with ours to 1e-6 on such pictures, so this gap is taken to be llama.cpp's.
+
+Implication: a head's layers now go by llama.cpp's names whatever file they came from; the written and reloaded models
+agree within the test's 1e-3, and the file has the head once.

@@ -1333,13 +1333,22 @@ mod tests {
                 "d1_numbers": true, "d1_set_size": 16,
             }),
         );
-        for folder in ["nemotron", "headless", "laya", "encoder", "chat", "d1"] {
+        // Clef 2's config names its trunk's class
+        write(
+            "clef/config.json",
+            json!({"architectures": ["Qwen4MoeForConditionalGeneration"], "text_config": {"hidden_size": 4}}),
+        );
+        write("clef/joint_head_config.json", json!({"hidden_size": 4}));
+        for folder in [
+            "nemotron", "headless", "laya", "encoder", "chat", "d1", "clef",
+        ] {
             weights(folder, "model.norm.weight");
         }
         weights("jev", "score.weight");
         for (folder, decides) in [
             ("nemotron", true),
             ("d1", true),
+            ("clef", true),
             ("jev", true),
             ("headless", false),
             ("laya", true),

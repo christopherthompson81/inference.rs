@@ -1820,12 +1820,16 @@ pub enum MediaKind {
     Audio,
 }
 
-/// The text each of a request's media takes in the prompt, in the request's order.
+/// The text each of a request's media takes in the prompt, in the request's order, or for Clef all images first.
 pub fn media_placeholders(profile: &LabelDecision, order: &[MediaKind]) -> Value {
     let placeholder = |kind: &MediaKind| match kind {
         MediaKind::Image => profile.image_placeholder.as_deref().unwrap_or_default(),
         MediaKind::Audio => profile.audio_placeholder.as_deref().unwrap_or_default(),
     };
+    let mut order = order.to_vec();
+    if profile.family.joint() && !profile.family.joint_per_question() {
+        order.sort_by_key(|kind| *kind == MediaKind::Audio);
+    }
     json!(order.iter().map(placeholder).collect::<Vec<_>>())
 }
 

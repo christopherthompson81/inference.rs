@@ -16,6 +16,7 @@ maintained in-tree lives in `kernels/`; this table records where it came from.
 | `kernels/cuda/gsplat.cu` | [nerfstudio-project/gsplat](https://github.com/nerfstudio-project/gsplat) 3DGS projection, tile intersection and rasterization | v1.5.3 | Apache-2.0 | adapted to one camera, raw parameters in, glm replaced; the per-Gaussian alpha gate follows MaskGaussian (arXiv:2412.20522) |
 | `kernels/cuda/sort.cu` (bitonic `asort`, `argsort_rows`) | [huggingface/candle](https://github.com/huggingface/candle) `candle-kernels/sort.cu` (llama.cpp argsort lineage) | not recorded | MIT OR Apache-2.0 | adapted; the rmsnorm and top-k parts are original |
 | `src/decision.rs` (`D1_LFM3_TEMPLATE`) | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) `conversion/lfm2.py` and `conversion/lfm3.py`, the prompt template it writes into the GGUFs of LiquidAI's d1 | 6e5718293 | MIT | unchanged text |
+| `src/decision.rs` (`CLEF_TEMPLATE`, `CLEF_OMNI_TEMPLATE`) | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) `conversion/clef.py`, the prompt templates it writes into the GGUFs of Cloudflare's Clef models | 6e5718293 | MIT | unchanged text |
 | `kernels/metal/` | ports of this crate's `gdn_*.cu` and `ssm.cu` | n/a | as above | adapted |
 
 Everything else in `kernels/cuda/` (other `gdn_*`, `dflash_*`, `dynamic_conv`, `graph`,

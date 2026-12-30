@@ -3,6 +3,7 @@
 //! no loader reads.
 
 mod bert;
+pub(crate) mod clef;
 mod deepseek;
 mod deepseek_v4;
 mod ergo;
@@ -248,63 +249,68 @@ impl Checkpoint {
             "`{}` holds no safetensors shards",
             dir.display()
         );
-        let mut shards = Vec::new();
-        let mut tensors = HashMap::new();
-        let mut order = Vec::new();
-        for (shard, name) in shard_names.iter().enumerate() {
-            let path = dir.join(name);
-            let mut file =
-                File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-            let mut len = [0u8; 8];
-            file.read_exact(&mut len)?;
-            let len = u64::from_le_bytes(len);
-            let mut header = vec![0u8; usize::try_from(len)?];
-            file.read_exact(&mut header)?;
-            let header: serde_json::Map<String, Json> = serde_json::from_slice(&header)
-                .with_context(|| format!("reading the header of {}", path.display()))?;
-            let mut entries = header.into_iter().collect::<Vec<_>>();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            for (tensor, info) in entries {
-                if tensor == "__metadata__" {
-                    continue;
-                }
-                let field = |key: &str| {
-                    info.get(key)
-                        .with_context(|| format!("{tensor}: no `{key}` in the header"))
-                };
-                let dtype = SourceDType::parse(field("dtype")?.as_str().unwrap_or_default())
-                    .with_context(|| format!("{tensor} in {name}"))?;
-                let shape = field("shape")?
-                    .as_array()
-                    .context("a shape that is not a list")?
-                    .iter()
-                    .map(|d| metadata::count(d).context("a dimension that is not a count"))
-                    .collect::<Result<Vec<_>>>()?;
-                let start = field("data_offsets")?
-                    .get(0)
-                    .and_then(Json::as_u64)
-                    .context("no data offsets")?;
-                order.push(tensor.clone());
-                tensors.insert(
-                    tensor,
-                    SourceTensor {
-                        shard,
-                        dtype,
-                        shape,
-                        start: SAFETENSORS_HEADER_LEN + len + start,
-                        codes: None,
-                    },
-                );
-            }
-            shards.push(Mutex::new(file));
-        }
-        Ok(Self {
+        let mut checkpoint = Self {
             dir: dir.to_path_buf(),
             config,
-            shards,
-            tensors,
-            order,
-        })
+            shards: Vec::new(),
+            tensors: HashMap::new(),
+            order: Vec::new(),
+        };
+        for name in &shard_names {
+            checkpoint.add_shard(name, "")?;
+        }
+        Ok(checkpoint)
+    }
+
+    /// Reads in the tensors of the file `name`, each called `prefix` and its own name.
+    fn add_shard(&mut self, name: &str, prefix: &str) -> Result<()> {
+        let path = self.dir.join(name);
+        let shard = self.shards.len();
+        let mut file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        let mut len = [0u8; 8];
+        file.read_exact(&mut len)?;
+        let len = u64::from_le_bytes(len);
+        let mut header = vec![0u8; usize::try_from(len)?];
+        file.read_exact(&mut header)?;
+        let header: serde_json::Map<String, Json> = serde_json::from_slice(&header)
+            .with_context(|| format!("reading the header of {}", path.display()))?;
+        let mut entries = header.into_iter().collect::<Vec<_>>();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (tensor, info) in entries {
+            if tensor == "__metadata__" {
+                continue;
+            }
+            let field = |key: &str| {
+                info.get(key)
+                    .with_context(|| format!("{tensor}: no `{key}` in the header"))
+            };
+            let dtype = SourceDType::parse(field("dtype")?.as_str().unwrap_or_default())
+                .with_context(|| format!("{tensor} in {name}"))?;
+            let shape = field("shape")?
+                .as_array()
+                .context("a shape that is not a list")?
+                .iter()
+                .map(|d| metadata::count(d).context("a dimension that is not a count"))
+                .collect::<Result<Vec<_>>>()?;
+            let start = field("data_offsets")?
+                .get(0)
+                .and_then(Json::as_u64)
+                .context("no data offsets")?;
+            let tensor = format!("{prefix}{tensor}");
+            self.order.push(tensor.clone());
+            self.tensors.insert(
+                tensor,
+                SourceTensor {
+                    shard,
+                    dtype,
+                    shape,
+                    start: SAFETENSORS_HEADER_LEN + len + start,
+                    codes: None,
+                },
+            );
+        }
+        self.shards.push(Mutex::new(file));
+        Ok(())
     }
 
     fn tensor(&self, name: &str) -> Result<&SourceTensor> {
@@ -1057,6 +1063,16 @@ impl HfGgufSource {
             )
         })?;
         let mut checkpoint = Checkpoint::open(dir)?;
+        let joint_head = dir.join(clef::HEAD_CONFIG);
+        let joint_head = match joint_head.is_file() {
+            true => {
+                clef::drop_mtp(&mut checkpoint);
+                Some(serde_json::from_str::<Json>(&std::fs::read_to_string(
+                    joint_head,
+                )?)?)
+            }
+            false => None,
+        };
         // these two read their codes themselves
         if !matches!(
             arch,
@@ -1101,6 +1117,13 @@ impl HfGgufSource {
             Architecture::MistralLarge4 => mistral_large4::convert(&checkpoint, outtype, options)?,
             Architecture::Ricursive => ricursive::convert(&checkpoint, outtype, options)?,
             Architecture::Zaya1 => zaya1::convert(&checkpoint, outtype, options)?,
+        };
+        let converted = match joint_head {
+            Some(head) => {
+                checkpoint.add_shard(clef::HEAD_WEIGHTS, clef::HEAD_PREFIX)?;
+                clef::with_head(converted, &checkpoint, &head)?
+            }
+            None => converted,
         };
         let mut plans = HashMap::new();
         let mut tensor_order = Vec::new();

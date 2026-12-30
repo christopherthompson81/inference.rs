@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use inference_nn::decision::{MINICPM_OCR_JEV, MINICPM_OCR_JEV_CLASSES, MINICPM_OCR_JEV_TEMPLATE};
 use serde_json::Value as Json;
 
+use super::clef::HEAD_CONFIG;
 use super::metadata::{DefaultValue, Hparams, MetadataWriter, POOLING_LAST, count};
 use super::text::{
     flatten_text_config, full_rope_params, hf_class, is_multimodal_tensor,
@@ -676,7 +677,10 @@ fn hybrid_tensors(
         && num_v_heads > 0
         && num_k_heads != num_v_heads;
     let num_v_per_k = num_v_heads.checked_div(num_k_heads).unwrap_or(1);
-    let enable_merges = hp.get("quantization_config").is_none();
+    // Clef's architecture lists no merged tensors, Clef 2's does
+    let is_clef =
+        matches!(family, QwenFamily::Qwen35) && checkpoint.dir.join(HEAD_CONFIG).is_file();
+    let enable_merges = hp.get("quantization_config").is_none() && !is_clef;
 
     type MergeHalves = [Option<(Part, Vec<usize>)>; 2];
     let mut out = Vec::new();

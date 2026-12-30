@@ -667,7 +667,11 @@ impl MultimodalLoader {
 
         let decision = match d1 {
             Some(decision) => Some(decision),
-            None => super::class_head::class_decision(&config, &tokenizer)?,
+            None if self.prepared_source.is_some() => None,
+            None => match super::joint_decision::profile(&config, &tokenizer)? {
+                Some(decision) => Some(decision),
+                None => super::class_head::class_decision(&config, &tokenizer)?,
+            },
         };
         let tracked_modules = tracker.get().clone();
         // rank-sliced layers re-slice at source read; inexpressible slices fall back per layer

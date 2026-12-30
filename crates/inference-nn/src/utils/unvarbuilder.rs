@@ -144,6 +144,14 @@ impl UnVarBuilder {
         self.push_prefix(s)
     }
 
+    /// The same tensors, with no prefix.
+    pub fn root(&self) -> Self {
+        Self {
+            data: self.data.clone(),
+            path: Vec::new(),
+        }
+    }
+
     pub fn path(&self) -> String {
         self.path.iter().filter(|p| !p.trim().is_empty()).join(".")
     }

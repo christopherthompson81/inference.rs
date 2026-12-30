@@ -78,7 +78,10 @@ impl Config {
                 .collect(),
             tie_word_embeddings: self.tie_word_embeddings,
             quantization_config: self.quantization_config.clone(),
-            option_head: self.option_head.clone(),
+            decision_head: self
+                .option_head
+                .clone()
+                .map(inference_nn::decoder::DecisionHeadConfig::Option),
             ..Default::default()
         })
     }

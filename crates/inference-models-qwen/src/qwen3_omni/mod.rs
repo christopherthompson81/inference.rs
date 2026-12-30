@@ -86,14 +86,16 @@ pub fn thinker(
     if let Some(quantization) = quantization.or(thinker.quantization_config.as_ref()) {
         text_config.quantization_config = Some(quantization.clone());
     }
-    let text = CausalLm::new_inner(
-        &text_config.decoder_spec(thinker.tie_word_embeddings),
+    let spec = text_config.decoder_spec(thinker.tie_word_embeddings);
+    let mut text = CausalLm::new_inner(
+        &spec,
         vb.pp(TEXT),
         vb.pp(LM_HEAD),
         is_gptx,
         normal_loading_metadata,
         attention_mechanism,
     )?;
+    text.load_decision_head(&spec, &vb)?;
     Ok(OmniModel::new(
         OmniNames {
             model: MODEL,

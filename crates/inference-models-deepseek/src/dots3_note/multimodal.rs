@@ -22,7 +22,7 @@ use crate::{
             OmniClip, OmniModel, OmniNames, OmniTowers,
             inputs::{
                 MediaPositions, OmniInputsProcessor, OmniPixels, OmniSpec, OmniTokens, PatchShape,
-                VideoPixels, VideoPrompt,
+                PixelLimits, VideoPixels, VideoPrompt,
             },
         },
     },
@@ -183,7 +183,7 @@ pub fn inputs_processor(
                     std: given.image_std.unwrap_or(OPENAI_CLIP_STD),
                     filter: PilFilter::Bicubic,
                 },
-                limits,
+                limits: PixelLimits::Default(limits),
                 // no request brings a video this far
                 video: VideoPixels {
                     min: limits.0,

@@ -1,0 +1,8 @@
+{
+ "width": 32,
+ "routing_layers": 1,
+ "layers": 2,
+ "heads": 4,
+ "feedforward": 48,
+ "hidden_size": 64
+}

@@ -464,7 +464,7 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[],
             },
             Self::Qwen4Exp => ArchMetadata {
-                families: &["Qwen3.8-Flash-Next", "Qwen4 MoE"],
+                families: &["Qwen3.8-Flash-Next", "Qwen4 MoE", "Clef 2 (decisions)"],
                 modalities: m,
                 examples: &[],
             },
@@ -1135,7 +1135,7 @@ impl SupportedArch for MultimodalLoaderType {
                 examples: &[ex!("Qwen/Qwen3-VL-235B-A22B-Instruct")],
             },
             Self::Qwen3OmniMoe => ArchMetadata {
-                families: &["Qwen3-Omni"],
+                families: &["Qwen3-Omni", "Clef Omni (decisions)"],
                 modalities: &[Text, Vision, Video, Audio],
                 examples: &[ex!("Qwen/Qwen3-Omni-30B-A3B-Instruct")],
             },
@@ -1150,6 +1150,7 @@ impl SupportedArch for MultimodalLoaderType {
                     "Qwen 3.6",
                     "LightOnOCR-3 4B",
                     "MiniCPM-OCR-Jev (decisions)",
+                    "Clef (decisions)",
                 ],
                 modalities: &[Text, Vision],
                 examples: &[

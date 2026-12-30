@@ -29,7 +29,6 @@ use crate::{
 pub mod config;
 mod feed_forward;
 mod hyper;
-pub mod joint_head;
 pub mod mtp;
 pub mod packed_gdn;
 pub mod packed_visual;
