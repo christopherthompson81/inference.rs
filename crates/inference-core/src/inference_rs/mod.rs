@@ -455,6 +455,9 @@ impl InferenceRs {
         let decision_head = pipeline_guard.decision_spec().is_some();
         let speech_capabilities = pipeline_guard.speech_capabilities().map(Arc::new);
         let embedding_capabilities = pipeline_guard.embedding_capabilities();
+        let transcribes =
+            matches!(category, ModelCategory::Transcription) || audio_transcriber.is_some();
+        let transcription_streams = transcribes.then(|| pipeline_guard.transcribes_live().is_ok());
         let music_capabilities = pipeline_guard.music_capabilities().map(Arc::new);
         let denoiser_sampling = pipeline_guard.denoiser_sampling();
         let encoder_cache_counters = pipeline_guard.encoder_cache_counters();
@@ -487,6 +490,7 @@ impl InferenceRs {
             speech_sample_rate,
             speech_capabilities,
             embedding_capabilities,
+            transcription_streams,
             music_capabilities,
         };
 

@@ -365,6 +365,7 @@ pub use crate::kv_cache::{Cache, EitherCache, KvCache, LayerCaches, NormalCache}
 pub(crate) use crate::kv_cache::RECURRENT_GRAPH_PAD_SLOTS;
 const AUTO_RECURRENT_KV_FLOOR_FRACTION: f64 = 0.05;
 const BYTES_PER_MIB: usize = 1024 * 1024;
+const NOT_A_RECOGNISER: &str = "this model does not transcribe speech";
 
 #[derive(Clone, Copy)]
 struct RecurrentCheckpointBudget {
@@ -2052,6 +2053,15 @@ pub trait Pipeline:
     /// What an embedding model does with a text; `None` for any other model, and for one that only answers decisions.
     fn embedding_capabilities(&self) -> Option<Arc<EmbeddingCapabilities>> {
         None
+    }
+
+    /// Whether the model opens streamed transcriptions, else why it refuses them.
+    fn transcribes_live(&self) -> Result<(), &'static str> {
+        Err(if self.get_metadata().audio_transcriber.is_some() {
+            "this model transcribes whole recordings; it does not stream"
+        } else {
+            NOT_A_RECOGNISER
+        })
     }
 
     /// What a music model takes in a request; `None` for any other model.

@@ -147,6 +147,7 @@ mod tensor_parallel_tiny;
 mod tiny_harness;
 mod tiny_models;
 mod tool_definitions_tiny;
+mod transcription_card_tiny;
 mod transformers_parity;
 mod ultravox_tiny;
 mod uqff_reload_tiny;

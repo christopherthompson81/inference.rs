@@ -1500,6 +1500,9 @@ pub struct ModelObject {
     /// What a loaded embedding model or reranker does with a text
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedding: Option<EmbeddingCapabilities>,
+    /// What a loaded speech recognition model does with audio
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcription: Option<TranscriptionCapabilities>,
     /// What a loaded model that answers decisions takes in a decision request
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<DecisionCapabilities>,
@@ -2191,6 +2194,13 @@ pub struct EmbeddingCapabilities {
     pub prompts: BTreeMap<String, String>,
     /// The tasks an embeddings request may name in `task`; the server adds a task's own prompt
     pub tasks: Vec<String>,
+}
+
+/// What a loaded speech recognition model does with audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, inference_json::FromJson, ToSchema)]
+pub struct TranscriptionCapabilities {
+    /// It transcribes audio as it arrives, over `/v1/realtime`; otherwise only whole recordings
+    pub streams: bool,
 }
 
 /// What a loaded model takes in a decision request, each option named for the request's.

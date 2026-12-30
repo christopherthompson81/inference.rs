@@ -11098,6 +11098,17 @@
               "null"
             ],
             "description": "Whether tools are available through MCP or tool callbacks"
+          },
+          "transcription": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TranscriptionCapabilities",
+                "description": "What a loaded speech recognition model does with audio"
+              }
+            ]
           }
         }
       },
@@ -18459,6 +18470,19 @@
         "enum": [
           "function"
         ]
+      },
+      "TranscriptionCapabilities": {
+        "type": "object",
+        "description": "What a loaded speech recognition model does with audio.",
+        "required": [
+          "streams"
+        ],
+        "properties": {
+          "streams": {
+            "type": "boolean",
+            "description": "It transcribes audio as it arrives, over `/v1/realtime`; otherwise only whole recordings"
+          }
+        }
       },
       "TranscriptionDelta": {
         "type": "object",

@@ -987,6 +987,9 @@ impl Engine {
             RequestMessage::ImageGeneration {
                 generation_params, ..
             } => pipeline.validate_image_params(generation_params),
+            RequestMessage::TranscriptionStream { .. } => {
+                pipeline.transcribes_live().map_err(str::to_string)
+            }
             _ => Ok(()),
         };
         let late_interaction = pipeline.late_interaction().is_some();
@@ -1015,10 +1018,10 @@ impl Engine {
             (ModelCategory::Diffusion, RequestMessage::ImageGeneration { .. }) => {
                 options_check.map_err(|err| Box::new(Response::ValidationError(err.into())))
             }
-            (
-                ModelCategory::Transcription,
-                RequestMessage::Transcription { .. } | RequestMessage::TranscriptionStream { .. },
-            ) => Ok(()),
+            (ModelCategory::Transcription, RequestMessage::Transcription { .. }) => Ok(()),
+            (_, RequestMessage::TranscriptionStream { .. }) => {
+                options_check.map_err(|err| Box::new(Response::ValidationError(err.into())))
+            }
             (ModelCategory::VoiceActivity, RequestMessage::VoiceActivity { .. }) => Ok(()),
             (ModelCategory::Diarization, RequestMessage::Diarization { .. }) => Ok(()),
             (ModelCategory::LanguageId, RequestMessage::LanguageId { .. }) => Ok(()),

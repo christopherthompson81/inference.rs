@@ -373,7 +373,7 @@ See [OpenAI compatibility](/reference/openai-compatibility/#realtime-transcripti
 energy-based server VAD.
 
 Other notes:
-- **Models:** sessions take a cache-aware streaming checkpoint only. A model that transcribes whole recordings (Parakeet TDT, RNN-T, CTC) refuses one. A session stays on the model it opened on.
+- **Models:** sessions take a cache-aware streaming checkpoint or [VibeVoice-ASR Streaming](#streaming-checkpoints). A model that transcribes whole recordings (Parakeet TDT, RNN-T, CTC, Whisper) refuses one; `transcription.streams` in its `GET /v1/models` entry says which it is. A session stays on the model it opened on.
 - **Decoding:** sessions decode greedily, and audio is taken at 8 to 192 kHz.
 - **Limits:** a model holds up to 64 open sessions, shared by every API key. Each holds about 15 MB of caches and is released when it finishes, when it is closed (dropped, freed or disposed), when a push fails, or after 10 minutes without a push. So a live client pushes its silence too.
 - **Timing:** resampled audio reaches the model about 2 ms late, as an upload's does.
