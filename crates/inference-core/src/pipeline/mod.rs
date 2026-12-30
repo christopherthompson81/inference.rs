@@ -65,6 +65,7 @@ use crate::paged_attention::{
 };
 use crate::prefix_cacher::PrefixCacheManagerV2;
 pub use amoe::{AnyMoeLoader, AnyMoePipeline};
+pub use audiocpp::local_package_ggufs;
 pub use auto::{
     AutoLoader, AutoLoaderBuilder, DetectedModel, DetectedModelKind, detect_local_model,
 };

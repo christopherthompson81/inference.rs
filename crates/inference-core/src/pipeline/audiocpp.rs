@@ -265,6 +265,21 @@ pub(super) fn package_parts(
     Ok(Some(parts.collect::<Result<_>>()?))
 }
 
+/// The GGUFs of the model `dir` is when it is a package of one for each part (MiniMax-Music3's, by its config), in the order
+/// of its parts. An error when a part has none, or several to choose from.
+pub fn local_package_ggufs(dir: &Path) -> Result<Option<Vec<PathBuf>>> {
+    let config = std::fs::read_to_string(dir.join(minimax_music3::CONFIG));
+    if !config.is_ok_and(|config| minimax_music3::is_config(&config)) {
+        return Ok(None);
+    }
+    let files = std::fs::read_dir(dir)?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect::<Vec<_>>();
+    let name = dir.to_string_lossy();
+    let parts = package_parts(&name, &files, &minimax_music3::PARTS)?;
+    Ok(parts.map(|parts| parts.iter().map(|part| dir.join(part)).collect()))
+}
+
 /// MiniMax-Music3 from a package's `ggufs`, in the order of its parts.
 pub(super) fn minimax_music3(
     dir: &Path,
