@@ -650,6 +650,7 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "xverse",
         "iquest_coder",
         "kormo",
+        "pangu",
         "stablelm",
         "stablelm_12b",
         "chatglm",
@@ -2610,6 +2611,18 @@ async fn orion() -> anyhow::Result<()> {
 async fn xverse() -> anyhow::Result<()> {
     check_published(Published {
         name: "xverse",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"rope_theta": 500.0})],
+    })
+    .await
+}
+
+/// Llama with biases on q, k, v and the output projection.
+#[tokio::test]
+async fn pangu() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "pangu",
         paged: true,
         gguf_alone: true,
         wrong: vec![adjacent_rope(), json!({"rope_theta": 500.0})],

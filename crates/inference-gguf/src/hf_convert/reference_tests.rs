@@ -184,6 +184,7 @@ fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
             "published_tiny/talkie",
             "published_tiny/openelm",
             "published_tiny/deci",
+            "published_tiny/pangu",
             "published_tiny/plm",
             "published_tiny/hrm_text",
             "published_tiny/maincoder",

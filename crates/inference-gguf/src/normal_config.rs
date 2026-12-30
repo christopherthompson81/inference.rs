@@ -1725,6 +1725,10 @@ fn build_llama(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     config.insert("hidden_act".into(), json!("silu"));
     config.insert("head_dim".into(), json!(fields.head_dim));
     config.insert("rope_scaling".into(), llama_rope_scaling(metadata)?);
+    config.insert(
+        "attention_bias".into(),
+        json!(metadata.has_tensor_marker(".attn_q.bias")),
+    );
     Ok(JsonValue::Object(config))
 }
 

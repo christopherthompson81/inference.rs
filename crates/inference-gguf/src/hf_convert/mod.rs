@@ -739,6 +739,7 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
             Some(Architecture::Text(text::TextFamily::Olmo2))
         }
         "OlmoeForCausalLM" => Some(Architecture::Text(text::TextFamily::Olmoe)),
+        "PanguEmbeddedForCausalLM" => Some(Architecture::Text(text::TextFamily::Pangu)),
         "SeedOssForCausalLM" => Some(Architecture::Text(text::TextFamily::SeedOss)),
         "QWenLMHeadModel" => Some(Architecture::Qwen(qwen::QwenFamily::Qwen)),
         "Qwen3NextForCausalLM" => Some(Architecture::Qwen(qwen::QwenFamily::Qwen3Next)),

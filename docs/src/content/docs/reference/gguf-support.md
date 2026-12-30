@@ -77,6 +77,7 @@ Fine-tunes and model sizes within a family use the same entry.
 | StarCoder 1 | `starcoder` |
 | CodeShell | `codeshell` |
 | Orion | `orion` |
+| openPangu Embedded | `pangu-embedded` |
 | XVERSE | `xverse` |
 | StableLM 3B and StableLM 2 | `stablelm` |
 | ChatGLM 2 and 3, and GLM-4 9B of 2024 | `chatglm` |

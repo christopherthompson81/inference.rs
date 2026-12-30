@@ -86,11 +86,12 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[ex!("mistralai/Mixtral-8x7B-Instruct-v0.1")],
             },
             Self::Llama => ArchMetadata {
-                families: &["Llama 2", "Llama 3.x", "IQuest-Coder"],
+                families: &["Llama 2", "Llama 3.x", "IQuest-Coder", "openPangu Embedded"],
                 modalities: m,
                 examples: &[
                     ex!("meta-llama/Llama-3.1-8B-Instruct"),
                     ex!("IQuestLab/IQuest-Coder-V1-14B-Thinking"),
+                    ex!("FreedomIntelligence/openPangu-Embedded-1B-V1.1"),
                 ],
             },
             Self::Phi2 => ArchMetadata {

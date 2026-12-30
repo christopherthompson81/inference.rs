@@ -29,6 +29,9 @@ pub struct Config {
     pub tie_word_embeddings: bool,
     #[serde(default)]
     pub head_dim: Option<usize>,
+    /// Biases on q, k, v and the output projection; openPangu calls it `bias`.
+    #[serde(default, alias = "bias")]
+    pub attention_bias: bool,
 }
 
 impl Config {
@@ -52,7 +55,8 @@ impl Config {
                 scaling: self.rope_scaling.clone(),
             },
             max_position_embeddings: self.max_position_embeddings,
-            qkv_bias: false,
+            qkv_bias: self.attention_bias,
+            o_bias: self.attention_bias,
             qk_norm: None,
             no_rope_layers: Vec::new(),
             attention_temperature: None,

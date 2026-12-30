@@ -56,6 +56,16 @@ fn llama_sizing_reads_head_dim() {
 }
 
 #[test]
+fn llama_sizing_reads_the_biases() {
+    let mut config = llama_text();
+    config["attention_bias"] = json!(true);
+    assert_eq!(
+        sizing(&LlamaLoader, &config),
+        ((124160, 62720), (2, 16, 16), (256, 3, 64, 4))
+    );
+}
+
+#[test]
 fn mistral_sizing() {
     let mut config = llama_text();
     config["sliding_window"] = json!(null);

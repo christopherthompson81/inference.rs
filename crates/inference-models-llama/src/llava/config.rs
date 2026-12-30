@@ -115,6 +115,7 @@ impl Config {
             tie_word_embeddings: false,
             hidden_act: Activation::Silu,
             head_dim: self.text_config.head_dim,
+            attention_bias: false,
         }
     }
 

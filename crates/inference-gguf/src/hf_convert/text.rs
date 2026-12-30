@@ -293,6 +293,7 @@ pub(super) enum TextFamily {
     Olmo2,
     Olmoe,
     SeedOss,
+    Pangu,
 }
 
 impl TextFamily {
@@ -318,6 +319,7 @@ impl TextFamily {
             Self::Olmo2 => "olmo2",
             Self::Olmoe => "olmoe",
             Self::SeedOss => "seed_oss",
+            Self::Pangu => "pangu-embedded",
         }
     }
 
@@ -415,7 +417,11 @@ fn build_hparams(checkpoint: &Checkpoint, family: TextFamily) -> Result<Hparams>
         TextFamily::Gemma => GEMMA_DEFAULTS,
         TextFamily::Gemma2 => GEMMA2_DEFAULTS,
         TextFamily::Olmoe => OLMOE_DEFAULTS,
-        TextFamily::Starcoder2 | TextFamily::Olmo | TextFamily::Olmo2 | TextFamily::SeedOss => &[],
+        TextFamily::Starcoder2
+        | TextFamily::Olmo
+        | TextFamily::Olmo2
+        | TextFamily::SeedOss
+        | TextFamily::Pangu => &[],
     };
     let mut hp = Hparams::new(config, defaults);
     if orig_class == "VLlama3ForCausalLM" || class == "VLlama3ForCausalLM" {
@@ -860,7 +866,7 @@ pub(super) fn convert(
     }
 
     let key = |name: &str| format!("{arch}.{name}");
-    if family.is_llama_like() || matches!(family, TextFamily::Llama4) {
+    if family.is_llama_like() || matches!(family, TextFamily::Llama4 | TextFamily::Pangu) {
         let vocab_size = hp.count("vocab_size")?;
         w.u32(key("vocab_size"), vocab_size)?;
         let rope_dim = match hp.find_count(&["head_dim"])? {
@@ -868,6 +874,10 @@ pub(super) fn convert(
             None => hp.count("hidden_size")? / hp.count("num_attention_heads")?,
         };
         w.u32(key("rope.dimension_count"), rope_dim)?;
+        if matches!(family, TextFamily::Pangu) && hp.find_count(&["head_dim"])?.is_none() {
+            w.u32(key("attention.key_length"), rope_dim)?;
+            w.u32(key("attention.value_length"), rope_dim)?;
+        }
     }
     if matches!(family, TextFamily::Llama4) {
         w.u32(
@@ -1020,7 +1030,7 @@ pub(super) fn convert(
             w.u32("tokenizer.ggml.eot_token_id", eot_id)?;
         }
     } else {
-        if family.is_llama_like() {
+        if family.is_llama_like() || matches!(family, TextFamily::Pangu) {
             vocab::write_add_prefix_space(&checkpoint.dir, &mut w)?;
         }
         vocab::write_auto_vocab(
@@ -1210,6 +1220,9 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
     let undo_permute =
         family.is_llama_like() || matches!(family, TextFamily::Olmo | TextFamily::MuseGlimmer);
 
+    let tied = hp.get("tie_word_embeddings") == Some(Json::Bool(true));
+    let pangu_tied = matches!(family, TextFamily::Pangu) && tied;
+
     let mut out = Vec::new();
     if (family.is_llama_like() || matches!(family, TextFamily::Llama4))
         && let Some(freqs) = llama3_rope_freqs(hp)?
@@ -1240,7 +1253,7 @@ fn tensors(checkpoint: &Checkpoint, hp: &Hparams, family: TextFamily) -> Result<
                 format!("model.{rest}")
             };
         }
-        if family.is_gemma() && name == "lm_head.weight" {
+        if name == "lm_head.weight" && (family.is_gemma() || pangu_tied) {
             continue;
         }
         if add_model_prefix && !name.starts_with("model.") && !name.starts_with("lm_head.") {

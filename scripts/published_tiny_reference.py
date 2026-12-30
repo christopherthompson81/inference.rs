@@ -623,8 +623,10 @@ def patch_sentencepiece_converters():
     from conversion.minicpm import MiniCPM3Model, MiniCPMModel
     from conversion.openelm import OpenELMModel
     from conversion.orion import OrionModel
+    from conversion.pangu import PanguEmbeddedModel
 
-    for model in [ArcticModel, BaichuanModel, DeciModel, InternLM2Model, InternLM3Model, MiniCPMModel, MiniCPM3Model, OpenELMModel, OrionModel]:
+    for model in [ArcticModel, BaichuanModel, DeciModel, InternLM2Model, InternLM3Model, MiniCPMModel, MiniCPM3Model, OpenELMModel, OrionModel,
+                  PanguEmbeddedModel]:
         model.set_vocab = TextModel._set_vocab_gpt2
 
 
@@ -3476,7 +3478,45 @@ def kormo_weights(c):
     return renamed
 
 
+PANGU = IDS | {
+    "architectures": ["PanguEmbeddedForCausalLM"], "attention_dropout": 0.0,
+    "auto_map": {"AutoConfig": "configuration_openpangu_dense.PanguEmbeddedConfig",
+                 "AutoModel": "modeling_openpangu_dense.PanguEmbeddedModel",
+                 "AutoModelForCausalLM": "modeling_openpangu_dense.PanguEmbeddedForCausalLM"},
+    "bias": True, "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": 96,
+    "max_position_embeddings": 512, "model_type": "PanguEmbedded", "num_attention_heads": 4, "num_hidden_layers": 2,
+    "num_key_value_heads": 2, "rms_norm_eps": 1e-05, "rope_theta": 4000000.0, "tie_word_embeddings": True,
+    "torch_dtype": "bfloat16", "use_cache": True,
+}
+
+
+def pangu_weights(c):
+    heads, hidden = c["num_attention_heads"], c["hidden_size"]
+    head = hidden // heads
+    tensors = gated_llama_weights(c | {"head_dim": head})
+    del tensors["lm_head.weight"]
+    rows = {"q_proj": hidden, "k_proj": c["num_key_value_heads"] * head, "v_proj": c["num_key_value_heads"] * head,
+            "o_proj": hidden}
+    return tensors | {f"model.layers.{layer}.self_attn.{name}.bias": rand(size)
+                      for layer in range(c["num_hidden_layers"]) for name, size in rows.items()}
+
+
+def pangu_model(checkpoint):
+    from transformers.utils import is_torch_npu_available
+
+    # asked once, before the stand-ins: the code is written for Huawei's NPUs, and has a plain path for other devices
+    is_torch_npu_available()
+    for name in ["torch_npu", "torch_npu.contrib"]:
+        sys.modules[name] = types.ModuleType(name)
+    sys.modules["torch_npu.contrib"].transfer_to_npu = None
+    torch.npu = types.SimpleNamespace(get_device_name=lambda: "")
+    model = masks_model(checkpoint, rope_scaling=None)
+    del torch.npu, sys.modules["torch_npu"], sys.modules["torch_npu.contrib"]
+    return model
+
+
 CASES = {
+    "pangu": (PANGU, pangu_weights, pangu_model, "llama-bpe"),
     "kormo": (KORMO, kormo_weights, list_cache_model, "llama-bpe"),
     "iquest_coder": (IQUEST, gated_llama_weights, iquest_model, "llama-bpe"),
     "plm": (PLM, plm_weights, plm_model, "qwen2"),
@@ -3920,7 +3960,7 @@ def main():
                 patch_mimo_converter(0 if name == "mimo_v2_flash" else MIMO_MTP_LAYERS)
             if name in RAW_CONFIG:
                 patch_config_loading()
-            if name.startswith(("internlm", "minicpm", "baichuan", "orion", "arctic", "openelm", "deci")):
+            if name.startswith(("internlm", "minicpm", "baichuan", "orion", "arctic", "openelm", "deci", "pangu")):
                 patch_sentencepiece_converters()
             if name.startswith("baichuan"):
                 patch_baichuan_converter()
