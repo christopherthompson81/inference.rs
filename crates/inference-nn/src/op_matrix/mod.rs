@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use inference_quant::requantize::{Quantizer, quantize_matrix, writable_types};
 use inference_quant::{GgufType, QuantMethod, gguf_linear};
+use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::op_matrix::{
     Case, Entry, apply_tolerances, check_gaps, cpu_gemm_sums_in_f16, spread, sweep,
 };
@@ -107,7 +108,7 @@ pub(super) fn cached<K: Eq + std::hash::Hash, V: Clone>(
     if let Some(v) = cache.lock().expect("cache lock").get(&key) {
         return Ok(v.clone());
     }
-    let built = build()?;
+    let built = ForwardScope::outside(build)?;
     Ok(cache
         .lock()
         .expect("cache lock")

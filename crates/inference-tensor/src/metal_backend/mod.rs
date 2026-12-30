@@ -2250,6 +2250,7 @@ impl MetalStorage {
         if self.count == 0 {
             return Ok(vec![]);
         }
+        crate::cpu_fallback::note_host_read(self.dtype);
         let size = self.count * self.dtype.size_in_bytes();
         let buffer = self
             .device

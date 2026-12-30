@@ -17,6 +17,7 @@ use std::sync::Arc;
 use inference_audio::nemo::{NemoMel, NemoMelConfig};
 use inference_nn::utils::tokenizer::tokenizer_from_file;
 use inference_quant::{QuantMethod, ShardedSafeTensors, ShardedVarBuilder, linear_b};
+use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::nn::VarBuilder;
 use inference_tensor::{DType, Device, Error, Result, Tensor};
 use tokenizers::Tokenizer;
@@ -473,10 +474,8 @@ impl CohereAsrV2 {
         let mut ids = Vec::new();
         while ids.len() < budget {
             let logits = self.decoder.forward(&step, &mut cache)?;
-            let token = logits
-                .get(logits.dim(0)? - 1)?
-                .argmax(0)?
-                .to_scalar::<u32>()?;
+            let token = logits.get(logits.dim(0)? - 1)?.argmax(0)?;
+            let token = ForwardScope::outside(|| token.to_scalar::<u32>())?;
             if token == self.eos {
                 break;
             }

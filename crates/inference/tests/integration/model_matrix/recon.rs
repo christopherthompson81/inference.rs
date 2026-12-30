@@ -35,7 +35,7 @@ fn run_trellis2_sparse_conv(i: &Inputs) -> Result<Tensor> {
     let vb = VarBuilder::from_backend(Box::new(SeededWeights::default()), DType::F32, dev.clone());
     let conv = SparseConv::load_dense(16, 32, dtype, vb)?;
     let feats = seeded_input(&[coords.len(), 16], 0xE101, dtype, &dev)?;
-    conv.forward(&feats, &neighbors)?
+    i.forward(|| conv.forward(&feats, &neighbors))?
         .to_dtype(DType::F32)?
         .to_device(&Device::Cpu)
 }
@@ -55,7 +55,9 @@ fn run_trellis2_structure_dec(i: &Inputs) -> Result<Tensor> {
     let vb = VarBuilder::from_backend(Box::new(SeededWeights::default()), DType::F32, dev.clone());
     let dec = StructureDecoder::load(spec, 2, dtype, vb)?;
     let latent = seeded_input(&[8, 8], 0xE102, DType::F32, &dev)?;
-    let out = dec.forward(&latent)?.to_device(&Device::Cpu)?;
+    let out = i
+        .forward(|| dec.forward(&latent))?
+        .to_device(&Device::Cpu)?;
     let n = out.elem_count();
     out.reshape((1, n))
 }
@@ -95,7 +97,7 @@ fn run_trellis2_shape_flow(i: &Inputs) -> Result<Tensor> {
     let cond = seeded_input(&[2, 6, 32], 0xE103, DType::F32, &dev)?;
     let kv = flow.condition(&cond)?;
     let x = seeded_input(&[2, 16, 8], 0xE104, DType::F32, &dev)?;
-    flow.forward(&x, 500.0, &rope, &kv)?
+    i.forward(|| flow.forward(&x, 500.0, &rope, &kv))?
         .to_dtype(DType::F32)?
         .to_device(&Device::Cpu)?
         .reshape((32, 8))
@@ -134,7 +136,7 @@ fn run_trellis2_shape_dec(i: &Inputs) -> Result<Tensor> {
         count *= 2;
     }
     let latents = seeded_input(&[coords.len(), 8], 0xE105, DType::F32, &dev)?;
-    let (sparse, _) = dec.forward(&coords, &latents, Some(&guide), &mut |_, _| {})?;
+    let (sparse, _) = i.forward(|| dec.forward(&coords, &latents, Some(&guide), &mut |_, _| {}))?;
     sparse.feats.to_dtype(DType::F32)?.to_device(&Device::Cpu)
 }
 
@@ -160,7 +162,7 @@ fn run_trellis2_shape_enc(i: &Inputs) -> Result<Tensor> {
         cells: cells.clone(),
     };
     let hierarchy = Hierarchy::new(&cells, &dev)?;
-    enc.forward(&grid, &hierarchy, &dev)?
+    i.forward(|| enc.forward(&grid, &hierarchy, &dev))?
         .to_dtype(DType::F32)?
         .to_device(&Device::Cpu)
 }
@@ -195,8 +197,7 @@ fn run_lato2_stack(swin: bool, i: &Inputs) -> Result<Tensor> {
     let ctx_coords: Vec<[i32; 3]> = (0..8).map(|k| [k / 4, (k / 2) % 2, k % 2]).collect();
     let ctx = seeded_input(&[ctx_coords.len(), 32], 0xE107, DType::F32, &dev)?;
     let context = (!swin).then_some((&ctx, ctx_coords.as_slice()));
-    stack
-        .forward(&x, &coords, context)?
+    i.forward(|| stack.forward(&x, &coords, context))?
         .to_dtype(DType::F32)?
         .to_device(&Device::Cpu)
 }
@@ -210,7 +211,7 @@ fn run_splatting_ssim(i: &Inputs) -> Result<Tensor> {
     let a = seeded_unit_input(&[1, 3, 32, 32], 0xE108, dtype, &dev)?;
     let b = seeded_unit_input(&[1, 3, 32, 32], 0xE109, dtype, &dev)?;
     let w = window(3, &dev)?.to_dtype(dtype)?;
-    ssim(&a, &b, &w)?
+    i.forward(|| ssim(&a, &b, &w))?
         .to_dtype(DType::F32)?
         .to_device(&Device::Cpu)?
         .reshape((1, 1))
@@ -273,12 +274,12 @@ fn run_splatting_gsplat(i: &Inputs) -> Result<Tensor> {
         camera,
         settings: RasterSettings::default(),
     };
-    let r = gsplat::render(&frame)?;
-    let g = gsplat::render_backward(&frame, &r, &v_image, &v_alpha, true)?;
+    let r = i.forward(|| gsplat::render(&frame))?;
+    let g = i.forward(|| gsplat::render_backward(&frame, &r, &v_image, &v_alpha, true))?;
     let grad2d = Tensor::zeros((N,), DType::F32, &dev)?;
     let count = Tensor::zeros((N,), DType::F32, &dev)?;
     let max_radii = Tensor::zeros((N,), DType::F32, &dev)?;
-    gsplat::densify_stats(&r, &g.means2d, &camera, &grad2d, &count, &max_radii)?;
+    i.forward(|| gsplat::densify_stats(&r, &g.means2d, &camera, &grad2d, &count, &max_radii))?;
 
     let parts = [
         r.image.flatten_all()?,

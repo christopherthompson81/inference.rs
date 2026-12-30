@@ -1,75 +1,13 @@
 //! Vulkan kernels model code calls on tensors directly: Mamba's decode steps on its state pools. Every function errs
 //! off a Vulkan build; callers branch on `Device::is_vulkan`.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-
-use crate::{DType, Result, Tensor};
-
-static CPU_FALLBACKS: Mutex<Option<HashMap<(&'static str, DType), u64>>> = Mutex::new(None);
-
-/// An op a Vulkan device ran on the CPU over host copies of its inputs, and how many times this process.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CpuFallback {
-    pub op: &'static str,
-    pub dtype: DType,
-    pub count: u64,
-}
-
-/// Set to print where each (op, dtype) first takes a host round trip: the calling frames above inference-tensor.
-pub const TRACE_FALLBACKS_ENV: &str = "INFERENCE_VULKAN_TRACE_FALLBACKS";
-// the calling frames a trace prints
-const TRACE_FRAMES: usize = 6;
-
-/// Counts a host round trip a Vulkan op took for `dtype`; crates above this one call it for their own.
-pub fn note_cpu_fallback(op: &'static str, dtype: DType) {
-    let mut counts = CPU_FALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
-    let count = counts
-        .get_or_insert_with(HashMap::new)
-        .entry((op, dtype))
-        .or_insert(0);
-    *count += 1;
-    if *count == 1 && std::env::var_os(TRACE_FALLBACKS_ENV).is_some() {
-        eprintln!("vulkan host round trip: {op} {dtype:?}\n{}", callers());
-    }
-}
-
-// the backtrace's frames from the first one outside this crate and the std it calls through
-fn callers() -> String {
-    let trace = std::backtrace::Backtrace::force_capture().to_string();
-    let lines: Vec<&str> = trace.lines().collect();
-    let ours = |l: &str| {
-        l.contains("inference-tensor/src") || l.contains("/rustc/") || l.contains("backtrace")
-    };
-    let first = lines
-        .iter()
-        .position(|l| l.trim_start().starts_with("at ") && !ours(l))
-        .unwrap_or(0);
-    lines[first.saturating_sub(1)..]
-        .chunks(2)
-        .take(TRACE_FRAMES)
-        .flatten()
-        .copied()
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+pub use crate::cpu_fallback::{CpuFallback, TRACE_FALLBACKS_ENV, cpu_fallbacks, note_cpu_fallback};
+use crate::{Result, Tensor};
 
 /// Counts the process's Vulkan dispatches by kernel name from now on: a test's proof its kernel ran.
 #[cfg(feature = "vulkan")]
 pub fn count_dispatches() -> inference_vulkan::kit::DispatchCount {
     inference_vulkan::kit::count_dispatches()
-}
-
-/// The host round trips so far, by op and input dtype: each is a missing Vulkan kernel for that input.
-pub fn cpu_fallbacks() -> Vec<CpuFallback> {
-    let counts = CPU_FALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out: Vec<CpuFallback> = counts
-        .iter()
-        .flatten()
-        .map(|(&(op, dtype), &count)| CpuFallback { op, dtype, count })
-        .collect();
-    out.sort_by_key(|f| (f.op, f.dtype.as_str()));
-    out
 }
 
 /// Set to keep a Vulkan device's prompt matmuls off its matrix cores, on the int8 kernels decode uses.

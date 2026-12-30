@@ -14,6 +14,7 @@ use inference_audio::whisper::WhisperLogMel;
 use inference_nn::audio::whisper::WhisperEncoder;
 use inference_nn::prompt_text::{PromptPiece, encode_prompt_pieces};
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
+use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::{DType, Device, Error, Result, Tensor};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -275,7 +276,8 @@ impl Whisper {
         let out = self.decoder.forward(&prompt, &mut cache, false)?;
         let no_speech = match self.no_speech {
             Some(id) => {
-                let row = out.logits.get(start_index)?.to_vec1::<f32>()?;
+                let row = out.logits.get(start_index)?;
+                let row = ForwardScope::outside(|| row.to_vec1::<f32>())?;
                 log_softmax(&row)[id as usize].exp()
             }
             None => 0.0,
@@ -529,11 +531,11 @@ impl Whisper {
             let scores = heads
                 .iter()
                 .map(|head| {
-                    out.cross_scores[head[0]]
+                    let scores = out.cross_scores[head[0]]
                         .get(head[1])?
                         .narrow(1, 0, positions)?
-                        .flatten_all()?
-                        .to_vec1::<f32>()
+                        .flatten_all()?;
+                    ForwardScope::outside(|| scores.to_vec1::<f32>())
                 })
                 .collect::<Result<Vec<_>>>()?;
             // standardized over every row, as OpenAI does, then the rows from no-timestamps to the last text token

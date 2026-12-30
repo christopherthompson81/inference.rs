@@ -2,10 +2,11 @@
 //! rounded inputs, each entry classified, and the entries that are not native compared with a committed gap list, so a
 //! new gap and a closed one both fail until the list is updated (docs/investigations/backend_coverage_sweep_investigation.md).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 
+use crate::cpu_fallback::{CpuFallback, ForwardScope};
 use crate::{DType, Device, Result, Tensor};
 
 #[cfg(test)]
@@ -70,6 +71,12 @@ impl Inputs<'_> {
     /// dtype whatever the activations' (a router's F32 weights).
     pub fn held_in(&self, dtype: DType) -> Inputs<'_> {
         Inputs { dtype, ..*self }
+    }
+
+    /// Runs a model case's forward, whose GPU reads count.
+    pub fn forward<T>(&self, forward: impl FnOnce() -> T) -> T {
+        let _forward = ForwardScope::enter();
+        forward()
     }
 
     /// `values` rounded to the dtype under test and held in the run's dtype, on its device.
@@ -264,8 +271,8 @@ pub struct Entry {
     pub measured: Option<f32>,
     /// The tolerance `measured` was compared against, for hysteresis in [`check_gaps`].
     pub tolerance: Option<f32>,
-    /// Ops that ran on the CPU over host copies.
-    pub cpu: BTreeSet<&'static str>,
+    /// Ops that ran on the CPU over host copies, or read the GPU mid-forward, and how many times.
+    pub cpu: BTreeMap<&'static str, u64>,
     /// Conversion kernels around the op's kernel.
     pub widened: BTreeSet<&'static str>,
     /// Every kernel dispatched (Vulkan), for the table.
@@ -284,7 +291,7 @@ impl Entry {
         if !self.cpu.is_empty() {
             tags.push(format!(
                 "cpu:{}",
-                self.cpu.iter().copied().collect::<Vec<_>>().join(",")
+                self.cpu.keys().copied().collect::<Vec<_>>().join(",")
             ));
         }
         if !self.widened.is_empty() {
@@ -352,8 +359,13 @@ fn error(got: &Tensor, want: &Tensor) -> Result<f32> {
     Ok(worst)
 }
 
-fn fallback_counts() -> Vec<crate::vulkan::CpuFallback> {
-    crate::vulkan::cpu_fallbacks()
+fn fallback_counts(device: &Device) -> Vec<CpuFallback> {
+    #[cfg(feature = "metal")]
+    if device.is_metal() {
+        crate::cpu_fallback::count_host_reads();
+    }
+    let _ = device;
+    crate::cpu_fallback::cpu_fallbacks()
 }
 
 #[cfg(feature = "vulkan")]
@@ -402,6 +414,7 @@ fn run_one(
     device: &Device,
     dtype: DType,
     f32_conversions: &BTreeSet<&'static str>,
+    work: Work,
 ) -> Entry {
     let mut entry = Entry {
         case: case.name.clone(),
@@ -442,7 +455,7 @@ fn run_one(
         }
         return entry;
     }
-    let before = fallback_counts();
+    let before = fallback_counts(device);
     let count = count_dispatches(device);
     let inputs = Inputs {
         device,
@@ -451,16 +464,18 @@ fn run_one(
         reference: false,
     };
     let got = catch_unwind(AssertUnwindSafe(|| {
+        let _forward = (work == Work::Op).then(ForwardScope::enter);
         let out = (case.run)(&inputs)?;
         device.synchronize()?;
         Ok::<_, crate::Error>(out)
     }));
-    for after in fallback_counts() {
-        if !before
+    for after in fallback_counts(device) {
+        let earlier = before
             .iter()
-            .any(|b| b.op == after.op && b.dtype == after.dtype && b.count == after.count)
-        {
-            entry.cpu.insert(after.op);
+            .find(|b| b.op == after.op && b.dtype == after.dtype)
+            .map_or(0, |b| b.count);
+        if after.count > earlier {
+            *entry.cpu.entry(after.op).or_default() += after.count - earlier;
         }
     }
     entry.kernels = dispatched(&count);
@@ -490,13 +505,30 @@ fn run_one(
     entry
 }
 
+// what a case's run is: one op, or a model it loads, runs and reads the results of
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Work {
+    Op,
+    Model,
+}
+
 /// Runs every case in each of its dtypes on `device` (F32 first, where a case runs in F32).
 pub fn sweep(device: &Device, cases: &[Case]) -> Vec<Entry> {
+    sweep_as(device, cases, Work::Op)
+}
+
+/// [`sweep`] over cases that load models: only the reads inside a forward count, which the engine marks with
+/// [`ForwardScope`] and a case calling a model itself marks with [`Inputs::forward`].
+pub fn sweep_models(device: &Device, cases: &[Case]) -> Vec<Entry> {
+    sweep_as(device, cases, Work::Model)
+}
+
+fn sweep_as(device: &Device, cases: &[Case], work: Work) -> Vec<Entry> {
     let mut entries = Vec::new();
     for case in cases {
         let mut f32_conversions = BTreeSet::new();
         for &dtype in case.dtypes {
-            let entry = run_one(case, device, dtype, &f32_conversions);
+            let entry = run_one(case, device, dtype, &f32_conversions, work);
             if dtype == DType::F32 {
                 f32_conversions = conversions(&entry.kernels);
             }
@@ -520,8 +552,13 @@ pub fn table(entries: &[Entry]) -> String {
             _ => String::new(),
         };
         let kernels = e.kernels.iter().copied().collect::<Vec<_>>().join(" ");
+        let host: String = e
+            .cpu
+            .iter()
+            .map(|(op, count)| format!(" {op} x{count}"))
+            .collect();
         out.push_str(&format!(
-            "{:<32} {:<5} {status}{detail}  [{kernels}]\n",
+            "{:<32} {:<5} {status}{detail}{host}  [{kernels}]\n",
             e.case, dtype
         ));
     }

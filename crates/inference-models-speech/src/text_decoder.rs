@@ -4,6 +4,7 @@
 
 use inference_nn::layers::{Activation, layer_norm, linear_b};
 use inference_quant::ShardedVarBuilder;
+use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::nn::{LayerNorm, Linear, Module};
 use inference_tensor::{DType, Result, Tensor};
 
@@ -328,9 +329,7 @@ impl Decoder {
     }
 
     pub fn last_logits(output: &DecoderOutput) -> Result<Vec<f32>> {
-        output
-            .logits
-            .get(output.logits.dim(0)? - 1)?
-            .to_vec1::<f32>()
+        let last = output.logits.get(output.logits.dim(0)? - 1)?;
+        ForwardScope::outside(|| last.to_vec1::<f32>())
     }
 }

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use inference_audio::fft::plan_forward_f32;
 use inference_audio::mel::FilterBands;
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
+use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::nn::ops::{leaky_relu, log_softmax};
 use inference_tensor::nn::{Linear, Module};
 use inference_tensor::pickle::PthTensors;
@@ -397,7 +398,13 @@ impl VoxLingua {
         let pcm = &pcm[..pcm.len().min(MAX_SECONDS * SAMPLE_RATE as usize)];
         let features = fbank(pcm, self.n_mels);
         let embedding = self.ecapa.embed(&features, &self.device, DType::F32)?;
-        let probabilities: Vec<f32> = self.classifier.forward(&embedding)?.exp()?.to_vec1()?;
+        let probabilities = self.classifier.forward(&embedding)?.exp()?;
+        let (probabilities, embedding) = ForwardScope::outside(|| {
+            Ok::<_, inference_tensor::Error>((
+                probabilities.to_vec1::<f32>()?,
+                embedding.to_vec1::<f32>()?,
+            ))
+        })?;
         let mut languages: Vec<LanguageProbability> = self
             .labels
             .iter()
@@ -410,7 +417,7 @@ impl VoxLingua {
         languages.sort_by(|a, b| b.probability.total_cmp(&a.probability));
         Ok(LanguageIdentification {
             languages,
-            embedding: embedding.to_vec1()?,
+            embedding,
             duration: pcm.len() as f64 / f64::from(SAMPLE_RATE),
         })
     }

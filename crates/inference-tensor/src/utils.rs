@@ -427,7 +427,7 @@ pub fn exiting() -> bool {
 }
 
 /// One model forward in flight, counted until dropped, for the exit handler to wait on.
-pub struct InFlight(());
+pub struct InFlight(#[allow(dead_code)] crate::cpu_fallback::ForwardScope);
 
 impl InFlight {
     /// Counts a forward about to run. Once the process is exiting it starts none: the thread parks until the exit
@@ -440,7 +440,7 @@ impl InFlight {
                 std::thread::park();
             }
         }
-        InFlight(())
+        InFlight(crate::cpu_fallback::ForwardScope::enter())
     }
 }
 

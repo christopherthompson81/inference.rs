@@ -1,6 +1,7 @@
 //! The alignment heads: a CTC classifier over one encoder block, and a small dilated conv net over a later block and the
 //! spectrogram that scores where words start and end.
 
+use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::nn::{
     Conv1d, Conv1dConfig, GroupNorm, Linear, Module, VarBuilder, linear, ops,
 };
@@ -160,9 +161,10 @@ impl Heads {
         let (logits, boundaries) = self.logits(states, features)?;
         let log_probs = ops::log_softmax(&logits, 1)?
             .index_select(&Tensor::new(classes, logits.device())?, 1)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-        let boundaries = boundaries.flatten_all()?.to_vec1::<f32>()?;
+            .flatten_all()?;
+        let log_probs = ForwardScope::outside(|| log_probs.to_vec1::<f32>())?;
+        let boundaries = boundaries.flatten_all()?;
+        let boundaries = ForwardScope::outside(|| boundaries.to_vec1::<f32>())?;
         let side = |side: usize| {
             boundaries
                 .iter()

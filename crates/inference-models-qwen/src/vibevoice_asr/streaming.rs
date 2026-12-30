@@ -11,6 +11,7 @@ use inference_nn::model::NormalLoadingMetadata;
 use inference_nn::paged_attention::AttentionImplementation;
 use inference_nn::prompt_text::{TextOrigin, encode_prompt, guard_prompt};
 use inference_quant::ShardedVarBuilder;
+use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::nn::{Linear, Module};
 use inference_tensor::{DType, Device, IndexOp, Result, Tensor};
 use tokenizers::Tokenizer;
@@ -296,7 +297,8 @@ impl VibeVoiceStreaming {
         let mut logits = self.step(session, xs)?;
         let mut ids = Vec::new();
         while ids.len() < MAX_NEW_TOKENS {
-            let token = logits.argmax(0)?.to_scalar::<u32>()?;
+            let token = logits.argmax(0)?;
+            let token = ForwardScope::outside(|| token.to_scalar::<u32>())?;
             if token == self.chunk_end || token == self.eos {
                 break;
             }

@@ -13,6 +13,7 @@ use inference_quant::{
     QuantizedConfig, Shard, ShardedSafeTensors, UnquantLinear, UqffReader, linear_no_bias,
     uqff_version_tensors,
 };
+use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::nn::Linear;
 use inference_tensor::op_matrix::{Case, Inputs, spread};
 use inference_tensor::{DType, Device, Result, Tensor};
@@ -572,7 +573,7 @@ fn cached_outcome<K: Eq + std::hash::Hash, V: Clone>(
     if let Some(res) = cache.lock().expect("cache lock").get(&key) {
         return res.clone().map_err(inference_tensor::Error::Msg);
     }
-    let outcome = build().map_err(|e| e.to_string());
+    let outcome = ForwardScope::outside(build).map_err(|e| e.to_string());
     let stored = cache
         .lock()
         .expect("cache lock")
@@ -655,26 +656,29 @@ fn metal_afq_forward(
     x: &Tensor,
     cpu_t: &Tensor,
 ) -> Result<Tensor> {
-    let on_host = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F32);
-    let dense_t = host(dense_weight(), &[OUT, COLS])?.t()?;
-    let own_t = on_host(&layer.dequantize_w()?)?.t()?;
-    let distance = |t: &Tensor| {
-        (t - &dense_t)?
-            .sqr()?
-            .mean_all()?
-            .sqrt()?
-            .to_scalar::<f32>()
-    };
-    let own = distance(&own_t)?;
-    let cpu = distance(&isq_reference_t(ty, x.dtype(), x.dtype())?)?;
-    // Metal quantizes and decodes in the layer's dtype, the CPU in f32
-    let rounding = distance(&dense_t.to_dtype(x.dtype())?.to_dtype(DType::F32)?)?;
-    if own.is_nan() || own > AFQ_DISTANCE_FACTOR * cpu + rounding {
-        inference_tensor::bail!("the weight is {own} off the dense one, the CPU's {cpu}");
-    }
-    let got = on_host(&layer.forward(x)?)?;
-    let x = on_host(x)?;
-    x.broadcast_matmul(cpu_t)? + (got - x.broadcast_matmul(&own_t)?)?
+    let got = layer.forward(x)?;
+    ForwardScope::outside(|| {
+        let on_host = |t: &Tensor| t.to_device(&Device::Cpu)?.to_dtype(DType::F32);
+        let dense_t = host(dense_weight(), &[OUT, COLS])?.t()?;
+        let own_t = on_host(&layer.dequantize_w()?)?.t()?;
+        let distance = |t: &Tensor| {
+            (t - &dense_t)?
+                .sqr()?
+                .mean_all()?
+                .sqrt()?
+                .to_scalar::<f32>()
+        };
+        let own = distance(&own_t)?;
+        let cpu = distance(&isq_reference_t(ty, x.dtype(), x.dtype())?)?;
+        // Metal quantizes and decodes in the layer's dtype, the CPU in f32
+        let rounding = distance(&dense_t.to_dtype(x.dtype())?.to_dtype(DType::F32)?)?;
+        if own.is_nan() || own > AFQ_DISTANCE_FACTOR * cpu + rounding {
+            inference_tensor::bail!("the weight is {own} off the dense one, the CPU's {cpu}");
+        }
+        let got = on_host(&got)?;
+        let x = on_host(x)?;
+        x.broadcast_matmul(cpu_t)? + (got - x.broadcast_matmul(&own_t)?)?
+    })
 }
 
 fn uqff_round_trip(
