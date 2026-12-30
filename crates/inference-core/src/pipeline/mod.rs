@@ -70,13 +70,16 @@ pub use auto::{
 };
 pub use diffusion::{DiffusionLoader, DiffusionLoaderBuilder};
 pub(crate) use embedding::EmbeddingLoadContext;
-pub use embedding::{EmbeddingLoader, EmbeddingLoaderBuilder, EmbeddingSpecificConfig};
+pub use embedding::{
+    EmbeddingCapabilities, EmbeddingLoader, EmbeddingLoaderBuilder, EmbeddingSpecificConfig,
+};
 #[doc(hidden)]
 pub use execution::{StepLookahead, StepSubmission};
 use futures::future::BoxFuture;
 pub use ggml::{GGMLLoader, GGMLLoaderBuilder, GGMLSpecificConfig};
 pub use gguf::{
-    GGUFLoader, GGUFLoaderBuilder, GGUFSpecificConfig, gguf_answers_decisions, gguf_tensor_names,
+    GGUFLoader, GGUFLoaderBuilder, GGUFSpecificConfig, gguf_answers_decisions, gguf_reranks,
+    gguf_tensor_names,
 };
 pub use hf_config::HfConfigOverrides;
 use image::DynamicImage;
@@ -103,7 +106,6 @@ pub(crate) use loaders::MultimodalProcessorFactory;
 pub use loaders::Qwen2Loader;
 #[cfg(feature = "models-other")]
 pub use loaders::Starcoder2Loader;
-pub use loaders::checkpoint_answers_decisions;
 pub use loaders::{
     AutoDeviceMapParams, AutoEmbeddingLoader, AutoMultimodalLoader, AutoNormalLoader,
     DeviceMappedModelLoader, DiffusionLoaderType, DiffusionModel, DiffusionModelLoader,
@@ -119,6 +121,7 @@ pub use loaders::{
 };
 #[cfg(feature = "models-phi")]
 pub use loaders::{Phi2Loader, Phi3Loader, Phi3VLoader};
+pub use loaders::{checkpoint_answers_decisions, checkpoint_reranks};
 pub(crate) use loaders::{checkpoint_runtime_size, checkpoint_runtime_size_where};
 pub(crate) use step::start_decoding_prompt_rows;
 #[allow(clippy::too_many_arguments)]
@@ -2042,6 +2045,11 @@ pub trait Pipeline:
 
     /// What a speech model takes in a request; `None` for any other model.
     fn speech_capabilities(&self) -> Option<crate::SpeechCapabilities> {
+        None
+    }
+
+    /// What an embedding model does with a text; `None` for any other model, and for one that only answers decisions.
+    fn embedding_capabilities(&self) -> Option<Arc<EmbeddingCapabilities>> {
         None
     }
 

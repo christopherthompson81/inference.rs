@@ -676,6 +676,7 @@ Model information metadata about an available mode
 | `created` | `int` | required |
 | `decision` | `DecisionCapabilities \| None` | optional |
 | `default` | `bool \| None` | optional |
+| `embedding` | `EmbeddingCapabilities \| None` | optional |
 | `generation_defaults` | `GenerationDefaults \| None` | optional |
 | `id` | `str` | required |
 | `max_model_len` | `int \| None` | optional |

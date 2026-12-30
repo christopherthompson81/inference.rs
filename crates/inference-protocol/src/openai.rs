@@ -1,6 +1,9 @@
 //! ## OpenAI compatible functionality.
 
-use std::{collections::HashMap, ops::Deref};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Deref,
+};
 
 use crate::{
     AgentPermission, CodeExecutionPermission, Tool, ToolType,
@@ -1494,6 +1497,9 @@ pub struct ModelObject {
     /// What a loaded speech synthesis model takes in a speech request
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speech: Option<SpeechCapabilities>,
+    /// What a loaded embedding model or reranker does with a text
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<EmbeddingCapabilities>,
     /// What a loaded model that answers decisions takes in a decision request
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<DecisionCapabilities>,
@@ -2172,6 +2178,19 @@ pub enum DecisionQuestionType {
     Box,
     /// As `box`, for every instance of something.
     Boxes,
+}
+
+/// What a loaded embedding model or reranker does with a text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, inference_json::FromJson, ToSchema)]
+pub struct EmbeddingCapabilities {
+    /// It ranks documents (`/v1/rerank`): a cross-encoder, or a late-interaction (ColBERT) model
+    pub reranks: bool,
+    /// The texts the model expects before an input, by the names its `config_sentence_transformers.json` gives them;
+    /// empty when it has none, as in a GGUF. The server adds none of them itself
+    #[schema(example = json!({"query": "query: ", "passage": "passage: "}))]
+    pub prompts: BTreeMap<String, String>,
+    /// The tasks an embeddings request may name in `task`; the server adds a task's own prompt
+    pub tasks: Vec<String>,
 }
 
 /// What a loaded model takes in a decision request, each option named for the request's.

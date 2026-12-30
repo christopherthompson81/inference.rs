@@ -317,7 +317,7 @@ pub fn ranked(path: &Path) -> anyhow::Result<Ranked> {
 }
 
 /// The tiny ColBERT as published: its tokenizer has the prefixes and its settings say how to score.
-fn colbert() -> anyhow::Result<tempfile::TempDir> {
+pub fn colbert() -> anyhow::Result<tempfile::TempDir> {
     let dir = checkpoint("colbert")?;
     for file in [
         "tokenizer.json",

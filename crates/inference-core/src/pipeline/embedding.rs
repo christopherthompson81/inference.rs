@@ -14,9 +14,10 @@ use crate::pipeline::EmbeddingLoaderType;
 use crate::pipeline::EmbeddingModel;
 use crate::pipeline::EmbeddingModelLoader;
 use crate::pipeline::LoadOptions;
+use crate::pipeline::loaders::{gives_token_vectors, reranks};
 use crate::pipeline::sampling::sample_and_add_toks;
 use crate::pipeline::tokenizer::get_tokenizer;
-use crate::pipeline::{AutoEmbeddingLoader, EmbeddingModulePaths};
+use crate::pipeline::{AutoEmbeddingLoader, EmbeddingModulePaths, EmbeddingModuleType};
 use crate::pipeline::{ChatTemplate, IsqOrganization, Processor};
 use crate::prefix_cacher::PrefixCacheManagerV2;
 use crate::sequence::Sequence;
@@ -35,6 +36,7 @@ use inference_tensor::nn::{Linear, Module};
 use inference_tensor::{Device, Tensor};
 use rand_isaac::Isaac64Rng;
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tokenizers::Tokenizer;
@@ -57,6 +59,30 @@ fn sentence_max_seq_length(config_filename: &std::path::Path) -> Option<usize> {
     config.max_seq_length
 }
 
+/// The prompts sentence-transformers keeps for the model in `dir`, by name; none when the file lists none.
+fn sentence_prompts(dir: &std::path::Path) -> BTreeMap<String, String> {
+    let settings = std::fs::read_to_string(dir.join(LATE_INTERACTION_CONFIG))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let prompts = settings.as_ref().and_then(|s| s["prompts"].as_object());
+    prompts
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, text)| Some((name.clone(), text.as_str()?.to_string())))
+        .collect()
+}
+
+/// What a loaded embedding model does with a text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmbeddingCapabilities {
+    /// It ranks documents against a query.
+    pub reranks: bool,
+    /// The texts its own settings put before an input, by their names there.
+    pub prompts: BTreeMap<String, String>,
+    /// The tasks a request may name.
+    pub tasks: Vec<String>,
+}
+
 pub struct EmbeddingPipeline {
     model: Box<dyn EmbeddingModel + Send + Sync>,
     tracked_modules: Vec<inference_quant::TrackedModule>,
@@ -69,6 +95,7 @@ pub struct EmbeddingPipeline {
     processor: Arc<dyn Processor + Send + Sync>,
     // Embedding runs keep no KV cache, but the engine reads the cache kind of every pipeline it starts.
     dummy_cache: EitherCache,
+    capabilities: Option<Arc<EmbeddingCapabilities>>,
     embedding_tasks: Option<Arc<inference_nn::embedding::EmbeddingTasks>>,
     // the task adapters a model ships beside its weights, applied per row
     task_lora: Option<Arc<crate::DynamicLoraRuntime>>,
@@ -311,11 +338,11 @@ impl EmbeddingLoader {
                 "an embedding model's first module is its Transformer"
             );
         }
-        let gives_token_vectors = !modules_config.is_empty()
-            && !modules_config
-                .iter()
-                .any(|module| matches!(module, EmbeddingModulePaths::Pooling { .. }))
-            && !self.inner.pools_last_token(&config)?;
+        let module_types = modules_config
+            .iter()
+            .map(EmbeddingModulePaths::module_type)
+            .collect::<Vec<_>>();
+        let gives_token_vectors = gives_token_vectors(&*self.inner, &config, &module_types)?;
         anyhow::ensure!(
             !gives_token_vectors || self.inner.hides_tokens(&config)?,
             "this is a late-interaction model (ColBERT), which this architecture does not support"
@@ -324,9 +351,7 @@ impl EmbeddingLoader {
         let pools_last_token = self.prepared.is_none()
             && !is_classifier
             && self.inner.pools_last_token(&config)?
-            && !modules_config
-                .iter()
-                .any(|module| matches!(module, EmbeddingModulePaths::Pooling { .. }));
+            && !module_types.contains(&EmbeddingModuleType::Pooling);
         let mut modules: Vec<Box<dyn Module + Send + Sync>> = Vec::new();
         if let Some((_, pooling)) = self
             .prepared
@@ -483,6 +508,21 @@ impl EmbeddingLoader {
 
         let has_causal_attention = self.inner.has_causal_attention(&config)?;
         let decision_spec = self.inner.decision_spec(&config)?.map(Arc::new);
+        let label_decision = prepared.and_then(|source| source.label_decision.clone());
+        let capabilities = match decision_spec.is_none() && label_decision.is_none() {
+            true => Some(Arc::new(EmbeddingCapabilities {
+                reranks: reranks(&*self.inner, &config, &module_types)?,
+                prompts: match settings_dir.filter(|_| prepared.is_none()) {
+                    Some(dir) => sentence_prompts(dir),
+                    None => BTreeMap::new(),
+                },
+                tasks: embedding_tasks
+                    .iter()
+                    .flat_map(|tasks| tasks.names.iter().cloned())
+                    .collect(),
+            })),
+            false => None,
+        };
         let media = self.inner.media_processor(&config, &|| {
             Ok(super::multimodal::model_processor_configs(None, paths)?.0)
         })?;
@@ -507,6 +547,7 @@ impl EmbeddingLoader {
         Ok(super::loading::LoadOutcome::Pipeline(Arc::new(Mutex::new(
             EmbeddingPipeline {
                 dummy_cache: EitherCache::Full(crate::pipeline::Cache::new(0)),
+                capabilities,
                 embedding_tasks,
                 task_lora,
                 decision_spec,
@@ -535,7 +576,7 @@ impl EmbeddingLoader {
                         output: vec![SupportedModality::Embedding],
                     },
                     loaded_only_to_write: uqff.write().is_some(),
-                    label_decision: prepared.and_then(|source| source.label_decision.clone()),
+                    label_decision,
                     token_vector_width: late_interaction.as_ref().map(|model| model.width),
                     audio_transcriber: None,
                     prompt_activation_bytes_per_token: None,
@@ -760,6 +801,9 @@ impl Pipeline for EmbeddingPipeline {
     }
     fn embedding_tasks(&self) -> Option<Arc<inference_nn::embedding::EmbeddingTasks>> {
         self.embedding_tasks.clone()
+    }
+    fn embedding_capabilities(&self) -> Option<Arc<EmbeddingCapabilities>> {
+        self.capabilities.clone()
     }
     fn embedding_media(&self) -> Option<Arc<dyn EmbeddingMediaProcessor>> {
         self.media.clone()

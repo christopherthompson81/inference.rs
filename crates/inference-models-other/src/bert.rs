@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use inference_nn::embedding::RERANKER_LABELS;
 use inference_quant::{QuantMethod, ShardedVarBuilder};
 use inference_tensor::nn::{Embedding, LayerNorm, Module};
 use inference_tensor::{D, DType, Device, Result, Tensor};
@@ -121,6 +122,10 @@ impl Config {
 
     pub fn num_labels(&self) -> usize {
         classifier::num_labels(self.id2label.as_ref())
+    }
+
+    pub fn scores_pairs(&self) -> bool {
+        self.is_classifier() && self.num_labels() == RERANKER_LABELS
     }
 
     /// BERT's pooler, RoBERTa's `classifier.dense` or DistilBERT's `pre_classifier`, by what `root` holds.

@@ -5,6 +5,9 @@ pub mod media;
 
 use inference_tensor::{D, DType, Result, Tensor};
 
+/// A sequence-classification head reranks when it scores a (query, document) pair with this many labels.
+pub const RERANKER_LABELS: usize = 1;
+
 const JINA_V5_MODEL_TYPE: &str = "jina_embeddings_v5";
 // Jina v5's retrieval adapter serves both sides of a search, told apart by their prefix
 const JINA_V5_RETRIEVAL: &str = "retrieval";

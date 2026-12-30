@@ -53,8 +53,9 @@ pub(crate) use multimodal_loaders::{MultimodalLoaderTypeExt, MultimodalProcessor
 pub use embedding_loaders::{
     AutoEmbeddingLoader, EmbeddingLoaderType, EmbeddingModel, EmbeddingModelLoader,
     EmbeddingModule, EmbeddingModulePaths, EmbeddingModuleType, LFM2_DECISION_CLASS,
-    MODERN_BERT_DECISION_CLASS,
+    MODERN_BERT_DECISION_CLASS, checkpoint_reranks,
 };
+pub(crate) use embedding_loaders::{MODULES, gives_token_vectors, reranks};
 
 pub use diffusion_loaders::{
     DiffusionLoad, DiffusionLoaderType, DiffusionModel, DiffusionModelLoader, DiffusionModelPaths,

@@ -616,6 +616,17 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `output_tokens` | `int` |
 
 
+## `EmbeddingCapabilities`
+
+What a loaded embedding model or reranker does with a text.
+
+| Field | Type |
+| --- | --- |
+| `prompts` | `dict[str, str]` |
+| `reranks` | `bool` |
+| `tasks` | `list[str]` |
+
+
 ## `EmbeddingData`
 
 | Field | Type |

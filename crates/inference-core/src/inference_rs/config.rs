@@ -118,6 +118,8 @@ pub struct InferenceRsConfig {
     pub speech_sample_rate: Option<u32>,
     /// What a speech synthesis model takes in a request.
     pub speech_capabilities: Option<Arc<crate::SpeechCapabilities>>,
+    /// What an embedding model does with a text; unset on one that only answers decisions.
+    pub embedding_capabilities: Option<Arc<crate::EmbeddingCapabilities>>,
     /// What a music model takes in a request.
     pub music_capabilities: Option<Arc<crate::MusicCapabilities>>,
 }

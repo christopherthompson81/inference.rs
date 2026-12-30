@@ -157,18 +157,6 @@ impl Metadata<'_> {
     fn f32(&self, key: &str) -> Result<f32> {
         Ok(self.value(key)?.to_f32()?)
     }
-
-    /// The labels of a reranker's head, from `classifier.output_labels`.
-    fn labels(&self) -> Result<Vec<String>> {
-        match self.optional("classifier.output_labels") {
-            Some(labels) => labels
-                .to_vec()?
-                .iter()
-                .map(|label| Ok(label.to_string()?.clone()))
-                .collect(),
-            None => Ok(Vec::new()),
-        }
-    }
 }
 
 fn metadata(archive: &GgufArchive, architecture: EmbeddingGgufArchitecture) -> Metadata<'_> {
@@ -181,6 +169,36 @@ fn metadata(archive: &GgufArchive, architecture: EmbeddingGgufArchitecture) -> M
 /// A reranker: the converter wrote a `cls.output` label projection.
 pub fn is_classifier(archive: &GgufArchive) -> bool {
     archive.contains_tensor(CLASSIFIER_OUTPUT)
+}
+
+/// The labels an encoder GGUF's classification head scores, `None` without one; `shape_of` gives a tensor's shape.
+pub fn classifier_labels(
+    metadata: &HashMap<String, Value>,
+    shape_of: impl Fn(&str) -> Option<Vec<usize>>,
+) -> Result<Option<Vec<String>>> {
+    let architecture = metadata
+        .get(ARCHITECTURE_KEY)
+        .and_then(|name| EmbeddingGgufArchitecture::from_architecture(name.to_string().ok()?));
+    let (Some(architecture), Some(shape)) = (architecture, shape_of(CLASSIFIER_OUTPUT)) else {
+        return Ok(None);
+    };
+    let labels = match metadata.get(&format!(
+        "{}.classifier.output_labels",
+        architecture.prefix()
+    )) {
+        Some(labels) => labels
+            .to_vec()?
+            .iter()
+            .map(|label| Ok(label.to_string()?.clone()))
+            .collect::<Result<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    if !labels.is_empty() {
+        return Ok(Some(labels));
+    }
+    // older conversions name no labels; the projection's rows count them (one for a bare vector)
+    let rows = if shape.len() == 1 { 1 } else { shape[0] };
+    Ok(Some((0..rows).map(|i| format!("LABEL_{i}")).collect()))
 }
 
 /// A BERT reranker GGUF without its pooler: llama.cpp's converter drops `pooler.dense` from BERT checkpoints, and
@@ -317,14 +335,8 @@ pub fn synthesize_embedding_config(
         EmbeddingGgufArchitecture::GemmaEmbedding2 => gemma_embedding2_config(&meta, vocab_size)?,
         EmbeddingGgufArchitecture::JinaBertV3 => unreachable!("Jina v3's config is built above"),
     };
-    if is_classifier(archive) {
-        let mut labels = meta.labels()?;
-        // older conversions name no labels; the projection's rows count them (one for a bare vector)
-        if labels.is_empty() {
-            let shape = archive.tensor_info(CLASSIFIER_OUTPUT)?.shape();
-            let rows = if shape.len() == 1 { 1 } else { shape[0] };
-            labels = (0..rows).map(|i| format!("LABEL_{i}")).collect();
-        }
+    let shape_of = |name: &str| Some(archive.tensor_info(name).ok()?.shape().to_vec());
+    if let Some(labels) = classifier_labels(archive.metadata(), shape_of)? {
         config["architectures"] = json!(["BertForSequenceClassification"]);
         config["id2label"] = labels
             .iter()

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use inference_nn::embedding::RERANKER_LABELS;
 use inference_quant::{QuantMethod, ShardedVarBuilder};
 use inference_tensor::nn::{Embedding, Module};
 use inference_tensor::{D, Device, Result, Tensor};
@@ -53,6 +54,10 @@ impl Config {
 
     pub fn num_labels(&self) -> usize {
         classifier::num_labels(self.id2label.as_ref())
+    }
+
+    pub fn scores_pairs(&self) -> bool {
+        self.is_classifier() && self.num_labels() == RERANKER_LABELS
     }
 
     /// `dense` and tanh over the first token, then `classifier`.
