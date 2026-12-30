@@ -6,6 +6,7 @@ use inference_protocol::openai::{DecisionQuestionType, DecisionRequest, Decision
 use serde_json::Value;
 
 mod boxes;
+mod capabilities;
 mod date;
 mod estimate;
 pub mod head;
@@ -17,6 +18,7 @@ mod words;
 mod writing;
 
 pub use boxes::MAX_BOXES;
+pub use capabilities::{head_capabilities, label_capabilities};
 pub use python_json::{PythonJson, as_text, python_json};
 pub use value::{Place, StateText, ValueQuestion};
 

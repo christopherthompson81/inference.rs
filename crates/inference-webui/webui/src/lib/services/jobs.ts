@@ -1,6 +1,6 @@
 import { authedFetch } from "./auth";
 
-export type JobKind = "transcription" | "speech" | "images" | "documents";
+export type JobKind = "transcription" | "speech" | "images" | "documents" | "decisions";
 
 /** One finished job a view can be restored from: its fields in `data`, its media in `files`. */
 export interface Job<Data = Record<string, unknown>> {

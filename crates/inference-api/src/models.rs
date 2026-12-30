@@ -6,6 +6,7 @@ use inference_core::{
     ModelStatus as CoreModelStatus, OptionUse, SpeechCapabilities as CoreSpeechCapabilities,
     SupportedModality,
 };
+use inference_models_decision::{head_capabilities, label_capabilities};
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -312,6 +313,7 @@ fn model_object(state: &SharedInferenceRsState, id: String) -> ModelObject {
         category: None,
         modalities: None,
         speech: None,
+        decision: None,
         generation_defaults: None,
         default: None,
     }
@@ -336,6 +338,10 @@ fn describe_loaded(
         .speech_capabilities
         .as_deref()
         .map(speech_capabilities);
+    object.decision = match &config.label_decision {
+        Some(profile) => Some(label_capabilities(profile)),
+        None => config.decision_head.then(head_capabilities),
+    };
     object.generation_defaults = config.generation_defaults.map(generation_defaults);
 }
 

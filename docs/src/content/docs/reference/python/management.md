@@ -674,6 +674,7 @@ Model information metadata about an available mode
 | `adapter_generation` | `str \| None` | optional |
 | `category` | `ModelCategory \| None` | optional |
 | `created` | `int` | required |
+| `decision` | `DecisionCapabilities \| None` | optional |
 | `default` | `bool \| None` | optional |
 | `generation_defaults` | `GenerationDefaults \| None` | optional |
 | `id` | `str` | required |

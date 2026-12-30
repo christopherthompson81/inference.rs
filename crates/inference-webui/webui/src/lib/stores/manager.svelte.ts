@@ -16,6 +16,8 @@ export interface Slot {
   visionGguf?: boolean;
   /** The KV context a load offers first, in place of the chat default. */
   defaultContext?: number;
+  /** Takes only models that answer decisions. */
+  decision?: boolean;
   /** Offers a voice activity model to cut long recordings at their silences. */
   vad?: boolean;
   hint: string;
@@ -72,6 +74,16 @@ export const SLOTS = {
     // handful fit, the rest waiting or preempted (re-encoding their images)
     defaultContext: 32768,
     hint: "PaddleOCR-VL, or another vision-language model",
+  },
+  decisions: {
+    id: "decisions",
+    title: "Decision model",
+    kinds: ["text", "multimodal", "embedding"],
+    decision: true,
+    chat: true,
+    // a long state fits, and d1 reads its whole prompt in one pass
+    defaultContext: 32768,
+    hint: "d1 (with its projector for pictures), laya, Kev or another decision model: a GGUF, directory or repo",
   },
 } satisfies Record<string, Slot>;
 
@@ -232,6 +244,8 @@ class ManagerStore {
   admin = $state(false);
   keyed = $state(false);
   served = $state<ManagedModel[]>([]);
+  /** The served models that answer decisions, whatever their kind. */
+  deciders = $state<string[]>([]);
   inventory = $state<Inventory | null>(null);
   inventoryError = $state<string | null>(null);
   scanning = $state(false);
@@ -260,8 +274,10 @@ class ManagerStore {
   async refresh() {
     const sent = ++this.refreshes;
     try {
-      const served = await manager.servedModels();
-      if (sent === this.refreshes) this.served = served;
+      const [served, deciders] = await Promise.all([manager.servedModels(), manager.decisionModels()]);
+      if (sent !== this.refreshes) return;
+      this.served = served;
+      this.deciders = [...deciders.keys()];
     } catch {
       // a server without the manager serves no slots
     }
@@ -379,7 +395,12 @@ class ManagerStore {
     if (own) return own;
     // a model the server started with (`serve -m`) is served under its own id, not a slot's
     const slotIds = new Set(Object.values(SLOTS).map((s) => s.id as string));
-    return this.served.find((model) => !slotIds.has(model.model_id) && spec.kinds.includes(model.kind));
+    return this.served.find(
+      (model) =>
+        !slotIds.has(model.model_id) &&
+        spec.kinds.includes(model.kind) &&
+        (!spec.decision || this.deciders.includes(model.model_id)),
+    );
   }
 
   /** The id a request to the slot's model names. */
@@ -503,7 +524,7 @@ function steerFields(vectors: manager.ControlVectors | undefined): Partial<SlotF
 /** Whether `slot` can load `model`. */
 export function fits(slot: SlotId, model: InventoryModel): boolean {
   const spec: Slot = SLOTS[slot];
-  if (model.kind == null) return false;
+  if (model.kind == null || (spec.decision && !model.decision)) return false;
   if (spec.kinds.includes(model.kind)) return true;
   return spec.visionGguf === true && model.kind === "text" && model.projectors.length > 0;
 }

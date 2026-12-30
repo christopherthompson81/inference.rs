@@ -27,7 +27,13 @@ const JOB_RECORD_PARTIAL: &str = "job.json.partial";
 static RECORDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const JOB_ID_PREFIX: &str = "job_";
 const JOB_FIELD: &str = "job";
-pub(crate) const JOB_KINDS: &[&str] = &["transcription", "speech", "images", "documents"];
+pub(crate) const JOB_KINDS: &[&str] = &[
+    "transcription",
+    "speech",
+    "images",
+    "documents",
+    "decisions",
+];
 // what a job file may be, and the type it is served as; never markup or script, since it is served on the UI's origin
 const JOB_FILE_TYPES: &[(&str, &str)] = &[
     ("png", "image/png"),

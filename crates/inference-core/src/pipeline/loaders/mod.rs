@@ -69,6 +69,7 @@ const LEGACY_MODEL_OPT_CONFIG: &str = "hf_quant_config.json";
 const ROPE_PARAMETERS: &str = "rope_parameters";
 /// A decision checkpoint (laya, Julia-1) keeps its encoder's config, its tokenizer and its own config apart.
 pub(crate) const DECISION_CONFIGS: [&str; 2] = [LAYA_CONFIG, JULIA_CONFIG];
+const CONFIG: &str = "config.json";
 pub(crate) const DECISION_ENCODER_CONFIG: &str = "encoder/config.json";
 pub(crate) const DECISION_TOKENIZER: &str = "tokenizer/tokenizer.json";
 pub(crate) const DECISION_TOKENIZER_CONFIG: &str = "tokenizer/tokenizer_config.json";
@@ -183,6 +184,21 @@ pub(crate) fn decision_config(files: &[String]) -> Option<&'static str> {
     has(DECISION_ENCODER_CONFIG)
         .then(|| DECISION_CONFIGS.into_iter().find(|name| has(name)))
         .flatten()
+}
+
+/// Whether the checkpoint directory `dir` answers decisions once loaded: an encoder with a head (laya, Julia-1),
+/// Nemotron 3.5 Decision, or MiniCPM-OCR-Jev.
+pub fn checkpoint_answers_decisions(dir: &std::path::Path) -> bool {
+    if dir.join(DECISION_ENCODER_CONFIG).is_file()
+        && DECISION_CONFIGS.iter().any(|name| dir.join(name).is_file())
+    {
+        return true;
+    }
+    let Ok(config) = std::fs::read_to_string(dir.join(CONFIG)) else {
+        return false;
+    };
+    super::nemotron_decision::is_decision_config(&config)
+        || super::class_head::is_decision_checkpoint(config, dir)
 }
 
 /// transformers 5 writes `rope_theta` and the scaling as one `rope_parameters`; fills the older fields from it.
