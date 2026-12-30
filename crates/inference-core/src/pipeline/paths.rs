@@ -765,6 +765,7 @@ pub(crate) fn get_paths(
     for name in super::nemotron_decision::SIDECARS {
         repo.get_listed(name)?;
     }
+    repo.get_listed(super::d1_decision::CALIBRATION)?;
     let adapter_paths = get_adapter_paths(lora_adapters, request.token_source)?;
     let processor_configs = ProcessorConfigs::fetch(&repo)?;
     let template_filename = match request.chat_template {

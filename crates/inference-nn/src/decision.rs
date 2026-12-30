@@ -58,6 +58,32 @@ pub const MINICPM_OCR_JEV_TEMPLATE: &str = concat!(
     "{{ '<|im_end|>\\n<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' }}"
 );
 
+/// LiquidAI's d1 prompt over LFM3, as llama.cpp's converter writes the template (MIT; `third_party/README.md`).
+pub const D1_LFM3_TEMPLATE: &str = concat!(
+    "<|startoftext|><|im_start|>user\n",
+    "{% for image in images %}{{ image }}{% endfor %}",
+    "{% if state is not none %}",
+    "{% if state is string %}{{ state }}{% else %}{{ state | tojson(indent=2) }}{% endif %}",
+    "{{ '\\n\\n\\nQUESTION:\\n' }}{% endif %}",
+    "{{ instructions if instructions is string else instructions | tojson }}",
+    "{% if type == 'choice' %}{{ '\\n\\nOptions:\\n' }}",
+    "{% for o in options %}{{ o.label }} ",
+    "{% if o.description %}{{ o.description if o.description is string else o.description | tojson }}",
+    "{% else %}{{ o.key | replace('_', ' ') }}{% endif %}",
+    "{% if not loop.last %}{{ '\\n' }}{% endif %}{% endfor %}",
+    "{{ '\\n\\nReply with the option code only.' }}",
+    "{% elif type == 'noul' %}{% set ns = namespace(criteria=false) %}",
+    "{% for o in options %}{% if o.description is not none %}{% set ns.criteria = true %}{% endif %}{% endfor %}",
+    "{% if ns.criteria %}{% for o in options %}{{ '\\nYes: ' if o.key == 'true' else '\\nNo: ' }}",
+    "{% if o.description is none %}None{% else %}",
+    "{{ o.description if o.description is string else o.description | tojson }}{% endif %}{% endfor %}{% endif %}",
+    "{{ '\\n\\nReply with yes or no only.' }}",
+    "{% else %}{{ '\\n\\n' }}{% for o in options %}{{ o.key }} ",
+    "{{ o.description if o.description is string else o.description | tojson }}{{ '\\n' }}{% endfor %}",
+    "{{ '\\nReply with a single digit 0-' }}{{ options | length - 1 }}{{ ' only.' }}{% endif %}",
+    "{{ '<|im_end|>\\n<|im_start|>assistant\\n' }}<think></think>"
+);
+
 /// The spans a joint decision head reads, as prompt token positions: each question's type and span, each option's
 /// question and span, in prompt order; with the prompt's tokens, whose output embeddings the option spans also read.
 #[derive(Clone, Debug, Default)]

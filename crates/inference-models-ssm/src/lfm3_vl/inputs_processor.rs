@@ -1,4 +1,4 @@
-use std::any::Any;
+use std::{any::Any, borrow::Cow};
 
 use image::DynamicImage;
 use inference_audio::whisper::WhisperLogMel;
@@ -21,7 +21,7 @@ use crate::media_inputs::{
     processor::{InputsProcessorValidationError, MediaSequence},
     video::{VideoFrameSampling, VideoInput},
 };
-use crate::vision::qwen2_vl::{VideoSizing, smart_resize, smart_resize_video};
+use crate::vision::qwen2_vl::{MAX_ASPECT_RATIO, VideoSizing, smart_resize, smart_resize_video};
 
 use super::{Config, MediaConfig, ReplyArgs};
 
@@ -183,6 +183,7 @@ pub struct Lfm3ImagePrompt {
     model: &'static str,
     video_token: u32,
     image_pixels: (usize, usize),
+    input_max_pixels: Option<usize>,
     cells: PatchCells,
 }
 
@@ -195,6 +196,7 @@ impl Lfm3ImagePrompt {
                 cfg.min_pixels.unwrap_or(IMAGE_PIXELS.0),
                 cfg.max_pixels.unwrap_or(IMAGE_PIXELS.1),
             ),
+            input_max_pixels: cfg.input_max_pixels,
             cells: PatchCells {
                 token: PromptToken::Id(cfg.image_token_id),
                 patch_size: cfg.vision_config.patch_size,
@@ -205,8 +207,17 @@ impl Lfm3ImagePrompt {
     }
 
     /// The most pixels an image keeps.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     pub(crate) fn most_pixels(&self, config: &PreProcessorConfig) -> usize {
-        pixel_limits(config, self.image_pixels).1
+        let most = pixel_limits(config, self.image_pixels).1;
+        let Some(input) = self.input_max_pixels else {
+            return most;
+        };
+        // each side then rounds to its nearest cell, which adds the most to the narrowest image taken
+        let (area, ratio) = (input as f64, MAX_ASPECT_RATIO.sqrt());
+        let edges = area.sqrt() * (ratio + ratio.recip());
+        let cell = self.cells.cell() as f64;
+        most.min((area + edges * cell / 2.0 + cell * cell / 4.0) as usize)
     }
 
     /// The most tokens an image takes.
@@ -216,11 +227,27 @@ impl Lfm3ImagePrompt {
 }
 
 impl Lfm3ImagePrompt {
+    /// `image` scaled down to the pixels taken in, where it has more.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    fn bounded<'a>(&self, image: &'a DynamicImage) -> anyhow::Result<Cow<'a, DynamicImage>> {
+        let (height, width) = (f64::from(image.height()), f64::from(image.width()));
+        let scale = match self.input_max_pixels {
+            Some(most) if height * width > most as f64 => (most as f64 / (height * width)).sqrt(),
+            _ => return Ok(Cow::Borrowed(image)),
+        };
+        let side = |side: f64| ((side * scale) as usize).max(1);
+        let size = (side(height), side(width));
+        // bicubic, whatever the processor config fits the size with
+        let rgb = resized_rgb(image, size, &PreProcessorConfig::default(), &PIXELS)?;
+        Ok(Cow::Owned(DynamicImage::ImageRgb8(rgb)))
+    }
+
     fn prepare(
         &self,
         image: &DynamicImage,
         config: &PreProcessorConfig,
     ) -> anyhow::Result<PreparedImage> {
+        let image = &*self.bounded(image)?;
         let sides = (image.height() as usize, image.width() as usize);
         let (min_pixels, max_pixels) = pixel_limits(config, self.image_pixels);
         let size = smart_resize(sides, self.cells.cell(), min_pixels..=max_pixels)
@@ -258,5 +285,54 @@ impl Lfm3ImagePrompt {
             config,
             &PIXELS,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_past_the_input_bound_is_scaled_down_first() -> anyhow::Result<()> {
+        const BOUND: usize = 200_000;
+        let prompt = Lfm3ImagePrompt {
+            model: "a test",
+            video_token: 0,
+            image_pixels: IMAGE_PIXELS,
+            input_max_pixels: Some(BOUND),
+            cells: PatchCells {
+                token: PromptToken::Id(0),
+                patch_size: 16,
+                merge: 2,
+                frames: 2,
+            },
+        };
+        let config = PreProcessorConfig::default();
+        let bounded = |width, height| -> anyhow::Result<(u32, u32)> {
+            let image = DynamicImage::new_rgb8(width, height);
+            let image = prompt.bounded(&image)?;
+            Ok((image.width(), image.height()))
+        };
+        assert_eq!(bounded(400, 500)?, (400, 500));
+        // the sides are cut, not rounded: 547.7 by 365.1
+        assert_eq!(bounded(1200, 800)?, (547, 365));
+        for (width, height) in [
+            (450, 450),
+            (6000, 40),
+            (120, 9000),
+            (1700, 118),
+            (3000, 200),
+        ] {
+            let (width, height) = bounded(width, height)?;
+            let sides = (height as usize, width as usize);
+            let (height, width) =
+                smart_resize(sides, prompt.cells.cell(), IMAGE_PIXELS.0..=IMAGE_PIXELS.1)?;
+            assert!(
+                height * width <= prompt.most_pixels(&config),
+                "{width} by {height}"
+            );
+        }
+        assert!(prompt.most_pixels(&config) < 2 * BOUND);
+        Ok(())
     }
 }

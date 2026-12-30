@@ -594,12 +594,20 @@ impl MultimodalLoader {
 
         super::loading::fill_bos_eos(&mut chat_template, self.inner.default_bos_eos(&config));
 
-        let codec = match paths.get_config_filename().parent() {
+        let mut sidecars = match paths.get_config_filename().parent() {
             Some(dir) if model.speaks_replies() => {
                 inference_nn::loaders::audio_detokenizer_files_beside(dir)
             }
             _ => Vec::new(),
         };
+        let config_path = paths.get_config_filename();
+        let d1 = match self.prepared_source {
+            Some(_) => None,
+            None => super::d1_decision::profile(&config, config_path, &tokenizer)?,
+        };
+        if d1.is_some() {
+            sidecars.push(super::d1_decision::sidecar(config_path));
+        }
         // cloned out so the tracker lock is not held through calibration and the UQFF write
         let tracked = tracker.get().clone();
         let written = super::isq_flow::finish_isq_load(super::isq_flow::FinishIsqLoad {
@@ -642,7 +650,7 @@ impl MultimodalLoader {
                     preprocessor_filename: paths.get_preprocessor_config(),
                     modules: None,
                     module_paths: None,
-                    sidecars: &codec,
+                    sidecars: &sidecars,
                 },
             }),
         })?;
@@ -656,7 +664,10 @@ impl MultimodalLoader {
             return Ok(super::loading::LoadOutcome::Written(files));
         }
 
-        let class_decision = super::class_head::class_decision(&config, &tokenizer)?.map(Arc::new);
+        let decision = match d1 {
+            Some(decision) => Some(decision),
+            None => super::class_head::class_decision(&config, &tokenizer)?,
+        };
         let tracked_modules = tracker.get().clone();
         // rank-sliced layers re-slice at source read; inexpressible slices fall back per layer
         let source_weight_files = super::loading::source_weight_files(
@@ -709,7 +720,9 @@ impl MultimodalLoader {
             label_decision: self
                 .prepared_source
                 .as_ref()
-                .map_or(class_decision, |source| source.label_decision.clone())
+                .map_or(decision.map(Arc::new), |source| {
+                    source.label_decision.clone()
+                })
                 .map(|decision| {
                     let mut decision = (*decision).clone();
                     decision.image_placeholder = processor.image_placeholder();

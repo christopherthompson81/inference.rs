@@ -955,7 +955,7 @@ impl SupportedArch for MultimodalLoaderType {
                 ],
             },
             Self::Lfm3Vl => ArchMetadata {
-                families: &["LFM3-VL"],
+                families: &["LFM3-VL", "d1-2B (decisions)"],
                 modalities: &[Text, Vision, Video],
                 examples: &[ex!("LiquidAI/LFM3-VL-2B")],
             },

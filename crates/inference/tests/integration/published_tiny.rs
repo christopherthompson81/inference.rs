@@ -6,7 +6,8 @@ use std::{collections::HashMap, path::Path};
 
 use inference::{
     DecisionAnswer, GgufModelBuilder, IsqType, LogitsOutput, MemoryGpuConfig, Model, ModelDType,
-    PagedAttentionMetaBuilder, PagedCacheType, PromptInput, PromptLogitsRequest, TextModelBuilder,
+    MultimodalModelBuilder, PagedAttentionMetaBuilder, PagedCacheType, PromptInput,
+    PromptLogitsRequest, TextModelBuilder,
 };
 use inference_api::operations::TokenizeRequest;
 use inference_nn::{kv_cache::CPU_KV_F32_ENV, loaders::QK_ROPE_LAYOUT_CONFIG_KEY};
@@ -1445,8 +1446,11 @@ async fn lfm3_d1_reads_a_value_from_the_state() -> anyhow::Result<()> {
 }
 
 /// The tiny LFM3-VL as a d1 decision model whose tokenizer has the numbers to 999, and whose projector turns every patch
-/// of a picture into the embedding of `patch`, so a text of that token reads as the picture does.
-fn lfm3_vl_d1(calibration: &[(&str, &[f32])], patch: usize) -> anyhow::Result<tempfile::TempDir> {
+/// of a picture into the embedding of `patch`, if given, so a text of that token reads as the picture does.
+fn lfm3_vl_d1(
+    calibration: &[(&str, &[f32])],
+    patch: Option<usize>,
+) -> anyhow::Result<tempfile::TempDir> {
     const TOKENS: [(usize, &str); 4] = [
         (268, "ye"),
         (VL_YES, "yes"),
@@ -1492,7 +1496,7 @@ fn lfm3_vl_d1(calibration: &[(&str, &[f32])], patch: usize) -> anyhow::Result<te
             );
             let embeddings = tensors[EMBEDDINGS].dequantize(&Device::Cpu)?;
             let (_, width) = embeddings.dims2()?;
-            picture = Some(embeddings.get(patch)?);
+            picture = patch.map(|patch| embeddings.get(patch)).transpose()?;
             let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(7);
             let rows = crate::tiny_harness::rand_tensor(
                 &mut rng,
@@ -1505,7 +1509,10 @@ fn lfm3_vl_d1(calibration: &[(&str, &[f32])], patch: usize) -> anyhow::Result<te
             Ok(())
         },
     )?;
-    let picture = picture.expect("the edit took the row");
+    let Some(picture) = picture else {
+        std::fs::copy(source.join(MMPROJ), dir.path().join(MMPROJ))?;
+        return Ok(dir);
+    };
     edited_gguf(
         &source.join(MMPROJ),
         &dir.path().join(MMPROJ),
@@ -1560,7 +1567,7 @@ async fn lfm3_d1_places_boxes_in_a_picture() -> anyhow::Result<()> {
         ),
     ];
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    let dir = lfm3_vl_d1(&[("found:box", &MAP), ("found:boxes", &MAP)], PATCH)?;
+    let dir = lfm3_vl_d1(&[("found:box", &MAP), ("found:boxes", &MAP)], Some(PATCH))?;
     let image = data_url((256, 256))?;
     for device in devices() {
         for paged in [false, true] {
@@ -1674,6 +1681,223 @@ async fn lfm3_d1_places_boxes_in_a_picture() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The d1 GGUF pair in `gguf` as LiquidAI lays the model out in safetensors, its template left to the engine.
+fn d1_directory(
+    gguf: &Path,
+    calibration: &Value,
+    most_pixels: usize,
+) -> anyhow::Result<tempfile::TempDir> {
+    const WEIGHTS: &str = "model.safetensors";
+    let source = Path::new(crate::small_vlm_tiny::FIXTURES).join("lfm3_vl");
+    let dir = tempfile::tempdir()?;
+    let write =
+        |name: &str, value: &Value| std::fs::write(dir.path().join(name), value.to_string());
+    let read = |name: &str| -> anyhow::Result<Value> {
+        Ok(serde_json::from_str(&std::fs::read_to_string(
+            source.join(name),
+        )?)?)
+    };
+    for name in ["tokenizer_config.json", "processor_config.json"] {
+        std::fs::copy(source.join(name), dir.path().join(name))?;
+    }
+    let mut file = std::fs::File::open(gguf.join(GGUF))?;
+    let content = gguf_file::Content::read(&mut file)?;
+    let embeddings = content.tensor(&mut file, "token_embd.weight", &Device::Cpu)?;
+    let embeddings = embeddings.dequantize(&Device::Cpu)?;
+    let vocab = embeddings.dim(0)?;
+    let mut tensors = inference_tensor::safetensors::load(source.join(WEIGHTS), &Device::Cpu)?;
+    tensors.insert(
+        "model.language_model.embed_tokens.weight".into(),
+        embeddings,
+    );
+    inference_tensor::safetensors::save(&tensors, dir.path().join(WEIGHTS))?;
+
+    // splits texts as the GGUF's does, which the fixture's own does not
+    let metadata = content.metadata.clone().into_iter().collect();
+    inference_gguf::convert_gguf_metadata_to_hf_tokenizer(&metadata)?
+        .tokenizer
+        .save(dir.path().join("tokenizer.json"), false)
+        .map_err(anyhow::Error::msg)?;
+
+    let mut config = read("config.json")?;
+    for (key, value) in [
+        ("architectures", json!(["D1Model"])),
+        ("d1_codes", json!(2)),
+        ("d1_attention", json!("set")),
+        ("d1_numbers", json!(true)),
+        ("d1_set_size", json!(16)),
+        ("d1_vision_max_pixels", json!(most_pixels)),
+    ] {
+        config[key] = value;
+    }
+    config["text_config"]["vocab_size"] = json!(vocab);
+    config["text_config"]["max_position_embeddings"] = json!(2048);
+    write("config.json", &config)?;
+    write("calibration.json", calibration)?;
+    Ok(dir)
+}
+
+/// A d1's safetensors directory, and the UQFF written from it, answer every type of question as its GGUF pair does.
+#[tokio::test]
+async fn lfm3_d1_answers_from_safetensors_as_from_its_gguf() -> anyhow::Result<()> {
+    const TOLERANCE: f64 = 1e-4;
+    const TEMPERATURE: f64 = 1.3;
+    const TABLES: [&str; 9] = [
+        "found:text",
+        "found:number",
+        "found:date",
+        "found:box",
+        "found:boxes",
+        "box",
+        "boxes",
+        "estimate",
+        "multiple",
+    ];
+    // the widest square of cells under it is 9 on a side
+    const MOST_PIXELS: usize = 90_000;
+    const CELL: u32 = 32;
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    // one table each, so a table read for another shows
+    let knots = |i: usize| [[0.0, 0.01 * (i + 1) as f64], [1.0, 0.95 - 0.01 * i as f64]];
+    let tables: serde_json::Map<_, _> = TABLES
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.to_string(), json!(knots(i))))
+        .collect();
+    let calibration = json!({"default": TEMPERATURE, "temperatures": {}, "tables": tables});
+    let flat: Vec<(&str, Vec<f32>)> = TABLES
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            (
+                *name,
+                knots(i).as_flattened().iter().map(|&x| x as f32).collect(),
+            )
+        })
+        .collect();
+    let flat: Vec<_> = flat
+        .iter()
+        .map(|(name, knots)| (*name, &knots[..]))
+        .collect();
+    let tied = lfm3_vl_d1(&flat, None)?;
+    let gguf = tempfile::tempdir()?;
+    edited_gguf(
+        &tied.path().join(GGUF),
+        &gguf.path().join(GGUF),
+        |metadata, _| {
+            let template = inference_nn::decision::D1_LFM3_TEMPLATE.to_string();
+            metadata.insert(
+                "tokenizer.chat_template.systemone".into(),
+                GgufValue::String(template),
+            );
+            for kind in ["noul", "choice", "score"] {
+                metadata.insert(
+                    format!("lfm3.decision.temperature.{kind}"),
+                    GgufValue::F32(TEMPERATURE as f32),
+                );
+            }
+            Ok(())
+        },
+    )?;
+    edited_gguf(
+        &tied.path().join(MMPROJ),
+        &gguf.path().join(MMPROJ),
+        |metadata, _| {
+            let most = GgufValue::U32(MOST_PIXELS as u32);
+            metadata.insert("clip.vision.image_input_max_pixels".into(), most);
+            Ok(())
+        },
+    )?;
+    let directory = d1_directory(gguf.path(), &calibration, MOST_PIXELS)?;
+
+    let (small, large) = (
+        data_url((8 * CELL, 8 * CELL))?,
+        data_url((16 * CELL, 16 * CELL))?,
+    );
+    let boxes = json!({"where": {"type": "box", "instructions": "where?"}});
+    let requests = [
+        json!({"state": {"note": "12 jars, 2024-05-06"}, "questions": {
+            "yes": {"type": "noul", "instructions": "ok?", "criteria": {"true": "fine", "false": "bad"}},
+            "bare": {"type": "noul", "instructions": "ok?"},
+            "which": {"type": "choice", "instructions": "which?", "criteria": {"late_one": null, "torn": "ripped"}},
+            "marks": {"type": "choice", "multiple": true, "instructions": "which?", "criteria": {"late": "x", "wet": null}},
+            "grade": {"type": "score", "instructions": "how good?", "criteria": ["bad", "fair", "good"]},
+            "much": {"type": "number", "instructions": "how many?", "range": [0, 50]},
+        }}),
+        json!({"state": "12 jars, 2024-05-06", "questions": {
+            "name": {"type": "text", "instructions": "what?"},
+            "count": {"type": "number", "instructions": "how many?"},
+            "day": {"type": "date", "instructions": "when?"},
+        }}),
+        json!({"state": "a box", "files": [small], "questions": boxes}),
+        json!({"state": "a box", "files": [large], "questions": boxes}),
+        json!({"state": "a box", "files": [large], "questions": {
+            "all": {"type": "boxes", "instructions": "where?", "max": 2},
+            "ok": {"type": "noul", "instructions": "ok?"},
+        }}),
+    ];
+    let ask = async |model: &Model| -> anyhow::Result<Vec<Value>> {
+        let mut answers = Vec::new();
+        for request in &requests {
+            let response = model
+                .decide(serde_json::from_value(request.clone())?)
+                .await?;
+            answers.push(json!([response.usage.input_tokens, response.answers]));
+        }
+        Ok(answers)
+    };
+    let want = ask(&load_gguf_pair(gguf.path(), None, false).await?).await?;
+    let tokens = |answer: &Value| answer[0].as_u64().unwrap();
+    assert_eq!(tokens(&want[3]) - tokens(&want[2]), 9 * 9 - 8 * 8);
+
+    let load = async |builder: MultimodalModelBuilder| -> anyhow::Result<Model> {
+        load!(builder, None::<&str>, false, None::<usize>)
+    };
+    let checkpoint = || MultimodalModelBuilder::new(directory.path().to_string_lossy());
+    assert_close(&ask(&load(checkpoint()).await?).await?, &want, TOLERANCE);
+
+    let written = tempfile::tempdir()?;
+    let builder = checkpoint()
+        .with_isq(IsqType::Q8_0)
+        .write_uqff(written.path().join(UQFF_FILE));
+    let want = ask(&load(builder).await?).await?;
+    let files = traces::uqff_files(written.path())?;
+    let builder = MultimodalModelBuilder::new(written.path().to_string_lossy())
+        .from_uqff(files[..1].to_vec());
+    assert_close(&ask(&load(builder).await?).await?, &want, TOLERANCE);
+    Ok(())
+}
+
+/// Two answers alike but for `tolerance` between their numbers.
+fn assert_close(got: &[Value], want: &[Value], tolerance: f64) {
+    fn close(got: &Value, want: &Value, tolerance: f64) -> bool {
+        match (got, want) {
+            (Value::Number(got), Value::Number(want)) => {
+                (got.as_f64().unwrap() - want.as_f64().unwrap()).abs() <= tolerance
+            }
+            (Value::Array(got), Value::Array(want)) => {
+                got.len() == want.len()
+                    && got
+                        .iter()
+                        .zip(want)
+                        .all(|(got, want)| close(got, want, tolerance))
+            }
+            (Value::Object(got), Value::Object(want)) => {
+                got.keys().eq(want.keys())
+                    && got
+                        .values()
+                        .zip(want.values())
+                        .all(|(got, want)| close(got, want, tolerance))
+            }
+            _ => got == want,
+        }
+    }
+    assert_eq!(got.len(), want.len());
+    for (got, want) in got.iter().zip(want) {
+        assert!(close(got, want, tolerance), "{got:#}\nfor\n{want:#}");
+    }
 }
 
 fn data_url((width, height): (u32, u32)) -> anyhow::Result<String> {

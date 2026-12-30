@@ -45,6 +45,7 @@ const UQFF_MANAGED_METADATA_FILES: &[&str] = &[
     inference_nn::loaders::MIMI_FILE,
     super::nemotron_decision::SIDECARS[0],
     super::nemotron_decision::SIDECARS[1],
+    super::d1_decision::CALIBRATION,
     inference_quant::UQFF_REPORT_JSON,
 ];
 

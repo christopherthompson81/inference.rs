@@ -107,6 +107,8 @@ pub struct Config {
     /// The pixels an image keeps where the processor config, which a GGUF pair has not, says nothing.
     pub min_pixels: Option<usize>,
     pub max_pixels: Option<usize>,
+    /// The pixels a larger image is scaled down to before its size is fitted, as d1 bounds its pictures.
+    pub input_max_pixels: Option<usize>,
     pub downsample_factor: usize,
     pub projector_bias: bool,
     pub projector_hidden_act: Activation,
