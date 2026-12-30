@@ -895,11 +895,13 @@ fn widen(windows: &[(usize, usize)], len: usize, edge: usize) -> Vec<(usize, usi
         .collect()
 }
 
-// a piece opening with whitespace starts a word; any other joins the word before it
+// whitespace before a piece, its own or a piece of nothing else, starts a word; any other piece joins the word before it
 fn words(tokens: &[TimedText]) -> Vec<TimedText> {
     let mut words: Vec<TimedText> = Vec::new();
+    let mut spaced = false;
     for t in tokens {
-        let starts_word = t.text.starts_with(char::is_whitespace) || words.is_empty();
+        let starts_word = spaced || t.text.starts_with(char::is_whitespace);
+        spaced = t.text.ends_with(char::is_whitespace);
         let piece = t.text.trim();
         if piece.is_empty() {
             continue;
@@ -1027,5 +1029,19 @@ mod tests {
                 piece("don't", 0.8, 1.04)
             ]
         );
+    }
+
+    #[test]
+    fn a_piece_of_only_a_space_starts_the_next_word() {
+        let tokens = [
+            piece(" he", 0.0, 0.1),
+            piece("re", 0.1, 0.2),
+            piece(" ", 0.2, 0.3),
+            piece("in", 0.3, 0.4),
+            piece(" ", 0.4, 0.5),
+            piece(" winter", 0.5, 0.6),
+        ];
+        let texts: Vec<String> = words(&tokens).into_iter().map(|w| w.text).collect();
+        assert_eq!(texts, ["here", "in", "winter"]);
     }
 }
