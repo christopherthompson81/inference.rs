@@ -102,6 +102,10 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn layer_stream(&self) -> Option<&dyn LayerStream> {
         None
     }
+    /// The model as the backbone of one that speaks, where it can be.
+    fn backbone(&self) -> Option<&dyn super::Backbone> {
+        None
+    }
     fn max_seq_len(&self) -> usize;
     fn config(&self) -> &ModelConfigMetadata;
     /// Steers the model by `set` from its next forward (an empty set stops); whether its CUDA graphs need capturing

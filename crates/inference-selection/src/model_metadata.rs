@@ -1610,6 +1610,11 @@ impl SupportedArch for SpeechLoaderType {
                 modalities: &[Text, Audio],
                 examples: &[ex!("fishaudio/s2-pro")],
             },
+            Self::Drama3 => ArchMetadata {
+                families: &["Fish Audio Drama 3"],
+                modalities: &[Text, Audio],
+                examples: &[ex!("ggml-org/drama-3-GGUF")],
+            },
             Self::Yue2 => ArchMetadata {
                 families: &["YuE2"],
                 modalities: &[Text, Audio],

@@ -1,3 +1,4 @@
+use super::speech_backbone::BackboneLoad;
 use super::{
     AdapterPaths, AnyMoePipelineMixin, Cache, CacheManagerMixin, EitherCache, ForwardInputsResult,
     GeneralMetadata, InputProcessorOutput, InputsProcessor, InputsProcessorType, IsqPipelineMixin,
@@ -24,6 +25,7 @@ use hf_hub::{Repo, RepoType, api::sync::ApiRepo};
 use indexmap::IndexMap;
 use inference_gguf::audiocpp::AudioCppGguf;
 use inference_models_speech::chatterbox::{self, Chatterbox, ChatterboxFiles, Edition};
+use inference_models_speech::drama3::{self, Drama3};
 use inference_models_speech::fish_s2::{self, FishS2, FishS2Config};
 use inference_models_speech::kokoro::{GGUF_EXTENSION, KokoroConfig, KokoroTts, is_kokoro_gguf};
 use inference_models_speech::minimax_music3::{self, MiniMaxMusic3};
@@ -65,6 +67,8 @@ const PERTH_URL: &str = "https://raw.githubusercontent.com/resemble-ai/Perth/ff1
                          src/perth/perth_net/pretrained/implicit/";
 const PERTH_SHA256: &str = "a15bce457ebc53ce5e6c9c3f11df78cf7ee2bf9cdab0a798902135b4c4027670";
 const PERTH_SIZE: u64 = 37_429_684;
+// the most a request takes on a GPU beside the loaded Drama 3: 1734 MiB measured, for a clip of 30 s and a full context
+const DRAMA3_WORKING_BYTES: usize = 1792 << 20;
 const KOKORO_VOICES_DIR: &str = "voices";
 const KOKORO_SAFETENSORS: &str = "model.safetensors";
 const KOKORO_CONFIG: &str = "config.json";
@@ -97,6 +101,8 @@ pub enum SpeechLoaderType {
     Zonos3,
     #[serde(rename = "fish_s2")]
     FishS2,
+    #[serde(rename = "drama3")]
+    Drama3,
     /// writes music
     #[serde(rename = "yue2")]
     Yue2,
@@ -122,11 +128,12 @@ impl FromStr for SpeechLoaderType {
             "voxcpm2" => Ok(Self::VoxCpm2),
             "zonos3" => Ok(Self::Zonos3),
             "fish_s2" => Ok(Self::FishS2),
+            "drama3" => Ok(Self::Drama3),
             "yue2" => Ok(Self::Yue2),
             minimax_music3::MODEL_TYPE => Ok(Self::MiniMaxMusic3),
             "lfm2_audio" | "lfm3_audio" | "lfm3_omni" => Ok(Self::Lfm2Audio),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`, `outetts`, `voxcpm2`, `zonos3`, `fish_s2`, `yue2`, `minimax_music3`, `lfm2_audio`."
+                "Unknown architecture `{a}`. Possible architectures: `dia`, `kokoro`, `qwen3_tts`, `pocket_tts`, `omnivoice`, `chatterbox`, `outetts`, `voxcpm2`, `zonos3`, `fish_s2`, `drama3`, `yue2`, `minimax_music3`, `lfm2_audio`."
             )),
         }
     }
@@ -163,6 +170,9 @@ impl SpeechLoaderType {
         }
         if FishS2Config::from_json(config).is_ok() {
             return Some(Self::FishS2);
+        }
+        if drama3::is_config(config) {
+            return Some(Self::Drama3);
         }
         if Yue2Config::from_json(config).is_ok() {
             return Some(Self::Yue2);
@@ -326,6 +336,7 @@ enum SpeechModel {
     VoxCpm2(Box<VoxCpm2>),
     Zonos3(Box<Zonos3>),
     FishS2(Box<FishS2>),
+    Drama3(Box<Drama3>),
     Yue2(Box<Yue2>),
     MiniMaxMusic3(Box<MiniMaxMusic3>),
     #[cfg(feature = "models-ssm")]
@@ -379,6 +390,11 @@ pub(crate) fn local_fish_s2_gguf(model_id: &str) -> Option<(PathBuf, PathBuf)> {
     fish_s2::gguf::files(std::path::Path::new(model_id))
 }
 
+/// A local pair of llama.cpp's Drama 3 GGUFs, told by its mmproj: the other file is a Qwen3.5-MoE's.
+pub(crate) fn local_drama3_gguf(model_id: &str) -> Option<(PathBuf, PathBuf)> {
+    drama3::gguf::files(std::path::Path::new(model_id))
+}
+
 fn detect_arch(config: &std::path::Path) -> Result<SpeechLoaderType> {
     if is_kokoro_gguf(config) {
         return Ok(SpeechLoaderType::Kokoro);
@@ -399,7 +415,7 @@ fn detect_arch(config: &std::path::Path) -> Result<SpeechLoaderType> {
     }
     SpeechLoaderType::auto_detect_from_config(&json).ok_or_else(|| {
         anyhow::anyhow!(
-            "`{}` is not the config of a Dia, Kokoro, Phonon, Qwen3-TTS, OmniVoice, VoxCPM2, ZONOS3, Fish Audio S2, YuE2, MiniMax-Music3, LFM2-Audio, LFM3-Audio or LFM3-Omni model; pass the architecture explicitly",
+            "`{}` is not the config of a Dia, Kokoro, Phonon, Qwen3-TTS, OmniVoice, VoxCPM2, ZONOS3, Fish Audio S2, Drama 3, YuE2, MiniMax-Music3, LFM2-Audio, LFM3-Audio or LFM3-Omni model; pass the architecture explicitly",
             config.display()
         )
     })
@@ -469,6 +485,7 @@ impl Loader for SpeechLoader {
                 local_qwen3_tts_gguf(&self.model_id),
             ),
             (SpeechLoaderType::FishS2, local_fish_s2_gguf(&self.model_id)),
+            (SpeechLoaderType::Drama3, local_drama3_gguf(&self.model_id)),
         ];
         for (found, pair) in pairs {
             let Some((talker, mmproj)) = pair else {
@@ -482,7 +499,7 @@ impl Loader for SpeechLoader {
                 config: talker,
                 voices: Vec::new(),
             };
-            // a Fish Audio S2's text model says it is a Qwen3
+            // the text models of Fish Audio's say they are a Qwen3 and a Qwen3.5
             let loader = Self {
                 model_id: self.model_id.clone(),
                 dac_model_id: self.dac_model_id.clone(),
@@ -564,6 +581,13 @@ impl Loader for SpeechLoader {
             let paths = fish_s2_paths(&self.model_id, revision, &token_source, silent)?;
             return self.load_model_from_path(&paths, options);
         }
+        if arch == SpeechLoaderType::Drama3 {
+            anyhow::bail!(
+                "`{}` is not a folder with Drama 3's GGUF and its mmproj, the one form it loads from: download both files \
+                 of `ggml-org/drama-3-GGUF` into one folder and pass its path",
+                self.model_id
+            )
+        }
         if arch == SpeechLoaderType::Yue2 {
             let vae = self.dac_model_id.as_deref();
             let paths = yue2_paths(&self.model_id, vae, revision, &token_source, silent)?;
@@ -644,6 +668,8 @@ impl Loader for SpeechLoader {
             silent,
             mapper,
             in_situ_quant,
+            embeddings_on_host,
+            moe_expert_cache,
             ..
         } = options;
         let _progress_guard = ProgressScopeGuard::new(silent);
@@ -867,6 +893,39 @@ impl Loader for SpeechLoader {
                     None => SpeechGenerationConfig::fish_s2_default(),
                     Some(cfg @ SpeechGenerationConfig::FishS2 { .. }) => cfg,
                     Some(cfg) => anyhow::bail!("a Fish Audio S2 model was given {cfg:?}"),
+                },
+            ))));
+        }
+
+        if arch == SpeechLoaderType::Drama3 {
+            if in_situ_quant.is_some() {
+                anyhow::bail!("Drama 3 does not support in-situ quantization.")
+            }
+            let (_, dtype) = paths.dir_and_dtype(dtype, device)?;
+            let [text, mmproj] = paths.weights.as_slice() else {
+                anyhow::bail!("Drama 3 loads from a GGUF and its mmproj")
+            };
+            // first, so that the language model's experts are planned around it
+            let parts = drama3::gguf::read(mmproj, dtype, device)?;
+            let (backbone, tokenizer) = super::speech_backbone::load(BackboneLoad {
+                gguf: text,
+                positions: parts.tower.config().positions,
+                beside_bytes: DRAMA3_WORKING_BYTES,
+                dtype,
+                device,
+                silent,
+                embeddings_on_host,
+                moe_expert_cache,
+            })?;
+            let model = Drama3::new(backbone, tokenizer, parts, device)?;
+            return Ok(Arc::new(Mutex::new(SpeechPipeline::new(
+                self.model_id.clone(),
+                SpeechModel::Drama3(Box::new(model)),
+                dtype,
+                match self.cfg {
+                    None => SpeechGenerationConfig::drama3_default(),
+                    Some(cfg @ SpeechGenerationConfig::Drama3 { .. }) => cfg,
+                    Some(cfg) => anyhow::bail!("a Drama 3 model was given {cfg:?}"),
                 },
             ))));
         }
@@ -1722,6 +1781,7 @@ impl MetadataMixin for SpeechPipeline {
             SpeechModel::VoxCpm2(model) => model.device().clone(),
             SpeechModel::Zonos3(model) => model.device().clone(),
             SpeechModel::FishS2(model) => model.device().clone(),
+            SpeechModel::Drama3(model) => model.device().clone(),
             SpeechModel::Yue2(model) => model.device().clone(),
             SpeechModel::MiniMaxMusic3(model) => model.device().clone(),
             #[cfg(feature = "models-ssm")]
@@ -1903,6 +1963,17 @@ impl Pipeline for SpeechPipeline {
                 (SpeechModel::FishS2(_), _) => {
                     inference_tensor::bail!("Fish Audio S2 was given another model's speech config")
                 }
+                (SpeechModel::Drama3(model), SpeechGenerationConfig::Drama3 { sampling }) => model
+                    .generate(
+                        prompt,
+                        options,
+                        &sampling,
+                        options.seed.unwrap_or_else(rand::random),
+                    )
+                    .map_err(inference_tensor::Error::msg)?,
+                (SpeechModel::Drama3(_), _) => {
+                    inference_tensor::bail!("Drama 3 was given another model's speech config")
+                }
                 (SpeechModel::Yue2(_) | SpeechModel::MiniMaxMusic3(_), _) => {
                     unreachable!("songs are written above")
                 }
@@ -1987,6 +2058,7 @@ impl Pipeline for SpeechPipeline {
             SpeechModel::VoxCpm2(_) => VoxCpm2::capabilities(),
             SpeechModel::Zonos3(model) => model.capabilities(),
             SpeechModel::FishS2(model) => model.capabilities(),
+            SpeechModel::Drama3(model) => model.capabilities(),
             SpeechModel::Yue2(_) | SpeechModel::MiniMaxMusic3(_) => return None,
             #[cfg(feature = "models-ssm")]
             SpeechModel::Lfm2Audio(model) => model.capabilities(),
@@ -2023,6 +2095,7 @@ impl Pipeline for SpeechPipeline {
             SpeechModel::VoxCpm2(_) => VoxCpm2::validate(options).map_err(|err| err.to_string()),
             SpeechModel::Zonos3(model) => model.validate(options).map_err(|err| err.to_string()),
             SpeechModel::FishS2(model) => model.validate(options).map_err(|err| err.to_string()),
+            SpeechModel::Drama3(model) => model.validate(options).map_err(|err| err.to_string()),
             // refused by its category
             SpeechModel::Yue2(_) | SpeechModel::MiniMaxMusic3(_) => Ok(()),
             #[cfg(feature = "models-ssm")]

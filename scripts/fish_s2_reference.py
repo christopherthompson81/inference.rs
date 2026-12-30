@@ -231,7 +231,7 @@ def write(out, tensors, codec):
     torch.save(codec, out / "codec.pth")
 
 
-def convert(llama, checkpoint, work):
+def convert(llama, checkpoint, work, pre="qwen2"):
     sys.path[:0] = [str(llama), str(llama / "gguf-py")]
     import gguf
     from conversion.drama3 import Drama3MmprojModel
@@ -245,8 +245,8 @@ def convert(llama, checkpoint, work):
 
     Drama3MmprojModel.tensor_force_quant = force
     text, mmproj = work / "text.gguf", work / "mmproj-text.gguf"
-    llama_cpp.convert(llama, checkpoint, "qwen2", text, outtype="f32")
-    llama_cpp.convert(llama, checkpoint, "qwen2", mmproj, outtype="f32", flags=["--mmproj"])
+    llama_cpp.convert(llama, checkpoint, pre, text, outtype="f32")
+    llama_cpp.convert(llama, checkpoint, pre, mmproj, outtype="f32", flags=["--mmproj"])
     return text, mmproj
 
 

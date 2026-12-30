@@ -55,6 +55,7 @@ impl SpeechGenerationSpec {
             SpeechLoaderType::VoxCpm2 => SpeechGenerationConfig::voxcpm2_default(),
             SpeechLoaderType::Zonos3 => SpeechGenerationConfig::zonos3_default(),
             SpeechLoaderType::FishS2 => SpeechGenerationConfig::fish_s2_default(),
+            SpeechLoaderType::Drama3 => SpeechGenerationConfig::drama3_default(),
             SpeechLoaderType::Yue2 => SpeechGenerationConfig::yue2_default(),
             SpeechLoaderType::MiniMaxMusic3 => SpeechGenerationConfig::minimax_music3_default(),
             SpeechLoaderType::Lfm2Audio => SpeechGenerationConfig::lfm2_audio_default(),
@@ -121,6 +122,12 @@ impl SpeechGenerationSpec {
             SpeechGenerationConfig::FishS2 { sampling } => {
                 set(&mut sampling.temperature, self.temperature);
                 set(&mut sampling.top_k, self.top_k);
+                set(&mut sampling.top_p, self.top_p);
+                set(&mut sampling.max_frames, self.max_tokens);
+            }
+            SpeechGenerationConfig::Drama3 { sampling } => {
+                set(&mut sampling.temperature, self.temperature);
+                set(&mut sampling.rest_top_k, self.top_k);
                 set(&mut sampling.top_p, self.top_p);
                 set(&mut sampling.max_frames, self.max_tokens);
             }

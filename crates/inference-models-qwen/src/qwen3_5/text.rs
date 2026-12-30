@@ -3573,6 +3573,17 @@ impl Qwen3_5TextModel {
         positions: Option<Tensor>,
         ctx: &mut ModelForwardContext<'_>,
     ) -> Result<Tensor> {
+        let hidden = self.prompt_hidden(input_ids, input_embeds, positions, ctx)?;
+        self.score(&hidden, ctx)
+    }
+
+    fn prompt_hidden(
+        &self,
+        input_ids: &Tensor,
+        input_embeds: Tensor,
+        positions: Option<Tensor>,
+        ctx: &mut ModelForwardContext<'_>,
+    ) -> Result<Tensor> {
         // later chunks attend through the paged cache, so only the first needs a mask
         let attention_mask = if ctx.is_first_prompt_chunk() {
             if ctx.is_paged() {
@@ -3605,7 +3616,7 @@ impl Qwen3_5TextModel {
                     .reshape((batch_size, seq_len))?
             }
         };
-        self.forward_embeds(
+        self.hidden(
             input_embeds,
             &attention_mask,
             &position_ids,
@@ -3618,6 +3629,38 @@ impl Qwen3_5TextModel {
 
     #[allow(clippy::too_many_arguments)]
     pub fn forward_embeds(
+        &self,
+        xs: Tensor,
+        attention_mask: &AttentionMask,
+        position_ids: &Tensor,
+        seqlen_offsets: &[usize],
+        ctx: &ModelForwardContext<'_>,
+        visual_pos_masks: Option<&Tensor>,
+        deepstack_visual_embeds: Option<&[Tensor]>,
+    ) -> Result<Tensor> {
+        let hidden = self.hidden(
+            xs,
+            attention_mask,
+            position_ids,
+            seqlen_offsets,
+            ctx,
+            visual_pos_masks,
+            deepstack_visual_embeds,
+        )?;
+        self.score(&hidden, ctx)
+    }
+
+    // a joint head reads the hidden states later, with its options
+    fn score(&self, hidden: &Tensor, ctx: &ModelForwardContext<'_>) -> Result<Tensor> {
+        match self.joint_head {
+            Some(_) => Ok(hidden.clone()),
+            None => ctx.lm_head_scoring(&*self.lm_head, hidden, None),
+        }
+    }
+
+    // the normed hidden states of the rows whose logits `ctx` asks for
+    #[allow(clippy::too_many_arguments)]
+    fn hidden(
         &self,
         mut xs: Tensor,
         attention_mask: &AttentionMask,
@@ -4127,10 +4170,7 @@ impl Qwen3_5TextModel {
                 });
             }
             *self.last_tree_step.lock().expect("tree step poisoned") = tree.clone();
-            match self.joint_head {
-                Some(_) => Ok(xs),
-                None => ctx.lm_head_scoring(&*self.lm_head, &xs, None),
-            }
+            Ok(xs)
         })()
     }
 }
@@ -4210,6 +4250,22 @@ impl IsqModel for Qwen3_5TextModel {
 
 const SUPPORTS_DECODE_GRAPHS: bool = true;
 
+impl crate::model::Backbone for Qwen3_5TextModel {
+    fn embed(&self, ids: &Tensor) -> Result<Tensor> {
+        self.embed_tokens(ids)
+    }
+
+    fn hidden_rows(&self, rows: Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
+        let (batch, len, _) = rows.dims3()?;
+        let ids = Tensor::zeros((batch, len), DType::U32, rows.device())?;
+        self.prompt_hidden(&ids, rows, None, ctx)
+    }
+
+    fn head(&self) -> &dyn QuantMethod {
+        &*self.lm_head
+    }
+}
+
 impl Qwen3_5TextModel {
     /// The joint head's option scores over the prompt's normed hidden states, with the output embeddings of the
     /// option tokens as its lexical input.
@@ -4253,6 +4309,12 @@ impl NormalModel for Qwen3_5TextModel {
         self.rebuild
             .as_ref()
             .map(|_| self as &dyn crate::model::LayerStream)
+    }
+
+    fn backbone(&self) -> Option<&dyn crate::model::Backbone> {
+        // those read more than embeddings, or are no language model
+        let plain = !self.has_ple() && self.qsa.is_none() && self.joint_head.is_none();
+        plain.then_some(self as &dyn crate::model::Backbone)
     }
 
     fn max_seq_len(&self) -> usize {
