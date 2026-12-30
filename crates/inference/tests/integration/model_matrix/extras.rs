@@ -838,34 +838,46 @@ fn with_baseline(cases: Vec<Case>, baseline: &[Entry]) -> Vec<Case> {
 
 fn check(device: &Device, backend: &str) {
     let rt = runtime();
-    check_matrix(
-        device,
-        cases(&rt, device),
-        with_baseline,
-        "extras",
-        &format!("{backend}-extras"),
-    );
-    if inference_nn::utils::paged_attn_supported_on(device) {
-        let (plain_cases, drafter_cases) = drafter_case_pairs(&rt);
-        let drafters = if updating_limits() {
-            let drafter_baseline = sweep(&Device::Cpu, &plain_cases);
-            let drafters = with_baseline(drafter_cases, &drafter_baseline);
-            write_limits(&drafters, "drafters");
-            drafters
-        } else {
-            held_to_limits(
-                device,
-                drafter_cases,
-                with_baseline,
-                "drafters",
-                str::to_string,
-            )
-        };
-        check_gaps(
-            &sweep(device, &drafters),
-            &gap_list(&format!("{backend}-drafters")),
+    let extras = || {
+        check_matrix(
+            device,
+            cases(&rt, device),
+            with_baseline,
+            "extras",
+            &format!("{backend}-extras"),
         );
-    }
+        Ok(())
+    };
+    let drafters = || {
+        if inference_nn::utils::paged_attn_supported_on(device) {
+            check_drafters(device, backend, &rt);
+        }
+        Ok(())
+    };
+    // a list that differs does not keep the next one's cases from running
+    inference_tensor::gpu_cases::run(&[("extras", &extras), ("drafters", &drafters)]);
+}
+
+fn check_drafters(device: &Device, backend: &str, rt: &Arc<tokio::runtime::Runtime>) {
+    let (plain_cases, drafter_cases) = drafter_case_pairs(rt);
+    let drafters = if updating_limits() {
+        let drafter_baseline = sweep(&Device::Cpu, &plain_cases);
+        let drafters = with_baseline(drafter_cases, &drafter_baseline);
+        write_limits(&drafters, "drafters");
+        drafters
+    } else {
+        held_to_limits(
+            device,
+            drafter_cases,
+            with_baseline,
+            "drafters",
+            str::to_string,
+        )
+    };
+    check_gaps(
+        &sweep(device, &drafters),
+        &gap_list(&format!("{backend}-drafters")),
+    );
 }
 
 #[test]

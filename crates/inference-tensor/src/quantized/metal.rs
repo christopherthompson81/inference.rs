@@ -742,6 +742,7 @@ mod tests {
         const MOST_GROUP_ROWS: usize = 8;
         let metal = Device::new_metal(0)?;
         let device = metal.as_metal_device()?.clone();
+        let mut wrong = vec![];
         for dtype in TYPES {
             let cols = cols(dtype);
             for rows in [64, 70, 9, 8, 7, 3, 1] {
@@ -790,16 +791,15 @@ mod tests {
                     assert_eq!(past, 0, "{label}: values written past the output");
 
                     let (want, scale) = (want.to_vec1::<f32>()?, scale.to_vec1::<f32>()?);
-                    for (i, (want, scale)) in want.iter().zip(&scale).enumerate() {
-                        let off = (out[i] - want).abs();
-                        assert!(
-                            off <= tolerance * scale,
-                            "{label}: {i} off by {off} of {scale}"
-                        );
+                    let off = |i: usize| (out[i] - want[i]).abs();
+                    let is_wrong = |&i: &usize| off(i).is_nan() || off(i) > tolerance * scale[i];
+                    if let Some(i) = (0..count).find(is_wrong) {
+                        wrong.push(format!("{label}: {i} off by {} of {}", off(i), scale[i]));
                     }
                 }
             }
         }
+        assert!(wrong.is_empty(), "wrong products:\n{}", wrong.join("\n"));
         Ok(())
     }
 
@@ -807,6 +807,7 @@ mod tests {
     fn float_weights_match_their_values() -> Result<()> {
         const TOLERANCE: f32 = 1e-5;
         let metal = Device::new_metal(0)?;
+        let mut wrong = vec![];
         for dtype in [GgmlDType::F32, GgmlDType::F16, GgmlDType::BF16] {
             for (rows, cols) in [(64, 512), (70, 96), (7, 50), (1, 32), (33, 1)] {
                 let w = Tensor::randn(0f32, 1., (rows, cols), &Device::Cpu)?;
@@ -828,11 +829,15 @@ mod tests {
                     let got = got.to_device(&Device::Cpu)?.reshape(want.shape())?;
                     let off = (got - want)?.abs()?.broadcast_div(&most)?.max_all()?;
                     let off = off.to_scalar::<f32>()?;
-                    let label = format!("{dtype:?}, {rows}x{cols}, x {x_dims:?}");
-                    assert!(off <= TOLERANCE, "{label}: off by {off}");
+                    if off.is_nan() || off > TOLERANCE {
+                        wrong.push(format!(
+                            "{dtype:?}, {rows}x{cols}, x {x_dims:?}: off by {off}"
+                        ));
+                    }
                 }
             }
         }
+        assert!(wrong.is_empty(), "wrong products:\n{}", wrong.join("\n"));
         Ok(())
     }
 
