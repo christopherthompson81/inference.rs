@@ -1793,6 +1793,8 @@ impl FastExpertsWeights {
             ))?;
             let gate = self.fused_gate_proj.gather_forward(&xs, &indices)?;
             let up = self.fused_up_proj.gather_forward(&xs, &indices)?;
+            // AFQ's rows keep a dim of their own, which another method's do not
+            let up = up.reshape(gate.shape())?;
             let down_in = crate::ops::mul_and_act(&gate, &up, config.act)?;
             let inter = down_in.dim(D::Minus1)?;
             self.fused_down_proj.process_routed_stats(
@@ -2986,6 +2988,80 @@ pub(super) fn run_cpu_experts(
     }
     Tensor::from_vec(out, forward.shape.flat(), forward.xs.device())?
         .to_dtype(forward.original_dtype)
+}
+
+#[cfg(test)]
+mod afq_tests {
+    use super::*;
+    use crate::moe::experts::forward::MoEForwardShape;
+    use inference_quant::{AfqBits, AfqGroupSize, AfqLayer};
+
+    const EXPERTS: usize = 4;
+    const TOP_K: usize = 2;
+    const TOKENS: usize = 5;
+    const FEATURES: usize = 64;
+    // one over the root of the features
+    const STD: f32 = 0.125;
+    // what 8 bits a weight may move an output of about 1
+    const TOLERANCE: f32 = 0.05;
+
+    fn layer(weight: &Tensor, quantized: bool) -> Result<Arc<dyn QuantMethod>> {
+        let linear = Linear::new(weight.clone(), None);
+        if !quantized {
+            return Ok(Arc::new(UnquantLinear::new(
+                QuantMethodConfig::Unquantized(linear),
+            )?));
+        }
+        Ok(Arc::new(AfqLayer::new(QuantMethodConfig::Afq {
+            weight: weight.clone(),
+            bias: None,
+            bits: AfqBits::Eight,
+            group_size: AfqGroupSize::Med,
+        })?))
+    }
+
+    #[test]
+    fn cpu_gather_combines_afq_and_unquantized_projections() -> Result<()> {
+        let device = &Device::Cpu;
+        let weight = || Tensor::randn(0f32, STD, (EXPERTS, FEATURES, FEATURES), device);
+        let weights = [weight()?, weight()?, weight()?];
+        let xs = Tensor::randn(0f32, 1f32, (1, TOKENS, FEATURES), device)?;
+        let xs_flat = xs.squeeze(0)?;
+        let ids = Tensor::new(&[[0u32, 3], [2, 1], [0, 2], [3, 1], [1, 0]], device)?;
+        let topk_weights = Tensor::rand(0f32, 1f32, (TOKENS, TOP_K), device)?;
+        let forward = MoEForward {
+            xs: &xs,
+            xs_flat: &xs_flat,
+            topk_weights: &topk_weights,
+            topk_ids: &ids,
+            original_dtype: DType::F32,
+            shape: MoEForwardShape::new(1, TOKENS, FEATURES),
+            lora: None,
+            down_rotation: None,
+        };
+        let config = MoEForwardConfig {
+            num_experts: EXPERTS,
+            num_experts_per_tok: TOP_K,
+            act: Activation::Silu,
+        };
+        let through = |quantized: usize| {
+            let layer = |i: usize| layer(&weights[i], quantized >> i & 1 == 1);
+            let experts = FastExpertsWeights {
+                fused_gate_proj: layer(0)?,
+                fused_up_proj: layer(1)?,
+                fused_down_proj: layer(2)?,
+                sharded: false,
+            };
+            experts.forward_gather(&forward, config)
+        };
+        let dense = through(0)?;
+        for quantized in 1..1 << weights.len() {
+            let apart = (through(quantized)? - &dense)?.abs()?.max_all()?;
+            let apart = apart.to_scalar::<f32>()?;
+            assert!(apart < TOLERANCE, "{quantized:03b}: {apart}");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
