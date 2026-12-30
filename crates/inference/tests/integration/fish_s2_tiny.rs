@@ -43,6 +43,8 @@ const CPU_TOL: f32 = 2e-5;
 // llama.cpp rounds the decoder's convolutions and what goes into them to F16
 const SPEECH_TOL: f32 = 3e-3;
 const GPU_TOL: f32 = 1e-2;
+// at frame 35 of the longest speech two codes are 2e-5 apart, and change places on CUDA
+const GPU_FRAMES: usize = 24;
 const CHECKSUM_TOL: f64 = 1e-6;
 
 #[derive(serde::Deserialize)]
@@ -647,13 +649,15 @@ pub struct Setting<'a> {
     pub strides: &'a Strides,
 }
 
-/// Speaks as llama.cpp did with its random numbers, then compares what each frame was drawn from.
+/// Speaks as llama.cpp did with its random numbers, then compares what each frame was drawn from; returns the frames.
+/// A GPU is given the CPU's `frames` to follow, since its rounding ends up choosing another code in a long speech.
 pub fn say(
     model: &FishS2,
     said: &Said,
     setting: &Setting,
+    frames: Option<&[Frame]>,
     checks: &mut Checks,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<Frame>> {
     let strides = setting.strides;
     let part = |name: &str| format!("{:.20} {name}", said.text);
     let codes = said.clip.then(|| model.heard(&setting.clip)).transpose()?;
@@ -668,7 +672,13 @@ pub fn say(
     let parts = model.prompt(&said.text, clip)?;
     let mut twister = Mersenne::new(said.seed);
     let sampling = FishS2Sampling::default();
-    let frames = model.spoken(&parts, said.frames, &sampling, &mut || twister.uniform())?;
+    let drawn = model.spoken(&parts, said.frames, &sampling, &mut || twister.uniform())?;
+    if let Some(frames) = frames {
+        let begun = |frames: &[Frame]| frames[..frames.len().min(GPU_FRAMES)].concat();
+        let off = unlike(&begun(&drawn), &begun(frames));
+        checks.off(&part("own frames"), off, 0.0);
+    }
+    let frames = frames.map_or(drawn, <[Frame]>::to_vec);
     let samples = model.decoder().decode(&frames)?;
     let off = if samples.len() == said.len {
         samples_off_by(&samples, strides.speech, &said.speech)?
@@ -700,7 +710,7 @@ pub fn say(
     checks.values(&part("states"), &states, strides.rows, &said.states)?;
     checks.values(&part("logits"), &logits, strides.logits, &said.logits)?;
     checks.values(&part("rows"), &rows, strides.rows, &said.rows)?;
-    Ok(())
+    Ok(frames)
 }
 
 fn unlike(ours: &[u32], theirs: &[u32]) -> f32 {
@@ -723,6 +733,7 @@ fn each_part_and_the_whole_match_llama_cpp() -> anyhow::Result<()> {
         strides: &golden.strides,
     };
     let mut failures = Vec::new();
+    let mut spoken: Vec<Vec<Frame>> = Vec::new();
     for device in devices() {
         let published = FishS2::load(dir.path(), &shards, DType::F32, &device)?;
         let converted = FishS2::load_gguf(&text, &mmproj, DType::F32, &device)?;
@@ -732,8 +743,12 @@ fn each_part_and_the_whole_match_llama_cpp() -> anyhow::Result<()> {
                 tol: if device.is_cpu() { CPU_TOL } else { GPU_TOL },
                 failures: Vec::new(),
             };
-            for said in &golden.said {
-                say(&model, said, &setting, &mut checks)?;
+            for (i, said) in golden.said.iter().enumerate() {
+                let followed = (!device.is_cpu()).then(|| &*spoken[i]);
+                let frames = say(&model, said, &setting, followed, &mut checks)?;
+                if spoken.len() == i {
+                    spoken.push(frames);
+                }
             }
             failures.extend(checks.failures);
 

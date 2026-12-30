@@ -810,7 +810,7 @@ fn fish_s2_speaks_as_llama_cpp_does() -> anyhow::Result<()> {
             failures: Vec::new(),
         };
         for said in &golden.said {
-            fish_s2_tiny::say(&model, said, &setting, &mut checks)?;
+            fish_s2_tiny::say(&model, said, &setting, None, &mut checks)?;
         }
         failures.extend(checks.failures);
     }

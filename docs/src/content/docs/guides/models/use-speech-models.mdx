@@ -1694,7 +1694,11 @@ It also loads from the two GGUFs llama.cpp's converter writes, a `qwen3` text mo
 The spec's `generation` sets `temperature` (0.8), `top_k` (30), `top_p` (0.8) and `max_tokens` (the frames of 46 ms; text,
 clip and speech share 32768 positions).
 
-@@SPEED@@
+On an RTX 3090 it takes about 0.55 seconds for each second of audio, and 11.5 GB of memory (12.3 GB while it hears a
+clip); with the text model as Q4_K_M, 0.45 seconds and 6 GB. A desktop CPU needs some 25 seconds for each second of audio.
+The first request with a new clip loads the codec's encoder, about a second more.
+
+The audio is not watermarked.
 
 ## OuteTTS: text to speech
 

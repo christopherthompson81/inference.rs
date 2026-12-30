@@ -26,11 +26,10 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+import llama_cpp_tiny_reference as llama_cpp
 import numpy as np
 import torch
 from safetensors.torch import save_file
-
-import llama_cpp_tiny_reference as llama_cpp
 from speech_reference import clip, draw, fan_in_scale, rounded
 
 FIXTURES = llama_cpp.ROOT / "crates/inference/tests/fixtures/fish_s2_tiny"
@@ -295,7 +294,7 @@ class Reference:
             wav = self.work / "clip.f32"
             heard.numpy().tofile(wav)
             command += [wav, heard_text]
-        done = subprocess.run([str(x) for x in command], capture_output=True, text=True)
+        done = subprocess.run([str(x) for x in command], capture_output=True, text=True, check=False)
         if done.returncode:
             sys.exit(f"llama.cpp failed:\n{done.stderr}")
         read = {path.stem: np.fromfile(path, np.int32 if path.suffix == ".i32" else np.float32)
