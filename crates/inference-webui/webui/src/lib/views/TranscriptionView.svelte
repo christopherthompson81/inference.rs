@@ -45,7 +45,7 @@
 
   let audio = $state<File | null>(null);
   // the history entry whose audio is shown, read back from the server when transcribed again
-  let restored = $state<Job | null>(null);
+  let restored = $state<Job<unknown> | null>(null);
   let audioUrl = $state<string | null>(null);
   let audioName = $state("");
   let language = $state("");
@@ -271,7 +271,7 @@
     return { audioName, language: language.trim(), segments, names };
   }
 
-  async function keep(file: File, again: Job | null) {
+  async function keep(file: File, again: Job<unknown> | null) {
     // transcribing a history entry again updates it rather than keeping its audio twice
     const extension = keptExtension(file, "audio");
     const files = again || !extension ? [] : [{ name: `${AUDIO_STEM}.${extension}`, blob: file }];
