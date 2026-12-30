@@ -55,6 +55,12 @@ export const SLOTS = {
     kinds: ["speech"],
     hint: "Kokoro, Qwen3-TTS, Chatterbox, VoxCPM2, ZONOS3 or another: a directory, GGUF or repo",
   },
+  music: {
+    id: "music",
+    title: "Music model",
+    kinds: ["music"],
+    hint: "YuE2 or MiniMax-Music3: a directory, a folder of its GGUFs, or a repo",
+  },
   images: {
     id: "images",
     title: "Image model",

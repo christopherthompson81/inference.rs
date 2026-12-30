@@ -5,7 +5,7 @@ import { managerStore, type SlotId } from "./manager.svelte";
 const TITLE_LENGTH = 60;
 // which entry each tab last showed, so a reload or a return to the tab opens it again
 const CURRENT_KEY = "inference-rs-current-jobs";
-const NONE: Record<JobKind, string | null> = { transcription: null, speech: null, images: null, documents: null, decisions: null, search: null };
+const NONE: Record<JobKind, string | null> = { transcription: null, speech: null, images: null, documents: null, decisions: null, search: null, music: null };
 
 function storedCurrent(): Record<JobKind, string | null> {
   try {
@@ -18,7 +18,7 @@ function storedCurrent(): Record<JobKind, string | null> {
 const HF_CACHE_REPO = /models--([^/]+?)--([^/]+)\/snapshots\/[^/]+(?:\/(.+))?$/;
 
 class JobsStore {
-  lists = $state<Record<JobKind, Job[]>>({ transcription: [], speech: [], images: [], documents: [], decisions: [], search: [] });
+  lists = $state<Record<JobKind, Job[]>>({ transcription: [], speech: [], images: [], documents: [], decisions: [], search: [], music: [] });
   /** The job each view shows, so its history marks it. */
   current = $state<Record<JobKind, string | null>>(storedCurrent());
 

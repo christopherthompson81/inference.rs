@@ -291,6 +291,53 @@ async fn loads_reach_only_the_folders_and_only_for_admins() -> anyhow::Result<()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_folder_with_a_gguf_of_each_part_is_deleted_as_one_model() -> anyhow::Result<()> {
+    let library = tempfile::tempdir()?;
+    let package = library.path().join("Song-GGUF");
+    std::fs::create_dir(&package)?;
+    std::fs::write(
+        package.join("config.json"),
+        r#"{"model_type": "minimax_music3"}"#,
+    )?;
+    let parts = [
+        "language_model_q4_k.gguf",
+        "rvq_depth_decoder_q4_k.gguf",
+        "condition_encoder.gguf",
+        "transformer_q4_k.gguf",
+        "vocoder.gguf",
+    ];
+    for part in parts {
+        std::fs::write(package.join(part), b"part")?;
+    }
+    let app = router(vec![library.path().to_path_buf()], LOOPBACK).await?;
+    // the machine's own cache is listed too
+    let listed = async || -> anyhow::Result<Vec<Value>> {
+        let request = Request::get("/v1/manager/inventory").body(Body::empty())?;
+        let (_, inventory) = json_body(&app, request).await?;
+        let models = inventory["models"].as_array().unwrap().iter();
+        let ours = |model: &&Value| {
+            let path = model["path"].as_str().unwrap();
+            std::path::Path::new(path).starts_with(library.path())
+        };
+        Ok(models.filter(ours).cloned().collect())
+    };
+
+    let models = listed().await?;
+    assert_eq!(models.len(), 1, "{models:?}");
+    assert_eq!(
+        (&models[0]["path"], &models[0]["kind"]),
+        (&json!(package), &json!("music"))
+    );
+    let request = post("/v1/manager/delete", json!({"path": package}));
+    let (status, deleted) = json_body(&app, request).await?;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["freed_bytes"], parts.len() * b"part".len());
+    assert!(parts.iter().all(|part| !package.join(part).exists()));
+    assert!(listed().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_load_is_kept_and_a_restart_loads_what_was_marked() -> anyhow::Result<()> {
     let chat = crate::support::tiny_checkpoint()?;
     let settings = tempfile::tempdir()?;

@@ -34,6 +34,7 @@ pub(crate) const JOB_KINDS: &[&str] = &[
     "documents",
     "decisions",
     "search",
+    "music",
 ];
 // what a job file may be, and the type it is served as; never markup or script, since it is served on the UI's origin
 const JOB_FILE_TYPES: &[(&str, &str)] = &[

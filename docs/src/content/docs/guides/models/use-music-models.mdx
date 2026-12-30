@@ -147,6 +147,8 @@ or its score, reached its limit and was cut.
 A field the model has no use for, or an unknown one, is an error. A song can be asked for again with changes to its own
 score: take `score` from the `details` answer, edit it and send it back.
 
+The **Music** tab of the [web UI](/guides/serve/with-web-ui/) does the same in a browser, and keeps the songs.
+
 ## Follow a song
 
 `POST /v1/audio/music/stream` takes the same request and answers with server-sent events while the model works:

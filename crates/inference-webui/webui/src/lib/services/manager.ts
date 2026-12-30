@@ -7,6 +7,7 @@ export type ModelKind =
   | "embedding"
   | "image_generation"
   | "speech"
+  | "music"
   | "transcription"
   | "voice_activity"
   | "diarization"
@@ -234,13 +235,18 @@ async function postEvents(
   });
   if (!response.ok || !response.body) throw await failure(response);
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = "";
+  // the event so far, joined only at its end: a song's is tens of MB, in pieces of a few KB
+  const pieces: string[] = [];
+  let last = "";
   for (;;) {
     const { value, done } = await reader.read();
-    // a stream may end without the blank line after its last event
-    if (done) buffer += "\n\n";
-    // a proxy may rewrite line endings to CRLF
-    else buffer += value.replace(/\r\n?/g, "\n");
+    // a stream may end without the blank line after its last event; a proxy may rewrite line endings to CRLF
+    const piece = done ? "\n\n" : value.replace(/\r\n?/g, "\n");
+    pieces.push(piece);
+    const ends = (last + piece).includes("\n\n");
+    last = piece.slice(-1) || last;
+    if (!ends) continue;
+    let buffer = pieces.splice(0).join("");
     let end: number;
     while ((end = buffer.indexOf("\n\n")) >= 0) {
       const block = buffer.slice(0, end);
@@ -262,6 +268,7 @@ async function postEvents(
       }
       onEvent(event, parsed);
     }
+    if (buffer) pieces.push(buffer);
     if (done) break;
   }
 }
@@ -582,6 +589,79 @@ export const speechCapabilities = (id: string) =>
   getJson<{ data: { id: string; speech?: SpeechCapabilities }[] }>("v1/models").then(
     (reply) => reply.data.find((model) => model.id === id)?.speech ?? null,
   );
+
+export type ScoreMode = "full" | "melody" | "off";
+
+/** What a loaded music model takes, as its card's `music` section says. */
+export interface MusicCapabilities {
+  /** What its publisher calls it; MiniMax-Music3's license asks for it to be shown prominently. */
+  name: string;
+  empty_lyrics: boolean;
+  /** The longest song in seconds. */
+  max_duration: number;
+  /** The guidance in the first of `score_modes`. */
+  guidance_scale: number;
+  steps: number;
+  /** The first is the default; empty for a model that writes no score and takes none. */
+  score_modes: ScoreMode[];
+}
+
+export const musicCapabilities = (id: string) =>
+  getJson<{ data: { id: string; music?: MusicCapabilities }[] }>("v1/models").then(
+    (reply) => reply.data.find((model) => model.id === id)?.music ?? null,
+  );
+
+export interface MusicRequest {
+  model: string;
+  /** The style. */
+  prompt: string;
+  lyrics: string;
+  max_duration?: number;
+  score_mode?: ScoreMode;
+  score?: string;
+  seed?: number;
+  guidance_scale?: number;
+  steps?: number;
+}
+
+/** How far a song is: it ends itself, so only the way to sound has a total. */
+export type MusicProgress =
+  | { stage: "writing"; seconds_written: number }
+  | { stage: "rendering"; done: number; total: number };
+
+export interface MusicReply {
+  /** Base64. */
+  audio: string;
+  content_type: string;
+  duration: number;
+  finish_reason: "stop" | "length";
+  score?: string | null;
+}
+
+/** Composes a song until done or failed; aborting `signal` closes the connection, which stops it on the server. */
+export async function composeStream(
+  request: MusicRequest,
+  onProgress: (progress: MusicProgress) => void,
+  signal?: AbortSignal,
+): Promise<MusicReply> {
+  let reply: MusicReply | undefined;
+  let failed: string | undefined;
+  await postEvents(
+    "v1/audio/music/stream",
+    request,
+    (event, data) => {
+      if (event === "progress") onProgress(data as MusicProgress);
+      else if (event === "done") reply = data as MusicReply;
+      else if (event === "error") {
+        failed = (data as { error?: { message?: string } }).error?.message ?? "the song failed";
+      }
+    },
+    signal,
+  );
+  if (failed) throw new Error(failed);
+  if (!reply) throw new Error("the connection ended before the song did");
+  return reply;
+}
 
 export interface SpeechRequest {
   model: string;

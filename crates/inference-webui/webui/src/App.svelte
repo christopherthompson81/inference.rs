@@ -10,6 +10,7 @@
   import SlotBar from "./lib/components/SlotBar.svelte";
   import TranscriptionView from "./lib/views/TranscriptionView.svelte";
   import SpeechView from "./lib/views/SpeechView.svelte";
+  import MusicView from "./lib/views/MusicView.svelte";
   import ImagesView from "./lib/views/ImagesView.svelte";
   import DocumentsView from "./lib/views/DocumentsView.svelte";
   import DecisionsView from "./lib/views/DecisionsView.svelte";
@@ -30,6 +31,7 @@
     { id: "code", label: "Code" },
     { id: "transcription", label: "Speech to text" },
     { id: "speech", label: "Text to speech" },
+    { id: "music", label: "Music" },
     { id: "images", label: "Images" },
     { id: "documents", label: "Documents" },
     { id: "decisions", label: "Decisions" },
@@ -45,6 +47,7 @@
     transcription: "transcription",
     diarization: "transcription",
     speech: "speech",
+    music: "music",
     images: "images",
     layout: "documents",
     ocr: "documents",
@@ -199,6 +202,8 @@
         <TranscriptionView />
       {:else if tab === "speech"}
         <SpeechView />
+      {:else if tab === "music"}
+        <MusicView />
       {:else if tab === "images"}
         <ImagesView />
       {:else if tab === "documents"}
