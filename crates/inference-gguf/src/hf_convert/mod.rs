@@ -678,6 +678,7 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         | "LLaMAForCausalLM"
         | "MistralForCausalLM"
         | "MixtralForCausalLM"
+        | "IQuestCoderForCausalLM"
         | "LlamaModel"
         | "VLlama3ForCausalLM"
         | "LlavaForConditionalGeneration"

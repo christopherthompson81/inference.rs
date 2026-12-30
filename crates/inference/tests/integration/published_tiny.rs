@@ -648,6 +648,7 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "codeshell",
         "orion",
         "xverse",
+        "iquest_coder",
         "stablelm",
         "stablelm_12b",
         "chatglm",
@@ -2608,6 +2609,18 @@ async fn orion() -> anyhow::Result<()> {
 async fn xverse() -> anyhow::Result<()> {
     check_published(Published {
         name: "xverse",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![adjacent_rope(), json!({"rope_theta": 500.0})],
+    })
+    .await
+}
+
+// Llama's decoder under another class, with a list of stop tokens
+#[tokio::test]
+async fn iquest_coder() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "iquest_coder",
         paged: true,
         gguf_alone: true,
         wrong: vec![adjacent_rope(), json!({"rope_theta": 500.0})],

@@ -142,7 +142,7 @@ macro_rules! normal_loader_table {
             Mistral { cli: "mistral", hf: "MistralForCausalLM" | "Ministral3ForCausalLM" | "NemotronForDecision", model_type: "mistral", loader: MistralLoader, feature: "models-llama" },
             Gemma { cli: "gemma", hf: "GemmaForCausalLM", model_type: "gemma", loader: GemmaLoader, feature: "models-gemma" },
             Mixtral { cli: "mixtral", hf: "MixtralForCausalLM", model_type: "mixtral", loader: MixtralLoader, feature: "models-llama" },
-            Llama { cli: "llama", hf: "LlamaForCausalLM", model_type: "llama", loader: LlamaLoader, feature: "models-llama" },
+            Llama { cli: "llama", hf: "LlamaForCausalLM" | "IQuestCoderForCausalLM", model_type: "llama" | "iquestcoder", loader: LlamaLoader, feature: "models-llama" },
             Phi2 { cli: "phi2", hf: "PhiForCausalLM", model_type: "phi", loader: Phi2Loader, feature: "models-phi" },
             Phi3 { cli: "phi3", hf: "Phi3ForCausalLM", model_type: "phi3", loader: Phi3Loader, feature: "models-phi" },
             Qwen { cli: "qwen", hf: "QWenLMHeadModel", model_type: "qwen", loader: QwenLoader, feature: "models-qwen" },

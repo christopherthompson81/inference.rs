@@ -86,9 +86,12 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[ex!("mistralai/Mixtral-8x7B-Instruct-v0.1")],
             },
             Self::Llama => ArchMetadata {
-                families: &["Llama 2", "Llama 3.x"],
+                families: &["Llama 2", "Llama 3.x", "IQuest-Coder"],
                 modalities: m,
-                examples: &[ex!("meta-llama/Llama-3.1-8B-Instruct")],
+                examples: &[
+                    ex!("meta-llama/Llama-3.1-8B-Instruct"),
+                    ex!("IQuestLab/IQuest-Coder-V1-14B-Thinking"),
+                ],
             },
             Self::Phi2 => ArchMetadata {
                 families: &["Phi-2"],

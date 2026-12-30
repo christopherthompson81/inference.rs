@@ -3428,7 +3428,35 @@ def hrm_text_weights(c):
     return tensors
 
 
+IQUEST = IDS | {
+    "architectures": ["IQuestCoderForCausalLM"], "attention_bias": False, "attention_dropout": 0.0,
+    "auto_map": {"AutoConfig": "configuration_iquestcoder.IQuestCoderConfig",
+                 "AutoModel": "modeling_iquestcoder.IQuestCoderModel",
+                 "AutoModelForCausalLM": "modeling_iquestcoder.IQuestCoderForCausalLM"},
+    "clip_qkv": None, "eos_token_id": [1, 3, 4], "head_dim": 16, "hidden_act": "silu", "hidden_size": HIDDEN,
+    "initializer_range": 0.02, "intermediate_size": 96, "max_position_embeddings": 512, "max_window_layers": 0,
+    "mlp_bias": False, "model_type": "iquestcoder", "num_attention_heads": 4, "num_hidden_layers": 2,
+    "num_key_value_heads": 2, "pretraining_tp": 1, "rms_norm_eps": 1e-05, "rope_scaling": None, "rope_theta": 500000.0,
+    "sliding_window": None, "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True,
+    "use_sliding_window": False,
+}
+
+
+def gated_llama_weights(c):
+    return llama_weights(c, mlp=("gate_proj", "up_proj", "down_proj"))
+
+
+def iquest_model(checkpoint):
+    from transformers import cache_utils
+
+    # a cache nothing here asks for, which transformers 5 dropped
+    cache_utils.SlidingWindowCache = cache_utils.StaticCache
+    restore_default_rope_init()
+    return remote_model(checkpoint, rope_scaling=None, _attn_implementation="eager")
+
+
 CASES = {
+    "iquest_coder": (IQUEST, gated_llama_weights, iquest_model, "llama-bpe"),
     "plm": (PLM, plm_weights, plm_model, "qwen2"),
     "hrm_text": (HRM_TEXT, hrm_text_weights, transformers_model, "gpt-2"),
     "openelm": (OPENELM, openelm_weights, openelm_model, "llama-bpe"),
