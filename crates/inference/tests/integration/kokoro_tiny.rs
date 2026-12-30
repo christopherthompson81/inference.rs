@@ -1,8 +1,8 @@
 //! Kokoro through the engine on a tiny random-weight checkpoint: voices, speed, seeds, chunking and request errors.
 
 use inference::{
-    AudioResponseFormat, ModelBuilder, ModelDType, SpeechGenerationRequest, SpeechLoaderType,
-    SpeechModelBuilder,
+    AudioResponseFormat, GgufModelBuilder, ModelBuilder, ModelDType, SpeechGenerationRequest,
+    SpeechLoaderType, SpeechModelBuilder,
 };
 
 use crate::speech_report::keeps_its_word;
@@ -11,7 +11,7 @@ use crate::speech_report::keeps_its_word;
 mod package;
 #[path = "../support/kokoro_tiny.rs"]
 mod support;
-use support::{VOICES, tiny_kokoro_checkpoint, tiny_kokoro_gguf};
+use support::{VOICES, tiny_kokoro_checkpoint, tiny_kokoro_gguf, tiny_kokoro_llama_cpp};
 
 // invented phoneme strings over Kokoro's vocabulary
 const PHONEMES: &str = "həlˈoʊ wˈɜːld.";
@@ -22,6 +22,8 @@ const WAV_HEADER: usize = 44;
 const SAMPLE_RATE: u32 = 24_000;
 // the tiny config's context is 64 tokens, so this splits into several chunks
 const LONG_WORDS: usize = 10;
+// the converter adds two of the three embeddings beforehand, which rounds otherwise
+const SUMMED_TOL: i32 = 1000;
 // enough runs that ops raced across threads on one device would show
 const REPEATS: usize = 4;
 // TEXT reads as 44 phonemes, so 14 copies (616) pass the chunker's 508-phoneme limit
@@ -190,6 +192,65 @@ async fn a_kokoro_gguf_speaks_as_its_checkpoint() -> anyhow::Result<()> {
         assert_eq!(speak(detected).await?, want, "{path}");
     }
     assert_eq!(speak(named(dir).await?).await?, want);
+    Ok(())
+}
+
+// the most two takes of 16-bit samples differ by, and the loudest of them
+fn off_by(ours: &[u8], theirs: &[u8]) -> (i32, i32) {
+    assert_eq!(ours.len(), theirs.len());
+    let read = |bytes: &[u8]| -> Vec<i32> {
+        let samples = bytes.as_chunks::<2>().0.iter();
+        samples.map(|b| i16::from_le_bytes(*b).into()).collect()
+    };
+    let (ours, theirs) = (read(ours), read(theirs));
+    let off = ours.iter().zip(&theirs).map(|(a, b)| (a - b).abs());
+    (
+        off.max().unwrap(),
+        theirs.iter().map(|x| x.abs()).max().unwrap(),
+    )
+}
+
+// llama.cpp's pair speaks as the checkpoint, by either file or their folder; a file alone says what is missing
+#[tokio::test]
+async fn llama_cpps_pair_speaks_as_its_checkpoint() -> anyhow::Result<()> {
+    let checkpoint = tiny_kokoro_checkpoint()?;
+    let load = |path: &std::path::Path| {
+        ModelBuilder::new(path.to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+            .build()
+    };
+    let dir = tempfile::tempdir()?;
+    let [text, mmproj] = tiny_kokoro_llama_cpp(checkpoint.path(), dir.path())?;
+    let theirs = load(checkpoint.path()).await?;
+    let want = theirs.generate_speech(request(Some(PHONEMES))).await?.bytes;
+    for path in [dir.path(), &text, &mmproj] {
+        let ours = load(path).await?;
+        let said = ours.generate_speech(request(Some(PHONEMES))).await?;
+        let (off, loudest) = off_by(&said.bytes, &want);
+        eprintln!("off by {off} of {loudest}");
+        assert!(
+            off * SUMMED_TOL <= loudest,
+            "{}: {off} of {loudest}",
+            path.display()
+        );
+    }
+    let files = [&text, &mmproj].map(|p| p.file_name().unwrap().to_string_lossy().to_string());
+    let named = GgufModelBuilder::new(dir.path().to_string_lossy(), vec![files[0].clone()])
+        .with_mmproj_files(vec![files[1].clone()])
+        .with_force_cpu()
+        .build()
+        .await?;
+    let said = named.generate_speech(request(Some(PHONEMES))).await?.bytes;
+    let (off, loudest) = off_by(&said, &want);
+    assert!(
+        off * SUMMED_TOL <= loudest,
+        "by its two files' names: {off} of {loudest}"
+    );
+
+    std::fs::remove_file(&mmproj)?;
+    let why = error_text(load(&text).await);
+    assert!(why.contains("no `mmproj` file"), "{why}");
     Ok(())
 }
 

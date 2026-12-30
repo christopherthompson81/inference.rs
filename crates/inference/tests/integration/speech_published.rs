@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use inference_models_speech::chatterbox::{
-    Chatterbox, ENGLISH_T3, Edition, FLASH_T3, MULTILINGUAL_T3, NANO_T3, STOP_SPEECH, TURBO_T3,
+    self, Chatterbox, ENGLISH_T3, Edition, FLASH_T3, MULTILINGUAL_T3, NANO_T3, STOP_SPEECH,
+    TURBO_T3,
 };
 use inference_models_speech::fish_s2::{FishS2, gguf as fish_s2_gguf};
+use inference_models_speech::gguf_layout;
 use inference_models_speech::minimax_music3::{MiniMaxMusic3, Solve};
 use inference_models_speech::omnivoice::{
     Codes, OmniVoice, OmniVoiceSampling, Utterance, language, voice_design,
@@ -26,7 +28,7 @@ use inference_tensor::{DType, Device, Tensor};
 use serde::de::DeserializeOwned;
 
 use crate::{
-    chatterbox_tiny::{Heard, Said, draws, files, tokens_off_by, values},
+    chatterbox_tiny::{Heard, Said, clip_parts, draws, files, tokens_off_by, values},
     fish_s2_tiny,
     lfm2_bidirectional_tiny::devices,
     minimax_music3_tiny::{self, FrameLogits},
@@ -46,6 +48,8 @@ const CHATTERBOX_ENV: &str = "INFERENCE_TEST_CHATTERBOX";
 // the repo of Turbo or of Nano
 const CHATTERBOX_TURBO_ENV: &str = "INFERENCE_TEST_CHATTERBOX_TURBO";
 const CHATTERBOX_FLASH_ENV: &str = "INFERENCE_TEST_CHATTERBOX_FLASH";
+// folders of llama.cpp's pairs, `multilingual` and `turbo`, each with the files of the published tokenizer
+const CHATTERBOX_GGUFS_ENV: &str = "INFERENCE_TEST_CHATTERBOX_GGUFS";
 // Perth's published `perth_net_250000.pth.tar`
 const PERTH_ENV: &str = "INFERENCE_TEST_PERTH";
 // a folder of both published sizes of 500M and `interface`, the codec's repo
@@ -436,6 +440,69 @@ fn chatterbox_flash_speaks_as_its_code() -> anyhow::Result<()> {
     chatterbox_speaks(CHATTERBOX_FLASH_ENV, &[FLASH_T3])
 }
 
+#[test]
+fn chatterboxs_ggufs_read_text_as_the_published_tokenizers() -> anyhow::Result<()> {
+    const TEXTS: [(&str, &str); 12] = [
+        (
+            "en",
+            "The Tide TURNS at 9:30; it's [laughter] \u{20ac}5, \u{20b9}7 or $3 \u{2014} \"so\" they say...",
+        ),
+        (
+            "fr",
+            "D\u{e9}j\u{e0} vu \u{e0} No\u{eb}l, [fr] o\u{f9} \u{e7}a?",
+        ),
+        ("de", "Gr\u{fc}\u{df}e aus K\u{f6}ln und \u{c4}pfel"),
+        (
+            "pl",
+            "Za\u{17c}\u{f3}\u{142}\u{107} g\u{119}\u{15b}l\u{105} ja\u{17a}\u{144}",
+        ),
+        ("tr", "I\u{11f}d\u{131}r'da \u{15f}i\u{15f}e, \u{130}zmir"),
+        (
+            "ru",
+            "\u{401}\u{436}\u{438}\u{43a} \u{438} \u{439}\u{43e}\u{433}\u{443}\u{440}\u{442}",
+        ),
+        (
+            "el",
+            "\u{39a}\u{3b1}\u{3bb}\u{3b7}\u{3bc}\u{3ad}\u{3c1}\u{3b1} \u{3ba}\u{3cc}\u{3c3}\u{3bc}\u{3b5}",
+        ),
+        (
+            "ar",
+            "\u{645}\u{631}\u{62d}\u{628}\u{627} \u{623}\u{647}\u{644}\u{627}",
+        ),
+        (
+            "he",
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}",
+        ),
+        (
+            "hi",
+            "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947} \u{926}\u{941}\u{928}\u{93f}\u{92f}\u{93e}",
+        ),
+        (
+            "ko",
+            "\u{c548}\u{b155}\u{d558}\u{c138}\u{c694} \u{c138}\u{acc4}",
+        ),
+        ("zh", "[cj_a][cj_b][cj_.] \u{266d} \u{4eca}"),
+    ];
+    let Some(root) = std::env::var_os(CHATTERBOX_GGUFS_ENV) else {
+        return Ok(());
+    };
+    for dir in ["multilingual", "turbo"] {
+        let dir = Path::new(&root).join(dir);
+        let found = gguf_layout::find(&dir)?.expect("llama.cpp's pair");
+        let archive = inference_quant::GgufArchive::open([&found.paths[0]])?;
+        let (edition, ours) = chatterbox::llama_cpp::tokenizer(found.layout, &archive)?;
+        let theirs = edition.read_tokenizer(&dir)?;
+        for (language, text) in TEXTS {
+            // Chinese is read through a table before this
+            let tagged = (language != chatterbox::CHINESE).then_some(language);
+            let text = chatterbox::tidied(text, edition);
+            let read = |tokenizer| chatterbox::ids(tokenizer, &text, edition, tagged, None);
+            assert_eq!(read(&ours)?, read(&theirs)?, "{edition:?}: {text}");
+        }
+    }
+    Ok(())
+}
+
 fn chatterbox_speaks(env: &str, t3s: &[&str]) -> anyhow::Result<()> {
     // the default f16 cache rounds, and each token is fed back
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
@@ -461,12 +528,13 @@ fn chatterbox_speaks(env: &str, t3s: &[&str]) -> anyhow::Result<()> {
             let model = Chatterbox::load(&files(&root, t3, perth.clone()), DType::F32, &device)?;
             let heard = &golden.clip.heard;
             let clip = model.voice(Some(&reference))?;
-            let prompt = tokens_off_by(&clip.prompt, &heard.prompt);
+            let (speaker, prompt) = clip_parts(&clip);
+            let prompt = tokens_off_by(prompt, &heard.prompt);
             check("the clip's prompt".into(), prompt, CODES_TOL);
             let tokens = tokens_off_by(&clip.tokens, &heard.tokens);
             check("the clip's tokens".into(), tokens, CODES_TOL);
             for (what, ours, stride, expected) in [
-                ("speaker", &clip.speaker, 1, &heard.speaker),
+                ("speaker", speaker, 1, &heard.speaker),
                 ("x-vector", &clip.xvector, 1, &heard.xvector),
                 ("mels", &clip.mel, heard.stride, &heard.mel),
             ] {

@@ -9,6 +9,7 @@ pub mod dsp;
 pub mod g2p;
 mod gguf;
 mod istftnet;
+pub mod llama_cpp;
 pub(crate) mod lstm;
 mod prosody;
 mod tts;

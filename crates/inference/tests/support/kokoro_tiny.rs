@@ -7,6 +7,8 @@ use inference_models_speech::kokoro::{KokoroConfig, KokoroModel};
 use rand::{SeedableRng, rngs::StdRng};
 use rand_distr::{Distribution, Normal};
 
+#[path = "llama_cpp_speech.rs"]
+mod llama_cpp;
 #[path = "recording.rs"]
 mod recording;
 
@@ -133,4 +135,121 @@ pub fn tiny_kokoro_gguf(checkpoint: &Path, out_dir: &Path) -> anyhow::Result<std
         .collect::<Vec<_>>();
     inference_tensor::quantized::gguf_file::write(&mut out, &metadata, &quantized)?;
     Ok(path)
+}
+
+/// The checkpoint as llama.cpp's converter writes it: PL-BERT, and the mmproj of the rest with the voices.
+pub fn tiny_kokoro_llama_cpp(
+    checkpoint: &Path,
+    dir: &Path,
+) -> anyhow::Result<[std::path::PathBuf; 2]> {
+    use inference_tensor::{Device, Tensor};
+    use llama_cpp::{NORMAL, Tensors, UNUSED, number, renamed, text};
+
+    const LAYER: &str = "bert.encoder.albert_layer_groups.0.albert_layers.0.";
+    const LAYER_NAMES: [(&str, &str); 8] = [
+        ("attention.query.", "blk.0.attn_q."),
+        ("attention.key.", "blk.0.attn_k."),
+        ("attention.value.", "blk.0.attn_v."),
+        ("attention.dense.", "blk.0.attn_output."),
+        ("attention.LayerNorm.", "blk.0.attn_output_norm."),
+        ("ffn.", "blk.0.ffn_up."),
+        ("ffn_output.", "blk.0.ffn_down."),
+        ("full_layer_layer_norm.", "blk.0.layer_output_norm."),
+    ];
+    const TEXT_NAMES: [(&str, &str); 2] = [
+        ("bert.embeddings.LayerNorm.", "token_embd_norm."),
+        (
+            "bert.encoder.embedding_hidden_mapping_in.",
+            "token_embd_proj.",
+        ),
+    ];
+    const REST_NAMES: [(&str, &str); 4] = [
+        ("bert_encoder.", "a.gen.bert_enc."),
+        ("predictor.", "a.gen.pred."),
+        ("text_encoder.", "a.gen.text."),
+        ("decoder.", "a.gen.dec."),
+    ];
+    let cfg: KokoroConfig = serde_json::from_str(&std::fs::read_to_string(CONFIG)?)?;
+    let tensors = llama_cpp::folded(llama_cpp::read(&checkpoint.join("model.safetensors"))?)?;
+    let (mut language, mut rest) = (Tensors::new(), Tensors::new());
+    for (name, tensor) in &tensors {
+        if let Some(name) = name.strip_prefix(LAYER) {
+            language.insert(
+                renamed(name, &LAYER_NAMES).expect("a layer's"),
+                tensor.clone(),
+            );
+        } else if let Some(name) = renamed(name, &TEXT_NAMES) {
+            language.insert(name, tensor.clone());
+        } else if let Some(name) = renamed(name, &REST_NAMES) {
+            if name.contains("bias_hh_") {
+                continue;
+            }
+            let (name, tensor) = if name.contains("bias_ih_") {
+                let recurrent = &tensors[&renamed(&name, &REST_NAMES.map(|(a, b)| (b, a)))
+                    .expect("ours")
+                    .replace("bias_ih_", "bias_hh_")];
+                (name.replace("bias_ih_", "bias_"), (tensor + recurrent)?)
+            } else if name.contains(".pool.") && name.ends_with(".weight") {
+                (name, tensor.squeeze(1)?.t()?)
+            } else if name.contains(".alpha") {
+                (name, tensor.flatten_all()?)
+            } else {
+                (name, tensor.clone())
+            };
+            rest.insert(name, tensor);
+        }
+    }
+    let words = &tensors["bert.embeddings.word_embeddings.weight"];
+    let (tokens, width) = words.dims2()?;
+    let wide = cfg.plbert.hidden_size.max(width);
+    language.insert(
+        "token_embd.weight".into(),
+        words.pad_with_zeros(1, 0, wide - width)?,
+    );
+    let types = &tensors["bert.embeddings.token_type_embeddings.weight"];
+    let positions = &tensors["bert.embeddings.position_embeddings.weight"];
+    language.insert(
+        "position_embd.weight".into(),
+        positions.broadcast_add(&types.narrow(0, 0, 1)?)?,
+    );
+    for name in VOICES {
+        let bytes = std::fs::read(checkpoint.join("voices").join(format!("{name}.bin")))?;
+        let values = bytes.as_chunks::<4>().0.iter();
+        let values = values.map(|b| f32::from_le_bytes(*b));
+        let rows = Tensor::from_vec(values.collect(), (VOICE_ROWS, VOICE_DIM), &Device::Cpu)?;
+        rest.insert(format!("voice.{name}"), rows);
+    }
+
+    let mut vocabulary = (0..tokens)
+        .map(|i| (format!("[UNUSED_{i}]"), UNUSED))
+        .collect::<Vec<_>>();
+    vocabulary[0] = ("[PAD]".into(), llama_cpp::CONTROL);
+    for (token, &id) in &cfg.vocab {
+        vocabulary[id as usize] = (token.clone(), NORMAL);
+    }
+    let mut metadata = vec![
+        text("general.architecture", "kokoro"),
+        text("general.type", "model"),
+    ];
+    for (key, value) in [
+        ("embedding_length", cfg.plbert.hidden_size),
+        ("attention.head_count", cfg.plbert.num_attention_heads),
+        ("feed_forward_length", cfg.plbert.intermediate_size),
+        ("context_length", cfg.plbert.max_position_embeddings),
+        ("block_count", cfg.plbert.num_hidden_layers),
+    ] {
+        metadata.push(number(&format!("kokoro.{key}"), value));
+    }
+    metadata.extend(llama_cpp::vocabulary(vocabulary, Vec::new()));
+    let clip = vec![
+        text("general.architecture", "clip"),
+        text("general.type", "mmproj"),
+        text("clip.gen.audio.projector_type", "kokoro"),
+        number("clip.gen.audio.embedding_length", cfg.hidden_dim),
+        number("clip.gen.audio.block_count", cfg.n_layer),
+    ];
+    Ok([
+        llama_cpp::write(&dir.join("tiny-F32.gguf"), &metadata, &language)?,
+        llama_cpp::write(&dir.join("mmproj-tiny-F32.gguf"), &clip, &rest)?,
+    ])
 }

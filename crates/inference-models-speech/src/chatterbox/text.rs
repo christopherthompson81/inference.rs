@@ -8,7 +8,7 @@ use unicode_normalization::UnicodeNormalization;
 use super::{Cangjie, Edition, kana, spelled};
 
 const NOTHING_TO_SAY: &str = "You need to add some text for me to talk.";
-const SPACE: &str = "[SPACE]";
+pub(super) const SPACE: &str = "[SPACE]";
 // control tokens that are neither a language, a sound nor a space, without their brackets
 const STRUCTURE: [&str; 8] = [
     "STOP",

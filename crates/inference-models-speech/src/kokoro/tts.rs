@@ -9,6 +9,7 @@ use super::chunker::chunk_for_synthesis;
 use super::g2p;
 use super::gguf::{GGUF_EXTENSION, read_kokoro_gguf};
 use super::{KokoroConfig, KokoroModel, SAMPLE_RATE, SourceNoise, VoicePack, pth_var_builder};
+use crate::gguf_layout::Found;
 use crate::{
     OptionUse, SpeechCapabilities, SpeechGenerationOutput, SpeechOptions, SpokenWord,
     capabilities::names,
@@ -47,6 +48,12 @@ impl KokoroTts {
             pth_var_builder(weights, device)?
         };
         Self::load_with(config, vb, voices)
+    }
+
+    /// From a conversion's files, told by their layout.
+    pub fn load_layout(found: &Found, device: &Device) -> anyhow::Result<Self> {
+        let gguf = super::llama_cpp::read(found, device)?;
+        Ok(Self::new(&gguf.config, gguf.weights, gguf.voices)?)
     }
 
     /// `config` and the `voices` packs over weights `vb` reads under the release's names, in F32.

@@ -787,6 +787,13 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
     }
 
     if artifacts.contents.is_none()
+        && let Some((tp, found)) = super::speech::local_layout(model_id)?
+    {
+        info!("Detected {}; routing as {tp:?}.", found.layout.name);
+        return Ok(Detected::Speech(tp));
+    }
+
+    if artifacts.contents.is_none()
         && super::speech::is_chatterbox_gguf(model_id, &artifacts.repo_files)
     {
         return Err(super::speech::chatterbox_gguf_refusal(model_id));

@@ -1106,6 +1106,13 @@ inference serve -m /path/to/kokoro-82m-multilingual-q8_0.gguf
 Pass the file, or a directory holding just that GGUF; the auto loader recognizes it. Its matrices are Q8_0 and its
 convolutions BF16, so its audio differs measurably from the full-precision release, though not in kind.
 
+llama.cpp's pair loads from a folder with both files, voices included:
+
+```bash
+hf download ggml-org/Kokoro-82M-GGUF Kokoro-82M-F32.gguf mmproj-Kokoro-82M-F16.gguf --local-dir kokoro
+inference serve -m kokoro
+```
+
 Kokoro reads plain text: `input` is phonemized by
 [vernacula-phonemizer](https://github.com/christopherthompson81/vernacula-phonemizer) in the language the
 voice's first letter names (`a`: American English, `b`: British English, `e` Spanish, `f` French,
@@ -1545,8 +1552,18 @@ inference serve -m audio-cpp/audio.cpp-gguf/Chatterbox-GGUF/chatterbox-q8_0.gguf
 Chatterbox's holds the English T3 and two multilingual ones. As with the original repository, English loads by default; append
 `/t3_mtl23ls_v3.safetensors` or `/t3_mtl23ls_v2.safetensors` to the model for the others. T3 runs quantized as stored and the rest
 in F32. Turbo's holds the built-in voice and nothing that hears a clip, so it refuses `reference_audio`. The watermark's network
-is in neither, and downloads (or loads from beside the GGUF) as above. The GGUF conversions others publish share no layout, and
-are refused.
+is in neither, and downloads (or loads from beside the GGUF) as above. The conversions others publish
+are in layouts of their own, and are refused.
+
+llama.cpp's pairs of the multilingual v3 and of Turbo load from a folder with both files, the text model and its `mmproj`:
+
+```bash
+hf download ggml-org/chatterbox-GGUF chatterbox-Q8_0.gguf mmproj-chatterbox-F16.gguf --local-dir chatterbox
+inference serve -m chatterbox
+```
+
+(`ggml-org/chatterbox-turbo-GGUF` for Turbo.) They hold what hears a clip, so both take `reference_audio`. When the folder has
+several text models, name the file to use. For Chinese, put `Cangjie5_TC.json` of `ResembleAI/chatterbox` beside them.
 
 ## VoxCPM2: text to speech with voice cloning
 

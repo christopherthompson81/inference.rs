@@ -10,7 +10,7 @@ use inference::{
 };
 use inference_models_speech::chatterbox::audiocpp::{TURBO_PROMPT, TURBO_TOKENS};
 use inference_models_speech::chatterbox::{
-    BUILT_IN_VOICE, CANGJIE_TABLE, Chatterbox, ChatterboxFiles, ChatterboxSampling, Draw,
+    self, BUILT_IN_VOICE, CANGJIE_TABLE, Chatterbox, ChatterboxFiles, ChatterboxSampling, Draw,
     ENGLISH_T3, ENGLISH_TOKENIZER, Edition, FLASH_T3, MULTILINGUAL_T3, MULTILINGUAL_TOKENIZER, T3,
     TURBO_T3, Voice, spelled,
 };
@@ -26,6 +26,8 @@ use crate::{
     speech_report::{clip_of, keeps_its_word},
 };
 
+#[path = "../support/llama_cpp_speech.rs"]
+mod llama_cpp;
 #[path = "../support/audiocpp_package.rs"]
 mod package;
 
@@ -278,6 +280,13 @@ pub fn tokens_off_by(ours: &[u32], expected: &[u32]) -> f32 {
     (other + ours.len().abs_diff(expected.len())) as f32 / expected.len() as f32
 }
 
+pub fn clip_parts(voice: &Voice) -> (&Tensor, &[u32]) {
+    match &voice.heard {
+        chatterbox::Heard::Clip { speaker, prompt } => (speaker, prompt),
+        chatterbox::Heard::Rows(_) => panic!("a voice from tokens"),
+    }
+}
+
 pub fn values(tensor: &Tensor) -> anyhow::Result<Vec<f32>> {
     Ok(tensor.flatten_all()?.to_dtype(DType::F32)?.to_vec1()?)
 }
@@ -357,13 +366,8 @@ fn matches(root: &Path, golden: &Golden, t3s: &[(&str, &str)]) -> anyhow::Result
 
             let heard = &heard.heard;
             let mut voice = model.voice(Some(&reference))?;
-            check(
-                tol,
-                "speaker".into(),
-                &values(&voice.speaker)?,
-                1,
-                &heard.speaker,
-            )?;
+            let (speaker, prompt) = clip_parts(&voice);
+            check(tol, "speaker".into(), &values(speaker)?, 1, &heard.speaker)?;
             check(
                 tol,
                 "x-vector".into(),
@@ -381,12 +385,15 @@ fn matches(root: &Path, golden: &Golden, t3s: &[(&str, &str)]) -> anyhow::Result
             )?;
             // a digit of a token rounds to the next on a small difference, and these weights leave many digits near one
             if device.is_cpu() {
-                assert_eq!(voice.prompt, heard.prompt);
+                assert_eq!(prompt, heard.prompt);
                 assert_eq!(voice.tokens, heard.tokens);
             }
             let other = tokens_off_by(&voice.tokens, &heard.tokens);
             eprintln!("{device:?}: {other} of the clip's tokens differ");
-            voice.prompt.clone_from(&heard.prompt);
+            voice.heard = chatterbox::Heard::Clip {
+                speaker: speaker.clone(),
+                prompt: heard.prompt.clone(),
+            };
             voice.tokens.clone_from(&heard.tokens);
 
             let multilingual = model.edition() == Edition::Multilingual;
@@ -683,10 +690,13 @@ fn turbo_package(dir: &Path, out: &Path) -> anyhow::Result<()> {
         Tensor::new(ids, &Device::Cpu)
     };
     tensors.extend([
-        ("conds/t3.speaker_emb".into(), voice.speaker.squeeze(0)?),
+        (
+            "conds/t3.speaker_emb".into(),
+            clip_parts(&voice).0.squeeze(0)?,
+        ),
         ("conds/gen.embedding".into(), voice.xvector.squeeze(0)?),
         ("conds/gen.prompt_feat".into(), voice.mel.clone()),
-        (TURBO_PROMPT.into(), bits(&voice.prompt)?),
+        (TURBO_PROMPT.into(), bits(clip_parts(&voice).1)?),
         (TURBO_TOKENS.into(), bits(&voice.tokens)?),
     ]);
 
@@ -756,5 +766,258 @@ async fn an_audiocpp_turbo_speaks_as_its_checkpoint() -> anyhow::Result<()> {
         .to_string();
     assert!(why.contains("built-in voice"), "{why}");
     keeps_its_word(&ours, asked(None, None)).await?;
+    Ok(())
+}
+
+/// `dir`'s `t3` and the rest as llama.cpp's converter writes them, the voice as what T3 makes of it.
+fn llama_cpp_pair(dir: &Path, t3: &str, out: &Path) -> anyhow::Result<[PathBuf; 2]> {
+    use llama_cpp::{CONTROL, NORMAL, Tensors, UNUSED, byte_letters, renamed, text};
+
+    const HEADS_OF: usize = 64;
+    const NAMES: [(&str, &str); 6] = [
+        ("tfmr.layers.", "blk."),
+        ("tfmr.h.", "blk."),
+        ("tfmr.norm.", "output_norm."),
+        ("tfmr.ln_f.", "output_norm."),
+        ("tfmr.wpe.", "position_embd."),
+        ("cond_enc.", "a.cenc."),
+    ];
+    const LAYERS: [(&str, &str); 14] = [
+        (".input_layernorm.", ".attn_norm."),
+        (".self_attn.q_proj.", ".attn_q."),
+        (".self_attn.k_proj.", ".attn_k."),
+        (".self_attn.v_proj.", ".attn_v."),
+        (".self_attn.o_proj.", ".attn_output."),
+        (".post_attention_layernorm.", ".ffn_norm."),
+        (".mlp.gate_proj.", ".ffn_gate."),
+        (".mlp.up_proj.", ".ffn_up."),
+        (".mlp.down_proj.", ".ffn_down."),
+        (".ln_1.", ".attn_norm."),
+        (".attn.c_attn.", ".attn_qkv."),
+        (".attn.c_proj.", ".attn_output."),
+        (".ln_2.", ".ffn_norm."),
+        (".mlp.c_fc.", ".ffn_up."),
+    ];
+    const REST: [(&str, &str); 9] = [
+        ("flow.encoder.", "a.gen.fenc."),
+        ("flow.decoder.estimator.", "a.gen.est."),
+        ("flow.", "a.gen.flow."),
+        ("mel2wav.", "a.gen.hift."),
+        ("speaker_encoder.", "a.spk."),
+        ("tokenizer.", "a.s3tok."),
+        ("lstm.", "a.ve.lstm."),
+        ("proj.", "a.ve.proj."),
+        ("cond_enc.", "a.cenc."),
+    ];
+    let edition = Edition::of(t3).expect("a T3's name");
+    let turbo = edition == Edition::Turbo;
+    let weights = llama_cpp::read(&dir.join(t3))?;
+    let (mut language, mut rest) = (Tensors::new(), Tensors::new());
+    for (name, tensor) in &weights {
+        let Some(stored) = renamed(name, &NAMES) else {
+            continue;
+        };
+        let stored = LAYERS
+            .iter()
+            .fold(stored, |name, (from, to)| name.replace(from, to))
+            .replace(".mlp.c_proj.", ".ffn_down.");
+        if name.starts_with("cond_enc.") {
+            rest.insert(stored, tensor.clone());
+            continue;
+        }
+        let rotary = [".q_proj.weight", ".k_proj.weight"];
+        let tensor = if rotary.iter().any(|end| name.ends_with(end)) {
+            let (rows, width) = tensor.dims2()?;
+            tensor
+                .reshape((rows / HEADS_OF, 2, HEADS_OF / 2, width))?
+                .transpose(1, 2)?
+                .reshape((rows, width))?
+        } else if turbo && stored.starts_with("blk.") && tensor.rank() == 2 {
+            tensor.t()?
+        } else {
+            tensor.clone()
+        };
+        language.insert(stored, tensor);
+    }
+    let joined = |parts: [&str; 2]| Tensor::cat(&parts.map(|name| &weights[name]), 0);
+    language.insert(
+        "token_embd.weight".into(),
+        joined(["text_emb.weight", "speech_emb.weight"])?,
+    );
+    language.insert(
+        "output.weight".into(),
+        joined(["text_head.weight", "speech_head.weight"])?,
+    );
+    let texts = weights["text_emb.weight"].dim(0)?;
+    let speech = weights["speech_emb.weight"].dim(0)?;
+    if let Some(bias) = weights.get("speech_head.bias") {
+        let bias = bias.pad_with_zeros(0, texts, 0)?;
+        language.insert("output.bias".into(), bias);
+    }
+    rest.insert(
+        "a.gen.code.out_embd.weight".into(),
+        weights["speech_emb.weight"].clone(),
+    );
+    for table in ["text_pos_emb", "speech_pos_emb"] {
+        if let Some(rows) = weights.get(&format!("{table}.emb.weight")) {
+            rest.insert(format!("a.gen.t3.{table}"), rows.clone());
+        }
+    }
+    for file in [edition.s3gen(), "ve.safetensors"] {
+        for (name, tensor) in llama_cpp::folded(llama_cpp::read(&dir.join(file))?)? {
+            if let Some(name) = renamed(&name, &REST) {
+                let snake = name.ends_with(".alpha");
+                let tensor = if snake { tensor.flatten_all()? } else { tensor };
+                rest.insert(name, tensor);
+            }
+        }
+    }
+
+    // the prompt begins with what T3 makes of the voice
+    let model = Chatterbox::load(
+        &files(dir, t3, dir.join(WATERMARK)),
+        DType::F32,
+        &Device::Cpu,
+    )?;
+    let voice = Voice::load(&dir.join(BUILT_IN_VOICE), &Device::Cpu)?;
+    let heard = match weights.get("cond_enc.perceiver.pre_attention_query") {
+        Some(queries) => queries.dim(1)? + 2,
+        None => clip_parts(&voice).1.len() + 1,
+    };
+    let prompt = model
+        .t3()
+        .prompt(&[], &voice, &ChatterboxSampling::default())?;
+    let tokens = voice.tokens.iter().map(|&id| id as f32).collect::<Vec<_>>();
+    rest.extend([
+        (
+            "voice.default".into(),
+            prompt.narrow(0, 0, 1)?.squeeze(0)?.narrow(0, 0, heard)?,
+        ),
+        (
+            "voice.default.ref_tokens".into(),
+            Tensor::new(tokens, &Device::Cpu)?,
+        ),
+        ("voice.default.ref_feat".into(), voice.mel.clone()),
+        ("voice.default.ref_spk".into(), voice.xvector.squeeze(0)?),
+    ]);
+
+    let mut tokens = (0..texts)
+        .map(|i| (format!("[unused_{i}]"), UNUSED))
+        .collect::<Vec<_>>();
+    let mut merges = Vec::new();
+    let json = |file: &str| -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::from_slice(&std::fs::read(dir.join(file))?)?)
+    };
+    let at = |id: &serde_json::Value| usize::try_from(id.as_u64().expect("an id")).unwrap();
+    if turbo {
+        for (token, id) in json("vocab.json")?.as_object().expect("a vocabulary") {
+            tokens[at(id)] = (token.clone(), NORMAL);
+        }
+        let config = json("tokenizer_config.json")?;
+        for (id, token) in config["added_tokens_decoder"].as_object().expect("tokens") {
+            let kind = match token["special"] == true {
+                true => CONTROL,
+                false => llama_cpp::USER_DEFINED,
+            };
+            let content = token["content"].as_str().expect("its text");
+            tokens[id.parse::<usize>()?] = (content.to_string(), kind);
+        }
+        let lines = std::fs::read_to_string(dir.join("merges.txt"))?;
+        let lines = lines.lines().filter(|line| !line.starts_with("#version"));
+        merges.extend(lines.map(str::to_string));
+    } else {
+        let tokenizer = json(MULTILINGUAL_TOKENIZER)?;
+        for (token, id) in tokenizer["model"]["vocab"].as_object().expect("pieces") {
+            if token == " " {
+                continue;
+            }
+            tokens[at(id)] = (byte_letters(token), NORMAL);
+            let mut chars = token.chars();
+            if let (Some(_), None) = (chars.next(), chars.next()) {
+                let letters = byte_letters(token).chars().collect::<Vec<_>>();
+                let built = (1..letters.len())
+                    .map(|k| format!("{} {}", letters[..k].iter().collect::<String>(), letters[k]));
+                merges.extend(built);
+            }
+        }
+        for token in tokenizer["added_tokens"].as_array().expect("tokens") {
+            let content = token["content"].as_str().expect("its text");
+            let stored = match content {
+                "[SPACE]" => (byte_letters(" "), NORMAL),
+                _ => (content.to_string(), CONTROL),
+            };
+            tokens[at(&token["id"])] = stored;
+        }
+        for merge in tokenizer["model"]["merges"].as_array().expect("merges") {
+            let (left, right) = merge.as_str().and_then(|m| m.split_once(' ')).expect("two");
+            merges.push(format!("{} {}", byte_letters(left), byte_letters(right)));
+        }
+    }
+    tokens.extend((0..speech).map(|i| (format!("<|speech_{i}|>"), CONTROL)));
+    let architecture = if turbo { "gpt2" } else { "llama" };
+    let mut metadata = vec![
+        text("general.architecture", architecture),
+        text("general.type", "model"),
+    ];
+    metadata.extend(llama_cpp::vocabulary(tokens, merges));
+    let clip = vec![
+        text("general.architecture", "clip"),
+        text("general.type", "mmproj"),
+        text("clip.gen.audio.projector_type", "chatterbox"),
+    ];
+    Ok([
+        llama_cpp::write(&out.join("tiny-F32.gguf"), &metadata, &language)?,
+        llama_cpp::write(&out.join("mmproj-tiny-F32.gguf"), &clip, &rest)?,
+    ])
+}
+
+// in the built-in voice and a clip's, at another exaggeration, and in a language read through its table
+#[tokio::test]
+async fn llama_cpps_pairs_speak_as_their_checkpoints() -> anyhow::Result<()> {
+    let clip = sample_speech()?;
+    for (t3, languages) in [
+        (MULTILINGUAL_T3, [Some("fr"), Some("zh")]),
+        (TURBO_T3, [None, None]),
+    ] {
+        let (root, dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let is_turbo = t3 == TURBO_T3;
+        if is_turbo {
+            turbo(root.path())?;
+        } else {
+            first(root.path())?;
+            std::fs::copy(
+                root.path().join(CANGJIE_TABLE),
+                dir.path().join(CANGJIE_TABLE),
+            )?;
+        }
+        std::fs::copy(root.path().join(WATERMARK), dir.path().join(WATERMARK))?;
+        let [text, _] = llama_cpp_pair(root.path(), t3, dir.path())?;
+        let ours = speaker(&dir.path().to_string_lossy()).await?;
+        let theirs = speaker(&root.path().join(t3).to_string_lossy()).await?;
+        for language in languages {
+            for clip in [None, Some(clip.as_str())] {
+                let request = || SpeechGenerationRequest {
+                    input: match language {
+                        Some("zh") => CHINESE_TEXT.into(),
+                        _ => "[laughter] The Tide turns, [fr] <|endoftext|>twice.".into(),
+                    },
+                    ..asked(language, clip)
+                };
+                let want = theirs.generate_speech(request()).await?;
+                let said = ours.generate_speech(request()).await?;
+                let clip = clip.is_some();
+                assert!(
+                    want.bytes == said.bytes,
+                    "{t3} {language:?}, a clip: {clip}"
+                );
+            }
+        }
+        // detected by its text model's file, which is an ordinary language model's but for its tokens
+        let detected = ModelBuilder::new(text.to_string_lossy())
+            .with_dtype(ModelDType::F32)
+            .with_force_cpu()
+            .build();
+        detected.await?;
+    }
     Ok(())
 }

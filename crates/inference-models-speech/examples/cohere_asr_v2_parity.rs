@@ -4,9 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
-use inference_models_speech::cohere_asr_v2::{CohereAsrV2, files_in, projector_beside};
+use inference_models_speech::cohere_asr_v2::{CohereAsrV2, files_in};
+use inference_models_speech::gguf_layout;
 use inference_models_speech::{TimedText, TranscriptionOptions};
 use inference_tensor::{DType, Device};
 use serde_json::Value;
@@ -87,8 +88,8 @@ fn main() -> Result<()> {
     let model = if args.model.is_dir() {
         CohereAsrV2::load(&files_in(&args.model), &device, dtype)?
     } else {
-        let projector = projector_beside(&args.model);
-        CohereAsrV2::load_gguf(&args.model, projector.as_deref(), &device, dtype)?
+        let found = gguf_layout::find(&args.model)?.context("not a GGUF of the model")?;
+        CohereAsrV2::load_gguf(&found, &device, dtype)?
     };
     let samples: Value = serde_json::from_str(&std::fs::read_to_string(&args.samples)?)?;
     let dir = args.samples.parent().unwrap_or(Path::new("."));
