@@ -259,6 +259,8 @@ KORMo (`KORMoForCausalLM`, e.g. `KORMo-Team/KORMo-10B-base`) is Qwen2's decoder 
 
 openPangu Embedded (`PanguEmbeddedForCausalLM`, e.g. `FreedomIntelligence/openPangu-Embedded-1B-V1.1`) is Llama's decoder with biases in its attention. It loads through auto-detection, from safetensors or from llama.cpp's `pangu-embedded` GGUFs.
 
+The 1B model loses more than most to 16-bit rounding: in BF16, the default for its published files, a near tie can go to another token. `--dtype f32` gives what its reference does and is affordable at this size.
+
 Read its license before using it: it does not allow use in the European Union, and products based on the model must show "Powered by openPangu" and Huawei's trademark notice.
 
 ## Solar Open
