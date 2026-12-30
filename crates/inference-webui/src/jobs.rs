@@ -1,4 +1,4 @@
-//! The history of the UI's non-chat jobs (transcriptions, speech, images, documents): each job is a directory of a
+//! The history of the UI's non-chat jobs (transcriptions, speech, images, documents, ...): each job is a directory of a
 //! `job.json` record and the media it took and made, kept per owner like the chats.
 
 use std::path::{Path, PathBuf};
@@ -33,6 +33,7 @@ pub(crate) const JOB_KINDS: &[&str] = &[
     "images",
     "documents",
     "decisions",
+    "search",
 ];
 // what a job file may be, and the type it is served as; never markup or script, since it is served on the UI's origin
 const JOB_FILE_TYPES: &[(&str, &str)] = &[

@@ -490,6 +490,66 @@ export async function decide(body: string, signal?: AbortSignal): Promise<Decisi
   return response.json();
 }
 
+/** Which media an embeddings request to each loaded model may hold, by its id. */
+export const modelMedia = () =>
+  getJson<{ data: { id: string; modalities?: { input: string[] } }[] }>("v1/models").then(
+    (reply) =>
+      new Map(
+        reply.data.map(({ id, modalities }) => [
+          id,
+          { images: modalities?.input.includes("vision") ?? false, audio: modalities?.input.includes("audio") ?? false },
+        ]),
+      ),
+  );
+
+export type EmbeddingPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } }
+  | { type: "audio_url"; audio_url: { url: string } };
+
+/** A vector for each of `input`, in its order; `task` names one of the model's task adapters. */
+export async function embed(
+  request: { model: string; input: (string | EmbeddingPart[])[]; task?: string; truncate_sequence?: boolean },
+  signal?: AbortSignal,
+): Promise<{ vectors: number[][]; tokens: number }> {
+  const reply = await postJson<{ data: { embedding: number[]; index: number }[]; usage: { total_tokens: number } }>(
+    "v1/embeddings",
+    request,
+    signal,
+  );
+  const vectors: number[][] = [];
+  for (const { embedding, index } of reply.data) vectors[index] = embedding;
+  return { vectors, tokens: reply.usage.total_tokens };
+}
+
+/** Each document's relevance to the query, in the documents' order. */
+export async function rerank(
+  request: { model: string; query: string; documents: string[]; truncate_sequence?: boolean },
+  signal?: AbortSignal,
+): Promise<{ scores: number[]; tokens: number }> {
+  const reply = await postJson<{ results: { index: number; relevance_score: number }[]; usage: { total_tokens: number } }>(
+    "v1/rerank",
+    request,
+    signal,
+  );
+  const scores: number[] = [];
+  for (const { relevance_score, index } of reply.results) scores[index] = relevance_score;
+  return { scores, tokens: reply.usage.total_tokens };
+}
+
+const NOT_A_RERANKER = "model_not_a_reranker";
+
+/** Whether a loaded embedding model reranks, which only its answer to a request tells. */
+export async function reranks(model: string): Promise<boolean> {
+  try {
+    await rerank({ model, query: "a", documents: ["a"] });
+    return true;
+  } catch (e) {
+    if (e instanceof ApiError && e.code === NOT_A_RERANKER) return false;
+    throw e;
+  }
+}
+
 export type OptionUse = "unused" | "optional" | "required";
 
 /** What a loaded speech model takes, each field named for the request's. */

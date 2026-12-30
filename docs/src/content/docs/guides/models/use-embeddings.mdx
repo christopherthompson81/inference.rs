@@ -5,7 +5,7 @@ description: Generate dense vector representations of text with EmbeddingGemma, 
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-Embedding models map text to dense vectors for semantic search, reranking, clustering, and downstream retrieval. inference.rs serves embeddings through the standard OpenAI `POST /v1/embeddings` endpoint, so any tool that already targets that endpoint (LangChain, LlamaIndex, vector stores) works unchanged.
+Embedding models map text to dense vectors for semantic search, reranking, clustering, and downstream retrieval. To try one on your own texts, use the web UI's [Search tab](/guides/serve/with-web-ui/). inference.rs serves embeddings through the standard OpenAI `POST /v1/embeddings` endpoint, so any tool that already targets that endpoint (LangChain, LlamaIndex, vector stores) works unchanged.
 
 ## Loading an embedding model
 
@@ -231,6 +231,7 @@ curl http://localhost:1234/v1/embeddings \
 
 - `input` is always a list of items: one item of parts is `"input": [[...]]`. A content part outside an item's array is refused.
 - Neighbouring parts are joined with nothing between them, so put a space in the text where one belongs.
+- EmbeddingGemma 2's [prompts](#embeddinggemma-prompts) go before text only: send an image or a clip on its own without one.
 - Images and audio count toward `prompt_tokens` and the context length. An item holding them is refused when it is too long, even with `truncate_sequence`.
 - EmbeddingGemma 2 is the one embedding model here that reads images and audio. It resizes an image to at most 280 tokens, ignores its transparency, and hears the first 30 seconds of a clip. Other models refuse such an item; `video_url` and `file` parts are refused by all.
 - The Python, C# and C ABI calls take the same JSON, with media as `data:` URLs. They have no attachments beside the request, so `media://N` names nothing here.

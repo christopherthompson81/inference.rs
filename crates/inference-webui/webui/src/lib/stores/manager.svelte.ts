@@ -16,8 +16,12 @@ export interface Slot {
   visionGguf?: boolean;
   /** The KV context a load offers first, in place of the chat default. */
   defaultContext?: number;
-  /** Takes only models that answer decisions. */
+  /** Takes only models that answer decisions, or with false only ones that do not. */
   decision?: boolean;
+  /** Of the embedding models a server started with, takes only those that rerank, or with false only ones that do not. */
+  reranks?: boolean;
+  /** Offers the projector beside a GGUF, which `chat` does too. */
+  projector?: boolean;
   /** Offers a voice activity model to cut long recordings at their silences. */
   vad?: boolean;
   hint: string;
@@ -84,6 +88,23 @@ export const SLOTS = {
     // a long state fits, and d1 reads its whole prompt in one pass
     defaultContext: 32768,
     hint: "d1 (with its projector for pictures), laya, Kev or another decision model: a GGUF, directory or repo",
+  },
+  embedding: {
+    id: "embedding",
+    title: "Embedding model",
+    kinds: ["embedding"],
+    decision: false,
+    reranks: false,
+    projector: true,
+    hint: "EmbeddingGemma, Qwen3-Embedding, BGE, E5 or another: a GGUF, directory or repo",
+  },
+  reranker: {
+    id: "reranker",
+    title: "Reranker (optional)",
+    kinds: ["embedding"],
+    decision: false,
+    reranks: true,
+    hint: "A cross-encoder (bge-reranker) or a ColBERT model, not one that writes a vector a text",
   },
 } satisfies Record<string, Slot>;
 
@@ -246,6 +267,10 @@ class ManagerStore {
   served = $state<ManagedModel[]>([]);
   /** The served models that answer decisions, whatever their kind. */
   deciders = $state<string[]>([]);
+  /** Whether each served embedding model asked so far reranks, by `serving`. */
+  private rerankers = $state<Record<string, boolean>>({});
+  // each is asked once, even when the answer was an error, or every poll would ask again
+  private asked = new Set<string>();
   inventory = $state<Inventory | null>(null);
   inventoryError = $state<string | null>(null);
   scanning = $state(false);
@@ -353,7 +378,6 @@ class ManagerStore {
         if (form.mtpDrafter && form.mtpDraftIsq) request.mtp.draft_isq = form.mtpDraftIsq;
         if (form.mtpAutoDepth) request.mtp.auto_depth = true;
       }
-      if (form.mmproj) request.mmproj = form.mmproj;
       if (form.vision && this.entry(request.source)?.recipe_vision) request.vision = true;
       const cache = cacheType(form);
       if (cache) request.paged_cache_type = cache;
@@ -367,6 +391,7 @@ class ManagerStore {
       const vectors = spec.steer ? controlVectors(form) : null;
       if (vectors) request.control_vectors = vectors;
     }
+    if ((spec.chat || spec.projector) && form.mmproj) request.mmproj = form.mmproj;
     if (spec.vad) {
       const vad = form.vad ?? this.vads[0]?.path ?? "";
       if (vad) request.vad = vad;
@@ -399,8 +424,29 @@ class ManagerStore {
       (model) =>
         !slotIds.has(model.model_id) &&
         spec.kinds.includes(model.kind) &&
-        (!spec.decision || this.deciders.includes(model.model_id)),
+        (spec.decision === undefined || this.deciders.includes(model.model_id) === spec.decision) &&
+        (spec.reranks === undefined || (this.reranks(model) ?? false) === spec.reranks),
     );
+  }
+
+  /** Whether a served embedding model reranks; undefined until `learnRerankers` asked it. */
+  reranks(model: ManagedModel): boolean | undefined {
+    return this.rerankers[serving(model)];
+  }
+
+  /** Asks each loaded embedding model not asked before whether it reranks, as nothing the server lists says so. */
+  async learnRerankers() {
+    for (const model of this.served) {
+      const key = serving(model);
+      if (model.kind !== "embedding" || model.status !== "loaded" || this.deciders.includes(model.model_id)) continue;
+      if (this.asked.has(key)) continue;
+      this.asked.add(key);
+      try {
+        this.rerankers[key] = await manager.reranks(model.model_id);
+      } catch (e) {
+        console.error(`Failed to ask whether ${model.model_id} reranks:`, e);
+      }
+    }
   }
 
   /** The id a request to the slot's model names. */
@@ -505,6 +551,9 @@ class ManagerStore {
   }
 }
 
+/** What is served under a model's id, by name: the store lists the models anew at every poll. */
+export const serving = (model: ManagedModel) => `${model.model_id} ${model.source} ${model.projector}`;
+
 // a kept load's steering as the form's fields: its first derived vector (the form makes one)
 function steerFields(vectors: manager.ControlVectors | undefined): Partial<SlotForm> {
   const derived = vectors?.derived?.[0];
@@ -524,7 +573,7 @@ function steerFields(vectors: manager.ControlVectors | undefined): Partial<SlotF
 /** Whether `slot` can load `model`. */
 export function fits(slot: SlotId, model: InventoryModel): boolean {
   const spec: Slot = SLOTS[slot];
-  if (model.kind == null || (spec.decision && !model.decision)) return false;
+  if (model.kind == null || (spec.decision !== undefined && model.decision !== spec.decision)) return false;
   if (spec.kinds.includes(model.kind)) return true;
   return spec.visionGguf === true && model.kind === "text" && model.projectors.length > 0;
 }
