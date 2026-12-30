@@ -307,6 +307,7 @@ mod tests {
     use inference_tensor::{DType, Device, Result, Tensor, WithDType};
 
     use crate::attention::SdpaParams;
+    use crate::cuda::qsa::tests::{CacheRows, attends_over_the_kept_cells};
     use crate::cuda::qsa::{
         QSA_PADDED_ROW, qsa_cells_width, qsa_decode_plan, qsa_gather_cells, qsa_select_cells,
     };
@@ -578,106 +579,19 @@ mod tests {
         Ok(())
     }
 
-    // `PagedAttention::attend_gathered` against softmax attention over each row's cells, on the CPU in f32
     fn gathered_attention_matches_attention_over_the_kept_cells() -> Result<()> {
-        const TOKENS: usize = 90;
-        const BLOCK: usize = 32;
-        const PAGES: usize = 4;
-        const HEADS: usize = 4;
-        const KV_HEADS: usize = 2;
-        const ROWS: usize = 3;
-        const WIDTH: usize = 35;
-        const KEPT: [u32; ROWS] = [35, 1, 20];
-        let metal = Device::new_metal(0)?;
-        // 32 is a head size the paged kernel does not take
-        for (d, dtype, cache_dtype, tolerance) in [
-            (64, DType::F32, DType::F32, 1e-5),
-            (32, DType::F32, DType::F32, 1e-5),
-            (128, DType::F16, DType::F16, 5e-3),
-            (256, DType::BF16, DType::BF16, 4e-2),
-            // Metal's FP8 encoder flushes some values up to 2^-6 to 0
-            (64, DType::F32, DType::F8E4M3, 2e-2),
-        ] {
-            let random = |shape: &[usize]| Tensor::randn(0f32, 1., shape, &Device::Cpu);
-            let (k, v) = (
-                random(&[1, KV_HEADS, TOKENS, d])?,
-                random(&[1, KV_HEADS, TOKENS, d])?,
-            );
-            let q = random(&[ROWS, HEADS, 1, d])?;
-            let cells = (0..ROWS * WIDTH)
-                .map(|i| scatter(i, TOKENS) as u32)
-                .collect::<Vec<_>>();
-            let cells = Tensor::from_vec(cells, (ROWS, WIDTH), &Device::Cpu)?;
-            let params = SdpaParams {
-                n_kv_groups: HEADS / KV_HEADS,
-                softmax_scale: 1.0 / (d as f32).sqrt(),
-                softcap: None,
-                sliding_window: None,
-                sinks: None,
-                chunk: None,
-            };
-
-            // what the cache holds
-            let stored = |t: &Tensor| t.to_dtype(cache_dtype)?.to_dtype(DType::F32);
-            let (k_stored, v_stored) = (stored(&k)?, stored(&v)?);
-            // the tokens lie in pages 2, 0 and 3
-            let table = [2u32, 0, 3];
-            let slots = (0..TOKENS)
-                .map(|t| i64::from(table[t / BLOCK]) * BLOCK as i64 + (t % BLOCK) as i64)
-                .collect::<Vec<_>>();
-            let x = 16 / cache_dtype.size_in_bytes();
-            let key_cache = Tensor::zeros((PAGES, KV_HEADS, d / x, BLOCK, x), cache_dtype, &metal)?;
-            let value_cache = Tensor::zeros((PAGES, KV_HEADS, d, BLOCK), cache_dtype, &metal)?;
-            let attention = PagedAttention::new(&metal)?;
-            let on_metal = |t: &Tensor| t.to_device(&metal)?.to_dtype(dtype);
-            attention.write_rows(
-                &on_metal(&k)?,
-                &on_metal(&v)?,
-                &key_cache,
-                &value_cache,
-                &Tensor::new(slots.as_slice(), &metal)?,
-            )?;
-            let pages = WIDTH.div_ceil(BLOCK);
-            let got = attention
-                .attend_gathered(GatheredAttention {
-                    query: &on_metal(&q)?,
-                    cells: &cells.to_device(&metal)?,
-                    kept: &Tensor::new(&KEPT, &metal)?,
-                    block_table: &Tensor::new(&[table; ROWS], &metal)?,
-                    compact_table: &Tensor::arange(0u32, (ROWS * pages) as u32, &metal)?
-                        .reshape((ROWS, pages))?,
-                    key_cache: &key_cache,
-                    value_cache: &value_cache,
-                    sdpa_params: &params,
-                    shared_rows: false,
-                })?
-                .to_dtype(DType::F32)?
-                .to_device(&Device::Cpu)?;
-            assert_eq!(got.dims(), [ROWS, HEADS, 1, d]);
-            for (row, &kept) in KEPT.iter().enumerate() {
-                let kept = cells.get(row)?.narrow(0, 0, kept as usize)?;
-                for head in 0..HEADS {
-                    let of = |t: &Tensor| {
-                        t.get(0)?
-                            .get(head / params.n_kv_groups)?
-                            .index_select(&kept, 0)
-                    };
-                    let scores = (q.get(row)?.get(head)?.matmul(&of(&k_stored)?.t()?)?
-                        * f64::from(params.softmax_scale))?;
-                    let want =
-                        inference_tensor::nn::ops::softmax(&scores, 1)?.matmul(&of(&v_stored)?)?;
-                    let error = (got.get(row)?.get(head)? - want)?
-                        .abs()?
-                        .max_all()?
-                        .to_scalar::<f32>()?;
-                    assert!(
-                        error <= tolerance,
-                        "heads of {d}, {dtype:?} over {cache_dtype:?}: row {row} head {head} is {error} off"
-                    );
-                }
-            }
-        }
-        Ok(())
+        attends_over_the_kept_cells(
+            &Device::new_metal(0)?,
+            &[
+                (64, DType::F32, CacheRows::Standard(DType::F32), 1e-5),
+                // a head size the paged kernel does not take
+                (32, DType::F32, CacheRows::Standard(DType::F32), 1e-5),
+                (128, DType::F16, CacheRows::Standard(DType::F16), 5e-3),
+                (256, DType::BF16, CacheRows::Standard(DType::BF16), 4e-2),
+                // Metal's FP8 encoder flushes some values up to 2^-6 to 0
+                (64, DType::F32, CacheRows::Standard(DType::F8E4M3), 2e-2),
+            ],
+        )
     }
 
     // the selection against the CPU's, and with its attention against attention over every key

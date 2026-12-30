@@ -1104,9 +1104,12 @@ pub fn qsa_scores(
 
 #[cfg(test)]
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use inference_tensor::Device;
+    use crate::attention::SdpaParams;
+    use crate::paged_attention::{GatheredAttention, PagedAttention};
+    use inference_paged_attn::kv_quant;
+    use inference_tensor::{Device, WithDType};
 
     const RATIO: usize = 4;
     const K: usize = 3;
@@ -1548,32 +1551,211 @@ mod tests {
 
     #[test]
     fn gathered_cells_read_their_paged_rows() -> Result<()> {
-        let row = 3;
-        let (cache, table, cells) = gather_inputs(row, &Device::Cpu)?;
-        let out = qsa_gather_cells(&cache, &table, &cells, OUT_PAGES)?;
-        assert_eq!(out.dims4()?, (2 * OUT_PAGES, HEADS, BLOCK, row));
-        let table = table.to_vec2::<u32>()?;
-        let cells = cells.to_vec2::<u32>()?;
-        for r in 0..2 {
-            for slot in 0..OUT_PAGES * BLOCK {
-                let position = cells[r][if slot < WIDTH { slot } else { 0 }] as usize;
-                let page = table[r][position / BLOCK] as usize;
-                for h in 0..HEADS {
-                    let got = out
-                        .get(r * OUT_PAGES + slot / BLOCK)?
-                        .get(h)?
-                        .get(slot % BLOCK)?
-                        .to_vec1::<f32>()?;
-                    let want = cache
-                        .get(page)?
-                        .get(h)?
-                        .get(position % BLOCK)?
-                        .to_vec1::<f32>()?;
-                    assert_eq!(got, want, "row {r} slot {slot} head {h}");
+        fn check<T: WithDType>(cell: &[usize], value: impl Fn(usize) -> T) -> Result<()> {
+            // `[pages, heads, block, row]`, or `[pages, heads, parts, block, run]`
+            let (parts, run) = cell.split_at(cell.len() - 1);
+            let dims = [&[PAGES + 1, HEADS], parts, &[BLOCK], run].concat();
+            let count = dims.iter().product::<usize>();
+            // past a first page, as a view of a pool starts
+            let cache = Tensor::from_vec((0..count).map(value).collect(), dims, &Device::Cpu)?
+                .narrow(0, 1, PAGES)?;
+            let (_, table, cells) = gather_inputs(1, &Device::Cpu)?;
+            let out = qsa_gather_cells(&cache, &table, &cells, OUT_PAGES)?;
+            assert_eq!(out.dims()[0], 2 * OUT_PAGES);
+            assert_eq!(out.dims()[1..], cache.dims()[1..]);
+            let of = |t: &Tensor, page: usize, cell: usize| -> Result<Vec<T>> {
+                t.get(page)?
+                    .narrow(t.rank() - 3, cell, 1)?
+                    .flatten_all()?
+                    .to_vec1()
+            };
+            let (table, cells) = (table.to_vec2::<u32>()?, cells.to_vec2::<u32>()?);
+            for r in 0..2 {
+                for slot in 0..OUT_PAGES * BLOCK {
+                    let position = cells[r][if slot < WIDTH { slot } else { 0 }] as usize;
+                    let page = table[r][position / BLOCK] as usize;
+                    assert!(
+                        of(&out, r * OUT_PAGES + slot / BLOCK, slot % BLOCK)?
+                            == of(&cache, page, position % BLOCK)?,
+                        "{cell:?} {:?}: row {r} slot {slot}",
+                        T::DTYPE
+                    );
+                }
+            }
+            Ok(())
+        }
+        // whole rows: floats, then a quantized cache's bytes and an NVFP4 one's units
+        check(&[3], |i| i as f32)?;
+        check(&[3], |i| i as u8)?;
+        check(&[5], |i| i as i16)?;
+        // vLLM's layout: keys, then values
+        check(&[3, 4], |i| i as f32)?;
+        check(&[3, 8], |i| half::f16::from_bits(i as u16))?;
+        check(&[3, 8], |i| half::bf16::from_bits(i as u16))?;
+        check(&[6, 1], |i| i as f32)?;
+        check(&[6, 1], |i| half::f16::from_bits(i as u16))?;
+        check(&[6, 1], |i| half::bf16::from_bits(i as u16))
+    }
+
+    /// How a paged cache holds a cell: vLLM's split keys and values, or whole rows of floats or codes.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum CacheRows {
+        Standard(DType),
+        Floats(DType),
+        Quant(u32),
+        Nvfp4,
+    }
+
+    impl CacheRows {
+        // the K and V caches, zeroed
+        fn zeros(
+            self,
+            (pages, heads, block, d): (usize, usize, usize, usize),
+            device: &Device,
+        ) -> Result<(Tensor, Tensor)> {
+            let (row, dtype) = match self {
+                Self::Standard(dtype) => {
+                    let run = 16 / dtype.size_in_bytes();
+                    return Ok((
+                        Tensor::zeros((pages, heads, d / run, block, run), dtype, device)?,
+                        Tensor::zeros((pages, heads, d, block), dtype, device)?,
+                    ));
+                }
+                Self::Floats(dtype) => (d, dtype),
+                Self::Quant(bits) => (kv_quant::row_bytes(d, bits), DType::U8),
+                Self::Nvfp4 => (
+                    kv_quant::nvfp4_row_bytes(d) / 2,
+                    kv_quant::NVFP4_CACHE_DTYPE,
+                ),
+            };
+            let rows = || Tensor::zeros((pages, heads, block, row), dtype, device);
+            Ok((rows()?, rows()?))
+        }
+
+        // what a float cache holds of `t`; a quantized one's error is in its tolerance
+        fn stored(self, t: &Tensor) -> Result<Tensor> {
+            match self {
+                Self::Standard(dtype) | Self::Floats(dtype) => {
+                    t.to_dtype(dtype)?.to_dtype(DType::F32)
+                }
+                Self::Quant(_) | Self::Nvfp4 => Ok(t.clone()),
+            }
+        }
+    }
+
+    /// `PagedAttention::attend_gathered` against softmax attention over each row's cells, on the CPU in f32: a case is
+    /// a head size, the activations' dtype, the cache and the tolerance.
+    pub(crate) fn attends_over_the_kept_cells(
+        device: &Device,
+        cases: &[(usize, DType, CacheRows, f32)],
+    ) -> Result<()> {
+        const TOKENS: usize = 90;
+        const BLOCK: usize = 32;
+        const PAGES: usize = 4;
+        const HEADS: usize = 4;
+        const KV_HEADS: usize = 2;
+        const ROWS: usize = 3;
+        const WIDTH: usize = 35;
+        const KEPT: [u32; ROWS] = [35, 1, 20];
+        for &(d, dtype, cache, tolerance) in cases {
+            let random = |shape: &[usize]| Tensor::randn(0f32, 1., shape, &Device::Cpu);
+            let (k, v) = (
+                random(&[1, KV_HEADS, TOKENS, d])?,
+                random(&[1, KV_HEADS, TOKENS, d])?,
+            );
+            let q = random(&[ROWS, HEADS, 1, d])?;
+            let cells = (0..ROWS * WIDTH)
+                .map(|i| (i * 2_654_435_761 % TOKENS) as u32)
+                .collect::<Vec<_>>();
+            let cells = Tensor::from_vec(cells, (ROWS, WIDTH), &Device::Cpu)?;
+            let params = SdpaParams {
+                n_kv_groups: HEADS / KV_HEADS,
+                softmax_scale: 1.0 / (d as f32).sqrt(),
+                softcap: None,
+                sliding_window: None,
+                sinks: None,
+                chunk: None,
+            };
+
+            // the tokens lie in pages 2, 0 and 3
+            let table = [2u32, 0, 3];
+            let slots = (0..TOKENS)
+                .map(|t| i64::from(table[t / BLOCK]) * BLOCK as i64 + (t % BLOCK) as i64)
+                .collect::<Vec<_>>();
+            let (key_cache, value_cache) = cache.zeros((PAGES, KV_HEADS, BLOCK, d), device)?;
+            let attention = PagedAttention::new(device)?;
+            let on_device = |t: &Tensor| t.to_device(device)?.to_dtype(dtype);
+            attention.write_rows(
+                &on_device(&k)?,
+                &on_device(&v)?,
+                &key_cache,
+                &value_cache,
+                &Tensor::new(slots.as_slice(), device)?,
+            )?;
+            let pages = WIDTH.div_ceil(BLOCK);
+            let got = attention
+                .attend_gathered(GatheredAttention {
+                    query: &on_device(&q)?,
+                    cells: &cells.to_device(device)?,
+                    kept: &Tensor::new(&KEPT, device)?,
+                    block_table: &Tensor::new(&[table; ROWS], device)?,
+                    compact_table: &Tensor::arange(0u32, (ROWS * pages) as u32, device)?
+                        .reshape((ROWS, pages))?,
+                    key_cache: &key_cache,
+                    value_cache: &value_cache,
+                    sdpa_params: &params,
+                    shared_rows: false,
+                })?
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?;
+            assert_eq!(got.dims(), [ROWS, HEADS, 1, d]);
+            let (k_stored, v_stored) = (cache.stored(&k)?, cache.stored(&v)?);
+            for (row, &kept) in KEPT.iter().enumerate() {
+                let kept = cells.get(row)?.narrow(0, 0, kept as usize)?;
+                for head in 0..HEADS {
+                    let of = |t: &Tensor| {
+                        t.get(0)?
+                            .get(head / params.n_kv_groups)?
+                            .index_select(&kept, 0)
+                    };
+                    let scores = (q.get(row)?.get(head)?.matmul(&of(&k_stored)?.t()?)?
+                        * f64::from(params.softmax_scale))?;
+                    let want =
+                        inference_tensor::nn::ops::softmax(&scores, 1)?.matmul(&of(&v_stored)?)?;
+                    let error = (got.get(row)?.get(head)? - want)?
+                        .abs()?
+                        .max_all()?
+                        .to_scalar::<f32>()?;
+                    assert!(
+                        error <= tolerance,
+                        "heads of {d}, {dtype:?} over {cache:?}: row {row} head {head} is {error} off"
+                    );
                 }
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn cpu_gathered_attention_matches_attention_over_the_kept_cells() -> Result<()> {
+        use CacheRows::{Floats, Nvfp4, Quant, Standard};
+        attends_over_the_kept_cells(
+            &Device::Cpu,
+            &[
+                (64, DType::F32, Floats(DType::F32), 1e-5),
+                (64, DType::F32, Floats(DType::F16), 2e-3),
+                (256, DType::F16, Floats(DType::F16), 2e-3),
+                (256, DType::BF16, Floats(DType::BF16), 2e-2),
+                (64, DType::F32, Standard(DType::F32), 1e-5),
+                (32, DType::F16, Standard(DType::F16), 2e-3),
+                (256, DType::BF16, Standard(DType::BF16), 2e-2),
+                (64, DType::F32, Quant(8), 0.05),
+                (256, DType::BF16, Quant(8), 0.05),
+                (64, DType::F32, Quant(4), 0.5),
+                (64, DType::F32, Nvfp4, 1.0),
+                (256, DType::BF16, Nvfp4, 1.0),
+            ],
+        )
     }
 
     #[cfg(feature = "cuda")]
