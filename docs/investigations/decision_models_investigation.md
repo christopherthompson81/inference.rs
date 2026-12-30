@@ -822,3 +822,45 @@ assumes no piece is longer than a chunk (32 tokens); a clip goes in whole, here 
 
 Implication: a bug of every model with images or clips, not of Clef: a medium that takes more tokens than the prompt's
 chunk could be refused in a type that has no in-place kernel (F32). The check now reads the lengths off the chunk plan.
+
+## Run 36 - 2026-12-30 15:36
+
+Question: does the published Clef 2 (Q4_K_M, BF16 projector) answer as llama.cpp does, with the documented command?
+
+Command: `scripts/decision_parity.py` on the pair with four texts, a drawing of a house and a picture of a note (ours on
+the 5080, experts partly on the host; llama.cpp on the CPU). Then the same requests to our F32 and to llama.cpp with
+`--no-repack`.
+
+Finding: the documented command did not start: the GGUF names no base model, so no config was found. It does with
+`--tok-model-id`. Token counts agree everywhere. The largest difference of any answer's value:
+
+| | default - llama.cpp | F32 - llama.cpp | default - F32 | llama.cpp - not repacked |
+|---|---|---|---|---|
+| short | 0.043 | 0.014 | 0.053 | 0.008 |
+| chat | 0.004 | 0.004 | 0.004 | 0.005 |
+| object | 0.019 | 0.021 | 0.010 | 0.040 |
+| long | 0.014 | 0.043 | 0.030 | 0.026 |
+| house | 0.225 | 0.042 | 0.195 | 0.090 |
+| note | 0.027 | 0.009 | 0.037 | 0.020 |
+
+"Photo" for the house: F32 0.593, default 0.411 (text 0.414), llama.cpp 0.635, not repacked 0.545.
+
+Implication: the images are read alike, since F32 is within 0.05 of llama.cpp. The house is a drawing that is neither a
+photo nor a page of text, and llama.cpp moves by 0.09 on it by itself; our default's rounding moves it by 0.2, more than
+that. Only this torn question shows it. A pair without a base model now gets its config from its own metadata.
+The documented command now starts, and its answers are within 0.04 of those with `--tok-model-id`.
+
+## Run 37 - 2026-12-30 15:50
+
+Question: why does the exact CPU (`INFERENCE_CPU_EXACT=1`) answer Run 36's requests with an internal error?
+
+Command: each request alone, then "long" (2115 tokens) with the refused check's values printed, on the exact and the
+ordinary CPU.
+
+Finding: only "long" fails: "QSA gather takes a contiguous paged cache", with room for 33 pages of 32 cells (1056) where a
+row keeps 2051. The ordinary CPU answers it. The exact CPU's cache is `(pages, heads, parts, block_size, run)`, and the
+page count was divided by `parts` (64) instead of the block size (32).
+
+Implication: a bug of Qwen4's sparse attention on the exact CPU, not of Clef: prompts past the indexer's budget (2048) fail.
+The tiny test's budget of 8 needs one page by either number, so it could not see it; it now also runs one that needs two.
+That test fails without the fix and passes with it, and the real model answers the long prompt on the exact CPU (300 s).

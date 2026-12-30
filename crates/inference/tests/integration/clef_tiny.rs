@@ -37,6 +37,7 @@ const GPU_TOL: f64 = 3e-2;
 // a picture that no size of the model's fits, each library's own resampling included
 const RESIZED_TOL: f64 = 1e-2;
 const IMAGE_FACTOR: u32 = 32;
+const PUBLISHED_MIN_PIXELS: u32 = 65_536;
 const UQFF_TOL: f64 = 1e-3;
 // shorter than the prompts
 const SHORT_CHUNK: usize = 32;
@@ -55,7 +56,7 @@ struct Case {
     probabilities: BTreeMap<String, Vec<f64>>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Debug, serde::Deserialize)]
 #[serde(untagged)]
 enum Medium {
     Picture((u32, u32)),
@@ -63,6 +64,11 @@ enum Medium {
 }
 
 impl Case {
+    fn has_small_picture(&self) -> bool {
+        let small = |medium: &Medium| matches!(medium, Medium::Picture((w, h)) if w * h < PUBLISHED_MIN_PIXELS);
+        self.media.iter().any(small)
+    }
+
     /// How far an answer to it may lie from the golden one where the others keep within `tol`.
     fn tolerance(&self, tol: f64) -> f64 {
         let fits = |size: u32| size.is_multiple_of(IMAGE_FACTOR);
@@ -217,6 +223,36 @@ async fn a_published_checkpoint_answers_as_llama_cpp() -> anyhow::Result<()> {
 #[tokio::test]
 async fn a_converted_pair_answers_as_llama_cpp() -> anyhow::Result<()> {
     answers_as_llama_cpp(true).await
+}
+
+// ggml-org's Clef 2 names no base model, so its config and its image processor's come from the files themselves
+#[tokio::test]
+async fn a_pair_needs_no_base_model() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    let mut wrong = Vec::new();
+    for (name, _, _) in MODELS {
+        let pair = tempfile::tempdir()?;
+        for file in [GGUF, MMPROJ] {
+            std::fs::copy(fixture(name).join(file), pair.path().join(file))?;
+        }
+        let builder = GgufModelBuilder::new(pair.path().to_string_lossy(), vec![GGUF])
+            .with_mmproj_files(vec![MMPROJ])
+            .with_dtype(ModelDType::F32);
+        let model = builder.with_force_cpu().build().await?;
+        // Clef Omni's projector has its pixel limits; the others get the published ones, and the fixtures' are lower
+        let limits_known = name == "clef_omni";
+        for case in &golden(name)?.cases {
+            if !limits_known && case.has_small_picture() {
+                continue;
+            }
+            let apart = farthest(&answers(&model, case).await?, &case.probabilities);
+            if apart > case.tolerance(CPU_TOL) {
+                wrong.push(format!("{name}, {:?} alone: off by {apart}", case.media));
+            }
+        }
+    }
+    anyhow::ensure!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
 }
 
 // how a server reads a long prompt: its K/V paged, and what the head reads gathered from chunk to chunk

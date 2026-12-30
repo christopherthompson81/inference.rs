@@ -1848,7 +1848,20 @@ impl GGUFLoader {
                 )
             }
         };
-        let config = if !paths.get_config_filename().as_os_str().is_empty() {
+        let config_missing = paths.get_config_filename().as_os_str().is_empty();
+        let mut synthesized_preprocessor = None;
+        let synthesized_config = match synthesized_config {
+            None if config_missing && self.model_id.is_none() && !has_own_tower => {
+                qwen_multimodal_bindings::synthesize_qwen35_vl_configs(&archive)?.map(
+                    |[config, preprocessor]| {
+                        synthesized_preprocessor = Some(preprocessor);
+                        config
+                    },
+                )
+            }
+            config => config,
+        };
+        let config = if !config_missing {
             inference_nn::loaders::encode_non_finite_floats(&fs::read_to_string(
                 paths.get_config_filename(),
             )?)
@@ -1956,7 +1969,8 @@ impl GGUFLoader {
             .get_preprocessor_config()
             .as_ref()
             .map(fs::read_to_string)
-            .transpose()?;
+            .transpose()?
+            .or(synthesized_preprocessor);
         let mut source_weight_files = paths.get_weight_filenames().to_vec();
         source_weight_files.extend_from_slice(mmproj_paths);
         source_weight_files.extend(speech_paths.into_iter().flatten());
@@ -2105,7 +2119,12 @@ impl GGUFLoader {
             }
         };
         let Some(inferred_model_id) = inferred_model_id else {
-            if config_missing {
+            let synthesized = projects(
+                &model_archive,
+                &projector_archives,
+                qwen_multimodal_bindings::needs_no_base_model,
+            );
+            if config_missing && !synthesized {
                 bail!(
                     "multimodal GGUF requires its original `config.json`, but the GGUF files do \
                      not identify one unambiguous Hugging Face base model; pass \
@@ -2391,6 +2410,18 @@ fn describes_own_config(
     model: &inference_quant::GgufArchive,
     projectors: &[inference_quant::GgufArchive],
 ) -> bool {
+    projects(model, projectors, |architecture, projector| {
+        multimodal_vision_registry::describes_own_config(architecture, projector)
+            || qwen_multimodal_bindings::describes_own_config(architecture, projector)
+    })
+}
+
+/// Whether `is` holds of the text model's architecture and a projector's type.
+fn projects(
+    model: &inference_quant::GgufArchive,
+    projectors: &[inference_quant::GgufArchive],
+    is: impl Fn(&str, &str) -> bool,
+) -> bool {
     let text = |archive: &inference_quant::GgufArchive, key: &str| match archive.metadata_value(key)
     {
         Some(inference_tensor::quantized::gguf_file::Value::String(value)) => Some(value.clone()),
@@ -2404,10 +2435,7 @@ fn describes_own_config(
         PROJECTOR_TYPE_KEYS
             .iter()
             .filter_map(|key| text(projector, key))
-            .any(|projector| {
-                multimodal_vision_registry::describes_own_config(&architecture, &projector)
-                    || qwen_multimodal_bindings::describes_own_config(&architecture, &projector)
-            })
+            .any(|projector| is(&architecture, &projector))
     })
 }
 
