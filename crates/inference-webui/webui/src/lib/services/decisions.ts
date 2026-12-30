@@ -1,5 +1,5 @@
 import type { DecisionAnswer, DecisionBox, DecisionCapabilities, QuestionType } from "./manager";
-import { blobOf, jobDataUrl, jobFileUrl, keptExtension, pngOf, type Job } from "./jobs";
+import { blobOf, jobDataUrl, jobFileUrl, keptExtension, pngOf, type Job, type JobFile } from "./jobs";
 import { isNull, list, parse, record, text, word, write, type Json } from "./orderedJson";
 import { hash } from "./voiceClip";
 
@@ -227,8 +227,8 @@ function questionJson(question: Question, takes: DecisionCapabilities | null): J
   return record(fields);
 }
 
-/** The request's body. `mediaUrl` gives each picture's or clip's text, so a preview can leave its bytes out. Throws
- * where a part marked as JSON is not. */
+/** The request's body. `mediaUrl` gives each attached picture's or clip's text, so a preview can leave its bytes out.
+ * Throws where a part marked as JSON is not. */
 export function requestText(
   model: string,
   form: DecisionForm,
@@ -262,9 +262,123 @@ export function questionKey(question: Question): string {
   }
 }
 
-/** The state as the model read it, which spans count in. */
+/** A picture or clip a chat message of the state holds. */
+export interface StateMedia {
+  name: string;
+  kind: Media["kind"];
+  /** Its data URL */
+  url: string;
+}
+
+const valueAt = (value: Json | undefined, name: string): Json | undefined =>
+  value?.kind === "object" ? value.entries.find(([key]) => key === name)?.[1] : undefined;
+const withField = (value: Json, name: string, field: Json): Json =>
+  value.kind === "object" ? record(value.entries.map(([key, old]) => [key, key === name ? field : old])) : value;
+const stringAt = (value: Json | undefined, name: string): string | undefined => {
+  const found = valueAt(value, name);
+  return found?.kind === "string" ? found.value : undefined;
+};
+
+/** The data URL of a message's part: undefined for a part the server leaves in the state, null for one it refuses. */
+function partUrl(value: Json): string | null | undefined {
+  const type = stringAt(value, "type");
+  if (type === "image_url") {
+    const image = valueAt(value, "image_url");
+    if (!image) return undefined;
+    const url = image.kind === "string" ? image.value : stringAt(image, "url");
+    return url?.startsWith("data:") ? url : null;
+  }
+  if (type === "input_audio") {
+    const audio = valueAt(value, "input_audio");
+    if (!audio) return undefined;
+    const data = stringAt(audio, "data");
+    return data === undefined ? null : `data:audio/${stringAt(audio, "format") ?? "wav"};base64,${data}`;
+  }
+  return undefined;
+}
+
+/** What the server takes out of chat messages, or an object's `messages`, and the state it leaves (`collect_media`). */
+function chatState(state: Json): { media: StateMedia[]; rest: Json } {
+  const wrapped = valueAt(state, "messages");
+  const messages = wrapped?.kind === "array" ? wrapped : state;
+  const media: StateMedia[] = [];
+  if (messages.kind !== "array") return { media, rest: state };
+  const kept = messages.items.map((message, i) => {
+    const content = valueAt(message, "content");
+    if (content?.kind !== "array") return message;
+    const parts = content.items.filter((item) => {
+      const url = partUrl(item);
+      if (url) {
+        const kind = url.startsWith("data:audio/") ? "audio" : "image";
+        media.push({ name: `${kind === "image" ? "picture" : "clip"} in message ${i + 1}`, kind, url });
+      }
+      return url === undefined;
+    });
+    return withField(message, "content", list(parts));
+  });
+  const rest = messages === state ? list(kept) : withField(state, "messages", list(kept));
+  return { media, rest };
+}
+
+/** The pictures and clips in the state's chat messages, in the order the server reads them, which is after the
+ * attached ones. Those in a state sent as text are found too, though a model is not shown them. */
+export function stateMedia(state: Part): StateMedia[] {
+  if (!/^\s*[[{]/.test(state.text)) return [];
+  try {
+    return chatState(parse(state.text)).media;
+  } catch {
+    return [];
+  }
+}
+
+const BASE64 = /^data:[^,]*;base64,/;
+const bytesOf = (url: string) => (BASE64.test(url) ? url.slice(url.indexOf(",") + 1) : "");
+const sizeOf = (base64: string) => `${Math.ceil((base64.length * 3) / 4 / 1024)} KB`;
+
+/** The request with its pictures and clips named instead of written out, which would drown the rest. */
+export function previewText(model: string, form: DecisionForm, takes: DecisionCapabilities | null): string {
+  const attached = (media: Media) =>
+    `data:${media.kind}/...;base64,<${media.name}${media.data ? `, ${sizeOf(media.data)}` : ""}>`;
+  return stateMedia(form.state).reduce((request, { name, url }) => {
+    const bytes = bytesOf(url);
+    return bytes ? request.replaceAll(bytes, `<${name}, ${sizeOf(bytes)}>`) : request;
+  }, requestText(model, form, takes, attached));
+}
+
+const heldAs = (file: string) => `<${file}>`;
+
+/** The state as a job keeps it: its chat messages' pictures and clips as files, `<name>` in place of their bytes. One
+ * that would not come back as it is written stays in the text. */
+export async function heldState(state: Part): Promise<{ text: string; files: JobFile[] }> {
+  let whole = state.text;
+  const files = new Map<string, JobFile>();
+  for (const { kind, url } of stateMedia(state)) {
+    const bytes = bytesOf(url);
+    if (!bytes) continue;
+    try {
+      const blob = await blobOf(url);
+      const extension = keptExtension(blob, kind);
+      if (!extension || (await dataUrl(blob)).split(",", 2)[1] !== bytes) continue;
+      const name = `state-${hash(bytes)}-${blob.size}.${extension}`;
+      if (state.text.includes(heldAs(name))) continue;
+      whole = whole.replaceAll(bytes, heldAs(name));
+      files.set(name, { name, blob });
+    } catch {
+      // not base64: the server refused it too, or never read it
+    }
+  }
+  return { text: whole, files: [...files.values()] };
+}
+
+/** A kept state's text with its files' bytes back in it. */
+export async function wholeState(held: string, files: string[], job: Job): Promise<string> {
+  const bytes = await Promise.all(files.map(async (file) => (await jobDataUrl(job, file)).split(",", 2)[1] ?? ""));
+  return files.reduce((whole, file, i) => whole.replaceAll(heldAs(file), bytes[i]), held);
+}
+
+/** The state as the model read it, which spans count in: without its chat messages' pictures and clips. */
 export function stateText(state: Part): string {
-  return state.json ? write(parse(state.text)) : state.text;
+  return state.json ? write(chatState(parse(state.text)).rest) : state.text;
 }
 
 const partOf = (value: Json | undefined): Part => {

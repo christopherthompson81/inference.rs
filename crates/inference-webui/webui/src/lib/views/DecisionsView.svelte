@@ -15,22 +15,25 @@
     emptyForm,
     formOf,
     freeId,
+    heldState,
     keptMedia,
     mediaOf,
     newQuestion,
     percent,
+    previewText,
     problem,
     questionKey,
     reopened,
     requestText,
     sampleForm,
     SCORE_READOUTS,
+    stateMedia,
     stateProblem,
     stretches,
+    wholeState,
     withBytes,
     type DecisionForm,
     type KeptMedia,
-    type Media,
   } from "../services/decisions";
   import type { Job } from "../services/jobs";
 
@@ -42,6 +45,8 @@
 
   interface DecisionsJob extends Omit<DecisionForm, "media"> {
     media: KeptMedia[];
+    /** The files whose bytes belong in the state's text */
+    stateFiles?: string[];
     reply: DecisionReply;
   }
 
@@ -90,21 +95,20 @@
 
   let problems = $derived(form.questions.map((question) => problem(question, form.questions, takes)));
   let wrongState = $derived(stateProblem(form.state));
+  let inState = $derived(stateMedia(form.state));
+  // chat messages sent as text are text to the model, their pictures too
+  let shown = $derived(form.state.json ? inState : []);
   let wrongMedia = $derived.by(() => {
     if (!takes) return "";
-    if (!takes.images && form.media.some((media) => media.kind === "image")) return "The loaded model takes no pictures";
-    if (!takes.audio && form.media.some((media) => media.kind === "audio")) return "The loaded model takes no audio clips";
+    const kinds = [...form.media, ...shown].map((media) => media.kind);
+    if (!takes.images && kinds.includes("image")) return "The loaded model takes no pictures";
+    if (!takes.audio && kinds.includes("audio")) return "The loaded model takes no audio clips";
     return "";
   });
   let writable = $derived(wrongState === "" && form.questions.length > 0 && problems.every((found) => found === ""));
   let able = $derived(takes !== null && writable && wrongMedia === "");
 
-  // the media's bytes would drown the request, so the page shows what they are instead
-  const shortened = (media: Media) => {
-    const size = media.data ? `, ${Math.ceil((media.data.length * 3) / 4 / 1024)} KB` : "";
-    return `data:${media.kind}/...;base64,<${media.name}${size}>`;
-  };
-  let preview = $derived(writable ? requestText(modelId, form, takes, shortened) : "");
+  let preview = $derived(writable ? previewText(modelId, form, takes) : "");
 
   let context = $derived(asked ? contextKey(asked.form) : "");
   let moved = $derived(asked !== null && contextKey(form) !== context);
@@ -120,7 +124,9 @@
   let answers = $derived(asked ? asked.form.questions.map((question) => asked!.reply.answers[question.id]) : []);
   let text = $derived(asked ? stretches(asked.form.state, answers) : []);
   let marked = $derived(text.some((stretch) => stretch.questions.length > 0));
-  let picture = $derived(asked?.form.media.find((media) => media.kind === "image"));
+  let picture = $derived(
+    asked && [...asked.form.media, ...(asked.form.state.json ? stateMedia(asked.form.state) : [])].find((media) => media.kind === "image"),
+  );
   let boxes = $derived(
     answers
       .flatMap((answer, question) => boxesOf(answer).map((found, n) => ({ ...found, question, n })))
@@ -160,6 +166,9 @@
     void addMedia(files);
   }
 
+  // counts what filled the form, so an entry still being read does not replace what came after it
+  let opened = 0;
+
   const currentJob = () => jobsStore.lists.decisions.find((entry) => entry.id === jobsStore.current.decisions);
 
   async function loadMedia() {
@@ -198,22 +207,30 @@
 
   async function keep(sent: DecisionForm, reply: DecisionReply) {
     const { media, ...fields } = sent;
-    const data: DecisionsJob = { ...fields, media: media.map(({ id, name, kind, file }) => ({ id, name, kind, file })), reply };
     const title = sent.state.text.trim() || sent.questions[0].instructions.text || TITLE_UNTITLED;
     try {
+      const held = await heldState(sent.state);
+      const data: DecisionsJob = {
+        ...fields,
+        state: { ...sent.state, text: held.text },
+        media: media.map(({ id, name, kind, file }) => ({ id, name, kind, file })),
+        stateFiles: held.files.map((file) => file.name),
+        reply,
+      };
       const files = await Promise.all(
         [...new Map(media.map((entry) => [entry.file, entry])).values()].map(async (entry) => ({
           name: entry.file,
           blob: await (await fetch(entry.data!)).blob(),
         })),
       );
-      await jobsStore.save({ kind: "decisions", title, slot: "decisions", data }, files);
+      await jobsStore.save({ kind: "decisions", title, slot: "decisions", data }, [...files, ...held.files]);
     } catch (e) {
       status += `; not kept: ${message(e)}`;
     }
   }
 
   function clear() {
+    opened++;
     asked = null;
     status = "";
     failure = null;
@@ -227,11 +244,21 @@
     jobsStore.current.decisions = null;
   }
 
-  function open(job: Job) {
-    const { reply, media, ...fields } = $state.snapshot(job.data) as unknown as DecisionsJob;
+  async function open(job: Job) {
+    const { reply, media, stateFiles, ...fields } = $state.snapshot(job.data) as unknown as DecisionsJob;
+    const turn = ++opened;
+    let state = fields.state;
+    try {
+      if (stateFiles?.length) state = { ...state, text: await wholeState(state.text, stateFiles, job) };
+    } catch (e) {
+      if (turn === opened) failure = { question: null, message: `Not opened: ${message(e)}` };
+      return;
+    }
+    if (turn !== opened) return;
     clear();
     const restored: DecisionForm = {
       ...fields,
+      state,
       options: { ...defaultOptions(), ...fields.options },
       questions: reopened(fields.questions),
       media: keptMedia(job, media ?? []),
@@ -297,7 +324,9 @@
             </label>
           {/if}
         </div>
+        <!-- Chromium hangs checking the spelling of a few MB of base64 -->
         <textarea
+          spellcheck="false"
           class="min-h-28 resize-y {field} {form.state.json ? 'font-mono text-xs' : ''}"
           aria-label="What the questions are about"
           placeholder={form.state.json ? '{"message": "..."}' : "A message, a document or anything else to ask about"}
@@ -306,8 +335,8 @@
           disabled={busy}
         ></textarea>
         {#if wrongState}<p class={alarm}>{wrongState}</p>{/if}
-        {#if form.media.length > 0}
-          <ul class="flex flex-wrap gap-2">
+        {#if form.media.length + shown.length > 0}
+          <ul class="flex flex-wrap gap-2" aria-label="Pictures and clips">
             {#each form.media as media, i (i)}
               <li class="flex items-center gap-2 rounded-lg border border-gray-200 p-1.5 text-xs dark:border-gray-800">
                 {#if media.kind === "image"}
@@ -319,9 +348,22 @@
                 <button class="px-1 text-gray-500 hover:text-red-600" aria-label="Remove {media.name}" onclick={() => form.media.splice(i, 1)} disabled={busy}>&times;</button>
               </li>
             {/each}
+            {#each shown as media, i (i)}
+              <li class="flex items-center gap-2 rounded-lg border border-dashed border-gray-200 p-1.5 text-xs dark:border-gray-800" title="Part of the state above">
+                {#if media.kind === "image"}
+                  <img src={media.url} alt={media.name} class="h-16 max-w-32 rounded object-contain" />
+                {:else}
+                  <audio class="h-9 w-56 dark:scheme-dark" controls preload="metadata" src={media.url} aria-label={media.name}></audio>
+                {/if}
+                <span class="text-gray-500">{media.name}</span>
+              </li>
+            {/each}
           </ul>
         {/if}
         {#if wrongMedia}<p class={alarm}>{wrongMedia}</p>{/if}
+        {#if !form.state.json && inState.length > 0}
+          <p class="text-xs text-amber-700 dark:text-amber-300">These chat messages are sent as text: tick JSON for the model to see their pictures and clips</p>
+        {/if}
       </section>
 
       <section class="flex flex-col gap-2" aria-label="Questions">
@@ -417,14 +459,14 @@
           <button class="text-xs {shows === 'request' ? 'font-medium underline' : 'text-gray-500'}" aria-pressed={shows === "request"} onclick={() => (shows = "request")}>Request</button>
           <button class="text-xs disabled:opacity-50 {shows === 'answer' ? 'font-medium underline' : 'text-gray-500'}" aria-pressed={shows === "answer"} onclick={() => (shows = "answer")} disabled={!asked}>Answer</button>
           <span class="ml-auto flex gap-1.5">
-            <button class="{plain} px-2 py-1 text-xs" onclick={copy} disabled={shows === "request" && !writable} title={form.media.length > 0 && shows === "request" ? "With the pictures and clips whole" : undefined}>
+            <button class="{plain} px-2 py-1 text-xs" onclick={copy} disabled={shows === "request" && !writable} title={form.media.length + inState.length > 0 && shows === "request" ? "With the pictures and clips whole" : undefined}>
               {copied ? "Copied" : "Copy"}
             </button>
             <button class="{plain} px-2 py-1 text-xs" onclick={() => ((pasted = pasted === null ? "" : null), (pasteError = ""))} aria-pressed={pasted !== null} disabled={busy}>Paste a request...</button>
           </span>
         </div>
         {#if pasted !== null}
-          <textarea class="min-h-32 font-mono text-xs {field}" aria-label="A request to fill the form from" placeholder={'{"state": "...", "questions": {...}}'} bind:value={pasted}></textarea>
+          <textarea spellcheck="false" class="min-h-32 font-mono text-xs {field}" aria-label="A request to fill the form from" placeholder={'{"state": "...", "questions": {...}}'} bind:value={pasted}></textarea>
           {#if pasteError}<p class={alarm}>{pasteError}</p>{/if}
           <button class="self-start {plain}" onclick={usePasted} disabled={pasted.trim() === ""}>Fill the form</button>
         {/if}
