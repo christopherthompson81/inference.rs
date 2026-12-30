@@ -9,20 +9,10 @@ use inference_quant::QuantizedConfig;
 use serde::Serialize;
 
 use crate::{
-    decoder::{DecoderSpec, MlpKind, NormNames, RopeKind},
+    decoder::{DecoderSpec, MlpKind, NormNames, RopeKind, RopeParameters},
     layers::Activation,
     serde_default_fn,
 };
-
-#[derive(Debug, Clone, Default, Serialize, inference_json::FromJson)]
-pub struct Glm4RopeParameters {
-    #[serde(default)]
-    pub rope_theta: Option<f64>,
-    #[serde(default)]
-    pub partial_rotary_factor: Option<f32>,
-    #[serde(default)]
-    pub mrope_section: Option<Vec<usize>>,
-}
 
 pub const SANDWICH_NORMS: NormNames = NormNames {
     input: Some("input_layernorm"),
@@ -50,9 +40,9 @@ pub struct Config {
     pub sliding_window: Option<usize>,
     pub partial_rotary_factor: Option<f32>,
     #[serde(default)]
-    pub rope_parameters: Option<Glm4RopeParameters>,
+    pub rope_parameters: Option<RopeParameters>,
     #[serde(default)]
-    pub rope_scaling: Option<Glm4RopeParameters>,
+    pub rope_scaling: Option<RopeParameters>,
     #[serde(default)]
     pub num_nextn_predict_layers: Option<usize>,
     #[serde(default = "max_position_embeddings")]
@@ -72,8 +62,16 @@ impl Config {
 
     pub fn effective_rope_theta(&self) -> f64 {
         self.rope_theta
-            .or_else(|| self.rope_parameters.as_ref().and_then(|r| r.rope_theta))
-            .or_else(|| self.rope_scaling.as_ref().and_then(|r| r.rope_theta))
+            .or_else(|| {
+                self.rope_parameters
+                    .as_ref()
+                    .and_then(|r| r.rope_theta.map(f64::from))
+            })
+            .or_else(|| {
+                self.rope_scaling
+                    .as_ref()
+                    .and_then(|r| r.rope_theta.map(f64::from))
+            })
             .unwrap_or(10_000.0)
     }
 

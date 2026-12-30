@@ -86,9 +86,13 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[ex!("mistralai/Mixtral-8x7B-Instruct-v0.1")],
             },
             Self::Llama => ArchMetadata {
-                families: &["Llama 2", "Llama 3.x"],
+                families: &["Llama 2", "Llama 3.x", "IQuest-Coder", "openPangu Embedded"],
                 modalities: m,
-                examples: &[ex!("meta-llama/Llama-3.1-8B-Instruct")],
+                examples: &[
+                    ex!("meta-llama/Llama-3.1-8B-Instruct"),
+                    ex!("IQuestLab/IQuest-Coder-V1-14B-Thinking"),
+                    ex!("FreedomIntelligence/openPangu-Embedded-1B-V1.1"),
+                ],
             },
             Self::Phi2 => ArchMetadata {
                 families: &["Phi-2"],
@@ -116,11 +120,12 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[ex!("Qwen/Qwen-7B-Chat")],
             },
             Self::Qwen2 => ArchMetadata {
-                families: &["Qwen2", "Qwen2.5"],
+                families: &["Qwen2", "Qwen2.5", "KORMo"],
                 modalities: m,
                 examples: &[
                     ex!("Qwen/Qwen2.5-7B-Instruct", "2.5"),
                     ex!("Qwen/Qwen2-7B-Instruct", "2"),
+                    ex!("KORMo-Team/KORMo-10B-base", "KORMo"),
                 ],
             },
             Self::Qwen2Moe => ArchMetadata {
@@ -217,9 +222,12 @@ impl SupportedArch for NormalLoaderType {
                 examples: &[ex!("zai-org/GLM-4.7-Flash")],
             },
             Self::GLM4Moe => ArchMetadata {
-                families: &["GLM-4.7"],
+                families: &["GLM-4.7", "Solar Open"],
                 modalities: m,
-                examples: &[ex!("zai-org/GLM-4.7")],
+                examples: &[
+                    ex!("zai-org/GLM-4.7"),
+                    ex!("upstage/Solar-Open-100B", "Solar Open"),
+                ],
             },
             Self::GlmMoeDsa => ArchMetadata {
                 families: &["GLM-5"],

@@ -245,6 +245,30 @@ These load from safetensors, or from llama.cpp's GGUFs of them.
 - Maincoder (`MaincoderForCausalLM`, `Maincode/Maincoder-1B`).
 - Grok 1 (`GrokForCausalLM`, `keyfan/grok-1-hf`), which has only been checked on a tiny model of its shape: the published one is 314B. Grok 2 does not load.
 
+## IQuest-Coder
+
+IQuest-Coder V1 (`IQuestCoderForCausalLM`, e.g. `IQuestLab/IQuest-Coder-V1-14B-Thinking`) is Llama's decoder. It loads through auto-detection, from safetensors or from llama.cpp's `llama` GGUFs. Its license is MIT with a condition: commercial products built on it must display "IQuest Coder".
+
+- The Loop variants (`IQuestLoopCoderForCausalLM`) are another architecture and are not supported.
+
+## KORMo
+
+KORMo (`KORMoForCausalLM`, e.g. `KORMo-Team/KORMo-10B-base`) is Qwen2's decoder without biases on q, k and v. It loads through auto-detection, from safetensors or from llama.cpp's `qwen2` GGUFs. The base model has no chat template, so use `/v1/completions`.
+
+## openPangu Embedded
+
+openPangu Embedded (`PanguEmbeddedForCausalLM`, e.g. `FreedomIntelligence/openPangu-Embedded-1B-V1.1`) is Llama's decoder with biases in its attention. It loads through auto-detection, from safetensors or from llama.cpp's `pangu-embedded` GGUFs.
+
+The 1B model loses more than most to 16-bit rounding: in BF16, the default for its published files, a near tie can go to another token. `--dtype f32` gives what its reference does and is affordable at this size.
+
+Read its license before using it: it does not allow use in the European Union, and products based on the model must show "Powered by openPangu" and Huawei's trademark notice.
+
+## Solar Open
+
+Upstage's Solar Open (`SolarOpenForCausalLM`, e.g. `upstage/Solar-Open-100B`) is GLM-4.5's MoE decoder with YaRN. It loads through auto-detection, from safetensors or from llama.cpp's `glm4moe` GGUFs. The published model is too large to have been run here: a tiny model in its layout gives the logits of transformers and of llama.cpp.
+
+- Its thinking and tool calls come back as part of the answer's text: no reasoning or tool call parser reads its markers yet.
+
 ## T5
 
 T5 v1.0 and v1.1, FLAN-T5, mT5 and UMT5 (`T5ForConditionalGeneration`, `MT5ForConditionalGeneration`, `UMT5ForConditionalGeneration`, e.g. `google/flan-t5-small`) load through auto-detection, from safetensors or a PyTorch `.bin`, with `tokenizer.json` or the `spiece.model` some of them have alone. These are encoder-decoders: the prompt goes to the encoder and the reply is the decoder's. They have no chat template, so use `/v1/completions`. The usage counts one prompt token more than the text has, the decoder's start token.

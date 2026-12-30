@@ -443,7 +443,7 @@ impl Glm4vMoeModel {
             Some(RopePairing::Adjacent)
         );
         let text_cfg = cfg.effective_text_config();
-        let family = text_cfg.family_with_mrope(Some(cfg.mrope_section()));
+        let family = text_cfg.family_with_mrope(Some(cfg.mrope_section()))?;
         let text = new_family_model_with_prefix::<Glm4MoeAttention>(
             &family,
             vb,

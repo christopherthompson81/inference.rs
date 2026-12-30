@@ -1002,11 +1002,31 @@ pub(super) fn write_bpe_vocab(
     write_bpe_vocab_opt(dir, Some(vocab_size), pad_multiple, pre_override, out)
 }
 
-/// GLM-4 (`is_moe=false`, `_set_vocab_glmedge`) and GLM-4-MoE (`is_moe=true`, `_set_vocab_glm`) BPE vocabulary.
+/// The tokens llama.cpp's converters name for each family, whatever its tokenizer_config.json says.
+pub(super) const GLM_SPECIALS: &[(&str, &str)] = &[
+    ("eos", "<|endoftext|>"),
+    ("eot", "<|user|>"),
+    ("unk", "<|endoftext|>"),
+    ("bos", "<|endoftext|>"),
+];
+pub(super) const GLM_MOE_SPECIALS: &[(&str, &str)] = &[
+    ("bos", "[gMASK]"),
+    ("eot", "<|user|>"),
+    ("unk", "<|endoftext|>"),
+    ("eom", "<|observation|>"),
+];
+pub(super) const SOLAR_OPEN_SPECIALS: &[(&str, &str)] = &[
+    ("eos", "<|endoftext|>"),
+    ("eot", "<|endoftext|>"),
+    ("unk", "<unk>"),
+    ("bos", "<|startoftext|>"),
+];
+
+/// The BPE vocabulary of GLM-4 (`_set_vocab_glmedge`), GLM-4 MoE (`_set_vocab_glm`) and Solar Open, by its `specials`.
 pub(super) fn write_glm_vocab(
     dir: &Path,
     vocab_size: Option<usize>,
-    is_moe: bool,
+    specials: &[(&str, &str)],
     pre_override: Option<&str>,
     out: &mut MetadataWriter,
 ) -> Result<()> {
@@ -1037,27 +1057,10 @@ pub(super) fn write_glm_vocab(
             }
         }
     }
-    let extra_specials: Vec<(&str, u32)> = if is_moe {
-        [
-            ("bos", "[gMASK]"),
-            ("eot", "<|user|>"),
-            ("unk", "<|endoftext|>"),
-            ("eom", "<|observation|>"),
-        ]
-        .into_iter()
-        .filter_map(|(typ, tok)| added_ids.get(tok).map(|&id| (typ, id)))
-        .collect()
-    } else {
-        [
-            ("eos", "<|endoftext|>"),
-            ("eot", "<|user|>"),
-            ("unk", "<|endoftext|>"),
-            ("bos", "<|endoftext|>"),
-        ]
-        .into_iter()
-        .filter_map(|(typ, tok)| added_ids.get(tok).map(|&id| (typ, id)))
-        .collect()
-    };
+    let extra_specials: Vec<(&str, u32)> = specials
+        .iter()
+        .filter_map(|&(kind, token)| added_ids.get(token).map(|&id| (kind, id)))
+        .collect();
     write_bpe_vocab_with_extra_specials(dir, vocab_size, 1, pre_override, &extra_specials, out)
 }
 

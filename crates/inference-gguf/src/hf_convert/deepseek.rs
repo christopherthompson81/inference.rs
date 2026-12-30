@@ -906,7 +906,7 @@ pub(super) fn convert(
             vocab::write_glm_vocab(
                 &checkpoint.dir,
                 vocab_size,
-                true,
+                vocab::GLM_MOE_SPECIALS,
                 options.tokenizer_pre.as_deref(),
                 &mut w,
             )?;

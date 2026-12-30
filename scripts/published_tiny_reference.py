@@ -623,8 +623,10 @@ def patch_sentencepiece_converters():
     from conversion.minicpm import MiniCPM3Model, MiniCPMModel
     from conversion.openelm import OpenELMModel
     from conversion.orion import OrionModel
+    from conversion.pangu import PanguEmbeddedModel
 
-    for model in [ArcticModel, BaichuanModel, DeciModel, InternLM2Model, InternLM3Model, MiniCPMModel, MiniCPM3Model, OpenELMModel, OrionModel]:
+    for model in [ArcticModel, BaichuanModel, DeciModel, InternLM2Model, InternLM3Model, MiniCPMModel, MiniCPM3Model, OpenELMModel, OrionModel,
+                  PanguEmbeddedModel]:
         model.set_vocab = TextModel._set_vocab_gpt2
 
 
@@ -875,7 +877,7 @@ DOTS1 = {
 
 
 def dots1_weights(c):
-    head = c["hidden_size"] // c["num_attention_heads"]
+    head = c.get("head_dim", c["hidden_size"] // c["num_attention_heads"])
     tensors = llama_weights(c | {"head_dim": head}, mlp=("gate_proj", "up_proj", "down_proj"))
     for layer in range(c["num_hidden_layers"]):
         p = f"model.layers.{layer}"
@@ -3428,7 +3430,116 @@ def hrm_text_weights(c):
     return tensors
 
 
+IQUEST = IDS | {
+    "architectures": ["IQuestCoderForCausalLM"], "attention_bias": False, "attention_dropout": 0.0,
+    "auto_map": {"AutoConfig": "configuration_iquestcoder.IQuestCoderConfig",
+                 "AutoModel": "modeling_iquestcoder.IQuestCoderModel",
+                 "AutoModelForCausalLM": "modeling_iquestcoder.IQuestCoderForCausalLM"},
+    "clip_qkv": None, "eos_token_id": [1, 3, 4], "head_dim": 16, "hidden_act": "silu", "hidden_size": HIDDEN,
+    "initializer_range": 0.02, "intermediate_size": 96, "max_position_embeddings": 512, "max_window_layers": 0,
+    "mlp_bias": False, "model_type": "iquestcoder", "num_attention_heads": 4, "num_hidden_layers": 2,
+    "num_key_value_heads": 2, "pretraining_tp": 1, "rms_norm_eps": 1e-05, "rope_scaling": None, "rope_theta": 500000.0,
+    "sliding_window": None, "tie_word_embeddings": False, "torch_dtype": "bfloat16", "use_cache": True,
+    "use_sliding_window": False,
+}
+
+
+def gated_llama_weights(c):
+    return llama_weights(c, mlp=("gate_proj", "up_proj", "down_proj"))
+
+
+def iquest_model(checkpoint):
+    from transformers import cache_utils
+
+    # a cache nothing here asks for, which transformers 5 dropped
+    cache_utils.SlidingWindowCache = cache_utils.StaticCache
+    restore_default_rope_init()
+    return remote_model(checkpoint, rope_scaling=None, _attn_implementation="eager")
+
+
+KORMO = IDS | {
+    "architectures": ["KORMoForCausalLM"], "attention_bias": False, "attention_dropout": 0.0,
+    "auto_map": {"AutoConfig": "_configuration_kormo.KORMoConfig",
+                 "AutoModelForCausalLM": "_modeling_kormo.KORMoForCausalLM", "AutoModel": "_modeling_kormo.KORMoModel"},
+    "dtype": "bfloat16", "head_dim": 8, "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02,
+    "intermediate_size": 96, "mask_type": None, "max_position_embeddings": 512, "mlp_bias": False, "model_type": "kormo",
+    "num_attention_heads": 4, "num_hidden_layers": 2, "num_key_value_heads": 2, "pretraining_tp": 1,
+    "rms_norm_eps": 1e-05, "rope_scaling": None, "rope_theta": 8000000.0, "tie_word_embeddings": False, "use_cache": True,
+}
+KORMO_NORMS = {"input_layernorm": "pre_attention_layernorm", "post_attention_layernorm": "pre_mlp_layernorm"}
+
+
+def kormo_weights(c):
+    renamed = {}
+    for name, tensor in gated_llama_weights(c).items():
+        for llama, kormo in KORMO_NORMS.items():
+            name = name.replace(llama, kormo)
+        renamed[name] = tensor
+    return renamed
+
+
+PANGU = IDS | {
+    "architectures": ["PanguEmbeddedForCausalLM"], "attention_dropout": 0.0,
+    "auto_map": {"AutoConfig": "configuration_openpangu_dense.PanguEmbeddedConfig",
+                 "AutoModel": "modeling_openpangu_dense.PanguEmbeddedModel",
+                 "AutoModelForCausalLM": "modeling_openpangu_dense.PanguEmbeddedForCausalLM"},
+    "bias": True, "hidden_act": "silu", "hidden_size": HIDDEN, "initializer_range": 0.02, "intermediate_size": 96,
+    "max_position_embeddings": 512, "model_type": "PanguEmbedded", "num_attention_heads": 4, "num_hidden_layers": 2,
+    "num_key_value_heads": 2, "rms_norm_eps": 1e-05, "rope_theta": 4000000.0, "tie_word_embeddings": True,
+    "torch_dtype": "bfloat16", "use_cache": True,
+}
+
+
+def pangu_weights(c):
+    heads, hidden = c["num_attention_heads"], c["hidden_size"]
+    head = hidden // heads
+    tensors = gated_llama_weights(c | {"head_dim": head})
+    del tensors["lm_head.weight"]
+    rows = {"q_proj": hidden, "k_proj": c["num_key_value_heads"] * head, "v_proj": c["num_key_value_heads"] * head,
+            "o_proj": hidden}
+    return tensors | {f"model.layers.{layer}.self_attn.{name}.bias": rand(size)
+                      for layer in range(c["num_hidden_layers"]) for name, size in rows.items()}
+
+
+def pangu_model(checkpoint):
+    from transformers.utils import is_torch_npu_available
+
+    # asked once, before the stand-ins: the code is written for Huawei's NPUs, and has a plain path for other devices
+    is_torch_npu_available()
+    for name in ["torch_npu", "torch_npu.contrib"]:
+        sys.modules[name] = types.ModuleType(name)
+    sys.modules["torch_npu.contrib"].transfer_to_npu = None
+    torch.npu = types.SimpleNamespace(get_device_name=lambda: "")
+    model = masks_model(checkpoint, rope_scaling=None)
+    del torch.npu, sys.modules["torch_npu"], sys.modules["torch_npu.contrib"]
+    return model
+
+
+SOLAR_OPEN = IDS | {
+    "architectures": ["SolarOpenForCausalLM"], "first_k_dense_replace": 0, "head_dim": 16, "hidden_size": HIDDEN,
+    "intermediate_size": 96, "max_position_embeddings": 128, "model_type": "solar_open", "moe_intermediate_size": 48,
+    "n_routed_experts": 6, "n_shared_experts": 1, "norm_topk_prob": True, "num_attention_heads": 4,
+    "num_experts_per_tok": 2, "num_hidden_layers": 2, "num_key_value_heads": 2, "partial_rotary_factor": 1.0,
+    "rms_norm_eps": 1e-05,
+    # half its published reach, scaled to the prompt
+    "rope_scaling": {"type": "yarn", "factor": 2.0, "original_max_position_embeddings": 16},
+    "rope_theta": 1000000, "routed_scaling_factor": 1.0, "tie_word_embeddings": False, "torch_dtype": "bfloat16",
+    "use_cache": True,
+}
+# the tokens its converter looks up by name, in place of ones it does not
+SOLAR_OPEN_TOKENS = {"[gMASK]": "<unk>", "<|user|>": "<|startoftext|>"}
+
+
+def solar_open_weights(c):
+    tensors = dots1_weights(c)
+    return {name: tensor for name, tensor in tensors.items() if "q_norm" not in name and "k_norm" not in name}
+
+
 CASES = {
+    "solar_open": (SOLAR_OPEN, solar_open_weights, transformers_model, "llama-bpe"),
+    "pangu": (PANGU, pangu_weights, pangu_model, "llama-bpe"),
+    "kormo": (KORMO, kormo_weights, list_cache_model, "llama-bpe"),
+    "iquest_coder": (IQUEST, gated_llama_weights, iquest_model, "llama-bpe"),
     "plm": (PLM, plm_weights, plm_model, "qwen2"),
     "hrm_text": (HRM_TEXT, hrm_text_weights, transformers_model, "gpt-2"),
     "openelm": (OPENELM, openelm_weights, openelm_model, "llama-bpe"),
@@ -3540,7 +3651,7 @@ LLAMA_CPP_DROPS_MTP = {"hy4", "dots3"}
 RAW_CONFIG = {"gpt_neox", "gpt_neox_sequential", "dots3", "step3p5", "mimo_v2_flash"}
 # whose seed is the first where no token's last chosen expert is this close to the next one: half-precision attention moves
 # the router's logits by about a tenth of it, and the other expert's answer is another answer
-CLEAR_ROUTES = {"dbrx", "arctic", "grok", "cohere2_moe", "dots3", "afmoe", "kolibri", "flint", "mellum", "laguna", "laguna_m", "k2_horizon_moe",
+CLEAR_ROUTES = {"solar_open", "dbrx", "arctic", "grok", "cohere2_moe", "dots3", "afmoe", "kolibri", "flint", "mellum", "laguna", "laguna_m", "k2_horizon_moe",
                 "k2_horizon_mova", "smallthinker", "smallthinker_4b", "grove_moe", "kolibri_fp8", "laguna_fp8", "qwen3_moe_fp8",
                 "qwen3_moe_modelopt_fp8",
                 "hy3", "hy4", "step3p5", "ling", "ling2", "sarvam_mla", "ling3", "ling3_flash", "ling3_fp8",
@@ -3870,7 +3981,7 @@ def main():
                 patch_mimo_converter(0 if name == "mimo_v2_flash" else MIMO_MTP_LAYERS)
             if name in RAW_CONFIG:
                 patch_config_loading()
-            if name.startswith(("internlm", "minicpm", "baichuan", "orion", "arctic", "openelm", "deci")):
+            if name.startswith(("internlm", "minicpm", "baichuan", "orion", "arctic", "openelm", "deci", "pangu")):
                 patch_sentencepiece_converters()
             if name.startswith("baichuan"):
                 patch_baichuan_converter()
@@ -3878,6 +3989,12 @@ def main():
             if name == "grok":
                 for beside in (checkpoint, out):
                     (beside / "chat_template.jinja").write_text("{{ messages[0].content }}")
+            if name == "solar_open":
+                tokenizer = (FIXTURES / "tokenizer.json").read_text()
+                for token, named in SOLAR_OPEN_TOKENS.items():
+                    tokenizer = tokenizer.replace(json.dumps(token), json.dumps(named))
+                for beside in (checkpoint, out):
+                    (beside / "tokenizer.json").write_text(tokenizer)
             # what the converter multiplies in (muP scales, the norms of Ling's logits) takes a weight past bf16's digits
             if name not in NO_GGUF:
                 outtype = "f32" if name in ["jais", "ling"] else "auto" if name in FP8_GGUF else "bf16"

@@ -30,6 +30,7 @@ const FALCON_H1_FOLDED_MULTIPLIERS: [&str; 9] = [
     "ssm_multipliers",
     "mlp_multipliers",
 ];
+const KORMO_ARCHITECTURE: &str = "KORMoForCausalLM";
 const INTERNLM_ARCHITECTURES: [&str; 2] = ["InternLM2ForCausalLM", "InternLM3ForCausalLM"];
 const DOTS3_LATENT_RESCALE_KEY: &str = "apply_mla_qkv_lora_rescale";
 const JAIS_FOLDED_MULTIPLIERS: [&str; 5] = [
@@ -754,6 +755,9 @@ pub fn normalize_external_normal_config(
             .is_some_and(|name| INTERNLM_ARCHITECTURES.contains(&name))
         {
             text_config.remove("rope_scaling");
+        }
+        if first_config_architecture(object)? == Some(KORMO_ARCHITECTURE) {
+            text_config.insert("qkv_bias".to_string(), json!(false));
         }
         text_config.insert(
             "architectures".to_string(),
@@ -1721,6 +1725,10 @@ fn build_llama(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     config.insert("hidden_act".into(), json!("silu"));
     config.insert("head_dim".into(), json!(fields.head_dim));
     config.insert("rope_scaling".into(), llama_rope_scaling(metadata)?);
+    config.insert(
+        "attention_bias".into(),
+        json!(metadata.has_tensor_marker(".attn_q.bias")),
+    );
     Ok(JsonValue::Object(config))
 }
 
@@ -1789,6 +1797,10 @@ fn build_qwen2(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     config.insert("use_sliding_window".into(), json!(pattern.is_some()));
     config.insert("max_window_layers".into(), json!(fields.num_hidden_layers));
     config.insert("layer_types".into(), json!(pattern));
+    config.insert(
+        "qkv_bias".into(),
+        json!(metadata.has_tensor_marker(".attn_q.bias")),
+    );
     Ok(JsonValue::Object(config))
 }
 
@@ -6133,7 +6145,6 @@ fn build_glm4_moe_lite(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue
 }
 
 fn build_glm4_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
-    reject_unsupported_rope_scaling(metadata, "GLM4 MoE")?;
     let fields = StandardFields::read(metadata, None)?;
     let partial_rotary_factor = ratio_f64(
         metadata,
@@ -6169,6 +6180,11 @@ fn build_glm4_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
         fields.rope_theta,
     )? {
         config.insert("rope_parameters".into(), params);
+    } else {
+        config.insert(
+            "rope_scaling".into(),
+            decoder_rope_scaling(metadata, "GLM4 MoE")?,
+        );
     }
     if let Some(nextn) = metadata.optional_usize("nextn_predict_layers")? {
         config.insert("num_nextn_predict_layers".into(), json!(nextn));

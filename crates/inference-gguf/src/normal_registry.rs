@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 142;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 143;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -144,6 +144,7 @@ pub enum CanonicalGgufArchitecture {
     BailingMoe2,
     BailingMoe3,
     InternLm2,
+    PanguEmbedded,
     MiniCpm,
     MiniCpm3,
     Arcee,
@@ -293,6 +294,7 @@ impl CanonicalGgufArchitecture {
             Self::BailingMoe2 => "bailingmoe2",
             Self::BailingMoe3 => "bailingmoe3",
             Self::InternLm2 => "internlm2",
+            Self::PanguEmbedded => "pangu-embedded",
             Self::MiniCpm => "minicpm",
             Self::MiniCpm3 => "minicpm3",
             Self::Arcee => "arcee",
@@ -450,6 +452,7 @@ impl FromStr for CanonicalGgufArchitecture {
             "bailingmoe2" => Ok(Self::BailingMoe2),
             "bailingmoe3" => Ok(Self::BailingMoe3),
             "internlm2" => Ok(Self::InternLm2),
+            "pangu-embedded" => Ok(Self::PanguEmbedded),
             "minicpm" => Ok(Self::MiniCpm),
             "minicpm3" => Ok(Self::MiniCpm3),
             "arcee" => Ok(Self::Arcee),
@@ -987,6 +990,7 @@ const BAILING_MOE2_LOADERS: &[NormalLoaderType] =
     &[NormalLoaderType::BailingMoeV2, NormalLoaderType::SarvamMoe];
 const BAILING_MOE3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::BailingMoeV3];
 const INTERNLM2_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Llama];
+const PANGU_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Llama];
 const MINICPM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MiniCpm];
 const MINICPM3_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MiniCpm3];
 const ARCEE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Arcee];
@@ -1911,6 +1915,14 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
+        architecture: CanonicalGgufArchitecture::PanguEmbedded,
+        compatible_loaders: PANGU_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: NO_REQUIREMENTS,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
         architecture: CanonicalGgufArchitecture::MiniCpm,
         compatible_loaders: MINICPM_LOADERS,
         rope_pairing: RopePairing::Adjacent,
@@ -2196,6 +2208,7 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
         architectures: &[
             CanonicalGgufArchitecture::Llama,
             CanonicalGgufArchitecture::InternLm2,
+            CanonicalGgufArchitecture::PanguEmbedded,
         ],
         layouts: &[GgufLayout::Direct, GgufLayout::ConverterPermutedQk],
     },

@@ -7,7 +7,7 @@ use inference_quant::{
 };
 use inference_tensor::{DType, Device, Module, Result, Tensor};
 
-use crate::decoder::LayerAttention;
+use crate::decoder::{LayerAttention, RopeKind, RopeParameters, RopeShape};
 use crate::deepseek_family::{
     FamilyAttention, FamilyConfig, FamilyModel, LayerCtx, MoeSpec, SharedExpert,
 };
@@ -15,7 +15,7 @@ use crate::kv_cache::KvCache;
 use crate::model::ModelForwardContext;
 use crate::{
     attention::{AttentionDispatch, AttentionMask, SdpaParams},
-    layers::{Activation, RmsNorm, apply_rotary_q},
+    layers::{Activation, RmsNorm, apply_rotary_q, yarn_inv_freq_and_attention_factor},
     moe::{GroupedRouterConfig, RouterMethod, RouterRenorm, RouterScoring},
     paged_attention::{AttentionImplementation, ModelConfigMetadata, PagedAttention},
     serde_default_fn,
@@ -64,9 +64,9 @@ pub struct Glm4MoeConfig {
     #[serde(default)]
     pub rope_theta: Option<f64>,
     #[serde(default)]
-    pub rope_parameters: Option<crate::glm4::Glm4RopeParameters>,
+    pub rope_parameters: Option<RopeParameters>,
     #[serde(default)]
-    pub rope_scaling: Option<crate::glm4::Glm4RopeParameters>,
+    pub rope_scaling: Option<RopeParameters>,
     pub max_position_embeddings: usize,
     #[serde(default = "hidden_act")]
     pub hidden_act: Activation,
@@ -98,8 +98,16 @@ impl Glm4MoeConfig {
 
     pub fn effective_rope_theta(&self) -> f64 {
         self.rope_theta
-            .or_else(|| self.rope_parameters.as_ref().and_then(|r| r.rope_theta))
-            .or_else(|| self.rope_scaling.as_ref().and_then(|r| r.rope_theta))
+            .or_else(|| {
+                self.rope_parameters
+                    .as_ref()
+                    .and_then(|r| r.rope_theta.map(f64::from))
+            })
+            .or_else(|| {
+                self.rope_scaling
+                    .as_ref()
+                    .and_then(|r| r.rope_theta.map(f64::from))
+            })
             .unwrap_or(10_000.0)
     }
 
@@ -118,6 +126,21 @@ impl Glm4MoeConfig {
             .unwrap_or(0.5)
     }
 
+    fn rope(&self) -> Result<RopeKind> {
+        let params = self.rope_parameters.as_ref().or(self.rope_scaling.as_ref());
+        let params = RopeParameters {
+            rope_theta: Some(self.effective_rope_theta() as f32),
+            partial_rotary_factor: Some(self.effective_partial_rotary_factor()),
+            ..params.cloned().unwrap_or_default()
+        };
+        let shape = RopeShape {
+            theta: self.effective_rope_theta() as f32,
+            head_dim: self.head_dim(),
+            max_position_embeddings: self.max_position_embeddings,
+        };
+        RopeParameters::kind(Some(&params), shape)
+    }
+
     pub fn mrope_section(&self) -> Option<Vec<usize>> {
         self.rope_parameters
             .as_ref()
@@ -129,15 +152,27 @@ impl Glm4MoeConfig {
             })
     }
 
-    pub fn family(&self) -> FamilyConfig<Glm4MoeAttnConfig> {
+    pub fn family(&self) -> Result<FamilyConfig<Glm4MoeAttnConfig>> {
         self.family_with_mrope(None)
     }
 
     pub fn family_with_mrope(
         &self,
         mrope_section: Option<Vec<usize>>,
-    ) -> FamilyConfig<Glm4MoeAttnConfig> {
-        FamilyConfig {
+    ) -> Result<FamilyConfig<Glm4MoeAttnConfig>> {
+        let rope = match mrope_section {
+            Some(sections) => RopeKind::MRope {
+                theta: self.effective_rope_theta() as f32,
+                sections,
+                interleaved: false,
+                rotary_dim: Some(
+                    (self.effective_partial_rotary_factor() * self.head_dim() as f32) as usize,
+                ),
+                is_gpt_neox: None,
+            },
+            None => self.rope()?,
+        };
+        Ok(FamilyConfig {
             vocab_size: self.vocab_size,
             hidden_size: self.hidden_size,
             intermediate_size: self.intermediate_size,
@@ -173,13 +208,11 @@ impl Glm4MoeConfig {
             attn: Glm4MoeAttnConfig {
                 num_key_value_heads: self.num_key_value_heads,
                 head_dim: self.head_dim(),
-                partial_rotary_factor: self.effective_partial_rotary_factor(),
                 use_qk_norm: self.use_qk_norm,
                 attention_bias: self.attention_bias,
-                rope_theta: self.effective_rope_theta(),
-                mrope_section,
+                rope,
             },
-        }
+        })
     }
 }
 
@@ -187,11 +220,9 @@ impl Glm4MoeConfig {
 pub struct Glm4MoeAttnConfig {
     pub num_key_value_heads: usize,
     pub head_dim: usize,
-    pub partial_rotary_factor: f32,
     pub use_qk_norm: bool,
     pub attention_bias: bool,
-    pub rope_theta: f64,
-    pub mrope_section: Option<Vec<usize>>,
+    pub rope: RopeKind,
 }
 
 pub enum Glm4MoeRope {
@@ -207,29 +238,37 @@ pub struct RotaryEmbedding {
 
 impl RotaryEmbedding {
     fn new(
-        rope_theta: f32,
-        partial_rotary_factor: f32,
+        rope: &RopeKind,
         head_dim: usize,
         max_seq_len: usize,
         dev: &Device,
         dtype: DType,
         is_gpt_neox: bool,
     ) -> Result<Self> {
-        let rotary_dim = (partial_rotary_factor * head_dim as f32) as usize;
-
-        let inv_freq: Vec<_> = (0..rotary_dim)
-            .step_by(2)
-            .map(|i| 1f32 / rope_theta.powf(i as f32 / rotary_dim as f32))
-            .collect();
-        let inv_freq_len = inv_freq.len();
-        let inv_freq = Tensor::from_vec(inv_freq, (1, inv_freq_len), dev)?.to_dtype(DType::F32)?;
+        let unscaled = |theta: f32, rotary_dim: usize| -> Result<(Tensor, f32)> {
+            let inv_freq: Vec<_> = (0..rotary_dim)
+                .step_by(2)
+                .map(|i| 1f32 / theta.powf(i as f32 / rotary_dim as f32))
+                .collect();
+            let pairs = inv_freq.len();
+            Ok((Tensor::from_vec(inv_freq, pairs, dev)?, 1.0))
+        };
+        let (inv_freq, scale) = match rope {
+            RopeKind::Default { theta } => unscaled(*theta, head_dim)?,
+            RopeKind::Partial {
+                theta, rotary_dim, ..
+            } => unscaled(*theta, *rotary_dim)?,
+            RopeKind::Yarn(yarn) => yarn_inv_freq_and_attention_factor(yarn, dev)?,
+            other => inference_tensor::bail!("GLM-4 MoE has no RoPE of the kind {other:?}"),
+        };
+        let inv_freq = inv_freq.unsqueeze(0)?;
         let t = Tensor::arange(0u32, max_seq_len as u32, dev)?
             .to_dtype(DType::F32)?
             .reshape((max_seq_len, 1))?;
         let freqs = t.matmul(&inv_freq)?;
         Ok(Self {
-            sin: freqs.sin()?.to_dtype(dtype)?,
-            cos: freqs.cos()?.to_dtype(dtype)?,
+            sin: (freqs.sin()? * f64::from(scale))?.to_dtype(dtype)?,
+            cos: (freqs.cos()? * f64::from(scale))?.to_dtype(dtype)?,
             is_gpt_neox,
         })
     }
@@ -292,6 +331,10 @@ impl Glm4MoeAttention {
 
 impl LayerAttention for Glm4MoeAttention {
     const CUDA_DECODE_GRAPHS: bool = true;
+
+    fn needs_cache(&self) -> bool {
+        true
+    }
 
     fn forward(
         &self,
@@ -396,21 +439,25 @@ impl FamilyAttention for Glm4MoeAttention {
         device: &Device,
         is_gptx: bool,
     ) -> Result<Glm4MoeRope> {
-        if let Some(sections) = cfg.attn.mrope_section.clone() {
-            let rotary_dim = (cfg.attn.partial_rotary_factor * cfg.attn.head_dim as f32) as usize;
+        if let RopeKind::MRope {
+            theta,
+            sections,
+            rotary_dim,
+            ..
+        } = &cfg.attn.rope
+        {
             return Ok(Glm4MoeRope::MRope(
                 crate::layers::Qwen2VLRotaryEmbedding::new_with_layout(
-                    cfg.attn.rope_theta as f32,
-                    rotary_dim,
+                    *theta,
+                    rotary_dim.unwrap_or(cfg.attn.head_dim),
                     device,
-                    sections,
+                    sections.clone(),
                     is_gptx,
                 )?,
             ));
         }
         Ok(Glm4MoeRope::Standard(RotaryEmbedding::new(
-            cfg.attn.rope_theta as f32,
-            cfg.attn.partial_rotary_factor,
+            &cfg.attn.rope,
             cfg.attn.head_dim,
             cfg.max_position_embeddings,
             device,

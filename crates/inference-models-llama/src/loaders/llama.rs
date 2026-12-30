@@ -105,8 +105,8 @@ pub(super) fn decoder_shape(cfg: &crate::llama::Config) -> DecoderLayerShape {
         num_attention_heads: cfg.num_attention_heads,
         num_key_value_heads: cfg.num_key_value_heads,
         head_dim: cfg.head_dim(),
-        qkv_bias: false,
-        o_bias: false,
+        qkv_bias: cfg.attention_bias,
+        o_bias: cfg.attention_bias,
         qk_norm: false,
         norms: 2,
         mlp: MlpShape::Gated {

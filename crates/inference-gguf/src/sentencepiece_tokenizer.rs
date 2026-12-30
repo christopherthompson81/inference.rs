@@ -20,8 +20,7 @@ use tokenizers::{
     AddedToken, DecoderWrapper, ModelWrapper, NormalizerWrapper, PreTokenizerWrapper, Tokenizer,
 };
 
-use crate::gguf_tokenizer::leading_bos;
-use crate::gguf_tokenizer::merges_by_score;
+use crate::gguf_tokenizer::{leading_bos, merges_by_score, spell_merged_bytes};
 use crate::hf_convert::vocab::{
     SpmPiece, TOKEN_BYTE, TOKEN_CONTROL, TOKEN_NORMAL, TOKEN_UNKNOWN, TOKEN_USER_DEFINED,
     parse_sentencepiece_model,
@@ -83,7 +82,7 @@ fn unigram_model(pieces: &[SpmPiece]) -> Result<ModelWrapper> {
 }
 
 fn bpe_model(pieces: &[SpmPiece]) -> Result<ModelWrapper> {
-    let vocab = pieces
+    let mut vocab = pieces
         .iter()
         .map(|piece| piece.text.clone())
         .zip(0..)
@@ -94,6 +93,7 @@ fn bpe_model(pieces: &[SpmPiece]) -> Result<ModelWrapper> {
         .filter(|piece| piece.kind == TOKEN_NORMAL)
         .map(|piece| (piece.text.as_str(), piece.score))
         .collect::<Vec<_>>();
+    spell_merged_bytes(merged.iter().map(|(piece, _)| *piece), &mut vocab);
     let merges = merges_by_score(&merged, &vocab);
     let mut model = BpeBuilder::new()
         .vocab_and_merges(vocab, merges)
@@ -335,6 +335,40 @@ mod tests {
         }
         let started = tokenizer.encode("a", true).map_err(anyhow::Error::msg)?;
         assert_eq!(started.get_ids(), [1, 13]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_bpe_file_merges_the_characters_it_has_as_bytes_alone() -> Result<()> {
+        let bytes: Vec<String> = (0..=u8::MAX)
+            .map(|byte| format!("<0x{byte:02X}>"))
+            .collect();
+        let mut pieces = vec![
+            ("<unk>", 0.0, TOKEN_UNKNOWN),
+            ("<s>", 0.0, TOKEN_CONTROL),
+            ("ab", -1.0, TOKEN_NORMAL),
+            ("\u{2581}a", -2.0, TOKEN_NORMAL),
+            ("abc", -3.0, TOKEN_NORMAL),
+            ("\u{2581}", -4.0, TOKEN_NORMAL),
+        ];
+        pieces.extend(bytes.iter().map(|byte| (byte.as_str(), 0.0, TOKEN_BYTE)));
+        let mut file = encode_spm_model(&pieces);
+        file.extend(BPE_SPECS);
+        let tokenizer = sentencepiece_tokenizer(&file, SentencePieceExtras::default())?;
+        // the ids are sentencepiece 0.2.2's for the same file
+        for (text, expected) in [
+            ("abc", vec![4]),
+            (" a b", vec![3, 5, 104]),
+            ("bab d", vec![104, 2, 5, 106]),
+            ("ca\n", vec![105, 103, 16]),
+        ] {
+            let encoding = tokenizer.encode(text, false).map_err(anyhow::Error::msg)?;
+            assert_eq!(encoding.get_ids(), expected, "{text:?}");
+            let decoded = tokenizer
+                .decode(&expected, false)
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(decoded, text);
+        }
         Ok(())
     }
 

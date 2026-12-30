@@ -1,16 +1,25 @@
-//! Qwen2: the shared decoder with q/k/v bias and per-layer windows from `layer_types` or `max_window_layers`.
+//! Qwen2: the shared decoder with q/k/v bias and per-layer windows from `layer_types` or `max_window_layers`. KORMo is the
+//! same without the bias, its norms under names of their own.
 
 use inference_quant::QuantizedConfig;
 use inference_tensor::Result;
 
 use crate::{
-    decoder::{DecoderSpec, RopeParameters, RopeShape},
+    decoder::{DecoderSpec, NormNames, RopeParameters, RopeShape},
     layers::Activation,
     serde_default_fn,
 };
 
 serde_default_fn!(bool, word_emb_default, false);
 serde_default_fn!(usize, max_window_layers_default, 28);
+serde_default_fn!(bool, qkv_bias_default, true);
+
+const KORMO: &str = "kormo";
+const KORMO_NORMS: NormNames = NormNames {
+    input: Some("pre_attention_layernorm"),
+    pre_ffn: Some("pre_mlp_layernorm"),
+    ..NormNames::PRE
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, inference_json::FromJson, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,6 +51,10 @@ pub struct Config {
     pub quantization_config: Option<QuantizedConfig>,
     #[serde(default = "word_emb_default")]
     pub tie_word_embeddings: bool,
+    pub model_type: Option<String>,
+    /// A GGUF's, which has no other sign of KORMo; Qwen2's `attention_bias` says nothing of its weights.
+    #[serde(default = "qkv_bias_default")]
+    pub qkv_bias: bool,
 }
 
 impl Default for Config {
@@ -64,11 +77,21 @@ impl Default for Config {
             hidden_act: Activation::default(),
             quantization_config: None,
             tie_word_embeddings: word_emb_default(),
+            model_type: None,
+            qkv_bias: qkv_bias_default(),
         }
     }
 }
 
 impl Config {
+    fn is_kormo(&self) -> bool {
+        self.model_type.as_deref() == Some(KORMO)
+    }
+
+    pub fn has_qkv_bias(&self) -> bool {
+        self.qkv_bias && !self.is_kormo()
+    }
+
     #[allow(clippy::cast_possible_truncation)]
     pub fn decoder_spec(&self) -> Result<DecoderSpec> {
         Ok(DecoderSpec {
@@ -89,7 +112,12 @@ impl Config {
                 },
             )?,
             max_position_embeddings: self.max_position_embeddings,
-            qkv_bias: true,
+            qkv_bias: self.has_qkv_bias(),
+            norm_names: if self.is_kormo() {
+                KORMO_NORMS
+            } else {
+                NormNames::PRE
+            },
             qk_norm: None,
             no_rope_layers: Vec::new(),
             attention_temperature: None,

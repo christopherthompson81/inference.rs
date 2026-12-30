@@ -81,6 +81,7 @@ impl TextConfig {
             quantization_config: None,
             tie_word_embeddings: self.tie_word_embeddings,
             head_dim: self.head_dim,
+            attention_bias: false,
         }
     }
 }
