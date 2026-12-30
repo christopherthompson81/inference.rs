@@ -61,7 +61,7 @@ struct Clip {
 }
 
 #[derive(serde::Deserialize)]
-struct Strides {
+pub struct Strides {
     rows: usize,
     logits: usize,
     speech: usize,
@@ -70,7 +70,7 @@ struct Strides {
 /// A row for each frame llama.cpp drew and one more: what the backbone left, and the frame it would begin there with the
 /// likeliest code.
 #[derive(serde::Deserialize)]
-struct Said {
+pub struct Said {
     text: String,
     seed: u32,
     frames: usize,
@@ -646,28 +646,38 @@ fn heard(golden: &Clip) -> Arc<SpeechReference> {
     })
 }
 
+/// What every text llama.cpp spoke shares.
+pub struct Setting<'a> {
+    pub clip: Arc<SpeechReference>,
+    pub codes: &'a [u32],
+    pub strides: &'a Strides,
+}
+
 /// Speaks as llama.cpp did with its random numbers, then compares what each frame was drawn from.
-fn say(model: &FishS2, golden: &Golden, said: &Said, checks: &mut Checks) -> anyhow::Result<()> {
+pub fn say(
+    model: &FishS2,
+    said: &Said,
+    setting: &Setting,
+    checks: &mut Checks,
+) -> anyhow::Result<()> {
+    let strides = setting.strides;
     let part = |name: &str| format!("{:.20} {name}", said.text);
-    let codes = said
-        .clip
-        .then(|| model.heard(&heard(&golden.clip)))
-        .transpose()?;
+    let codes = said.clip.then(|| model.heard(&setting.clip)).transpose()?;
     if let Some(codes) = &codes {
         checks.off(
             "codes of the clip",
-            unlike(&codes.concat(), &golden.clip.codes),
+            unlike(&codes.concat(), setting.codes),
             0.0,
         );
     }
-    let clip = codes.map(|codes| (golden.clip.text.as_str(), codes));
+    let clip = codes.map(|codes| (setting.clip.text.as_deref().unwrap_or_default(), codes));
     let parts = model.prompt(&said.text, clip)?;
     let mut twister = Mersenne::new(said.seed);
     let sampling = FishS2Sampling::default();
     let frames = model.spoken(&parts, said.frames, &sampling, &mut || twister.uniform())?;
     let samples = model.decoder().decode(&frames)?;
     let off = if samples.len() == said.len {
-        samples_off_by(&samples, golden.strides.speech, &said.speech)?
+        samples_off_by(&samples, strides.speech, &said.speech)?
     } else {
         f32::INFINITY
     };
@@ -693,14 +703,9 @@ fn say(model: &FishS2, golden: &Golden, said: &Said, checks: &mut Checks) -> any
         }
     }
     checks.off(&part("frames"), unlike(&rest, &said.codes), 0.0);
-    let Strides {
-        rows: of_rows,
-        logits: of_logits,
-        ..
-    } = golden.strides;
-    checks.values(&part("states"), &states, of_rows, &said.states)?;
-    checks.values(&part("logits"), &logits, of_logits, &said.logits)?;
-    checks.values(&part("rows"), &rows, of_rows, &said.rows)?;
+    checks.values(&part("states"), &states, strides.rows, &said.states)?;
+    checks.values(&part("logits"), &logits, strides.logits, &said.logits)?;
+    checks.values(&part("rows"), &rows, strides.rows, &said.rows)?;
     Ok(())
 }
 
@@ -718,6 +723,11 @@ fn each_part_and_the_whole_match_llama_cpp() -> anyhow::Result<()> {
     write(dir.path(), &golden)?;
     let [text, mmproj] = write_ggufs(dir.path(), &golden)?;
     let shards = SHARDS.map(|shard| dir.path().join(shard));
+    let setting = Setting {
+        clip: heard(&golden.clip),
+        codes: &golden.clip.codes,
+        strides: &golden.strides,
+    };
     let mut failures = Vec::new();
     for device in devices() {
         let published = FishS2::load(dir.path(), &shards, DType::F32, &device)?;
@@ -729,7 +739,7 @@ fn each_part_and_the_whole_match_llama_cpp() -> anyhow::Result<()> {
                 failures: Vec::new(),
             };
             for said in &golden.said {
-                say(&model, &golden, said, &mut checks)?;
+                say(&model, said, &setting, &mut checks)?;
             }
             failures.extend(checks.failures);
 

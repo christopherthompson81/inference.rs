@@ -9,7 +9,12 @@ samples. The two GGUFs are recorded as names, shapes and checksums, which the te
 The encoder's transformers are stored in F32 rather than the converter's F16, whose products llama.cpp rounds. The
 decoder's convolutions have to stay F16, so the samples agree to about 1e-3.
 
-usage: fish_s2_reference.py <llama.cpp checkout> <its build dir> [--published <checkpoint dir>] [--keep <dir>]
+With --published it writes `speech.json` for the published model into a directory that holds its files and, in `gguf`, a
+pair llama.cpp's converter made: what tests/integration/speech_published.rs reads. Store the pair in F32 (the mmproj's
+decoder kernels aside), or llama.cpp rounds what the weights multiply. The clip should be a synthetic voice.
+
+usage: fish_s2_reference.py <llama.cpp checkout> <its build dir> [--keep <dir>]
+       fish_s2_reference.py <llama.cpp checkout> <its build dir> --published <dir> --clip <wav> --clip-text <text>
 """
 
 import argparse
@@ -62,13 +67,20 @@ DECODER_KERNELS = [16, 16, 8, 4]
 RATE = 44100
 CLIP = {"rate": RATE, "seed": 900, "text": "the tide", "segments": [[3000, 0.4], [2500, 0.05], [3300, 0.7]]}
 SAID = [
-    {"text": "in the winter", "seed": 3, "frames": 7},
-    {"text": "<|speaker:1|>there, then", "seed": 11, "frames": 5},
+    {"text": "in the winter", "seed": 3, "frames": 7, "clip": False},
+    {"text": "<|speaker:1|>there, then", "seed": 11, "frames": 5, "clip": False},
     {"text": "the inner thin tin", "seed": 5, "frames": 90, "clip": True},
 ]
 STRIDES = {"rows": 3, "logits": 397, "speech": 61}
 # these tokens' rows are longer, so the draws fall on a few codes, repeat them, and reach the end
 LAST_GAIN = 0.1
+PUBLISHED = [
+    {"text": "The tide turns twice a day, and the boats wait for it.", "seed": 7, "frames": 24, "clip": False},
+    {"text": "[whisper] Das Wasser steigt.", "seed": 8, "frames": 16, "clip": False},
+    {"text": "We leave when the water is high enough.", "seed": 9, "frames": 24, "clip": True},
+]
+PUBLISHED_STRIDES = {"rows": 61, "logits": 97, "speech": 61}
+PUBLISHED_CONTEXT = 2048
 LOUD = {"rows": [2, *range(SEMANTIC + 40, SEMANTIC + 4000, 331)], "by": 3.0}
 
 
@@ -260,67 +272,94 @@ def metadata(path):
             if not name.startswith("GGUF.") and field.types[0] != gguf.GGUFValueType.ARRAY}
 
 
-def speak(program, text, mmproj, out, said, wav):
-    out.mkdir()
-    command = [program, text, mmproj, out, CONTEXT, said["frames"], said["seed"], said["text"]]
-    if said.get("clip"):
-        command += [wav, CLIP["text"]]
-    done = subprocess.run([str(x) for x in command], capture_output=True, text=True)
-    if done.returncode:
-        sys.exit(f"llama.cpp failed:\n{done.stderr}")
-    print(f"{said['text']!r}: {done.stdout.strip()}")
-    read = {}
-    for path in sorted(out.iterdir()):
-        read[path.stem] = np.fromfile(path, np.int32 if path.suffix == ".i32" else np.float32)
-    return read
+class Reference:
+    """llama.cpp's program over a pair, compiled in `work`."""
+
+    def __init__(self, llama, libs, work, pair, config, context):
+        self.work, self.pair, self.context = work, pair, context
+        self.vocab, self.end = config["text_config"]["vocab_size"], config["eos_token_id"]
+        self.semantic, self.codes = config["semantic_start_token_id"], config["audio_decoder_config"]["vocab_size"]
+        self.program = work / "speak"
+        subprocess.run(
+            ["g++", "-std=c++17", llama_cpp.ROOT / "scripts/llama_cpp_fish_s2.cpp", f"-I{llama}/include",
+             f"-I{llama}/ggml/include", f"-I{llama}/tools/mtmd", f"-L{libs}", f"-Wl,-rpath,{libs}", "-lmtmd", "-lllama",
+             "-lggml", "-lggml-base", "-o", self.program], check=True)
+
+    def say(self, said, heard, heard_text, strides):
+        """What the fixture keeps of `said`, and the codes of the clip."""
+        out = self.work / f"said{said['seed']}"
+        out.mkdir()
+        command = [self.program, *self.pair, out, self.context, said["frames"], said["seed"], said["text"]]
+        if said["clip"]:
+            wav = self.work / "clip.f32"
+            heard.numpy().tofile(wav)
+            command += [wav, heard_text]
+        done = subprocess.run([str(x) for x in command], capture_output=True, text=True)
+        if done.returncode:
+            sys.exit(f"llama.cpp failed:\n{done.stderr}")
+        read = {path.stem: np.fromfile(path, np.int32 if path.suffix == ".i32" else np.float32)
+                for path in out.iterdir()}
+        logits = read["logits"].reshape(-1, self.vocab)
+        band = np.concatenate([logits[:, self.end:self.end + 1],
+                               logits[:, self.semantic:self.semantic + self.codes]], 1)
+        print(f"{said['text']!r}: {done.stdout.strip()}, up to {np.abs(read['speech']).max()}, logits from {band.min()} "
+              f"to {band.max()}, the likeliest {band.argmax(1).tolist()[:30]}", flush=True)
+        kept = lambda name, stride: rounded(torch.from_numpy(np.array(read[name])), stride)
+        return said | {
+            "len": len(read["speech"]), "states": kept("states", strides["rows"]),
+            "logits": rounded(torch.from_numpy(band.flatten()), strides["logits"]), "codes": read["codes"].tolist(),
+            "rows": kept("rows", strides["rows"]), "speech": kept("speech", strides["speech"]),
+        }, read["clip"].tolist() if said["clip"] else None
+
+
+def published(args, llama, libs, work):
+    import soundfile
+    import torchaudio
+
+    config = json.loads((args.published / "config.json").read_text())
+    pair = sorted((args.published / "gguf").glob("*.gguf"), key=lambda path: path.name.startswith("mmproj"))
+    samples, rate = soundfile.read(args.clip, dtype="float32", always_2d=True)
+    samples = torchaudio.functional.resample(torch.from_numpy(samples).mean(1), rate, RATE)
+    reference = Reference(llama, libs, work, pair, config, PUBLISHED_CONTEXT)
+    said, codes = [], None
+    for script in PUBLISHED:
+        out, heard = reference.say(script, samples, args.clip_text, PUBLISHED_STRIDES)
+        said.append(out)
+        codes = heard or codes
+    clip = {"samples": samples.tolist(), "rate": RATE, "text": args.clip_text, "codes": codes}
+    (args.published / "speech.json").write_text(json.dumps({"clip": clip, "strides": PUBLISHED_STRIDES, "said": said}))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("llama_cpp", type=Path)
     parser.add_argument("build", type=Path)
-    parser.add_argument("--published", type=Path, help="checks the codec's names against this checkpoint's")
+    parser.add_argument("--published", type=Path)
+    parser.add_argument("--clip", type=Path)
+    parser.add_argument("--clip-text", default="")
     parser.add_argument("--keep", type=Path, help="leaves the checkpoint and the GGUFs here")
     args = parser.parse_args()
     llama, libs = args.llama_cpp.resolve(), args.build.resolve() / "bin"
-    FIXTURES.mkdir(parents=True, exist_ok=True)
+    if args.published:
+        with tempfile.TemporaryDirectory() as work:
+            return published(args, llama, libs, Path(work))
     listed, tensors = draw(weights(), 1)
     tensors["text_model.model.embeddings.weight"][LOUD["rows"]] *= LOUD["by"]
     codec_listed, codec = draw(codec_weights(), 1 + len(listed))
-    if args.published:
-        names = set(torch.load(args.published / "codec.pth", map_location="cpu", mmap=True, weights_only=True))
-        names = {name for name in names if not name.endswith(("freqs_cis", "causal_mask"))}
-        print("codec names only here:", sorted(set(codec) - names), "only published:", sorted(names - set(codec)))
     with tempfile.TemporaryDirectory() as work:
         work = args.keep or Path(work)
         write(work / "checkpoint", tensors, codec)
-        text, mmproj = convert(llama, work / "checkpoint", work)
-        program = work / "speak"
-        subprocess.run(
-            ["g++", "-std=c++17", llama_cpp.ROOT / "scripts/llama_cpp_fish_s2.cpp", f"-I{llama}/include",
-             f"-I{llama}/ggml/include", f"-I{llama}/tools/mtmd", f"-L{libs}", f"-Wl,-rpath,{libs}", "-lmtmd", "-lllama",
-             "-lggml", "-lggml-base", "-o", program], check=True)
-        wav = work / "clip.f32"
-        clip(CLIP["segments"], CLIP["seed"]).numpy().tofile(wav)
-        said = []
-        for i, script in enumerate(SAID):
-            read = speak(program, text, mmproj, work / f"said{i}", script, wav)
-            logits = read["logits"].reshape(-1, VOCAB)
-            band = np.concatenate([logits[:, 2:3], logits[:, SEMANTIC:SEMANTIC + CODES]], 1)
-            if "clip" in read:
-                CLIP["codes"] = read["clip"].tolist()
-            speech = read["speech"]
-            print("  up to", np.abs(speech).max(), "logits from", band.min(), "to", band.max(),
-                  "greedy", band.argmax(1).tolist()[:30])
-            said.append(script | {
-                "clip": script.get("clip", False), "len": len(speech),
-                "states": rounded(torch.from_numpy(read["states"]), STRIDES["rows"]),
-                "logits": rounded(torch.from_numpy(band.flatten()), STRIDES["logits"]),
-                "codes": read["codes"].tolist(), "rows": rounded(torch.from_numpy(read["rows"]), STRIDES["rows"]),
-                "speech": rounded(torch.from_numpy(speech), STRIDES["speech"])})
-        golden = {"config": CONFIG, "weights": listed, "loud": LOUD, "codec_weights": codec_listed, "clip": CLIP,
-                  "strides": STRIDES, "said": said, "gguf": [
-                      {"metadata": metadata(path), "tensors": checksums(path)} for path in [text, mmproj]]}
+        pair = convert(llama, work / "checkpoint", work)
+        reference = Reference(llama, libs, work, pair, CONFIG, CONTEXT)
+        said, codes = [], None
+        for script in SAID:
+            out, heard = reference.say(script, clip(CLIP["segments"], CLIP["seed"]), CLIP["text"], STRIDES)
+            said.append(out)
+            codes = heard or codes
+        golden = {"config": CONFIG, "weights": listed, "loud": LOUD, "codec_weights": codec_listed,
+                  "clip": CLIP | {"codes": codes}, "strides": STRIDES, "said": said,
+                  "gguf": [{"metadata": metadata(path), "tensors": checksums(path)} for path in pair]}
+    FIXTURES.mkdir(parents=True, exist_ok=True)
     (FIXTURES / "tokenizer.json").write_text(json.dumps(tokenizer(), separators=(",", ":")) + "\n")
     (FIXTURES / "golden.json").write_text(json.dumps(golden, separators=(",", ":")) + "\n")
 
