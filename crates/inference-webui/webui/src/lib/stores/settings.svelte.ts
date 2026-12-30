@@ -16,6 +16,7 @@ interface StoredSettings {
   agentPermission: AgentPermission;
   reasoningEffort: ReasoningEffort | "";
   enableThinking?: boolean;
+  spokenReplies?: boolean;
 }
 
 // Stale keys from previous UI versions — clean them up on load
@@ -65,6 +66,7 @@ class SettingsStore {
   reasoningEffort = $state<ReasoningEffort | "">(
     stored.reasoningEffort ?? (stored.enableThinking === false ? "off" : ""),
   );
+  spokenReplies = $state(stored.spokenReplies ?? false);
   settingsOpen = $state(false);
   toolsOpen = $state(false);
 
@@ -82,6 +84,7 @@ class SettingsStore {
       enableShell: this.enableShell,
       agentPermission: this.agentPermission,
       reasoningEffort: this.reasoningEffort,
+      spokenReplies: this.spokenReplies,
     });
   }
 

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { chatStore } from "../stores/chat.svelte";
   import { modelStore } from "../stores/models.svelte";
+  import { settingsStore } from "../stores/settings.svelte";
   import * as api from "../services/api";
 
   let textareaEl: HTMLTextAreaElement;
@@ -261,6 +262,25 @@
           class="w-full resize-none rounded-xl border border-gray-300 bg-gray-50 px-4 py-2.5 text-sm outline-none transition-colors placeholder:text-gray-400 focus:border-blue-400 focus:bg-white focus:ring-1 focus:ring-blue-400 disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:placeholder:text-gray-500 dark:focus:border-blue-500 dark:focus:bg-gray-900"
         ></textarea>
       </div>
+
+      {#if modelStore.speaks}
+        <button
+          class="shrink-0 rounded-xl p-2.5 transition-colors {settingsStore.spokenReplies
+            ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
+            : 'text-gray-400 hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-gray-800 dark:hover:text-gray-300'}"
+          aria-pressed={settingsStore.spokenReplies}
+          aria-label="Spoken replies"
+          title={settingsStore.spokenReplies ? "Replies are spoken, without tools; click for text only" : "Have replies spoken"}
+          onclick={() => {
+            settingsStore.spokenReplies = !settingsStore.spokenReplies;
+            settingsStore.persist();
+          }}
+        >
+          <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5L6 9H3v6h3l5 4V5zm4 4a4 4 0 010 6m2.5-8.5a7.5 7.5 0 010 11" />
+          </svg>
+        </button>
+      {/if}
 
       <!-- Send/Stop button -->
       {#if chatStore.isStreaming}

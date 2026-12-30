@@ -16,6 +16,10 @@ import {
 import * as api from "../services/api";
 import { settingsStore } from "./settings.svelte";
 import { modelStore } from "./models.svelte";
+import { ReplyPlayer } from "../services/replyPlayer.svelte";
+
+// the system prompt the models that speak were trained to answer aloud with
+const SPOKEN_PROMPT = "Respond with interleaved text and audio.";
 
 const GREEDY_SAMPLING = { temperature: 0, top_p: 1, top_k: 1, repetition_penalty: 1 };
 
@@ -54,6 +58,9 @@ class ChatStore {
   streamingFirstTokenAt = $state<number | null>(null);
   streamingTokens = $state(0);
   streamingTokRate = $state(0);
+
+  /** The spoken reply last made, and the message it became. */
+  speech = $state<{ player: ReplyPlayer; messageId: string } | null>(null);
 
   private abortController: AbortController | null = null;
   private streamingModel: string | null = null;
@@ -179,13 +186,17 @@ class ChatStore {
   private async generateAssistant(model: string) {
     const apiMessages: ChatCompletionMessage[] = [];
 
-    if (settingsStore.systemPrompt.trim()) {
-      apiMessages.push({ role: "system", content: settingsStore.systemPrompt });
+    const spoken = this.speaking;
+    const systemPrompt = [spoken ? SPOKEN_PROMPT : "", settingsStore.systemPrompt].filter((text) => text.trim()).join("\n\n");
+    if (systemPrompt) {
+      apiMessages.push({ role: "system", content: systemPrompt });
     }
 
     for (const msg of this.messages) {
       if (msg.role === "system") continue;
-      const hasMedia = msg.images?.length || msg.videos?.length || msg.audios?.length;
+      // a spoken reply goes back as its transcript
+      const audios = msg.role === "user" ? (msg.audios ?? []) : [];
+      const hasMedia = msg.images?.length || msg.videos?.length || audios.length;
       if (hasMedia) {
         const contentParts: ChatCompletionMessage["content"] = [
           { type: "text", text: msg.content },
@@ -206,7 +217,7 @@ class ChatStore {
             });
           }
         }
-        for (const url of msg.audios ?? []) {
+        for (const url of audios) {
           (contentParts as Array<{ type: string; audio_url?: { url: string } }>).push({
             type: "audio_url",
             audio_url: { url: inferenceMediaUrl(url) },
@@ -231,6 +242,9 @@ class ChatStore {
     this.streamingCharCount = 0;
     this.streamingModel = model;
     this.abortController = new AbortController();
+    this.hush();
+    const player = spoken ? new ReplyPlayer() : null;
+    this.speech = player && { player, messageId: assistantId };
 
     this.tokRateTimer = setInterval(() => {
       if (this.streamingFirstTokenAt == null) return;
@@ -252,20 +266,24 @@ class ChatStore {
           }),
       max_tokens: settingsStore.maxTokens,
       reasoning_effort: settingsStore.reasoningEffort || undefined,
-      agent_permission:
-        settingsStore.agentPermission !== "auto" ? settingsStore.agentPermission : undefined,
-      session_id: this.currentSessionId ?? undefined,
       abortSignal: this.abortController.signal,
     };
 
-    if (settingsStore.enableSearch && modelStore.capabilities.search_enabled) {
-      options.web_search_options = { search_context_size: "medium" };
-    }
-    if (settingsStore.enableCodeExecution && modelStore.capabilities.code_execution_enabled) {
-      options.enable_code_execution = true;
-    }
-    if (settingsStore.enableShell && modelStore.capabilities.shell_enabled) {
-      options.enable_shell = true;
+    if (spoken) {
+      // the server refuses tools beside audio
+      options.spoken = true;
+    } else {
+      if (settingsStore.agentPermission !== "auto") options.agent_permission = settingsStore.agentPermission;
+      options.session_id = this.currentSessionId ?? undefined;
+      if (settingsStore.enableSearch && modelStore.capabilities.search_enabled) {
+        options.web_search_options = { search_context_size: "medium" };
+      }
+      if (settingsStore.enableCodeExecution && modelStore.capabilities.code_execution_enabled) {
+        options.enable_code_execution = true;
+      }
+      if (settingsStore.enableShell && modelStore.capabilities.shell_enabled) {
+        options.enable_shell = true;
+      }
     }
 
     const accountTokens = (text: string) => {
@@ -295,6 +313,7 @@ class ChatStore {
           this.streamingBlocks = [...this.streamingBlocks, { type: "reasoning", content: text }];
         }
       },
+      onAudio: (data) => player?.push(data),
       onToolCallProgress: (event) => {
         const idx = this.streamingBlocks.findIndex(
           (b) =>
@@ -437,8 +456,9 @@ class ChatStore {
         : undefined;
     const tokens = this.streamingTokens || undefined;
     const model = this.streamingModel ?? undefined;
+    const audios = await this.keepSpeech(assistantId);
 
-    if (this.streamingBlocks.length) {
+    if (this.streamingBlocks.length || audios) {
       const fullContent = this.streamingBlocks
         .filter((b): b is { type: "content"; content: string } => b.type === "content")
         .map((b) => b.content)
@@ -450,6 +470,7 @@ class ChatStore {
         parentId,
         role: "assistant",
         content: fullContent,
+        audios,
         blocks: [...this.streamingBlocks],
         finishReason: this.streamingFinishReason ?? undefined,
         elapsedMs,
@@ -466,7 +487,7 @@ class ChatStore {
             this.currentChatId,
             "assistant",
             fullContent,
-            undefined,
+            { audios },
             assistantMsg.blocks,
             assistantMsg.finishReason ?? undefined,
             { elapsed_ms: elapsedMs, ttft_ms: ttftMs, tokens, model, session_id: sessionId },
@@ -495,6 +516,31 @@ class ChatStore {
 
   stopStreaming() {
     this.abortController?.abort();
+    this.hush();
+  }
+
+  // ===== spoken replies =====
+
+  /** Whether the next reply is spoken. */
+  get speaking(): boolean {
+    return settingsStore.spokenReplies && modelStore.speaks;
+  }
+
+  /** Stops a spoken reply that is sounding. */
+  hush() {
+    this.speech?.player.silence();
+  }
+
+  // the reply's audio, uploaded for the chat to keep
+  private async keepSpeech(messageId: string): Promise<string[] | undefined> {
+    const recording = this.speech?.messageId === messageId ? this.speech.player.recording() : null;
+    if (!recording) return undefined;
+    try {
+      return [(await api.uploadAudio(new File([recording], "reply.wav", { type: "audio/wav" }))).url];
+    } catch (e) {
+      console.error("Failed to keep the spoken reply:", e);
+      return undefined;
+    }
   }
 
   // ===== edit / regenerate / branch =====
@@ -628,6 +674,7 @@ class ChatStore {
   // ===== load / new / delete =====
 
   async loadChat(id: string) {
+    this.hush();
     const chat = await api.loadChat(id);
     this.currentChatId = id;
 
@@ -675,6 +722,7 @@ class ChatStore {
   }
 
   async newChat() {
+    this.hush();
     this.currentChatId = null;
     this.currentSessionId = null;
     this.allNodes = new Map();

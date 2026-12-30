@@ -1,7 +1,7 @@
-// the rate the speech models run at, which the server would resample to anyway
-const MODEL_RATE = 16_000;
-const WAV_HEADER_BYTES = 44;
-const PCM16_MAX = 0x7fff;
+import { pcm16, pcmWav } from "./wav";
+
+/** The rate the speech models run at, which the server would resample to anyway. */
+export const MODEL_RATE = 16_000;
 // a RIFF header's fields: channels at 22, sample rate at 24, bits per sample at 34
 const FORMAT_PROBE_BYTES = 36;
 // the EBML magic that opens a Matroska or WebM file
@@ -35,38 +35,13 @@ async function monoAtModelRate(file: Blob): Promise<Float32Array> {
   return (await context.startRendering()).getChannelData(0);
 }
 
-function wav16(pcm: Float32Array): Blob {
-  const buffer = new ArrayBuffer(WAV_HEADER_BYTES + pcm.length * 2);
-  const view = new DataView(buffer);
-  const text = (offset: number, value: string) => {
-    for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i));
-  };
-  text(0, "RIFF");
-  view.setUint32(4, 36 + pcm.length * 2, true);
-  text(8, "WAVE");
-  text(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, MODEL_RATE, true);
-  view.setUint32(28, MODEL_RATE * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  text(36, "data");
-  view.setUint32(40, pcm.length * 2, true);
-  for (let i = 0; i < pcm.length; i++) {
-    view.setInt16(WAV_HEADER_BYTES + i * 2, Math.round(Math.max(-1, Math.min(1, pcm[i])) * PCM16_MAX), true);
-  }
-  return new Blob([buffer], { type: "audio/wav" });
-}
-
 /** What to upload for `file`: a WAV wider than the models need goes as 16 kHz mono when that is smaller, and a
  * Matroska or WebM file always does; any other file, or one the browser can't decode, goes as it is. */
 export async function compactAudio(file: File): Promise<File> {
   const container = await matroska(file);
   if (!container && !(await oversizedWav(file))) return file;
   try {
-    const compact = wav16(await monoAtModelRate(file));
+    const compact = pcmWav([pcm16(await monoAtModelRate(file))], MODEL_RATE);
     const name = container ? file.name.replace(/\.[^.]*$/, "") + ".wav" : file.name;
     return container || compact.size < file.size ? new File([compact], name, { type: "audio/wav" }) : file;
   } catch {

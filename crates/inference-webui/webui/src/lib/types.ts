@@ -32,6 +32,8 @@ export interface Delta {
   content?: string | null;
   reasoning_content?: string | null;
   tool_calls?: ToolCallDelta[];
+  /** A spoken reply's next words, and base64 of its next 16-bit samples. */
+  audio?: { transcript?: string; data?: string };
 }
 
 export interface ToolCallDelta {
@@ -275,6 +277,8 @@ export interface StreamOptions {
   session_id?: string;
   /** Required output files to declare on the request. */
   files?: RequestedFile[];
+  /** Asks for the reply as speech beside its text. */
+  spoken?: boolean;
   abortSignal?: AbortSignal;
 }
 
@@ -293,6 +297,7 @@ export interface WebSearchOptions {
 export interface StreamCallbacks {
   onContent: (text: string) => void;
   onReasoning: (text: string) => void;
+  onAudio: (data: string) => void;
   onToolCallProgress: (event: AgenticToolCallProgress) => void;
   onApprovalRequired: (event: AgentToolApprovalRequired) => void;
   onFile: (file: File) => void;
