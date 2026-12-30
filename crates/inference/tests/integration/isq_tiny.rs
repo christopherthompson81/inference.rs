@@ -1,26 +1,29 @@
 //! Every tiny generative checkpoint quantized while loading scores on the GPU as on the CPU, and in Q8_0 close to the
-//! checkpoint itself.
-#![cfg(feature = "cuda")]
+//! checkpoint itself. In AFQ8 it scores close to the checkpoint on the CPU and on Metal.
+#![cfg_attr(not(feature = "cuda"), allow(dead_code))]
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use inference::IsqType;
+use inference::{IsqType, Model};
 use inference_nn::kv_cache::CPU_KV_F32_ENV;
 use regex::Regex;
 use serde_json::Value;
 
 use crate::tiny_models::{
-    Fault, Load, TinyModel, assert_no_new_faults, layers, load, positions_apart, prompt,
+    Fault, Load, TinyModel, answer, assert_no_new_faults, layers, load, positions_apart, prompt,
     prompt_scores,
 };
 
 const AT_ONCE: usize = 8;
 const DEVICE: &str = "cuda:0";
 const PROMPT_TOKENS: usize = 24;
+const DECODED: usize = 2;
 const TYPES: [(&str, IsqType); 2] = [("Q4_K", IsqType::Q4K), ("Q8_0", IsqType::Q8_0)];
 // the kernels round activations to 8 bits, each device its own way: 0.02 for the median model
 const TOLERANCE: f32 = 0.2;
+// 0.12 for the model it moves most, and 0.2 for one in FP8, whose own layers round activations as AFQ's do not
+const AFQ_TOLERANCE: f32 = 0.25;
 // models that BF16 alone, unquantized, moves by 0.1 to 0.3
 const SENSITIVE: &[(&str, f32)] = &[
     ("flash_next", 0.35),
@@ -43,6 +46,14 @@ struct Scored {
 }
 
 impl Scored {
+    async fn of(loaded: &Model) -> anyhow::Result<Self> {
+        let status: Value = serde_json::from_str(&loaded.calibration_status_json(b"{}").await?)?;
+        Ok(Self {
+            layers: status["layers"].as_u64().unwrap_or(0) as usize,
+            text: prompt_scores(loaded, prompt(0, PROMPT_TOKENS)).await?,
+        })
+    }
+
     /// How far the middle one of the positions is from another load's: a near tie of a router moves single ones.
     fn apart(&self, other: &Self) -> f32 {
         let mut positions = positions_apart(&self.text, &other.text, PROMPT_TOKENS);
@@ -51,23 +62,27 @@ impl Scored {
     }
 }
 
+async fn quantized(
+    model: &TinyModel,
+    dir: &Path,
+    isq: Option<IsqType>,
+    device: Option<&'static str>,
+) -> anyhow::Result<Model> {
+    let how = Load {
+        device,
+        isq,
+        ..Load::default()
+    };
+    load(dir, model.medium, how).await
+}
+
 async fn scored(
     model: &TinyModel,
     dir: &Path,
     isq: Option<IsqType>,
     device: Option<&'static str>,
 ) -> anyhow::Result<Scored> {
-    let how = Load {
-        device,
-        isq,
-        ..Load::default()
-    };
-    let loaded = load(dir, model.medium, how).await?;
-    let status: Value = serde_json::from_str(&loaded.calibration_status_json(b"{}").await?)?;
-    Ok(Scored {
-        layers: status["layers"].as_u64().unwrap_or(0) as usize,
-        text: prompt_scores(&loaded, prompt(0, PROMPT_TOKENS)).await?,
-    })
+    Scored::of(&quantized(model, dir, isq, device).await?).await
 }
 
 /// The matrices of the checkpoint's decoder layers, a layer's experts as one.
@@ -151,6 +166,40 @@ async fn faults(model: TinyModel) -> Vec<Fault> {
     faults
 }
 
+async fn afq_moves(model: &TinyModel, device: Option<&'static str>) -> anyhow::Result<f32> {
+    let dir = (model.build)()?;
+    let plain = scored(model, dir.path(), None, device).await?;
+    let afq = quantized(model, dir.path(), Some(IsqType::AFQ8), device).await?;
+    let steps = answer(&afq, &prompt(0, PROMPT_TOKENS), DECODED).await?;
+    anyhow::ensure!(steps.len() == DECODED, "decodes {} tokens", steps.len());
+    Ok(plain.apart(&Scored::of(&afq).await?))
+}
+
+async fn afq_faults(model: TinyModel, device: Option<&'static str>) -> Vec<Fault> {
+    let what = match afq_moves(&model, device).await {
+        Ok(moved) if moved <= AFQ_TOLERANCE => return Vec::new(),
+        Ok(moved) => format!("{moved:.1e} from the checkpoint"),
+        Err(e) => format!("{e:#}"),
+    };
+    vec![(format!("{} AFQ8", model.name), what)]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_in_afq_scores_as_its_checkpoint() -> anyhow::Result<()> {
+    unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
+    assert_no_new_faults(AT_ONCE, GAPS, |model| afq_faults(model, None)).await
+}
+
+#[cfg(feature = "metal")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_in_afq_scores_as_its_checkpoint_on_metal() -> anyhow::Result<()> {
+    assert_no_new_faults(AT_ONCE, GAPS, |model| {
+        afq_faults(model, Some(crate::tiny_models::METAL))
+    })
+    .await
+}
+
+#[cfg(feature = "cuda")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_quantized_while_loading_scores_alike_on_both_devices() -> anyhow::Result<()> {
     if inference_tensor::Device::new_cuda(0).is_err() {
