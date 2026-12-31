@@ -1,7 +1,7 @@
 //! A module's model tests as concurrent cases of one test. Each test process pays ~0.12 s of CUDA context creation
 //! that the driver serializes across processes, so cases share one process's context and run side by side, as many
 //! at once as their measured VRAM fits a per-process budget (docs/investigations/test_time_investigation.md).
-#![allow(dead_code)]
+#![allow(dead_code, unused_macros)]
 
 use std::future::Future;
 use std::pin::Pin;
