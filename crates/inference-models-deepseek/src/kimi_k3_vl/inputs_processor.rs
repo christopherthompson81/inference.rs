@@ -2,24 +2,18 @@
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
-use std::{any::Any, sync::Arc};
-
 use image::{DynamicImage, GenericImageView, Rgb, RgbImage, RgbaImage};
 use inference_tensor::{Device, Result, Tensor};
 use inference_vision::{PilFilter, pil_resize_rgb_bicubic, pil_resize_rgba};
-use tokenizers::Tokenizer;
 
-use crate::device_map::DeviceMapper;
 use crate::media_inputs::{
     preprocessor_config::{PreProcessorConfig, TransparentBgConfig},
-    processor::{InputProcessorOutput, InputsHost, MediaSequence, MultimodalInputsProcessor},
-    vision_common::{cached_or_preprocess, prepare_media_sequences},
+    processor::MediaSequence,
 };
 use crate::moonvit_inputs::{
-    MoonVitClip, MoonVitMediaKind, MoonVitPreprocessed, MoonVitPromptSpec, expand_moonvit_prompt,
-    process_moonvit_inputs,
+    MoonVitClip, MoonVitMediaKind, MoonVitPreprocessed, MoonVitProcessor, MoonVitPromptSpec,
+    impl_moonvit_inputs_processor,
 };
-use crate::paged_attention::PagedAttentionMeta;
 
 use super::KimiK3VlSpecificArgs;
 use super::config::Config;
@@ -283,71 +277,36 @@ impl KimiK3VlInputsProcessor {
     }
 }
 
-impl MultimodalInputsProcessor for KimiK3VlInputsProcessor {
-    fn prepare_for_paged_prompt_planning(
-        &self,
-        tokenizer: Option<Arc<Tokenizer>>,
-        input_seqs: &mut [&mut dyn MediaSequence],
-        device: &Device,
-        other_config: Option<Arc<dyn Any>>,
-        paged_attn_metadata: Option<&mut PagedAttentionMeta>,
-    ) -> anyhow::Result<()> {
-        prepare_media_sequences(
-            input_seqs,
-            tokenizer,
-            other_config,
-            LABEL,
-            false,
-            |tok, seq, config, paged| {
-                let processed =
-                    cached_or_preprocess(
-                        seq,
-                        |s| Ok(self.preprocess_sequence(s, config, device)?),
-                    )?;
-                let spec = self.prompt_spec();
-                expand_moonvit_prompt(tok, seq, &processed, &spec, paged)
-            },
-            paged_attn_metadata,
-        )
+impl MoonVitProcessor for KimiK3VlInputsProcessor {
+    type Args = KimiK3VlSpecificArgs;
+
+    fn label(&self) -> &'static str {
+        LABEL
     }
 
-    fn process_inputs(
+    fn include_videos(&self) -> bool {
+        false
+    }
+
+    fn prompt_spec(&self) -> MoonVitPromptSpec<'_> {
+        Self::prompt_spec(self)
+    }
+
+    fn preprocess_sequence(
         &self,
-        host: &dyn InputsHost,
-        tokenizer: Option<Arc<Tokenizer>>,
-        input_seqs: &mut [&mut dyn MediaSequence],
-        is_prompt: bool,
+        seq: &mut dyn MediaSequence,
+        pre_cfg: &PreProcessorConfig,
         device: &Device,
-        no_kv_cache: bool,
-        last_n_context_len: Option<(usize, usize)>,
-        return_raw_logits: bool,
-        sliding_window: Option<usize>,
-        other_config: Option<Arc<dyn Any>>,
-        paged_attn_metadata: Option<PagedAttentionMeta>,
-        mapper: Option<&dyn DeviceMapper>,
-    ) -> anyhow::Result<InputProcessorOutput> {
-        let spec = self.prompt_spec();
-        process_moonvit_inputs(
-            host,
-            tokenizer,
-            input_seqs,
-            is_prompt,
-            device,
-            no_kv_cache,
-            last_n_context_len,
-            return_raw_logits,
-            sliding_window,
-            other_config,
-            paged_attn_metadata,
-            mapper,
-            LABEL,
-            false,
-            |s, cfg, dev| self.preprocess_sequence(s, cfg, dev),
-            &spec,
-            |grids, clip_hashes| KimiK3VlSpecificArgs { grids, clip_hashes },
-        )
+    ) -> Result<MoonVitPreprocessed> {
+        Self::preprocess_sequence(self, seq, pre_cfg, device)
+    }
+
+    fn build_args(&self, grids: Vec<(usize, usize, usize)>, clip_hashes: Vec<u64>) -> Self::Args {
+        KimiK3VlSpecificArgs { grids, clip_hashes }
     }
 }
+
+impl_moonvit_inputs_processor!(KimiK3VlInputsProcessor);
 
 #[cfg(test)]
 mod tests {

@@ -11,13 +11,16 @@ use tokenizers::Tokenizer;
 
 use crate::device_map::DeviceMapper;
 use crate::gdn::RecurrentBatchKind;
+use crate::kimi_vl::preprocess::{
+    MoonVitPreprocessParams, preprocess_image, preprocess_video_chunk,
+};
 use crate::media_inputs::{
     media::build_mm_features_from_ranges,
     preprocessor_config::PreProcessorConfig,
     processor::{InputProcessorOutput, InputsHost, InputsProcessorValidationError, MediaSequence},
     vision_common::{
         active_mm_item_range_checked, cached_or_preprocess, finalize_vision_inputs,
-        format_hms_timestamp, split_placeholder_runs,
+        format_hms_timestamp, prepare_media_sequences, split_placeholder_runs,
     },
 };
 use crate::paged_attention::{PagedAttentionMeta, block_hash::MultimodalKind};
@@ -231,8 +234,117 @@ pub(crate) fn select_moonvit_clips(
     )))
 }
 
+pub(crate) struct MoonVitVideoSpec {
+    pub max_patches: usize,
+    pub temporal_chunk: usize,
+    pub unsupported_msg: Option<&'static str>,
+}
+
+pub(crate) fn preprocess_moonvit_media(
+    seq: &mut dyn MediaSequence,
+    image_params: &MoonVitPreprocessParams,
+    video_spec: MoonVitVideoSpec,
+    merged_tokens: &dyn Fn(usize, usize) -> usize,
+    device: &Device,
+) -> Result<MoonVitPreprocessed> {
+    let mut clips = Vec::new();
+    let image_hashes = seq.image_hashes().map(<[u64]>::to_vec).unwrap_or_default();
+    if let Some(images) = seq.take_images() {
+        for (idx, image) in images.iter().enumerate() {
+            let (patches, grid) = preprocess_image(image, image_params, device)?;
+            clips.push(MoonVitClip {
+                patches,
+                grid_thw: grid,
+                merged_tokens: merged_tokens(grid.1, grid.2),
+                kind: MoonVitMediaKind::Image,
+                timestamp_secs: None,
+                orig_size: (0, 0),
+                hash: image_hashes.get(idx).copied(),
+            });
+        }
+    }
+
+    let video_hashes = seq.video_hashes().map(<[u64]>::to_vec).unwrap_or_default();
+    if let Some(videos) = seq.take_videos()
+        && !videos.is_empty()
+    {
+        if let Some(msg) = video_spec.unsupported_msg {
+            inference_tensor::bail!("{msg}");
+        }
+        let temporal_chunk = video_spec.temporal_chunk.max(1);
+        let video_params = MoonVitPreprocessParams {
+            max_patches: video_spec.max_patches,
+            ..*image_params
+        };
+        for (v_idx, video) in videos.iter().enumerate() {
+            let timestamps = video.timestamps_secs();
+            let base_hash = video_hashes.get(v_idx).copied();
+            for (c_idx, chunk_frames) in video.frames.chunks(temporal_chunk).enumerate() {
+                let (patches, grid) = preprocess_video_chunk(chunk_frames, &video_params, device)?;
+                let ts = timestamps
+                    .get(c_idx * temporal_chunk)
+                    .copied()
+                    .unwrap_or(0.0);
+                let hash = base_hash.map(|h| h.wrapping_mul(31).wrapping_add(c_idx as u64 + 1));
+                clips.push(MoonVitClip {
+                    patches,
+                    grid_thw: grid,
+                    merged_tokens: merged_tokens(grid.1, grid.2),
+                    kind: MoonVitMediaKind::VideoChunk,
+                    timestamp_secs: Some(ts),
+                    orig_size: (0, 0),
+                    hash,
+                });
+            }
+        }
+    }
+
+    Ok(MoonVitPreprocessed { clips })
+}
+
+pub(crate) trait MoonVitProcessor {
+    type Args: 'static;
+
+    fn label(&self) -> &'static str;
+    fn include_videos(&self) -> bool;
+    fn prompt_spec(&self) -> MoonVitPromptSpec<'_>;
+    fn preprocess_sequence(
+        &self,
+        seq: &mut dyn MediaSequence,
+        pre_cfg: &PreProcessorConfig,
+        device: &Device,
+    ) -> Result<MoonVitPreprocessed>;
+    fn build_args(&self, grids: Vec<(usize, usize, usize)>, clip_hashes: Vec<u64>) -> Self::Args;
+}
+
+pub(crate) fn prepare_moonvit_prompts<P: MoonVitProcessor>(
+    processor: &P,
+    tokenizer: Option<Arc<Tokenizer>>,
+    input_seqs: &mut [&mut dyn MediaSequence],
+    device: &Device,
+    other_config: Option<Arc<dyn Any>>,
+    paged_attn_metadata: Option<&mut PagedAttentionMeta>,
+) -> anyhow::Result<()> {
+    prepare_media_sequences(
+        input_seqs,
+        tokenizer,
+        other_config,
+        processor.label(),
+        processor.include_videos(),
+        |tok, seq, config, paged| {
+            let processed = cached_or_preprocess(seq, |s| {
+                Ok(processor.preprocess_sequence(s, config, device)?)
+            })?;
+            let spec = processor.prompt_spec();
+            expand_moonvit_prompt(tok, seq, &processed, &spec, paged)
+        },
+        paged_attn_metadata,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn process_moonvit_inputs<A: 'static>(
+pub(crate) fn process_moonvit_inputs<P: MoonVitProcessor>(
+    processor: &P,
     host: &dyn InputsHost,
     tokenizer: Option<Arc<Tokenizer>>,
     input_seqs: &mut [&mut dyn MediaSequence],
@@ -245,16 +357,10 @@ pub(crate) fn process_moonvit_inputs<A: 'static>(
     other_config: Option<Arc<dyn Any>>,
     mut paged_attn_metadata: Option<PagedAttentionMeta>,
     mapper: Option<&dyn DeviceMapper>,
-    label: &str,
-    include_videos: bool,
-    preprocess: impl Fn(
-        &mut dyn MediaSequence,
-        &PreProcessorConfig,
-        &Device,
-    ) -> Result<MoonVitPreprocessed>,
-    spec: &MoonVitPromptSpec<'_>,
-    build_args: impl FnOnce(Vec<(usize, usize, usize)>, Vec<u64>) -> A,
 ) -> anyhow::Result<InputProcessorOutput> {
+    let label = processor.label();
+    let include_videos = processor.include_videos();
+    let spec = processor.prompt_spec();
     if no_kv_cache {
         anyhow::bail!("Vision model must have kv cache.");
     }
@@ -272,13 +378,14 @@ pub(crate) fn process_moonvit_inputs<A: 'static>(
             .iter_mut()
             .filter(|seq| seq.has_images() || (include_videos && seq.has_videos()))
         {
-            let processed =
-                cached_or_preprocess(&mut **seq, |s| Ok(preprocess(s, config, device)?))?;
+            let processed = cached_or_preprocess(&mut **seq, |s| {
+                Ok(processor.preprocess_sequence(s, config, device)?)
+            })?;
             expand_moonvit_prompt(
                 &tokenizer,
                 &mut **seq,
                 &processed,
-                spec,
+                &spec,
                 paged_attn_metadata.as_mut(),
             )?;
             let range = active_mm_item_range_checked(
@@ -299,7 +406,7 @@ pub(crate) fn process_moonvit_inputs<A: 'static>(
     if clip_hashes.len() != grids.len() {
         clip_hashes.clear();
     }
-    let args = build_args(grids, clip_hashes);
+    let args = processor.build_args(grids, clip_hashes);
     let kind = if is_prompt {
         RecurrentBatchKind::Prefill
     } else {
@@ -322,3 +429,64 @@ pub(crate) fn process_moonvit_inputs<A: 'static>(
         None,
     )
 }
+
+macro_rules! impl_moonvit_inputs_processor {
+    ($ty:ty) => {
+        impl crate::media_inputs::processor::MultimodalInputsProcessor for $ty {
+            fn prepare_for_paged_prompt_planning(
+                &self,
+                tokenizer: std::option::Option<std::sync::Arc<tokenizers::Tokenizer>>,
+                input_seqs: &mut [&mut dyn crate::media_inputs::processor::MediaSequence],
+                device: &inference_tensor::Device,
+                other_config: std::option::Option<std::sync::Arc<dyn std::any::Any>>,
+                paged_attn_metadata: std::option::Option<
+                    &mut crate::paged_attention::PagedAttentionMeta,
+                >,
+            ) -> anyhow::Result<()> {
+                crate::moonvit_inputs::prepare_moonvit_prompts(
+                    self,
+                    tokenizer,
+                    input_seqs,
+                    device,
+                    other_config,
+                    paged_attn_metadata,
+                )
+            }
+
+            fn process_inputs(
+                &self,
+                host: &dyn crate::media_inputs::processor::InputsHost,
+                tokenizer: std::option::Option<std::sync::Arc<tokenizers::Tokenizer>>,
+                input_seqs: &mut [&mut dyn crate::media_inputs::processor::MediaSequence],
+                is_prompt: bool,
+                device: &inference_tensor::Device,
+                no_kv_cache: bool,
+                last_n_context_len: std::option::Option<(usize, usize)>,
+                return_raw_logits: bool,
+                sliding_window: std::option::Option<usize>,
+                other_config: std::option::Option<std::sync::Arc<dyn std::any::Any>>,
+                paged_attn_metadata: std::option::Option<
+                    crate::paged_attention::PagedAttentionMeta,
+                >,
+                mapper: std::option::Option<&dyn crate::device_map::DeviceMapper>,
+            ) -> anyhow::Result<crate::media_inputs::processor::InputProcessorOutput> {
+                crate::moonvit_inputs::process_moonvit_inputs(
+                    self,
+                    host,
+                    tokenizer,
+                    input_seqs,
+                    is_prompt,
+                    device,
+                    no_kv_cache,
+                    last_n_context_len,
+                    return_raw_logits,
+                    sliding_window,
+                    other_config,
+                    paged_attn_metadata,
+                    mapper,
+                )
+            }
+        }
+    };
+}
+pub(crate) use impl_moonvit_inputs_processor;
