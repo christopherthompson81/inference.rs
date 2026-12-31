@@ -8,8 +8,8 @@ use inference_core::{
     LanguageIdentification, MAX_REFERENCE_IMAGES, MAX_SPEECH_RATE, MAX_SPEECH_SECONDS,
     MusicOptions, MusicProgressHook, NormalRequest, ReferenceImages, Request, RequestCancellation,
     RequestMessage, Response, SamplingParams, ScoreMode, SegmentOptions, SpeakerSegment,
-    SpeechOptions, SpeechReference, TimedText, Transcription, TranscriptionOptions, VoiceActivity,
-    WordTimestampsRequest, speech_utils,
+    SpeechOptions, SpeechReference, SupportedModality, TimedText, Transcription,
+    TranscriptionOptions, VoiceActivity, WordTimestampsRequest, speech_utils,
 };
 
 use inference_core::{AlignedWord, TimedSegment, TranscriptText};
@@ -605,6 +605,13 @@ async fn transcribe_inner(
     let model = (request.model != DEFAULT_MODEL_ID).then_some(request.model.as_str());
     let invalid = |error| ApiError::from_error(&error, ApiErrorKind::InvalidRequest);
     state.make_resident(model).await.map_err(invalid)?;
+    if request.response_format.speech().is_some() {
+        let speaks = state.config(model).map_err(|_| ApiError::internal())?;
+        let speaks = speaks.modalities.output.contains(&SupportedModality::Audio);
+        if !speaks || request.task != TranscriptionTask::Translate {
+            return Err(translation_unspoken());
+        }
+    }
     let transcriber = state.audio_transcriber(model).map_err(invalid)?;
     if let Some(transcriber) = transcriber {
         // an identified language the decoder's prompt does not take leaves it to identify the language itself
@@ -777,6 +784,15 @@ async fn transcribe_inner(
     render_transcript(&request, transcript, Some(&speakers))
 }
 
+pub(crate) fn translation_unspoken() -> ApiError {
+    ApiError::new(
+        ApiErrorKind::InvalidRequest,
+        "`wav` and `pcm` are of a spoken translation, from a model that speaks it (Hibiki)",
+        Some("invalid_response_format"),
+        Some("response_format"),
+    )
+}
+
 /// With `language_model` and no `language`, the language identified in `audio`'s first minute becomes the request's;
 /// whether it did.
 pub(crate) async fn identify_language_of(
@@ -825,6 +841,7 @@ pub(crate) fn decode_options(request: &TranscriptionRequest) -> TranscriptionOpt
         prompt: request.prompt.clone(),
         condition_on_previous_text: request.condition_on_previous_text,
         translate: request.task == TranscriptionTask::Translate,
+        speak: request.response_format.speech().is_some(),
         transcript_mode: request.transcript_mode.clone(),
         ..TranscriptionOptions::default()
     }
@@ -982,6 +999,7 @@ async fn decode_transcript(
         words,
         duration,
         language: parsed.language,
+        spoken: None,
     };
     Ok((transcript, tags, parsed.segments))
 }
@@ -991,7 +1009,10 @@ fn wants_timings(request: &TranscriptionRequest) -> bool {
     match request.response_format {
         TranscriptionResponseFormat::Srt | TranscriptionResponseFormat::Vtt => true,
         TranscriptionResponseFormat::VerboseJson => !request.timestamp_granularities.is_empty(),
-        TranscriptionResponseFormat::Json | TranscriptionResponseFormat::Text => false,
+        TranscriptionResponseFormat::Json
+        | TranscriptionResponseFormat::Text
+        | TranscriptionResponseFormat::Wav
+        | TranscriptionResponseFormat::Pcm => false,
     }
 }
 
@@ -1140,7 +1161,19 @@ fn render_segments(
     speakers: Option<&[usize]>,
 ) -> Result<TranscriptionOutput, ApiError> {
     let format = request.response_format;
+    if let Some(speech) = format.speech() {
+        let spoken = transcript.spoken.ok_or_else(translation_unspoken)?;
+        let rate = spoken.sample_rate as usize;
+        return Ok(TranscriptionOutput {
+            body: transcript.text,
+            audio: Some(encode_speech(speech, &spoken.samples, rate, 1)?),
+            content_type: speech.audio_content_type(rate, 1, PCM_SAMPLE_FORMAT),
+        });
+    }
     let body = match format {
+        TranscriptionResponseFormat::Wav | TranscriptionResponseFormat::Pcm => {
+            unreachable!("spoken above")
+        }
         TranscriptionResponseFormat::Json => serde_json::to_string(&TranscriptionResponse {
             text: transcript.text,
         })
@@ -1182,7 +1215,8 @@ fn render_segments(
     };
     Ok(TranscriptionOutput {
         body,
-        content_type: format.content_type(),
+        audio: None,
+        content_type: format.content_type().to_string(),
     })
 }
 
@@ -1582,6 +1616,7 @@ mod tests {
             words: Vec::new(),
             duration: 2.5,
             language: Some("english".to_string()),
+            spoken: None,
         };
         let srt =
             render_transcript(&request, transcript, None).map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -1616,6 +1651,7 @@ mod tests {
             words: Vec::new(),
             duration: 4.0,
             language: None,
+            spoken: None,
         };
         let request = TranscriptionRequest::new(TranscriptionResponseFormat::VerboseJson);
         let speakers = [0, 1];

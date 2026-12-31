@@ -1199,6 +1199,8 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `TranscriptionResponseFormat.SRT` | `'srt'` |
 | `TranscriptionResponseFormat.VERBOSE_JSON` | `'verbose_json'` |
 | `TranscriptionResponseFormat.VTT` | `'vtt'` |
+| `TranscriptionResponseFormat.WAV` | `'wav'` |
+| `TranscriptionResponseFormat.PCM` | `'pcm'` |
 
 
 ## `TranscriptionSegment`

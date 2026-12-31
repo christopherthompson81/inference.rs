@@ -3,19 +3,20 @@ use inference_quant::ShardedVarBuilder;
 use inference_tensor::{DType, Device, Result, Tensor};
 
 use super::{
-    FrameUpsample, Names, Rvq, Seanet, SeanetShape, Transformer, TransformerShape, TransformerState,
+    FrameUpsample, Names, Rvq, Seanet, SeanetShape, Transformer, TransformerShape,
+    TransformerState, tables,
 };
 
 // the first codebook is quantized apart from the rest
-const SEMANTIC: usize = 1;
-const RATIOS: [usize; 4] = [8, 6, 5, 4];
-const HEADS: usize = 8;
-const WINDOW: usize = 250;
-const EPS: f64 = 1e-5;
-const THETA: f64 = 10_000.0;
+pub(super) const SEMANTIC: usize = 1;
+pub(super) const RATIOS: [usize; 4] = [8, 6, 5, 4];
+pub(super) const HEADS: usize = 8;
+pub(super) const WINDOW: usize = 250;
+pub(super) const EPS: f64 = 1e-5;
+pub(super) const THETA: f64 = 10_000.0;
 /// The transformer's steps for a frame of codes.
-const STEPS: usize = 2;
-const MAX_FRAMES: usize = 1 << 15;
+pub(super) const STEPS: usize = 2;
+pub(super) const MAX_FRAMES: usize = 1 << 15;
 
 /// Mimi's codes to 24 kHz samples, from the codec's own file.
 pub struct Decoder {
@@ -43,8 +44,7 @@ impl Decoder {
         let quantizer = vb.pp("quantizer");
         let rvq = |count, half: &str| {
             let vb = quantizer.pp(half);
-            let book = vb.pp("vq.layers.0._codebook");
-            let table = book.get_unchecked("embedding_sum")?.dims2()?;
+            let table = tables(1, None, &vb)?[0].dims2()?;
             let out = vb.get_unchecked("output_proj.weight")?.dim(0)?;
             Rvq::new(count, table, out, &vb)
         };

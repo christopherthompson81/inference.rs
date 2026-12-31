@@ -494,7 +494,8 @@ INFERENCE_API inference_status inference_music_generation_stream_open(const infe
  * of an encoded file (WAV, MP3, FLAC, OGG, ..., at most 64 MiB). out_blob receives the transcript in that format, its
  * MIME type naming it, e.g. "application/json". Audio that does not decode, a language the model does not take, a
  * beam out of range or on a CTC head, or a recording past 24 minutes on a full-attention model loaded without a VAD
- * ("vad_model_id" in its spec), is INFERENCE_ERR_INVALID_REQUEST. */
+ * ("vad_model_id" in its spec), is INFERENCE_ERR_INVALID_REQUEST. With "task": "translate" the text is English, from a
+ * model that translates; "response_format" "wav" or "pcm" then asks for it spoken, by a model that speaks (Hibiki). */
 INFERENCE_API inference_status inference_transcription(const inference_engine *engine, const char *request,
                                                       size_t request_len, const uint8_t *audio, size_t audio_len,
                                                       inference_blob **out_blob);

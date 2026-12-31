@@ -10,7 +10,7 @@ use inference_core::{
 
 use crate::{
     api_error::{ApiError, ApiErrorKind},
-    generation::{render_transcript, run_unlogged, unexpected},
+    generation::{render_transcript, run_unlogged, translation_unspoken, unexpected},
     lora_routing::DEFAULT_MODEL_ID,
     openai::{TranscriptionOutput, TranscriptionSessionRequest},
     types::SharedInferenceRsState,
@@ -50,6 +50,9 @@ pub(crate) async fn open(
             Some("invalid_sample_rate"),
             Some("sample_rate"),
         ));
+    }
+    if request.response_format.speech().is_some() {
+        return Err(translation_unspoken());
     }
     let named = (request.model != DEFAULT_MODEL_ID).then_some(request.model.as_str());
     let model = state

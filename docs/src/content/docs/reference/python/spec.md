@@ -1154,6 +1154,7 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `TranscriptionLoaderType.COHERE_ASR` | `'cohere_asr'` |
 | `TranscriptionLoaderType.COHERE_ASR_V2` | `'cohere_asr_v2'` |
 | `TranscriptionLoaderType.VIBEVOICE_STREAMING` | `'vibevoice_streaming'` |
+| `TranscriptionLoaderType.HIBIKI` | `'hibiki'` |
 
 
 ## `UqffWriteSpec`

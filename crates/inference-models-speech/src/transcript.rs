@@ -6,7 +6,14 @@ pub struct TimedText {
     pub end: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+/// Speech a model made, one channel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spoken {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct Transcription {
     pub text: String,
     /// The tokenizer's pieces, each at the frames that emitted it.
@@ -20,6 +27,9 @@ pub struct Transcription {
     /// Spans a model times itself, with their speakers (VibeVoice-ASR Streaming's turns); none for a model whose
     /// words are timed.
     pub segments: Vec<inference_nn::loaders::TimedSegment>,
+    /// The translation spoken, by a model that does when asked to (Hibiki).
+    #[serde(skip)]
+    pub spoken: Option<Spoken>,
 }
 
 /// What a windowed transcription reports as it goes.
@@ -71,6 +81,9 @@ pub struct TranscriptionOptions {
     /// Write an English translation instead of a transcript, for a model that can.
     #[serde(default)]
     pub translate: bool,
+    /// Speak the translation as well, for a model that can.
+    #[serde(default)]
+    pub speak: bool,
     /// Resume at this second: windows planned over the whole audio, those ending at or before it skipped, so the
     /// rest come out as in an uninterrupted run.
     #[serde(default)]

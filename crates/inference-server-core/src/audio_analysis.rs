@@ -189,7 +189,8 @@ fn stream_event(raw: &str) -> Event {
         .data(value["data"].to_string())
 }
 
-/// Translation endpoint handler: the speech as English text, from a model that translates (Whisper).
+/// Translation endpoint handler: the speech in English, from a model that translates (Whisper, Hibiki), and spoken in an audio
+/// format by one that speaks (Hibiki).
 #[cfg_attr(test, utoipa::path(
     post,
     tag = "inference.rs",
@@ -222,15 +223,15 @@ fn audio_response(
     output: Result<inference_api::openai::TranscriptionOutput, ApiError>,
 ) -> Response {
     match output {
-        Ok(output) => (
-            StatusCode::OK,
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static(output.content_type),
-            )],
-            output.body,
-        )
-            .into_response(),
+        Ok(output) => {
+            let content_type = output.content_type.clone();
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, content_type)],
+                output.into_bytes(),
+            )
+                .into_response()
+        }
         Err(error) => openai_error_response(error),
     }
 }

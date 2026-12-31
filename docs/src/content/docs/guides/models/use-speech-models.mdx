@@ -1,6 +1,6 @@
 ---
 title: Speech models
-description: Parakeet, Whisper, Cohere Transcribe 1 and 2, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, Phonon, OuteTTS, Qwen3-TTS, OmniVoice, Chatterbox, VoxCPM2, ZONOS3-Mini and Fish Audio S2 Pro and Drama 3 (the last seven with voice cloning) for text-to-speech.
+description: Parakeet, Whisper, Cohere Transcribe 1 and 2, IndicConformer, VibeVoice-ASR, Qwen3-ASR, Nemotron 3.5 Transcribe, GLM-ASR, Higgs Audio v3 STT, Audio Flamingo 3, MERaLiON-2, Ultravox, Voxtral and Voxtral Realtime for speech transcription and audio chat, Hibiki for French speech translated into spoken English, Silero for voice activity, VoxLingua107 for spoken language identification, Nemotron-3 and Sortformer for speaker diarization, Dia, Kokoro, Pocket TTS, Phonon, OuteTTS, Qwen3-TTS, OmniVoice, Chatterbox, VoxCPM2, ZONOS3-Mini and Fish Audio S2 Pro and Drama 3 (the last seven with voice cloning) for text-to-speech.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
@@ -15,6 +15,8 @@ inference.rs supports these speech-related model families:
   language (or a language identifier), served via `/v1/audio/transcriptions`.
 - **Cohere Transcribe 2.0** (2B and nano): its successor for the same 14 languages, which finds the language itself,
   writes speech down verbatim or cleaned up, and times every word, served via `/v1/audio/transcriptions`.
+- **Hibiki**: Kyutai's speech translator, French speech into English text and spoken English, served via
+  `/v1/audio/translations`.
 - **IndicConformer**: AI4Bharat's FastConformer recogniser for 22 Indian languages, from its `.nemo`, each request
   naming its language, with word timestamps, served via `/v1/audio/transcriptions`.
 - **VibeVoice-ASR**: an audio-in decoder (7B) that writes timed, speaker-attributed segments itself, through
@@ -634,6 +636,33 @@ inference serve --format gguf -m handy-computer/cohere-transcribe-2.0-nano-gguf 
 On an RTX 3090 at the default f16, 28 clips (16 minutes) take the nano model 4.5 s (218 times real time, 1.7 GiB) and the
 2.1B one 8.8 s (110 times, 5.7 GiB); in bf16, 235 times in 1.3 GiB and 118 times in 4.5 GiB. In f32 (`--dtype f32`, 2.4 and
 9.5 GiB) every transcript is transformers', and every word time to 10 ms; f16 changes 3 of the 2.1B's 56 transcripts.
+
+## Hibiki: French speech into spoken English
+
+```bash
+inference serve --format gguf -m ggml-org/hibiki-1b-GGUF -f hibiki-1b-BF16.gguf
+```
+
+Kyutai's Hibiki writes and speaks English while it hears French, one 80 ms frame at a time. It loads from llama.cpp's pair
+of GGUFs: the text model (architecture `moshi`) with its `mmproj` beside it. The weights are Kyutai's, under CC BY 4.0,
+which asks that Kyutai be credited.
+
+A finished clip goes to `/v1/audio/translations`. The answer is the English text in the usual formats, or the translation
+spoken when `response_format` is `wav` or `pcm` (inference.rs extensions; 24 kHz, 16-bit, one channel):
+
+```bash
+curl http://localhost:1234/v1/audio/translations -F file=@french.wav -F model=default
+curl http://localhost:1234/v1/audio/translations -F file=@french.wav -F model=default -F response_format=wav -o english.wav
+```
+
+- It only translates: `/v1/audio/transcriptions` refuses it. Other models refuse `wav` and `pcm`.
+- The speech keeps the source's timing, so it begins with a pause and ends after the clip does. `verbose_json` with
+  `timestamp_granularities[]=word` gives the time of each word it wrote.
+- Text and speech are sampled as Kyutai does (temperature 0.8), with a fixed seed, so a clip gives the same answer each
+  time on one machine. `temperature=0` takes the likeliest token instead, which can leave most of a clip untranslated.
+- The wording varies, and a short opening such as a greeting is sometimes left out.
+- A clip past 90 s is cut at quiet points and translated in pieces, as the model was trained on two minutes at most.
+- Live translation, while the speaker talks, is not built.
 
 ## VibeVoice-ASR: who said what, and when, in one pass
 

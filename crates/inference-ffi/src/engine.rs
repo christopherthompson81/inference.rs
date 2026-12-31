@@ -836,10 +836,8 @@ pub unsafe extern "C" fn inference_transcription_session_finish(
             let session = live_session(session)?;
             let (delta, transcript) = session.finish().map_err(api_failure)?;
             out_delta.write(delta_json(delta)?);
-            out_blob.write(blob_handle(
-                transcript.body.into_bytes(),
-                transcript.content_type.to_string(),
-            ));
+            let content_type = transcript.content_type.clone();
+            out_blob.write(blob_handle(transcript.into_bytes(), content_type));
             Ok(())
         })
     }
@@ -881,10 +879,8 @@ pub unsafe extern "C" fn inference_transcription(
                 let transcript = engine
                     .transcription_json(request, audio)
                     .map_err(api_failure)?;
-                Ok(blob_handle(
-                    transcript.body.into_bytes(),
-                    transcript.content_type.to_string(),
-                ))
+                let content_type = transcript.content_type.clone();
+                Ok(blob_handle(transcript.into_bytes(), content_type))
             },
         )
     }

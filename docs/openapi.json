@@ -1011,7 +1011,7 @@
         "tags": [
           "inference.rs"
         ],
-        "summary": "Translation endpoint handler: the speech as English text, from a model that translates (Whisper).",
+        "summary": "Translation endpoint handler: the speech in English, from a model that translates (Whisper, Hibiki), and spoken in an audio\nformat by one that speaks (Hibiki).",
         "operationId": "translation",
         "requestBody": {
           "content": {
@@ -18584,7 +18584,8 @@
           "whisper",
           "cohere_asr",
           "cohere_asr_v2",
-          "vibevoice_streaming"
+          "vibevoice_streaming",
+          "hibiki"
         ]
       },
       "TranscriptionRequest": {
@@ -18715,7 +18716,9 @@
           "text",
           "srt",
           "verbose_json",
-          "vtt"
+          "vtt",
+          "wav",
+          "pcm"
         ]
       },
       "TranscriptionSegment": {

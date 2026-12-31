@@ -444,6 +444,7 @@ impl Parakeet {
             words: Vec::new(),
             duration: pcm.len() as f64 / f64::from(rate),
             language: None,
+            spoken: None,
         };
         let todo: Vec<usize> = (0..windows.len())
             .filter(|&i| !done(windows[i].1))
@@ -765,6 +766,7 @@ impl Parakeet {
             tokens,
             duration,
             language: None,
+            spoken: None,
         })
     }
 }

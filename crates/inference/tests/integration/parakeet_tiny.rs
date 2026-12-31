@@ -684,6 +684,12 @@ async fn a_transcription_session_streams_through_the_engine() -> anyhow::Result<
         .await?;
     let err = empty.finish().await.expect_err("an empty session finished");
     assert_eq!(err.kind, ApiErrorKind::InvalidRequest, "{err}");
+    let spoken = TranscriptionSessionRequest {
+        response_format: TranscriptionResponseFormat::Wav,
+        ..TranscriptionSessionRequest::new(STREAM_RATE)
+    };
+    let refused = model.transcription_session(spoken).await;
+    assert!(refused.is_err_and(|e| e.message.contains("spoken translation")));
     let err = model
         .transcription_session(TranscriptionSessionRequest::new(1))
         .await

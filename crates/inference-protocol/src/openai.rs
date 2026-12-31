@@ -3058,6 +3058,10 @@ pub enum TranscriptionResponseFormat {
     /// The transcript with its duration, segments and (when asked) words, each timed.
     VerboseJson,
     Vtt,
+    /// An English translation spoken, by a model that speaks it (Hibiki). An inference.rs extension.
+    Wav,
+    /// As `wav`, the samples alone: 16-bit little-endian, one channel.
+    Pcm,
 }
 
 impl TranscriptionResponseFormat {
@@ -3067,6 +3071,17 @@ impl TranscriptionResponseFormat {
             Self::Text => "text/plain; charset=utf-8",
             Self::Srt => "application/x-subrip; charset=utf-8",
             Self::Vtt => "text/vtt; charset=utf-8",
+            Self::Wav => "audio/wav",
+            Self::Pcm => "audio/pcm",
+        }
+    }
+
+    /// The format of its speech, for one that is spoken.
+    pub fn speech(self) -> Option<AudioResponseFormat> {
+        match self {
+            Self::Wav => Some(AudioResponseFormat::Wav),
+            Self::Pcm => Some(AudioResponseFormat::Pcm),
+            _ => None,
         }
     }
 }
@@ -3313,8 +3328,18 @@ pub struct VerboseTranscriptionResponse {
 /// A transcript rendered in its requested format.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptionOutput {
+    /// The transcript; in an audio format, its text.
     pub body: String,
-    pub content_type: &'static str,
+    /// The spoken translation, in an audio format.
+    pub audio: Option<Vec<u8>>,
+    pub content_type: String,
+}
+
+impl TranscriptionOutput {
+    /// What the request's format asked for, as `content_type` names it.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.audio.unwrap_or_else(|| self.body.into_bytes())
+    }
 }
 
 // SubRip's `HH:MM:SS,mmm`, or WebVTT's with a full stop

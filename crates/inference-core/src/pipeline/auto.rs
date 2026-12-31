@@ -716,6 +716,13 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         ));
     }
 
+    if artifacts.contents.is_none() && super::transcription::hibiki_ggufs(model_id)?.is_some() {
+        info!("Detected Hibiki's GGUFs; routing as speech translation.");
+        return Ok(Detected::Transcription(
+            crate::pipeline::TranscriptionLoaderType::Hibiki,
+        ));
+    }
+
     // a local `.nemo` routes by its class, a Hub repo's by name (a multi-GB download to find it is not ours)
     if artifacts.contents.is_none() {
         let local = Path::new(model_id).exists();
