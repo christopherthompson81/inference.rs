@@ -21,7 +21,7 @@ Afterwards Metis has no difference, and Quark only in 12 tensors of sigmoids, at
 ## Run 2 - 2026-12-30 18:40 (do they score real text as llama.cpp does?)
 
 Command: `llama-perplexity --kl-divergence-base` on the CPU over 4 chunks of 512 tokens of our own documentation, then the
-`perplexity` example with `--kld-base` on the RTX 5080 (Metis on the RTX 3090).
+`perplexity` example with `--kld-base` on the RTX 5080 (Metis on the RTX 3090 with graphs and the same card without).
 
 | Model, file | PPL ours | PPL llama.cpp | KLD mean | KLD median |
 | --- | --- | --- | --- | --- |
@@ -73,3 +73,17 @@ Command: `scripts/local_ci.sh --lint --tests --cuda` over `measure_tiny`, `batch
   earlier layers was drawn around zero (its three biases add up to 0.36, the published ones to about 10), so it nearly
   cancels and the norm after it magnifies any rounding. The fixture's biases are now about 2 each, with a new reference from
   llama.cpp; the tolerance is as it was.
+
+## Run 6 - 2026-12-30 19:41 (experts in host memory, and files llama.cpp quantized)
+
+Question: `device_split_tiny` failed for Metis, whose fixture had experts 24 wide, no whole block of a GGUF type. With 32 the
+test passes; does the published model do the same? Command: `llama-quantize` to Q8_0, then `inference serve` with and without
+`--moe-expert-cache 32`.
+
+- Every request failed: `unexpected rank, expected: 2, got: 1 ([256])`. Not the offloading: `llama-quantize` writes a matrix
+  of one row, the continuation's output, as a vector, which a converter's file does not have. Fixed, with a test.
+- Then Metis answers from host memory at 126 to 139 tokens per second with decode graphs and 70 to 77 without, against 145 to 173
+  with its experts on the GPU (the RTX 5080; the offloaded runs were on the RTX 3090).
+- Quark, Limite and Domyn Edge load from `llama-quantize`'s files as they are.
+
+Implication: a converter's file and a quantizer's differ in more than their types; run one of each.

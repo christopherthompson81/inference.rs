@@ -27,6 +27,7 @@ const REFUSED: &[(&str, &str)] = &[
     ("hrm_text", "loops over its layers runs on one device"),
     ("inkling2", "its layers cannot be split"),
     ("inkling2_text", "its layers cannot be split"),
+    ("metis16", "loops over its layers runs on one device"),
     ("nanbeige", "loops over its layers runs on one device"),
 ];
 const GAPS: &[(&str, &str)] = &[];

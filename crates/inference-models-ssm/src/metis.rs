@@ -229,10 +229,11 @@ struct Dense {
 
 impl Dense {
     fn new(vb: &ShardedVarBuilder) -> Result<Self> {
-        Ok(Self {
-            weight: vb.get_unchecked_dtype("weight", DType::F32)?,
-            bias: vb.get_unchecked_dtype("bias", DType::F32)?,
-        })
+        let bias = vb.get_unchecked_dtype("bias", DType::F32)?;
+        // llama-quantize writes a matrix of one row as a vector
+        let weight = vb.get_unchecked_dtype("weight", DType::F32)?;
+        let weight = weight.reshape((bias.elem_count(), ()))?;
+        Ok(Self { weight, bias })
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
@@ -1170,5 +1171,26 @@ impl NormalModel for MetisModel {
         let offloaded = |layer: &Layer| layer.moe.experts.is_offloaded();
         let any = self.layers.iter().any(offloaded);
         any.then_some(crate::moe::OFFLOADED_GRAPH_MAX_TOKENS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn a_dense_of_one_output_reads_a_vector() -> anyhow::Result<()> {
+        let device = Device::Cpu;
+        let tensors = HashMap::from([
+            ("weight".to_string(), Tensor::new(&[1f32, 2., 3.], &device)?),
+            ("bias".to_string(), Tensor::new(&[0.5f32], &device)?),
+        ]);
+        let vb = inference_quant::ShardedSafeTensors::wrap(tensors, DType::F32, device.clone());
+        let xs = Tensor::new(&[[1f32, 1., 1.], [0., 1., 0.]], &device)?;
+        let ys = Dense::new(&vb)?.forward(&xs)?;
+        assert_eq!(ys.to_vec2::<f32>()?, [[6.5], [2.5]]);
+        Ok(())
     }
 }

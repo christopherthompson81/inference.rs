@@ -1127,6 +1127,31 @@ mod tests {
         Ok(())
     }
 
+    // a cache that keeps every key hands a decode more of them than its window
+    #[test]
+    fn a_decode_with_sinks_sees_its_window() -> CandleResult<()> {
+        let (heads, keys, window, d) = (2, 12, 4, 16);
+        let rand = |len| Tensor::randn(0f32, 1., (1, heads, len, d), &Device::Cpu);
+        let (q, k, v) = (rand(1)?, rand(keys)?, rand(keys)?);
+        let sdpa_params = SdpaParams {
+            n_kv_groups: 1,
+            softcap: None,
+            softmax_scale: 1. / (d as f32).sqrt(),
+            sliding_window: Some(window),
+            sinks: Some(Tensor::new(&[0.5f32, -1.], &Device::Cpu)?),
+            chunk: None,
+        };
+        let run = |k: &Tensor, v: &Tensor| {
+            let flash = FlashParams::empty(true);
+            Sdpa.run_attention(&q, k, v, &AttentionMask::None, Some(&flash), &sdpa_params)
+        };
+        let newest = |xs: &Tensor| xs.narrow(2, keys - window, window);
+        let diff = (run(&k, &v)? - run(&newest(&k)?, &newest(&v)?)?)?;
+        let diff = diff.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+        assert!(diff < CAUSAL_FLASH_TOLERANCE, "max abs diff {diff}");
+        Ok(())
+    }
+
     #[cfg(feature = "cuda")]
     inference_tensor::gpu_cases!(
         cuda_cases,
