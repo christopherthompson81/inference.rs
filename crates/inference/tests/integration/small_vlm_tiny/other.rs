@@ -194,14 +194,14 @@ async fn muse_spark_answers_as_transformers() -> anyhow::Result<()> {
 }
 
 vlm_concurrent_cases!([
-    command_a_plus_answers_as_transformers: 384,
-    sensenova_u1_answers_as_published: 384,
-    cogvlm_answers_as_published: 384,
-    cogvlm2_answers_as_published: 384,
-    step3_vl_answers_as_published: 384,
-    step3p7_answers_as_published: 384,
-    hunyuan_vl_answers_as_published: 384,
-    mimo_v2_mm_answers_as_published: 384,
-    hunyuan_vl_answers_the_same_with_a_drafter: 384,
-    muse_spark_answers_as_transformers: 384,
+    command_a_plus_answers_as_transformers: 768,
+    sensenova_u1_answers_as_published: 768,
+    cogvlm_answers_as_published: 768,
+    cogvlm2_answers_as_published: 768,
+    step3_vl_answers_as_published: 768,
+    step3p7_answers_as_published: 768,
+    hunyuan_vl_answers_as_published: 768,
+    mimo_v2_mm_answers_as_published: 768,
+    hunyuan_vl_answers_the_same_with_a_drafter: 1024,
+    muse_spark_answers_as_transformers: 768,
 ]);

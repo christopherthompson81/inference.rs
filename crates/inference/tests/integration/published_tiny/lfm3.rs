@@ -1093,14 +1093,14 @@ async fn lfm3_no_sandwich() -> anyhow::Result<()> {
 }
 
 published_concurrent_cases!([
-    lfm3: 384,
-    lfm3_d1_reads_each_option_of_a_multiple_choice: 384,
-    lfm3_d1_estimates_a_number_in_its_range: 384,
-    lfm3_d1_reads_scores_and_choices_as_the_request_asks: 384,
-    lfm3_d1_reads_a_set_of_questions_in_one_prompt: 384,
-    lfm3_d1_reads_a_value_from_the_state: 384,
-    lfm3_d1_places_boxes_in_a_picture: 384,
-    lfm3_d1_answers_from_safetensors_as_from_its_gguf: 384,
-    lfm3_reads_a_prompt_both_ways: 384,
-    lfm3_no_sandwich: 384,
+    lfm3: 768,
+    lfm3_d1_reads_each_option_of_a_multiple_choice: 768,
+    lfm3_d1_estimates_a_number_in_its_range: 768,
+    lfm3_d1_reads_scores_and_choices_as_the_request_asks: 768,
+    lfm3_d1_reads_a_set_of_questions_in_one_prompt: 768,
+    lfm3_d1_reads_a_value_from_the_state: 768,
+    lfm3_d1_places_boxes_in_a_picture: 768,
+    lfm3_d1_answers_from_safetensors_as_from_its_gguf: 768,
+    lfm3_reads_a_prompt_both_ways: 768,
+    lfm3_no_sandwich: 768,
 ]);

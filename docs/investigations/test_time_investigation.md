@@ -798,3 +798,35 @@ Post-round full CI (`--lint --tests --cuda --bindings --size --sweep`, including
 - Total wall: `841.09 s -> 645.72 s` (`-195.37 s`, `-23.2%`).
 - Longest single CUDA test: `228.1 s -> 140.7 s` (`chunks_tiny_0`). `lfm2_audio_reply_tiny::a_reply_read_again_keeps_its_frames`
   dropped out of the top-15 slowest tests in both CPU and CUDA suites.
+
+## Run 29 - 2026-12-31 14:15
+
+Question: how much further do sharding `chunks_tiny`, splitting CPU `op_matrix` / speech `assert_replies`, and
+reorganizing `published_tiny` + `small_vlm_tiny` into family `concurrent_cases` modules reduce full local CI wall?
+
+Changes (PRs #1995, #1996, and VRAM-budget tuning):
+- 4-sharded `chunks_tiny` on CUDA (`140.7 s -> 68.6 s` longest shard under full-suite load), split CPU and exact-CPU
+  `op_matrix` into `plain` vs `paged + loaders`, split `lfm2_audio_reply_tiny`/`lfm2_audio_mimi_tiny`/`lfm3_speech_tiny`
+  `assert_replies` into CPU vs `_on_cuda` with `CPU_ONLY` skips, and trimmed redundant repeats in `fish_s2_tiny` and
+  `chatterbox_tiny` (PR #1995).
+- Split `small_vlm_tiny.rs` (56 tests) and `published_tiny.rs` (122 tests) into family submodules under
+  `small_vlm_tiny/` and `published_tiny/` using `concurrent_cases` (`167 -> 14` CUDA processes; solo CUDA sum
+  `681.6 s -> 376.0 s`, `-44.8%`) (PR #1996).
+- Raised per-case VRAM budgets in `small_vlm_tiny/` (`768` MiB standard, `1024` MiB drafting/MTP) and `published_tiny/`
+  (`512`/`768` MiB standard, `1024` MiB drafting/MTP) so each process runs 4-8 concurrent tasks instead of 10-16,
+  eliminating a transient CUDA OOM in `small_vlm_tiny::qwen::concurrent_cases` (`dots3_note_drafts_change_no_answer`)
+  and reducing host thread contention under full-suite overlap (`625.91 s -> 572.87 s`).
+
+Command: `/usr/bin/time -f "wall %e s" scripts/local_ci.sh --lint --tests --cuda --bindings --size --sweep` (including
+a full `2m 46s` `--size` bundle rebuild), then `scripts/housekeeping.sh --slow-tests`.
+
+Finding:
+- Full combined run wall: **`572.87 s`** (`-268.22 s`, `-31.9%` from Run 28's `841.09 s` baseline; `-72.85 s` from
+  Run 28's `645.72 s` mid-round run).
+- CPU suite (`default`): `4,564` tests, wall `308.6 s`, test time `2,409.9 s`, longest test `89.0 s`
+  (`op_matrix::cpu_quantized_op_matrix_matches_its_gap_list`, down from `135.7 s`).
+- CUDA suite (`cuda`): `4,363` tests, wall `497.1 s` (down from `530.3 s`), test time `3,964.5 s` (down from
+  `4,231.7 s`), longest test `112.4 s` (`fish_s2_tiny::each_part_and_the_whole_match_llama_cpp`, down from `204.6 s`).
+- Neither `published_tiny` nor `small_vlm_tiny` appears in the top-15 slowest CUDA modules anymore.
+- Bundle size (`--size`): `159.74 MiB` (`-0.42 MiB` vs baseline, `.text -0.43 MiB`).
+

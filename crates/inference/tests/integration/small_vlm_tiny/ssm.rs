@@ -184,10 +184,10 @@ async fn lfm3_audio_answers_from_a_quantized_head() -> anyhow::Result<()> {
 }
 
 vlm_concurrent_cases!([
-    lfm3_vl_answers_as_published: 384,
-    lfm3_vl_restores_evicted_image_prefixes_from_store: 384,
-    lfm3_vl_restores_evicted_image_prefixes_from_store_on_cpu: 384,
-    lfm3_omni_answers_as_published: 384,
-    lfm3_audio_answers_as_published: 384,
-    lfm3_audio_answers_from_a_quantized_head: 384,
+    lfm3_vl_answers_as_published: 768,
+    lfm3_vl_restores_evicted_image_prefixes_from_store: 768,
+    lfm3_vl_restores_evicted_image_prefixes_from_store_on_cpu: 768,
+    lfm3_omni_answers_as_published: 768,
+    lfm3_audio_answers_as_published: 768,
+    lfm3_audio_answers_from_a_quantized_head: 768,
 ]);

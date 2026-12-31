@@ -406,12 +406,12 @@ async fn a_windowed_drafter_drafts_behind_a_cached_prefix() -> anyhow::Result<()
 }
 
 published_concurrent_cases!([
-    mtp_heads_draft_as_trained: 384,
-    uqff_reloads_with_its_heads: 384,
-    blockwise_fp8: 384,
-    fp8_scaled_by_row_or_tensor: 384,
-    fp8_scaled_by_row_or_tensor_reloads_from_uqff: 384,
-    nvfp4_weights_take_the_scale_beside_them: 384,
-    windowed_layers_hold_the_prompt_chunks_of_offloaded_experts: 384,
-    a_windowed_drafter_drafts_behind_a_cached_prefix: 384,
+    mtp_heads_draft_as_trained: 1024,
+    uqff_reloads_with_its_heads: 1024,
+    blockwise_fp8: 768,
+    fp8_scaled_by_row_or_tensor: 768,
+    fp8_scaled_by_row_or_tensor_reloads_from_uqff: 768,
+    nvfp4_weights_take_the_scale_beside_them: 768,
+    windowed_layers_hold_the_prompt_chunks_of_offloaded_experts: 768,
+    a_windowed_drafter_drafts_behind_a_cached_prefix: 1024,
 ]);
