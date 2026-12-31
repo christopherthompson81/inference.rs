@@ -32,6 +32,7 @@ pub mod print;
 pub mod reconstruction;
 pub mod refine_mesh;
 pub mod texture_mesh;
+pub mod video;
 pub mod voxels;
 pub mod worldgen_package;
 
@@ -68,6 +69,7 @@ const IMAGE_TO_SPLAT_DIR: &str = "splat";
 // the finest level (17.5 GB measured at 1536)
 const REFINE_NEED_BYTES: [(usize, u64); 3] = [(512, 10 << 30), (1024, 14 << 30), (1536, 20 << 30)];
 const REFINE_DIR: &str = "refined";
+const VIDEO_DIR: &str = "video";
 // files read as a video rather than images
 const VIDEO_EXTENSIONS: [&str; 7] = ["mp4", "m4v", "mov", "avi", "mkv", "webm", "gif"];
 // the checkpoints' places under a models root, as their repositories lay them out
@@ -89,6 +91,7 @@ pub(crate) const FLUX2_VAE_FILE: &str = "FLUX.2-klein-4B/vae/diffusion_pytorch_m
 pub(crate) const HI3D_DIR: &str = "Hi3Dv1.0";
 pub(crate) const DINOV2_LARGE_DIR: &str = "dinov2-large";
 pub(crate) const CLIP_LARGE_DIR: &str = "clip-vit-large-patch14";
+pub(crate) const LTX2_DIR: &str = "LTX-2.5";
 /// Where JoVox-64 is fetched from when no checkpoint is configured.
 pub const JOVOX_REPO: &str = "xiangjuntang/JoVox-64";
 /// Where DINOv3 ViT-L/16 is fetched from (gated: the token's account needs access).
@@ -212,6 +215,9 @@ pub struct JobsConfig {
     /// CLIP ViT-L/14's transformers folder, Hi3D's other encoder; fetched when unset
     #[schema(value_type = Option<String>)]
     pub clip_large: Option<PathBuf>,
+    /// Lightricks LTX-2.5 folder, for audio-video generation jobs; fetched from its gated repository when unset
+    #[schema(value_type = Option<String>)]
+    pub ltx2: Option<PathBuf>,
     /// A Hugging Face repo laid out as a models root, fetched into the hub cache before a job that needs a checkpoint
     /// the fields above leave unset
     pub models_repo: Option<String>,
@@ -247,6 +253,7 @@ impl Default for JobsConfig {
             hi3d: None,
             dinov2_large: None,
             clip_large: None,
+            ltx2: None,
             models_repo: None,
             worldmirror_repo: Some(WORLDMIRROR_REPO.to_string()),
             devices: None,
@@ -287,6 +294,7 @@ impl JobsConfig {
         self.hi3d = found(HI3D_DIR);
         self.dinov2_large = found(DINOV2_LARGE_DIR);
         self.clip_large = found(CLIP_LARGE_DIR);
+        self.ltx2 = found(LTX2_DIR);
         self
     }
 
@@ -706,6 +714,43 @@ pub struct RefineMeshJob {
     pub placement: Option<Placement>,
 }
 
+/// Audio-video generation with Lightricks LTX-2.5 (distilled 2-stage T2V, or I2V with one image input).
+#[derive(Clone, Debug, Default, Serialize, inference_json::FromJson, ToSchema)]
+pub struct VideoJob {
+    /// Text prompt describing the video and synchronized audio
+    #[serde(default)]
+    pub prompt: String,
+    /// Output width in pixels (snapped to a multiple of 64 for 2-stage, 32 for 1-stage; default 768)
+    #[serde(default)]
+    pub width: Option<usize>,
+    /// Output height in pixels (snapped to a multiple of 64 for 2-stage, 32 for 1-stage; default 512)
+    #[serde(default)]
+    pub height: Option<usize>,
+    /// Number of frames (snapped to 8*k + 1; default 121)
+    #[serde(default)]
+    pub num_frames: Option<usize>,
+    /// Frame rate in fps (default 24.0)
+    #[serde(default)]
+    pub fps: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    /// Run 2-stage generation with the x2 spatial latent upsampler (on by default)
+    #[serde(default)]
+    pub two_stage: Option<bool>,
+    /// Generate synchronized stereo audio alongside video (on by default)
+    #[serde(default)]
+    pub generate_audio: Option<bool>,
+    /// Prefer the official ComfyUI INT8-convrot checkpoints (~22 GB DiT + ~15 GB Gemma4)
+    #[serde(default)]
+    pub int8: Option<bool>,
+    /// Optional ISQ quantization type applied on load (e.g. "Q4K", "Q8_0")
+    #[serde(default)]
+    pub isq: Option<String>,
+    /// How much it may displace to run, in place of the server's setting
+    #[serde(default)]
+    pub placement: Option<Placement>,
+}
+
 /// What a job does.
 #[derive(Clone, Debug, Serialize, inference_json::FromJson, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -727,6 +772,8 @@ pub enum JobRequest {
     RefineMesh(RefineMeshJob),
     /// Idol's Gaussian splats of the object in one image
     ImageToSplat(ImageToSplatJob),
+    /// Lightricks LTX-2.5 synchronized audio-video generation
+    Video(VideoJob),
 }
 
 impl JobRequest {
@@ -740,6 +787,7 @@ impl JobRequest {
             Self::TextureMesh(_) => "texture_mesh",
             Self::RefineMesh(_) => "refine_mesh",
             Self::ImageToSplat(_) => "image_to_splat",
+            Self::Video(_) => "video",
         }
     }
 }
@@ -2028,6 +2076,69 @@ fn texture_mesh_work(
     Ok((prepare, work))
 }
 
+fn video_work(config: &JobsConfig, job: VideoJob) -> Result<(Prepare, Work), ApiError> {
+    use inference_models_diffusion::ltx2::pipeline::Ltx2GenerateOptions;
+    if job.prompt.trim().is_empty() {
+        return Err(ApiError::invalid_request(
+            "a video job requires a non-empty prompt",
+        ));
+    }
+    let isq = crate::video::parse_isq(job.isq.as_deref())
+        .map_err(|e| ApiError::invalid_request(e.to_string()))?;
+    let defaults = Ltx2GenerateOptions::default();
+    let two_stage = job.two_stage.unwrap_or(defaults.two_stage);
+    let generate_audio = job.generate_audio.unwrap_or(defaults.generate_audio);
+    let prefer_int8 = job.int8.unwrap_or(false);
+    let options = Ltx2GenerateOptions {
+        prompt: job.prompt,
+        width: job.width.unwrap_or(defaults.width),
+        height: job.height.unwrap_or(defaults.height),
+        num_frames: job.num_frames.unwrap_or(defaults.num_frames),
+        fps: job.fps.unwrap_or(defaults.fps),
+        seed: job.seed.unwrap_or(defaults.seed),
+        isq,
+        two_stage,
+        generate_audio,
+        ..defaults
+    };
+    let fetched = Arc::new(std::sync::OnceLock::new());
+    let (ltx2_dir, slot) = (config.ltx2.clone(), fetched.clone());
+    let prepare: Prepare = Box::new(move |ctx: &JobContext| {
+        let paths = crate::video::fetch_models(
+            ltx2_dir.clone(),
+            prefer_int8,
+            two_stage,
+            generate_audio,
+            ctx,
+        )?;
+        let _ = slot.set(paths);
+        Ok(())
+    });
+    let work: Work = Box::new(move |ctx: &JobContext| {
+        let paths = fetched.get().expect("prepared before the work runs");
+        let device = ctx.device()?.clone();
+        let mut opts = options.clone();
+        opts.init_image = ctx.inputs().into_iter().next();
+        let out = ctx.dir().join(VIDEO_DIR);
+        let report = crate::video::generate_video_on(paths, &out, &opts, ctx, &device)?;
+        let dir = ctx.dir();
+        let outputs = [
+            ("video", "video/video.mp4"),
+            ("audio", "video/audio.wav"),
+            ("preview", "video/preview.png"),
+            ("meta", "video/meta.json"),
+        ]
+        .into_iter()
+        .filter_map(|(name, file)| output(dir, file, name))
+        .collect();
+        Ok(JobResult {
+            outputs,
+            report: serde_json::to_value(report)?,
+        })
+    });
+    Ok((prepare, work))
+}
+
 // a mesh job's `up_axis`: "y", "z" or unset
 fn up_axis(name: Option<&str>) -> Result<Option<crate::refine_mesh::UpAxis>, ApiError> {
     name.map(|n| {
@@ -2224,6 +2335,16 @@ impl JobQueue {
                 let placement = job.placement;
                 let work = image_to_splat_work(&config, job)?;
                 (JobNeed::Bytes(IMAGE_TO_SPLAT_NEED_BYTES), placement, work)
+            }
+            JobRequest::Video(job) => {
+                if inputs.len() > 1 {
+                    return Err(ApiError::invalid_request(
+                        "a video job takes at most one conditioning image",
+                    ));
+                }
+                let placement = job.placement;
+                let work = video_work(&config, job)?;
+                (JobNeed::Device, placement, work)
             }
         };
         let target = Target {

@@ -245,6 +245,7 @@ Where jobs keep their folders and which weights they run.
 | `jovox` | `str \| None` | optional |
 | `lato2` | `str \| None` | optional |
 | `lpips` | `str \| None` | optional |
+| `ltx2` | `str \| None` | optional |
 | `models_repo` | `str \| None` | optional |
 | `moge` | `str \| None` | optional |
 | `placement` | `Placement \| None` | `Placement.FASTEST` |
@@ -360,6 +361,25 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `Trellis2Variant._512` | `'512'` |
 | `Trellis2Variant._1024` | `'1024'` |
 | `Trellis2Variant._1536_CASCADE` | `'1536_cascade'` |
+
+
+## `VideoJob`
+
+Audio-video generation with Lightricks LTX-2.5 (distilled 2-stage T2V, or I2V with one image input).
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `fps` | `float \| None` | optional |
+| `generate_audio` | `bool \| None` | optional |
+| `height` | `int \| None` | optional |
+| `int8` | `bool \| None` | optional |
+| `isq` | `str \| None` | optional |
+| `num_frames` | `int \| None` | optional |
+| `placement` | `Placement \| None` | optional |
+| `prompt` | `str \| None` | optional |
+| `seed` | `int \| None` | optional |
+| `two_stage` | `bool \| None` | optional |
+| `width` | `int \| None` | optional |
 
 
 ## `VoxelsJob`

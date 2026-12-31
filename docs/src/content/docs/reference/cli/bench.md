@@ -2,7 +2,7 @@
 title: "inference bench"
 description: "Run performance benchmarks for base or LoRA model generation"
 sidebar:
-  order: 23
+  order: 24
 ---
 
 <!-- Generated from clap definitions by inference-cli docgen. Do not edit. -->

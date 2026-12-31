@@ -37,6 +37,8 @@ const FILE_TYPES: &[(&str, &str)] = &[
     ("stl", "model/stl"),
     ("npy", "application/octet-stream"),
     ("obj", "model/obj"),
+    ("mp4", "video/mp4"),
+    ("wav", "audio/wav"),
 ];
 
 fn multipart_error(error: axum::extract::multipart::MultipartError) -> ApiError {

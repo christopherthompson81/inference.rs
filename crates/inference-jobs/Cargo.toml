@@ -15,6 +15,8 @@ hf-hub.workspace = true
 image.workspace = true
 inference-api.workspace = true
 inference-json.workspace = true
+inference-models-diffusion.workspace = true
+inference-quant.workspace = true
 inference-recon.workspace = true
 inference-tensor.workspace = true
 serde.workspace = true
@@ -35,5 +37,15 @@ rand_distr.workspace = true
 tempfile.workspace = true
 
 [features]
-cuda = ["inference-api/cuda", "inference-recon/cuda", "inference-tensor/cuda"]
-metal = ["inference-api/metal", "inference-recon/metal", "inference-tensor/metal"]
+cuda = [
+    "inference-api/cuda",
+    "inference-models-diffusion/cuda",
+    "inference-recon/cuda",
+    "inference-tensor/cuda",
+]
+metal = [
+    "inference-api/metal",
+    "inference-models-diffusion/metal",
+    "inference-recon/metal",
+    "inference-tensor/metal",
+]

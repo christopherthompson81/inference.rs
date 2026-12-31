@@ -711,6 +711,65 @@ pub enum Command {
         cpu: bool,
     },
 
+    /// Generate a synchronized audio-video clip with Lightricks LTX-2.5 (video.mp4, audio.wav, preview.png, meta.json)
+    #[command(name = "generate-video")]
+    GenerateVideo {
+        /// Text prompt describing the video and synchronized audio
+        #[arg(long)]
+        prompt: String,
+
+        /// The output folder, created if missing
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Optional conditioning image for image-to-video (png, jpg, webp)
+        #[arg(long)]
+        image: Option<PathBuf>,
+
+        /// Output width in pixels (snapped to 64 for 2-stage, 32 for 1-stage)
+        #[arg(long, default_value_t = 768)]
+        width: usize,
+
+        /// Output height in pixels (snapped to 64 for 2-stage, 32 for 1-stage)
+        #[arg(long, default_value_t = 512)]
+        height: usize,
+
+        /// Number of frames (snapped to 8*k + 1)
+        #[arg(long, default_value_t = 121)]
+        frames: usize,
+
+        /// Frame rate in fps
+        #[arg(long, default_value_t = 24.0)]
+        fps: f32,
+
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+
+        /// Skip the Stage 2 x2 spatial latent upsampler
+        #[arg(long)]
+        single_stage: bool,
+
+        /// Disable audio generation
+        #[arg(long)]
+        no_audio: bool,
+
+        /// Prefer the official ComfyUI INT8-convrot checkpoints
+        #[arg(long)]
+        int8: bool,
+
+        /// Optional on-the-fly ISQ quantization type (e.g. Q4K, Q8_0)
+        #[arg(long)]
+        isq: Option<String>,
+
+        /// Local folder holding Lightricks/LTX-2.5 weights; fetched from Hugging Face when unset
+        #[arg(long)]
+        ltx2: Option<PathBuf>,
+
+        /// Run on CPU instead of CUDA
+        #[arg(long)]
+        cpu: bool,
+    },
+
     /// A mesh with artist-like topology of the object in one image with LATO.2: about as many vertices as asked, joined
     /// by predicted edges, as model.glb and mesh.obj (untextured, y up), beside the crop the models see and a meta.json;
     /// an image without a transparent background has it removed with BiRefNet

@@ -2922,6 +2922,7 @@ dependencies = [
  "inference",
  "inference-api",
  "inference-json",
+ "inference-models-diffusion",
  "inference-models-llama",
  "inference-nn",
  "inference-quant",
