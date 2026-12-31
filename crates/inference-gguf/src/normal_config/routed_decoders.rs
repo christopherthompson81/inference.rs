@@ -1,4 +1,4 @@
-//! Configs of AFMoE, Aion, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE, Flint, MAI-Code, Mellum 2, Spark 2.5
+//! Configs of AFMoE, Aion, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE, Flint, MAI-Code, Domyn Edge, Mellum 2, Spark 2.5
 //! and Ling from their GGUFs' metadata.
 
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
@@ -448,6 +448,44 @@ pub(super) fn build_maion_coder(metadata: &MetadataView<'_>) -> SynthesisResult<
     Ok(JsonValue::Object(config))
 }
 
+pub(super) fn build_domyn_edge(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let fields = StandardFields::read(metadata, None)?;
+    let layers = fields.num_hidden_layers;
+    let Some(slides) = metadata.sliding_pattern(layers)? else {
+        return error("Domyn Edge needs the sliding window pattern of its layers".to_string());
+    };
+    let Some(rotates) = metadata.bool_array("attention.rope_pattern", layers)? else {
+        return error("Domyn Edge needs the rotation pattern of its layers".to_string());
+    };
+    let local = metadata.required_usize("attention.key_length_swa")?;
+    for key in ["attention.value_length_swa", "rope.dimension_count_swa"] {
+        if metadata.required_usize(key)? != local {
+            return error(format!(
+                "Domyn Edge's `{key}` is not its sliding layers' head size {local}"
+            ));
+        }
+    }
+    let head_sizes: Vec<_> = slides
+        .iter()
+        .map(|&slides| if slides { local } else { fields.head_dim })
+        .collect();
+    let positions: Vec<_> = rotates
+        .iter()
+        .map(|&rotates| if rotates { "rope" } else { "nope" })
+        .collect();
+    let mut config = fields.rms_json();
+    extend(
+        &mut config,
+        [
+            ("hidden_act", json!("silu")),
+            ("head_sizes", json!(head_sizes)),
+            ("position_layers", json!(positions)),
+            ("layer_types", json!(layer_type_names(slides))),
+        ],
+    );
+    Ok(JsonValue::Object(config))
+}
+
 pub(super) fn build_aion(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     let head_dim = fields.head_dim;
@@ -469,6 +507,33 @@ pub(super) fn build_aion(metadata: &MetadataView<'_>) -> SynthesisResult<JsonVal
                     "full_attention": layer_rope(metadata, "", head_dim, full_scaling)?,
                     "sliding_attention": layer_rope(metadata, "_swa", head_dim, JsonValue::Null)?,
                 }),
+            ),
+        ],
+    );
+    Ok(JsonValue::Object(config))
+}
+
+pub(super) fn build_minicpm5_moe(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    require_sigmoid(metadata, "MiniCPM5 MoE")?;
+    let fields = StandardFields::read(metadata, None)?;
+    let head_dim = fields.head_dim;
+    let mut config = fields.rms_json();
+    insert_experts(metadata, &mut config)?;
+    let experts = config.remove("num_experts").unwrap_or_default();
+    let shared = metadata.optional_usize("expert_shared_count")?.unwrap_or(0);
+    extend(
+        &mut config,
+        [
+            ("n_routed_experts", experts),
+            ("n_shared_experts", json!(shared)),
+            ("first_k_dense_replace", json!(leading_layers(metadata)?)),
+            ("routed_scaling_factor", json!(weights_scale(metadata)?)),
+            ("norm_topk_prob", json!(weights_norm(metadata)?)),
+            ("head_dim", json!(head_dim)),
+            ("use_gated_attention", json!(true)),
+            (
+                "rope_parameters",
+                linear_or_yarn_scaling(metadata, "MiniCPM5 MoE")?,
             ),
         ],
     );

@@ -453,6 +453,84 @@ fn sinkhorn_by_ops(mut comb: Tensor, iters: usize, eps: f64) -> Result<Tensor> {
     Ok(comb)
 }
 
+/// A Metis connection as the checkpoint has it: logits for `streams` streams that a controller moves for each pass.
+pub struct PassConnection<'a> {
+    pub streams: usize,
+    pub iterations: usize,
+    /// `[passes, width]`.
+    pub passes: &'a [f32],
+    /// `[streams * (streams + 2), width]`: the mix's, the read's and then the write's.
+    pub controller: &'a [f32],
+    pub controller_bias: &'a [f32],
+    /// `[streams, streams]`.
+    pub mix: &'a [f32],
+    pub read: &'a [f32],
+    pub write: &'a [f32],
+}
+
+/// What a [`PassConnection`] comes to, pass by pass: they depend on nothing the model reads.
+#[derive(Default)]
+pub struct PassWeights {
+    /// `[passes, streams, streams]`, rows and columns summing to 1.
+    pub mix: Vec<f32>,
+    /// `[passes, streams]`, as is `write`.
+    pub read: Vec<f32>,
+    pub write: Vec<f32>,
+}
+
+impl PassConnection<'_> {
+    /// Rounded to bf16, as the published model has them.
+    pub fn weights(&self) -> PassWeights {
+        let streams = self.streams;
+        let width = self.controller.len() / self.controller_bias.len();
+        let round = |x: f32| half::bf16::from_f32(x).to_f32();
+        let softmax = |logits: Vec<f32>| {
+            let sum = log_sum_exp(logits.iter().copied());
+            logits.into_iter().map(move |x| round((x - sum).exp()))
+        };
+        let mut weights = PassWeights::default();
+        for pass in self.passes.chunks(width) {
+            let deltas = self.controller.chunks(width).zip(self.controller_bias);
+            let deltas = deltas
+                .map(|(row, bias)| {
+                    let sum = row.iter().zip(pass).map(|(w, x)| w * x).sum::<f32>();
+                    round(sum + bias)
+                })
+                .collect::<Vec<_>>();
+            let moved = |logits: &[f32], deltas: &[f32]| {
+                let moved = logits
+                    .iter()
+                    .zip(deltas)
+                    .map(|(logit, delta)| logit + delta);
+                moved.collect::<Vec<_>>()
+            };
+            let (mix, rest) = deltas.split_at(streams * streams);
+            let (read, write) = rest.split_at(streams);
+            let mut mix = moved(self.mix, mix);
+            for _ in 0..self.iterations {
+                for row in mix.chunks_mut(streams) {
+                    let sum = log_sum_exp(row.iter().copied());
+                    row.iter_mut().for_each(|x| *x -= sum);
+                }
+                for column in 0..streams {
+                    let sum = log_sum_exp(mix.iter().copied().skip(column).step_by(streams));
+                    let column = mix.iter_mut().skip(column).step_by(streams);
+                    column.for_each(|x| *x -= sum);
+                }
+            }
+            weights.mix.extend(mix.into_iter().map(|x| round(x.exp())));
+            weights.read.extend(softmax(moved(self.read, read)));
+            weights.write.extend(softmax(moved(self.write, write)));
+        }
+        weights
+    }
+}
+
+fn log_sum_exp(values: impl Iterator<Item = f32> + Clone) -> f32 {
+    let largest = values.clone().fold(f32::NEG_INFINITY, f32::max);
+    largest + values.map(|x| (x - largest).exp()).sum::<f32>().ln()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;

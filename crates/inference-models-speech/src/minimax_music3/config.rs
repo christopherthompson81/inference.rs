@@ -30,12 +30,14 @@ pub const FLOW_PARTS: [StoredPart; 6] = [
         within: "ff_in",
         index: 0,
         of: 2,
+        runs: 1,
     },
     StoredPart {
         module: "gate_proj",
         within: "ff_in",
         index: 1,
         of: 2,
+        runs: 1,
     },
     StoredPart::whole("down_proj", "ff_out"),
 ];

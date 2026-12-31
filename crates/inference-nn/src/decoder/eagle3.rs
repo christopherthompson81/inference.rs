@@ -673,7 +673,14 @@ impl Eagle3Drafter {
         };
         // a GGUF's q/k rows are in llama.cpp's adjacent-pair order
         let half_split = cfg.gguf.is_none();
-        let rope = Arc::new(spec.rope(&spec.rope, &vb, target.device, half_split, target.dtype)?);
+        let rope = Arc::new(spec.rope(
+            &spec.rope,
+            spec.head_dim,
+            &vb,
+            target.device,
+            half_split,
+            target.dtype,
+        )?);
         let comm = target.mapper.get_comm_for(kv_layer_idx)?;
         let load = LayerLoad {
             mapper: target.mapper,

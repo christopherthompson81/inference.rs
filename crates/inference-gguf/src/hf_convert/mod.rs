@@ -14,7 +14,9 @@ mod gemma;
 mod gpt;
 mod granite;
 mod inkling2;
+mod limite;
 pub(crate) mod metadata;
+mod metis;
 mod mistral_large4;
 mod moe_decoders;
 mod nemochonk;
@@ -22,6 +24,7 @@ mod nemotron_decision;
 mod nemotron_h;
 mod phi;
 mod pre_hashes;
+mod quark;
 mod qwen;
 #[cfg(test)]
 mod reference_tests;
@@ -421,8 +424,18 @@ pub(crate) enum PartOp {
     SplitHalf {
         second: bool,
     },
+    // Swaps the two rows of each head's first `pairs` rotary pairs, over rows of `heads` heads
+    SwapRotaryPairs {
+        heads: usize,
+        pairs: usize,
+    },
     // Slices `[start..start + len]` along axis 0
     SliceAxis0 {
+        start: usize,
+        len: usize,
+    },
+    // Columns `[start..start + len]` of a matrix
+    SliceAxis1 {
         start: usize,
         len: usize,
     },
@@ -551,6 +564,8 @@ pub(crate) enum ValueOp {
     Retention { max_forget: f32 },
     // Uniform scalar multiplier (e.g. Falcon-H1 layer multipliers)
     Scale(f32),
+    // The same with several, one after the other as each rounds
+    Scales(Vec<f32>),
     // Per-row-slice scalar multipliers `(row_count, scale)` in order along axis 0 (Falcon-H1 `mamba.in_proj`)
     ScaleRows(Vec<(usize, f32)>),
     // Negates the second half of each head along axis 0 (Talkie inverse RoPE)
@@ -633,6 +648,9 @@ enum Architecture {
     Ergo,
     MistralLarge4,
     Ricursive,
+    Limite,
+    Metis,
+    Quark,
     Zaya1,
 }
 
@@ -888,6 +906,10 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         "MiMoV2FlashForCausalLM" | "MiMoV2ForCausalLM" => {
             Some(Architecture::Gated(gated_decoders::GatedFamily::MimoV2))
         }
+        "MiniCPM5MoEForCausalLM" => Some(Architecture::Gated(
+            gated_decoders::GatedFamily::MiniCpm5Moe,
+        )),
+        "DomynEdgeForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::DomynEdge)),
         "Spark2_5ForCausalLM" => Some(Architecture::Gated(gated_decoders::GatedFamily::Spark25)),
         "Glm4MoeLiteForCausalLM" => Some(Architecture::Deepseek(
             deepseek::DeepseekFamily::Glm4MoeLite,
@@ -936,6 +958,9 @@ fn match_hf_class(class: &str) -> Option<Architecture> {
         }
         "ErgoForCausalLM" => Some(Architecture::Ergo),
         "RicursiveForCausalLM" => Some(Architecture::Ricursive),
+        "LimiteForCausalLM" => Some(Architecture::Limite),
+        "Metis16ForCausalLM" => Some(Architecture::Metis),
+        "QuarkForCausalLM" => Some(Architecture::Quark),
         "ZayaForCausalLM" => Some(Architecture::Zaya1),
         _ => None,
     }
@@ -1116,6 +1141,9 @@ impl HfGgufSource {
             Architecture::Ergo => ergo::convert(&checkpoint, outtype, options)?,
             Architecture::MistralLarge4 => mistral_large4::convert(&checkpoint, outtype, options)?,
             Architecture::Ricursive => ricursive::convert(&checkpoint, outtype, options)?,
+            Architecture::Limite => limite::convert(&checkpoint, outtype, options)?,
+            Architecture::Metis => metis::convert(&checkpoint, outtype, options)?,
+            Architecture::Quark => quark::convert(&checkpoint, outtype, options)?,
             Architecture::Zaya1 => zaya1::convert(&checkpoint, outtype, options)?,
         };
         let converted = match joint_head {
@@ -1235,9 +1263,17 @@ impl HfGgufSource {
                 raw = slice_axis0(&raw, &source.shape, source.dtype.size(), start, len)
                     .with_context(|| format!("slicing {} for {}", part.name, plan.name))?;
             }
+            PartOp::SliceAxis1 { start, len } => {
+                raw = slice_axis1(&raw, &source.shape, source.dtype.size(), start, len)
+                    .with_context(|| format!("slicing {} for {}", part.name, plan.name))?;
+            }
             PartOp::GatherRanks { ranks, rows } => {
                 raw = gather_ranks(&raw, &source.shape, ranks, rows)
                     .with_context(|| format!("regrouping {} for {}", part.name, plan.name))?;
+            }
+            PartOp::SwapRotaryPairs { heads, pairs } => {
+                raw = swap_rotary_pairs(&raw, &source.shape, heads, pairs)
+                    .with_context(|| format!("swapping {} for {}", part.name, plan.name))?;
             }
             PartOp::PadAxis0 { rows } => {
                 raw = pad_axis0(&raw, &source.shape, source.dtype.size(), rows)
@@ -1377,6 +1413,7 @@ impl HfGgufSource {
                 | ValueOp::Sigmoid(_)
                 | ValueOp::Retention { .. }
                 | ValueOp::Scale(_)
+                | ValueOp::Scales(_)
                 | ValueOp::ScaleRows(_)
                 | ValueOp::NegateSecondHalf { .. }
         ) && dtype != SourceDType::I64
@@ -1415,6 +1452,11 @@ impl HfGgufSource {
             ValueOp::Scale(factor) => {
                 for v in &mut values {
                     *v *= *factor;
+                }
+            }
+            ValueOp::Scales(factors) => {
+                for v in &mut values {
+                    *v = factors.iter().fold(*v, |v, factor| v * factor);
                 }
             }
             ValueOp::ScaleRows(bands) => {
@@ -1555,6 +1597,47 @@ fn slice_axis0(
     );
     let row_bytes = shape[1..].iter().product::<usize>() * elem;
     Ok(raw[start * row_bytes..(start + len) * row_bytes].to_vec())
+}
+
+fn slice_axis1(
+    raw: &[u8],
+    shape: &[usize],
+    elem: usize,
+    start: usize,
+    len: usize,
+) -> Result<Vec<u8>> {
+    let [_, columns] = *shape else {
+        anyhow::bail!("columns of a tensor of shape {shape:?}");
+    };
+    anyhow::ensure!(
+        start + len <= columns,
+        "columns {start}..{} of {columns}",
+        start + len
+    );
+    let rows = raw.chunks_exact(columns * elem);
+    Ok(rows
+        .flat_map(|row| &row[start * elem..(start + len) * elem])
+        .copied()
+        .collect())
+}
+
+fn swap_rotary_pairs(raw: &[u8], shape: &[usize], heads: usize, pairs: usize) -> Result<Vec<u8>> {
+    let rows = shape.first().copied().unwrap_or(0);
+    let head_dim = rows / heads.max(1);
+    anyhow::ensure!(
+        rows > 0 && rows == heads * head_dim && 2 * pairs <= head_dim,
+        "{pairs} pairs of {heads} heads in {rows} rows"
+    );
+    let row_bytes = raw.len() / rows;
+    let mut out = Vec::with_capacity(raw.len());
+    for row in 0..rows {
+        let from = match row % head_dim < 2 * pairs {
+            true => row / head_dim * head_dim + ((row % head_dim) ^ 1),
+            false => row,
+        };
+        out.extend_from_slice(&raw[from * row_bytes..(from + 1) * row_bytes]);
+    }
+    Ok(out)
 }
 
 fn gather_ranks(raw: &[u8], shape: &[usize], ranks: usize, rows: [usize; 3]) -> Result<Vec<u8>> {
@@ -2096,6 +2179,24 @@ mod tests {
         assert_eq!(
             slice_axis0(&raw, &[4, 3], 1, 1, 2).unwrap(),
             vec![3, 4, 5, 6, 7, 8]
+        );
+    }
+
+    #[test]
+    fn slice_axis1_extracts_columns() {
+        let raw = (0u8..12).collect::<Vec<_>>();
+        assert_eq!(
+            slice_axis1(&raw, &[3, 2], 2, 1, 1).unwrap(),
+            vec![2, 3, 6, 7, 10, 11]
+        );
+    }
+
+    #[test]
+    fn swap_rotary_pairs_leaves_the_unrotated_rows() {
+        let raw = (0u8..12).collect::<Vec<_>>();
+        assert_eq!(
+            swap_rotary_pairs(&raw, &[12, 1], 2, 2).unwrap(),
+            vec![1, 0, 3, 2, 4, 5, 7, 6, 9, 8, 10, 11]
         );
     }
 

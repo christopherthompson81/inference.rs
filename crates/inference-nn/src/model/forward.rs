@@ -617,19 +617,28 @@ impl<'a> ModelForwardContext<'a> {
         self.cache.needs_logits()
     }
 
-    /// As [`Self::lm_head`] then the model's final `softcap`, if any (no other scale may follow the head): a scoring
-    /// request's scorer takes the logits a slice at a time where they are computed, so the whole prompt's need not
-    /// fit or cross to the host, and a one-column placeholder is returned.
+    /// [`Self::lm_head_scoring_with`] the model's final `softcap`, if any.
     pub fn lm_head_scoring(
         &self,
         head: &dyn QuantMethod,
         xs: &Tensor,
         softcap: Option<f32>,
     ) -> inference_tensor::Result<Tensor> {
-        let capped = |logits: Tensor| match softcap {
+        self.lm_head_scoring_with(head, xs, &|logits| match softcap {
             Some(cap) => inference_quant::softcap(&logits, cap),
             None => Ok(logits),
-        };
+        })
+    }
+
+    /// As [`Self::lm_head`] then what the model does to its logits, `capped` (nothing else may follow the head): a
+    /// scoring request's scorer takes the logits a slice at a time where they are computed, so the whole prompt's need
+    /// not fit or cross to the host, and a one-column placeholder is returned.
+    pub fn lm_head_scoring_with(
+        &self,
+        head: &dyn QuantMethod,
+        xs: &Tensor,
+        capped: &dyn Fn(Tensor) -> inference_tensor::Result<Tensor>,
+    ) -> inference_tensor::Result<Tensor> {
         let Some(scorer) = self.scorer().filter(|_| self.needs_logits()) else {
             return capped(self.lm_head(head, xs)?);
         };

@@ -492,10 +492,14 @@ impl Sdpa {
                 AttentionMask::Custom(t) => Some(mask_of_newest_keys(t, k.dim(2)?)?),
                 _ => causal_mask,
             };
+            let (k, v) = match (mask, q.dim(2)?) {
+                (AttentionMask::None, 1) => decode_window_keys(k, v, sdpa_params.sliding_window)?,
+                _ => (k.clone(), v.clone()),
+            };
             return sinks_attn(
                 q,
-                k,
-                v,
+                &k,
+                &v,
                 sinks,
                 mask_tensor.as_ref(),
                 flash_params,

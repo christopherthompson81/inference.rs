@@ -671,6 +671,11 @@ async fn answers_the_same_in_a_batch() -> anyhow::Result<()> {
         "grove_moe",
         "spark2_5",
         "maion_coder",
+        "domyn_edge",
+        "quark",
+        "limite",
+        "metis16",
+        "minicpm5_moe",
         "hy3",
         "hy4",
         "hy4_flash",
@@ -2632,6 +2637,88 @@ async fn solar_open() -> anyhow::Result<()> {
             json!({"partial_rotary_factor": 0.5}),
             json!({"norm_topk_prob": false}),
             json!({"num_experts_per_tok": 3}),
+        ],
+    })
+    .await
+}
+
+/// A query and its gate in one projection, head by head, over DeepSeek V3's routing.
+#[tokio::test]
+async fn minicpm5_moe() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "minicpm5_moe",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"norm_topk_prob": false}),
+            json!({"routed_scaling_factor": 1.0}),
+            json!({"rope_theta": 100.0}),
+        ],
+    })
+    .await
+}
+
+/// Sliding layers that rotate, with heads half as wide as the full layers', which do not.
+#[tokio::test]
+async fn domyn_edge() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "domyn_edge",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"rope_parameters": {"rope_type": "default", "rope_theta": 100.0}}),
+            json!({"sliding_window": 3}),
+        ],
+    })
+    .await
+}
+
+/// Two passes over Mamba-2 and attention layers with latent experts, in four streams that read what each other left.
+#[tokio::test]
+async fn metis16() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "metis16",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"num_passes": 1}),
+            json!({"mhc_sinkhorn_iterations": 1}),
+        ],
+    })
+    .await
+}
+
+/// Value embeddings, heads freed of their own values, and layers that read earlier ones; the published rotation turns
+/// the other way.
+#[tokio::test]
+async fn limite() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "limite",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"xsa": false}),
+            json!({"inverse_rope": false}),
+            json!({"sliding_window": 3}),
+            json!({"softcap_logits": null}),
+            json!({"mudd_tap_idx": {}}),
+        ],
+    })
+    .await
+}
+
+/// Sliding layers whose attention is mixed with a short convolution, full ones on YaRN, and the first layer's values
+/// in every later one.
+#[tokio::test]
+async fn quark() -> anyhow::Result<()> {
+    check_published(Published {
+        name: "quark",
+        paged: true,
+        gguf_alone: true,
+        wrong: vec![
+            json!({"rope_scaling": null}),
+            json!({"rope_theta_local": 100.0}),
+            json!({"sliding_window": 3}),
         ],
     })
     .await

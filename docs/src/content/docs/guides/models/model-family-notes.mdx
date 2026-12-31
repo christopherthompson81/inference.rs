@@ -269,6 +269,29 @@ Upstage's Solar Open (`SolarOpenForCausalLM`, e.g. `upstage/Solar-Open-100B`) is
 
 - Its thinking and tool calls come back as part of the answer's text: no reasoning or tool call parser reads its markers yet.
 
+## Domyn Edge
+
+Domyn Edge (`DomynEdgeForCausalLM`, e.g. `domyn/Domyn-Edge-Base`, Apache 2.0) loads through auto-detection, from safetensors or from llama.cpp's `domynedge` GGUFs.
+
+## Quark
+
+Quark (`QuarkForCausalLM`, e.g. `empero-ai/Quark-150M-128K-Base`, Apache 2.0) mixes sliding-window attention with a short convolution, puts a full attention layer after every few of those, and lets each later layer read the first one's values. It loads through auto-detection, from safetensors or from llama.cpp's `quark` GGUFs.
+
+## Limite
+
+Limite (`LimiteForCausalLM`, e.g. `paradigma-inc/limite-1b-violetto`, Apache 2.0) adds embeddings to the values of its attention, removes each head's own value from what it reads, and has layers that read earlier layers. It loads through auto-detection, from safetensors or from llama.cpp's `limite` GGUFs.
+
+## Metis 1.6
+
+Metis 1.6 (`Metis16ForCausalLM`, e.g. `Lernex/Metis-1.6-Praxis`, Apache 2.0) runs one stack of Mamba-2 and attention layers twice, with experts in a narrower width and a memory of what earlier layers left of each token. It loads through auto-detection, from safetensors or from llama.cpp's `metis16` GGUFs.
+
+- Its passes share their weights, so the model runs on one device and is not split over several.
+- The number of passes is the published one: choosing it by token is not supported, in llama.cpp either.
+
+## MiniCPM5 MoE
+
+MiniCPM5 MoE (`MiniCPM5MoEForCausalLM`, e.g. `openbmb/MiniCPM5-15B-A2.5B`, Apache 2.0) loads through auto-detection, from safetensors or from llama.cpp's `minicpm5_moe` GGUFs, such as those in `openbmb/MiniCPM5-15B-A2.5B-GGUF`. On a smaller GPU, keep its experts in host memory with `--moe-expert-cache`.
+
 ## T5
 
 T5 v1.0 and v1.1, FLAN-T5, mT5 and UMT5 (`T5ForConditionalGeneration`, `MT5ForConditionalGeneration`, `UMT5ForConditionalGeneration`, e.g. `google/flan-t5-small`) load through auto-detection, from safetensors or a PyTorch `.bin`, with `tokenizer.json` or the `spiece.model` some of them have alone. These are encoder-decoders: the prompt goes to the encoder and the reply is the decoder's. They have no chat template, so use `/v1/completions`. The usage counts one prompt token more than the text has, the decoder's start token.

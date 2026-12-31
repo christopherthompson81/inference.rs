@@ -82,6 +82,15 @@ fn named_bindings(
     if matches!(loader, NormalLoaderType::Plamo2) {
         return plamo2_bindings(archive);
     }
+    if matches!(loader, NormalLoaderType::Metis16) {
+        return metis_bindings(archive);
+    }
+    if matches!(loader, NormalLoaderType::Limite) {
+        return Ok(limite_bindings(archive));
+    }
+    if matches!(loader, NormalLoaderType::Quark) {
+        return quark_bindings(archive);
+    }
     if matches!(loader, NormalLoaderType::Zaya1) {
         return zaya1_bindings(archive);
     }
@@ -408,6 +417,222 @@ fn zaya1_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
             _ => continue,
         };
         bindings.insert(target, GgufTensorBinding::tensor(name));
+    }
+    Ok(bindings)
+}
+
+const METIS_ROOT: [(&str, &str); 26] = [
+    ("token_embd.weight", "embedding.weight"),
+    ("output_norm.weight", "final_norm.weight"),
+    ("output.weight", "lm_head.weight"),
+    (
+        "depth_mem_state_write.weight",
+        "depth_memory.state_write.weight",
+    ),
+    (
+        "depth_mem_meta_write.weight",
+        "depth_memory.metadata_write.weight",
+    ),
+    ("depth_mem_entry_bias.weight", "depth_memory.entry_bias"),
+    ("depth_mem_query.weight", "depth_memory.query.weight"),
+    ("depth_mem_query.bias", "depth_memory.query.bias"),
+    ("depth_mem_key.weight", "depth_memory.key.weight"),
+    ("depth_mem_key.bias", "depth_memory.key.bias"),
+    ("depth_mem_value.weight", "depth_memory.value.weight"),
+    ("depth_mem_value.bias", "depth_memory.value.bias"),
+    ("depth_mem_out.weight", "depth_memory.output.weight"),
+    ("depth_mem_out.bias", "depth_memory.output.bias"),
+    (
+        "depth_mem_route_state.weight",
+        "depth_memory.route_state.weight",
+    ),
+    (
+        "depth_mem_route_retr.weight",
+        "depth_memory.route_retr.weight",
+    ),
+    (
+        "depth_mem_route_diff.weight",
+        "depth_memory.route_diff.weight",
+    ),
+    (
+        "depth_mem_route_hist.weight",
+        "depth_memory.route_hist.weight",
+    ),
+    ("depth_mem_route.bias", "depth_memory.route_projection.bias"),
+    (
+        "depth_mem_stream_gate.weight",
+        "depth_memory.stream_gate_scaled",
+    ),
+    (
+        "depth_mem_stream_gate.bias",
+        "depth_memory.stream_gate_bias",
+    ),
+    (
+        "cont_hidden_state.weight",
+        "continuation.hidden_state.weight",
+    ),
+    ("cont_hidden_retr.weight", "continuation.hidden_retr.weight"),
+    ("cont_hidden_diff.weight", "continuation.hidden_diff.weight"),
+    (
+        "cont_hidden_route.weight",
+        "continuation.hidden_route.weight",
+    ),
+    ("cont_hidden.bias", "continuation.hidden.bias"),
+];
+
+fn metis_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
+    let mut bindings = GgufBindingMap::new();
+    let outputs = ["weight", "bias"].map(|suffix| {
+        (
+            format!("cont_output.{suffix}"),
+            format!("continuation.output.{suffix}"),
+        )
+    });
+    let root = METIS_ROOT.iter().map(|&(source, native)| (source, native));
+    let outputs = outputs
+        .iter()
+        .map(|(source, native)| (&**source, &**native));
+    for (source, native) in root.chain(outputs) {
+        bind(archive, &mut bindings, native, source);
+    }
+    // a row for each stream in the published model, a column here
+    bindings.insert(
+        "stream_embeddings".to_string(),
+        GgufTensorBinding::tensor("stream_embd.weight").transpose(0, 1),
+    );
+    for name in archive.tensors().keys() {
+        let Some((layer, role, suffix)) = parse_block_tensor(name) else {
+            continue;
+        };
+        let mut binding = GgufTensorBinding::tensor(name);
+        if matches!(role, "ssm_a" | "ssm_d" | "ssm_norm" | "ssm_conv1d") {
+            binding = granite_ssm_binding(archive, role, name, binding)?;
+        }
+        let target = match role {
+            "attn_norm" => format!("mixer_connection.norm.{suffix}"),
+            "ffn_norm" => format!("moe_connection.norm.{suffix}"),
+            "hc_attn_mix" | "hc_attn_read" | "hc_attn_write" => {
+                format!("mixer_connection.{}", role.trim_start_matches("hc_attn_"))
+            }
+            "hc_ffn_mix" | "hc_ffn_read" | "hc_ffn_write" => {
+                format!("moe_connection.{}", role.trim_start_matches("hc_ffn_"))
+            }
+            "ssm_in" => format!("mixer.impl.mixer.in_proj.{suffix}"),
+            "ssm_conv1d" => format!("mixer.impl.mixer.conv1d.{suffix}"),
+            "ssm_dt" => "mixer.impl.mixer.dt_bias".to_string(),
+            "ssm_a" => "mixer.impl.mixer.A_log".to_string(),
+            "ssm_d" => "mixer.impl.mixer.D".to_string(),
+            "ssm_norm" => format!("mixer.impl.mixer.norm.{suffix}"),
+            "ssm_out" => format!("mixer.impl.mixer.out_proj.{suffix}"),
+            "attn_qkv" => format!("mixer.qkv.{suffix}"),
+            "attn_output" => format!("mixer.out.{suffix}"),
+            "attn_pass_lora_down" => format!("mixer.pass_lora_down.{suffix}"),
+            "attn_pass_lora_up" => format!("mixer.pass_lora_up.{suffix}"),
+            "attn_pass_gate" => "mixer.pass_gates_tanh".to_string(),
+            "ffn_latent_down" => format!("moe.latent_down.{suffix}"),
+            "ffn_latent_up" => format!("moe.latent_up.{suffix}"),
+            "ffn_gate_inp" => format!("moe.expert_router.{suffix}"),
+            "exp_probs_b" => "moe.selection_bias".to_string(),
+            "ffn_exp_embd" => "moe.expert_embeddings".to_string(),
+            "ffn_gate_up_exps" => format!("moe.local_experts.gate_up.{suffix}"),
+            "ffn_down_exps" => format!("moe.local_experts.down.{suffix}"),
+            "ffn_gate_shexp" => format!("moe.shared_expert.gate_proj.{suffix}"),
+            "ffn_up_shexp" => format!("moe.shared_expert.up_proj.{suffix}"),
+            "ffn_down_shexp" => format!("moe.shared_expert.down.{suffix}"),
+            _ => continue,
+        };
+        bindings.insert(format!("layers.{layer}.{target}"), binding);
+    }
+    Ok(bindings)
+}
+
+fn limite_bindings(archive: &GgufArchive) -> GgufBindingMap {
+    let mut bindings = GgufBindingMap::new();
+    for (source, native) in [
+        ("token_embd.weight", "model.embed_tokens.weight"),
+        ("value_embd.weight", "model.value_embeds.weight"),
+    ] {
+        bind(archive, &mut bindings, native, source);
+    }
+    for name in archive.tensors().keys() {
+        let Some((layer, role, suffix)) = parse_block_tensor(name) else {
+            continue;
+        };
+        let target = match role {
+            "attn_q" => format!("self_attn.q_proj.{suffix}"),
+            "attn_k" => format!("self_attn.k_proj.{suffix}"),
+            "attn_v" => format!("self_attn.v_proj.{suffix}"),
+            "attn_output" => format!("self_attn.o_proj.{suffix}"),
+            "attn_gate" => "self_attn.attn_gate".to_string(),
+            "attn_ve_gate" => "self_attn.ve_gate".to_string(),
+            "attn_xsa_alpha" => "self_attn.xsa_share".to_string(),
+            "attn_resid_scale" => "resid_lambda_attn".to_string(),
+            "ffn_resid_scale" => "resid_lambda_mlp".to_string(),
+            "ffn_gate" => format!("mlp.gate_proj.{suffix}"),
+            "ffn_up" => format!("mlp.up_proj.{suffix}"),
+            "ffn_down" => format!("mlp.down_proj.{suffix}"),
+            "mudd_down" | "mudd_up" => format!("{role}.{suffix}"),
+            _ => continue,
+        };
+        bindings.insert(
+            format!("model.layers.{layer}.{target}"),
+            GgufTensorBinding::tensor(name),
+        );
+    }
+    bindings
+}
+
+const QUARK_ROOT: [(&str, &str); 4] = [
+    ("token_embd.weight", "model.embed_tokens.weight"),
+    ("token_embd_norm.weight", "model.norm_emb.weight"),
+    ("output_norm.weight", "model.norm.weight"),
+    ("rope_freqs.weight", "model.rope_freqs.weight"),
+];
+
+fn quark_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
+    let mut bindings = GgufBindingMap::new();
+    for (source, native) in QUARK_ROOT {
+        bind(archive, &mut bindings, native, source);
+    }
+    for name in archive.tensors().keys() {
+        let Some((layer, role, suffix)) = parse_block_tensor(name) else {
+            continue;
+        };
+        let p = format!("model.layers.{layer}");
+        let slides = archive.contains_tensor(&format!("blk.{layer}.local_mix.weight"));
+        let attention = if slides { "mixer.swa" } else { "mixer" };
+        let mut binding = GgufTensorBinding::tensor(name);
+        let target = match role {
+            "attn_norm" => format!("norm_mix.{suffix}"),
+            "post_attention_norm" => format!("post_mix.{suffix}"),
+            "ffn_norm" => format!("norm_mlp.{suffix}"),
+            "post_ffw_norm" => format!("post_mlp.{suffix}"),
+            "attn_q" => format!("{attention}.q_proj.{suffix}"),
+            "attn_k" => format!("{attention}.k_proj.{suffix}"),
+            "attn_v" => format!("{attention}.v_proj.{suffix}"),
+            "attn_output" => format!("{attention}.o_proj.{suffix}"),
+            "attn_q_norm" => format!("{attention}.q_norm.{suffix}"),
+            "attn_k_norm" => format!("{attention}.k_norm.{suffix}"),
+            "attn_sinks" => format!("{attention}.sink"),
+            "attn_value_res_z" => format!("{attention}.mgvr.w_z"),
+            "attn_value_res_lambda" => format!("{attention}.mgvr.lam"),
+            "local_mix" => "mixer.mix_share".to_string(),
+            "shortconv.in_proj" => format!("mixer.conv.in_proj.{suffix}"),
+            "shortconv.out_proj" => format!("mixer.conv.out_proj.{suffix}"),
+            "shortconv.conv" => {
+                let shape = archive.tensor_info(name)?.shape();
+                let &[channels, kernel] = shape else {
+                    bail!("Quark's convolution `{name}` has the shape {shape:?}");
+                };
+                binding = binding.reshape(vec![channels, 1, kernel]);
+                format!("mixer.conv.conv.{suffix}")
+            }
+            "ffn_gate" => format!("mlp.gate_proj.{suffix}"),
+            "ffn_up" => format!("mlp.up_proj.{suffix}"),
+            "ffn_down" => format!("mlp.down_proj.{suffix}"),
+            _ => continue,
+        };
+        bindings.insert(format!("{p}.{target}"), binding);
     }
     Ok(bindings)
 }

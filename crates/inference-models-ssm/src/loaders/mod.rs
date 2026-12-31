@@ -35,10 +35,12 @@ mod lfm2vl;
 mod lfm3vl;
 mod mamba;
 mod mamba2;
+mod metis;
 mod nemotron_h;
 mod nemotron_omni;
 mod nemotron_transcribe;
 mod plamo2;
+mod quark;
 mod rwkv6;
 mod rwkv7;
 mod rwkv_hybrid;
@@ -59,10 +61,12 @@ pub use lfm2vl::*;
 pub use lfm3vl::*;
 pub use mamba::*;
 pub use mamba2::*;
+pub use metis::*;
 pub use nemotron_h::*;
 pub use nemotron_omni::*;
 pub use nemotron_transcribe::*;
 pub use plamo2::*;
+pub use quark::*;
 pub use rwkv_hybrid::*;
 pub use rwkv6::*;
 pub use rwkv7::*;
@@ -83,6 +87,8 @@ inference_nn::boxed_loaders!(
     Qrwkv6Loader,
     Rwkv6Loader,
     Rwkv7Loader,
+    MetisLoader,
+    QuarkLoader,
     Zaya1Loader,
 );
 inference_nn::boxed_loaders!(

@@ -22,6 +22,7 @@ pub mod classifier;
 pub mod cohere;
 pub mod dbrx;
 pub mod deci;
+pub mod domyn_edge;
 pub mod ergo;
 pub mod ernie4_5;
 #[cfg(test)]
@@ -47,12 +48,14 @@ pub mod jais;
 pub mod jais2;
 pub mod jina_v3;
 pub mod k2_horizon;
+pub mod limite;
 pub mod loaders;
 pub mod maincoder;
 pub mod maion_coder;
 pub mod maple;
 pub mod mellum;
 pub mod mimo_v2;
+pub mod minicpm5_moe;
 pub mod minimax_01;
 mod minimax_common;
 pub mod minimax_m2;
@@ -110,8 +113,11 @@ inference_nn::json_config!(
     mpt::MptConfig,
     refact::RefactConfig,
     chatglm::ChatGlmConfig,
+    limite::LimiteConfig,
     maincoder::MaincoderConfig,
     maion_coder::MaionCoderConfig,
+    domyn_edge::DomynEdgeConfig,
+    minicpm5_moe::MiniCpm5MoeConfig,
     grok::GrokConfig,
     nemotron::NemotronConfig,
     dbrx::DbrxConfig,

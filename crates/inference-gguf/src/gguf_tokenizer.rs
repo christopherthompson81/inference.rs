@@ -37,6 +37,8 @@ const GPT2_REGEX: &str =
 // Llama 3's split, its long runs of whitespace cut into powers of two
 const JAIS2_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s{512}(?!\S)|\s{256}(?!\S)|\s{128}(?!\S)|\s{64}(?!\S)|\s{32}(?!\S)|\s{16}(?!\S)|\s{8}(?!\S)|\s{4}(?!\S)|\s{1,2}(?!\S)|\s{1}";
 const LLAMA3_REGEX: &str = "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+// digits apart first, so that a run of spaces before them stays whole
+const MINICPM5_REGEXES: &[&str] = &["\\p{N}{1,3}", LLAMA3_REGEX];
 /// Kimi K2's split (`tokenization_kimi.py`'s `pat_str`): Han runs apart from other letters, which the intersections
 /// leave out of the word runs.
 pub const KIMI_K2_REGEX: &str = r"[\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -766,6 +768,12 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
             ignore_merges: true,
             normalize_nfc: false,
         },
+        "minicpm5" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Llama3,
+            regexes: MINICPM5_REGEXES,
+            ignore_merges: true,
+            normalize_nfc: false,
+        },
         "dbrx" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Dbrx,
             regexes: &[LLAMA3_REGEX],
@@ -786,6 +794,13 @@ fn bpe_pre_tokenizer_spec(pre: Option<&str>) -> Result<BpePreTokenizerSpec> {
                 normalize_nfc: false,
             }
         }
+        // the tokenizer.json ignores the merges of whole words; llama.cpp does not
+        "domyn-edge" => BpePreTokenizerSpec {
+            kind: BpePreTokenizerKind::Qwen2,
+            regexes: &[QWEN2_REGEX],
+            ignore_merges: true,
+            normalize_nfc: false,
+        },
         "qwen35" => BpePreTokenizerSpec {
             kind: BpePreTokenizerKind::Qwen2,
             regexes: &[QWEN35_REGEX],
@@ -2136,10 +2151,12 @@ mod tests {
             ("jina-v5-nano", BpePreTokenizerKind::Llama3, true, false, 1),
             ("falcon-h1", BpePreTokenizerKind::Llama3, true, false, 1),
             ("lfm2", BpePreTokenizerKind::Llama3, true, false, 1),
+            ("minicpm5", BpePreTokenizerKind::Llama3, true, false, 2),
             ("dbrx", BpePreTokenizerKind::Dbrx, false, false, 1),
             ("qwen2", BpePreTokenizerKind::Qwen2, false, false, 1),
             ("kormo", BpePreTokenizerKind::Qwen2, false, false, 1),
             ("solar-open", BpePreTokenizerKind::Qwen2, false, false, 1),
+            ("domyn-edge", BpePreTokenizerKind::Qwen2, true, false, 1),
             ("qwen35", BpePreTokenizerKind::Qwen2, false, true, 1),
             ("qwen4", BpePreTokenizerKind::Qwen2, true, false, 1),
             ("bailingmoe", BpePreTokenizerKind::Qwen2, false, true, 1),

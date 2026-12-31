@@ -866,7 +866,15 @@ impl Attention {
     }
 }
 
-struct ShortConv {
+/// A short convolution's widths.
+pub(crate) struct ShortConvShape<'a> {
+    pub hidden_size: usize,
+    pub l_cache: usize,
+    pub bias: bool,
+    pub quantization: &'a Option<QuantizedConfig>,
+}
+
+pub(crate) struct ShortConv {
     conv: Conv1d,
     in_proj: Arc<dyn QuantMethod>,
     out_proj: Arc<dyn QuantMethod>,
@@ -891,30 +899,30 @@ fn packed_query_ranges(
 ) -> Result<Vec<Range<usize>>> {
     if physical_batch != 1 {
         inference_tensor::bail!(
-            "LFM2 packed ShortConv requires physical batch size 1, got {}",
+            "packed ShortConv requires physical batch size 1, got {}",
             physical_batch
         );
     }
     if query_lens.is_empty() {
-        inference_tensor::bail!("LFM2 packed ShortConv requires at least one logical sequence");
+        inference_tensor::bail!("packed ShortConv requires at least one logical sequence");
     }
     let mut offset = 0usize;
     let mut ranges = Vec::with_capacity(query_lens.len());
     for (sequence_index, &query_len) in query_lens.iter().enumerate() {
         if query_len == 0 {
             inference_tensor::bail!(
-                "LFM2 packed ShortConv logical sequence {sequence_index} has zero tokens"
+                "packed ShortConv logical sequence {sequence_index} has zero tokens"
             );
         }
         let end = offset.checked_add(query_len).ok_or_else(|| {
-            inference_tensor::Error::msg("LFM2 packed ShortConv query length overflow")
+            inference_tensor::Error::msg("packed ShortConv query length overflow")
         })?;
         ranges.push(offset..end);
         offset = end;
     }
     if offset != physical_tokens {
         inference_tensor::bail!(
-            "LFM2 packed ShortConv has {offset} logical tokens but {} physical tokens",
+            "packed ShortConv has {offset} logical tokens but {} physical tokens",
             physical_tokens
         );
     }
@@ -927,21 +935,21 @@ fn packed_short_conv_ranges(
 ) -> Result<Vec<Range<usize>>> {
     if shape.state_batch != query_lens.len() {
         inference_tensor::bail!(
-            "LFM2 packed ShortConv has {} recurrent state rows but {} logical sequences",
+            "packed ShortConv has {} recurrent state rows but {} logical sequences",
             shape.state_batch,
             query_lens.len()
         );
     }
     if shape.state_hidden_size != shape.hidden_size {
         inference_tensor::bail!(
-            "LFM2 packed ShortConv hidden size mismatch: tokens have {}, state has {}",
+            "packed ShortConv hidden size mismatch: tokens have {}, state has {}",
             shape.hidden_size,
             shape.state_hidden_size
         );
     }
     if shape.state_cache_len != shape.expected_cache_len {
         inference_tensor::bail!(
-            "LFM2 packed ShortConv state length mismatch: expected {}, got {}",
+            "packed ShortConv state length mismatch: expected {}, got {}",
             shape.expected_cache_len,
             shape.state_cache_len
         );
@@ -950,57 +958,52 @@ fn packed_short_conv_ranges(
 }
 
 impl ShortConv {
-    fn new(
-        cfg: &Config,
+    /// `vb` holds the projections and `vb_conv` the convolution.
+    pub(crate) fn new(
+        shape: &ShortConvShape<'_>,
         vb: ShardedVarBuilder,
-        mapper: &dyn DeviceMapper,
-        layer_idx: usize,
-        loading_isq: bool,
+        vb_conv: ShardedVarBuilder,
     ) -> Result<Self> {
-        let vb_proj = mapper.set_device(layer_idx, vb.pp("conv"), loading_isq);
+        let &ShortConvShape {
+            hidden_size,
+            l_cache,
+            bias,
+            quantization,
+        } = shape;
         let in_proj = inference_quant::linear_b(
-            cfg.hidden_size,
-            3 * cfg.hidden_size,
-            cfg.conv_bias,
-            &cfg.quantization_config,
-            vb_proj.pp("in_proj"),
+            hidden_size,
+            3 * hidden_size,
+            bias,
+            quantization,
+            vb.pp("in_proj"),
         )?;
         let out_proj = inference_quant::linear_b(
-            cfg.hidden_size,
-            cfg.hidden_size,
-            cfg.conv_bias,
-            &cfg.quantization_config,
-            vb_proj.pp("out_proj"),
+            hidden_size,
+            hidden_size,
+            bias,
+            quantization,
+            vb.pp("out_proj"),
         )?;
         let conv_cfg = Conv1dConfig {
-            padding: cfg.conv_l_cache - 1,
-            groups: cfg.hidden_size,
+            padding: l_cache - 1,
+            groups: hidden_size,
             ..Default::default()
         };
-        let vb_conv = mapper.set_device(layer_idx, vb.pp("conv").pp("conv"), false);
-        let conv = if cfg.conv_bias {
-            layers::conv1d(
-                cfg.hidden_size,
-                cfg.hidden_size,
-                cfg.conv_l_cache,
-                conv_cfg,
-                vb_conv,
-            )?
+        let conv = if bias {
+            layers::conv1d(hidden_size, hidden_size, l_cache, conv_cfg, vb_conv)?
         } else {
-            layers::conv1d_no_bias(
-                cfg.hidden_size,
-                cfg.hidden_size,
-                cfg.conv_l_cache,
-                conv_cfg,
-                vb_conv,
-            )?
+            layers::conv1d_no_bias(hidden_size, hidden_size, l_cache, conv_cfg, vb_conv)?
         };
         Ok(Self {
             conv,
             in_proj,
             out_proj,
-            l_cache: cfg.conv_l_cache,
+            l_cache,
         })
+    }
+
+    pub(crate) fn conv(&self) -> &Conv1d {
+        &self.conv
     }
 
     fn prefill_state(&self, bx: &Tensor) -> Result<Tensor> {
@@ -1053,7 +1056,7 @@ impl ShortConv {
         conv_out.unsqueeze(2)
     }
 
-    fn forward(
+    pub(crate) fn forward(
         &self,
         x: &Tensor,
         conv_state: &mut Tensor,
@@ -1082,7 +1085,7 @@ impl ShortConv {
         self.out_proj.forward(&y)
     }
 
-    fn forward_packed_prefill(
+    pub(crate) fn forward_packed_prefill(
         &self,
         x: &Tensor,
         conv_state: &mut Tensor,
@@ -1105,15 +1108,13 @@ impl ShortConv {
         )?;
         if x.dtype() != conv_state.dtype() {
             inference_tensor::bail!(
-                "LFM2 packed ShortConv dtype mismatch: tokens are {:?}, state is {:?}",
+                "packed ShortConv dtype mismatch: tokens are {:?}, state is {:?}",
                 x.dtype(),
                 conv_state.dtype()
             );
         }
         if !x.device().same_device(conv_state.device()) {
-            inference_tensor::bail!(
-                "LFM2 packed ShortConv tokens and state are on different devices"
-            );
+            inference_tensor::bail!("packed ShortConv tokens and state are on different devices");
         }
 
         let mut outputs = Vec::with_capacity(ranges.len());
@@ -1182,11 +1183,14 @@ impl DecoderLayer {
                 )?))
             }
             LayerType::Conv => LayerImpl::Conv(ShortConv::new(
-                cfg,
-                vb.clone(),
-                mapper,
-                layer_idx,
-                loading_isq,
+                &ShortConvShape {
+                    hidden_size: cfg.hidden_size,
+                    l_cache: cfg.conv_l_cache,
+                    bias: cfg.conv_bias,
+                    quantization: &cfg.quantization_config,
+                },
+                mapper.set_device(layer_idx, vb.pp("conv"), loading_isq),
+                mapper.set_device(layer_idx, vb.pp("conv").pp("conv"), false),
             )?),
         };
         let feed_forward = match cfg.feed_forward_type(layer_idx) {
@@ -1272,7 +1276,7 @@ impl DecoderLayer {
         let normalized = self.operator_norm.forward(x)?;
         let conv_out = if let Some(query_lens) = packed_query_lens {
             if batch_kind != RecurrentBatchKind::Prefill {
-                inference_tensor::bail!("LFM2 packed ShortConv cannot run a decode batch");
+                inference_tensor::bail!("packed ShortConv cannot run a decode batch");
             }
             conv.forward_packed_prefill(&normalized, conv_state, query_lens, use_existing_state)?
         } else {
@@ -1657,7 +1661,7 @@ impl Model {
                     .and_then(|metadata| metadata.query_lens.clone())
                     .ok_or_else(|| {
                         inference_tensor::Error::msg(
-                            "LFM2 packed ShortConv requires logical query lengths",
+                            "packed ShortConv requires logical query lengths",
                         )
                     })?,
             )
@@ -1672,14 +1676,14 @@ impl Model {
                 .as_ref()
                 .expect("checked above: LFM2 conv layers require recurrent metadata");
             if recurrent_metadata.batch_kind() != RecurrentBatchKind::Prefill {
-                inference_tensor::bail!("LFM2 packed ShortConv cannot run a decode batch");
+                inference_tensor::bail!("packed ShortConv cannot run a decode batch");
             }
             let (physical_batch, physical_tokens, _) = x.dims3()?;
             packed_query_ranges(physical_batch, physical_tokens, query_lens)?;
             let index_count = recurrent_metadata.state_indices().dims1()?;
             if index_count != query_lens.len() {
                 inference_tensor::bail!(
-                    "LFM2 packed ShortConv has {index_count} recurrent state indices but {} logical sequences",
+                    "packed ShortConv has {index_count} recurrent state indices but {} logical sequences",
                     query_lens.len()
                 );
             }
@@ -1687,7 +1691,7 @@ impl Model {
                 && host_indices.len() != query_lens.len()
             {
                 inference_tensor::bail!(
-                    "LFM2 packed ShortConv has {} host state indices but {} logical sequences",
+                    "packed ShortConv has {} host state indices but {} logical sequences",
                     host_indices.len(),
                     query_lens.len()
                 );

@@ -103,6 +103,7 @@ impl RefactConfig {
             within,
             index,
             of,
+            runs: 1,
         };
         let vb = vb.with_stored_parts(&[
             StoredPart::whole("q_proj", "q"),
