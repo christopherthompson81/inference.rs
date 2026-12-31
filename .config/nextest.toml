@@ -49,7 +49,7 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 # The longest tests of the crates that run last: started in turn, each would run on alone after the rest.
 [[profile.default.overrides]]
 filter = """
-test(/^op_matrix::.*_quantized_op_matrix_matches_its_gap_list$/)
+test(/^op_matrix::.*_op_matrix_matches_its_gap_list$/)
 | test(=kernels::tests::every_prompt_attention_build_matches_its_reference)
 | (package(inference) & test(/^(chunks|batches|measure|kept_prefix|device_split|isq|lfm2_audio_reply|lfm2_audio_mimi|fish_s2|chatterbox)_tiny::|^image_sizes_tiny::a_kept_prefix|^model_matrix::speech::|^published_tiny::answers_the_same_in_a_batch$/))
 """
@@ -117,7 +117,7 @@ threads-required = 'num-test-threads'
 # The longest tests of the crates that run last: started in turn, each would run on alone after the rest.
 [[profile.cuda.overrides]]
 filter = """
-test(/^op_matrix::.*_quantized_op_matrix_matches_its_gap_list$/)
+test(/^op_matrix::.*_op_matrix_matches_its_gap_list$/)
 | (package(inference) & test(/^(chunks|batches|measure|kept_prefix|device_split|isq|lfm2_audio_reply|lfm2_audio_mimi|fish_s2|chatterbox)_tiny::|^image_sizes_tiny::a_kept_prefix|^model_matrix::speech::|^published_tiny::answers_the_same_in_a_batch$/))
 """
 priority = 50

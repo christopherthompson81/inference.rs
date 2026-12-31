@@ -31,7 +31,7 @@ use crate::{
         CPU_SPEECH_TOL, CPU_TOL, CUDA_SPEECH_TOL, CUDA_TOL, Chat, FIXTURES, PCM_PEAK,
         SPEECH_VISIBLE, VULKAN_TOL, difference, speaking_checkpoint, speech,
     },
-    lfm2_bidirectional_tiny::{device_name, devices},
+    lfm2_bidirectional_tiny::device_name,
     speech_drawn::samples_off_by,
     tiny_harness::write_mmproj_gguf,
 };
@@ -309,7 +309,34 @@ pub async fn load(dir: &Path, device: &str, paged: Option<Option<usize>>) -> any
 async fn replies_are_what_the_published_code_says() -> anyhow::Result<()> {
     let replies = replies()?;
     let checkpoint = replying_checkpoint(&replies.rows)?;
-    assert_replies(checkpoint.path(), &replies.replies, Some(&replies.written)).await
+    let mut devs = vec![Device::Cpu];
+    if cfg!(feature = "vulkan") {
+        devs.extend(Device::new_vulkan(0).ok());
+    }
+    assert_replies(
+        checkpoint.path(),
+        &replies.replies,
+        Some(&replies.written),
+        &devs,
+    )
+    .await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn replies_are_what_the_published_code_says_on_cuda() -> anyhow::Result<()> {
+    let Ok(cuda) = Device::new_cuda(0) else {
+        return Ok(());
+    };
+    let replies = replies()?;
+    let checkpoint = replying_checkpoint(&replies.rows)?;
+    assert_replies(
+        checkpoint.path(),
+        &replies.replies,
+        Some(&replies.written),
+        &[cuda],
+    )
+    .await
 }
 
 /// Answers every chat alone, streamed, and all at once, on each device and cache.
@@ -317,13 +344,15 @@ pub async fn assert_replies(
     checkpoint: &Path,
     replies: &[Reply],
     written: Option<&Chat>,
+    devs: &[Device],
 ) -> anyhow::Result<()> {
     // the default f16 cache rounds by more than the text's tolerance
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
     let clip = clip(&Path::new(FIXTURES).join("clip.wav"))?;
     let mut failures = Vec::new();
-    let runs = devices()
-        .into_iter()
+    let runs = devs
+        .iter()
+        .cloned()
         .flat_map(|device| [(device.clone(), None), (device, Some(None))]);
     for (device, paged) in runs {
         let (tol, text_tol) = match (device.is_cpu(), device.is_vulkan()) {

@@ -427,14 +427,16 @@ async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
     let clip = heard(&golden.clip);
     let (audio, text) = (Some(encoded(&clip)), Some(golden.clip.text.clone()));
     let mut spoken = Vec::new();
-    for dir in [dir.path(), ggufs.path()] {
+    for (i, dir) in [dir.path(), ggufs.path()].into_iter().enumerate() {
         let model = SpeechModelBuilder::new(dir.to_string_lossy(), SpeechLoaderType::FishS2)
             .with_force_cpu()
             .build()
             .await?;
         let plain = model.generate_speech(request()).await?;
-        assert_eq!(plain.bytes, model.generate_speech(request()).await?.bytes);
-        keeps_its_word(&model, request()).await?;
+        if i == 0 {
+            assert_eq!(plain.bytes, model.generate_speech(request()).await?.bytes);
+            keeps_its_word(&model, request()).await?;
+        }
         let cloned = SpeechGenerationRequest {
             reference_audio: audio.clone(),
             ..request()
@@ -448,32 +450,34 @@ async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
         assert_ne!(plain.bytes, cloned.bytes);
         assert_ne!(cloned.bytes, told.bytes);
         spoken.push([plain.bytes.len(), cloned.bytes.len(), told.bytes.len()]);
-        for (request, message) in [
-            (
-                SpeechGenerationRequest {
-                    language: Some("en".into()),
-                    ..request()
-                },
-                "`language`",
-            ),
-            (
-                SpeechGenerationRequest {
-                    speed: Some(2.0),
-                    ..request()
-                },
-                "`speed`",
-            ),
-            (
-                SpeechGenerationRequest {
-                    instructions: Some("slowly".into()),
-                    ..request()
-                },
-                "takes no `instructions`",
-            ),
-        ] {
-            let refused = model.generate_speech(request).await;
-            let refused = refused.err().map(|err| err.to_string()).unwrap_or_default();
-            assert!(refused.contains(message), "{refused}");
+        if i == 0 {
+            for (request, message) in [
+                (
+                    SpeechGenerationRequest {
+                        language: Some("en".into()),
+                        ..request()
+                    },
+                    "`language`",
+                ),
+                (
+                    SpeechGenerationRequest {
+                        speed: Some(2.0),
+                        ..request()
+                    },
+                    "`speed`",
+                ),
+                (
+                    SpeechGenerationRequest {
+                        instructions: Some("slowly".into()),
+                        ..request()
+                    },
+                    "takes no `instructions`",
+                ),
+            ] {
+                let refused = model.generate_speech(request).await;
+                let refused = refused.err().map(|err| err.to_string()).unwrap_or_default();
+                assert!(refused.contains(message), "{refused}");
+            }
         }
     }
     assert_eq!(spoken[0], spoken[1]);

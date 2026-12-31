@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use inference_quant::requantize::{Quantizer, quantize_matrix, writable_types};
 use inference_quant::{GgufType, QuantMethod, gguf_linear};
 use inference_tensor::cpu_fallback::ForwardScope;
-use inference_tensor::op_matrix::{
-    Case, Entry, apply_tolerances, check_gaps, cpu_gemm_sums_in_f16, spread, sweep,
-};
+use inference_tensor::op_matrix::{Case, check_gaps, spread, sweep};
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+use inference_tensor::op_matrix::{Entry, apply_tolerances, cpu_gemm_sums_in_f16};
 use inference_tensor::quantized::{CPU_EXACT_ENV, cpu_exact, gguf_file};
 use inference_tensor::{DType, Device, DeviceLocation, Result, Tensor};
 
@@ -34,9 +34,13 @@ const ROWS: [usize; 5] = [1, 3, 8, 70, 200];
 const QUANTIZED_TOLERANCE: f32 = 1e-2;
 // F16 products summed in f16 over COLS (`cpu_gemm_sums_in_f16`), and through an expert's two: 1.5x the largest error an
 // Apple M5 measures (1.0e-2 and 9.1e-3)
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
 const F16_GEMM_TOLERANCE: f32 = 1.5e-2;
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
 const F16_GEMM_EXPERT_TOLERANCE: f32 = 1.4e-2;
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
 const F16_GEMM_ROWS: [usize; 3] = [8, 70, 200];
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
 const F16_GEMM_EXPERTS: [&str; 2] = ["experts_dense_70_tokens", "experts_dense_200_tokens"];
 const WEIGHT_SEED: u64 = 31;
 const ACTIVATION_SEED: u64 = 32;
@@ -451,6 +455,7 @@ fn all() -> Vec<Case> {
 
 // the cases whose F16 products a gemm sums in f16: dequantized weights (their F32 run is the reference) over more rows
 // than are summed in f32, and unquantized experts
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
 fn with_f16_gemm_limits(cases: Vec<Case>, entries: &[Entry]) -> Vec<Case> {
     let of_rows = |name: &str| {
         F16_GEMM_ROWS
@@ -485,6 +490,7 @@ fn gap_list(backend: &str) -> String {
 
 // the paged cache on its own list, where the build has a paged backend for the device (a CUDA build has none on the
 // CPU, and the loader turns paging off there)
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
 fn check(device: &Device, backend: &str) {
     let run = |cases: Vec<Case>| {
         let entries = sweep(device, &cases);
@@ -524,7 +530,28 @@ fn check(device: &Device, backend: &str) {
 
 #[test]
 fn cpu_quantized_op_matrix_matches_its_gap_list() {
-    check(&Device::Cpu, "cpu");
+    check_gaps(&sweep(&Device::Cpu, &all()), &gap_list("cpu"));
+}
+
+#[test]
+fn cpu_paged_and_loader_op_matrix_matches_its_gap_list() {
+    let paged = || {
+        if crate::utils::paged_attn_supported_on(&Device::Cpu) {
+            check_gaps(
+                &sweep(&Device::Cpu, &paged::paged_cases()),
+                &gap_list("cpu-paged"),
+            );
+        }
+        Ok(())
+    };
+    let loaders = || {
+        check_gaps(
+            &sweep(&Device::Cpu, &loaders::loader_cases()),
+            &gap_list("cpu-loaders"),
+        );
+        Ok(())
+    };
+    inference_tensor::gpu_cases::run(&[("paged", &paged), ("loaders", &loaders)]);
 }
 
 // weights dequantized, so each case holds its dtype's own limit rather than the int8 kernels'
@@ -536,12 +563,26 @@ fn exact_cpu_quantized_op_matrix_matches_its_gap_list() {
         cpu_exact(),
         "the switch was read before this test: run it alone"
     );
-    for (mut cases, list) in [(all(), "cpu"), (loaders::loader_cases(), "cpu-loaders")] {
-        for case in &mut cases {
-            case.tolerance = None;
-        }
-        check_gaps(&sweep(&Device::Cpu, &cases), &gap_list(list));
+    let mut cases = all();
+    for case in &mut cases {
+        case.tolerance = None;
     }
+    check_gaps(&sweep(&Device::Cpu, &cases), &gap_list("cpu"));
+}
+
+#[test]
+fn exact_cpu_paged_and_loader_op_matrix_matches_its_gap_list() {
+    // SAFETY: nextest gives each test its own process
+    unsafe { std::env::set_var(CPU_EXACT_ENV, "1") };
+    assert!(
+        cpu_exact(),
+        "the switch was read before this test: run it alone"
+    );
+    let mut cases = loaders::loader_cases();
+    for case in &mut cases {
+        case.tolerance = None;
+    }
+    check_gaps(&sweep(&Device::Cpu, &cases), &gap_list("cpu-loaders"));
     if crate::utils::paged_attn_supported_on(&Device::Cpu) {
         check_gaps(
             &sweep(&Device::Cpu, &paged::exact_paged_cases()),
