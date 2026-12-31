@@ -9,13 +9,13 @@ use tokio::sync::oneshot;
 #[cfg(feature = "cuda")]
 use crate::tiny_models::{AT_ONCE_ON_CUDA, CUDA};
 use crate::tiny_models::{
-    Fault, Load, Medium, Steps, TinyModel, answer, assert_no_new_faults, differing, media_answer,
-    prompt, streamed,
+    Fault, Load, Medium, Steps, TinyModel, answer, assert_no_new_faults_shard, differing,
+    media_answer, prompt, streamed,
 };
 #[cfg(feature = "metal")]
 use crate::tiny_models::{METAL, tiny_models};
 #[cfg(feature = "vulkan")]
-use crate::tiny_models::{Tolerances, VULKAN, tolerance, vulkan_at_once};
+use crate::tiny_models::{Tolerances, VULKAN, assert_no_new_faults, tolerance, vulkan_at_once};
 
 const AT_ONCE: usize = 8;
 const TOLERANCE: f32 = 1e-3;
@@ -189,11 +189,20 @@ async fn cpu_faults(model: TinyModel) -> Vec<Fault> {
     faults
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_request_is_answered_beside_others_as_alone() -> anyhow::Result<()> {
+async fn cpu_batches_shard(shard: usize) -> anyhow::Result<()> {
     // the default f16 cache rounds by more
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    assert_no_new_faults(AT_ONCE, GAPS, cpu_faults).await
+    assert_no_new_faults_shard(shard, 2, AT_ONCE, GAPS, cpu_faults).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_answered_beside_others_as_alone_0() -> anyhow::Result<()> {
+    cpu_batches_shard(0).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_answered_beside_others_as_alone_1() -> anyhow::Result<()> {
+    cpu_batches_shard(1).await
 }
 
 // Without paged attention, Metal's default, only equal lengths share a step, which the requests above seldom reach
@@ -234,13 +243,24 @@ async fn cuda_faults(model: TinyModel) -> Vec<Fault> {
 }
 
 #[cfg(feature = "cuda")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_request_is_answered_beside_others_as_alone_on_cuda() -> anyhow::Result<()> {
+async fn cuda_batches_shard(shard: usize) -> anyhow::Result<()> {
     if inference_tensor::Device::new_cuda(0).is_err() {
         eprintln!("SKIP: no CUDA device");
         return Ok(());
     }
-    assert_no_new_faults(AT_ONCE_ON_CUDA, CUDA_GAPS, cuda_faults).await
+    assert_no_new_faults_shard(shard, 2, AT_ONCE_ON_CUDA, CUDA_GAPS, cuda_faults).await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_answered_beside_others_as_alone_on_cuda_0() -> anyhow::Result<()> {
+    cuda_batches_shard(0).await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_answered_beside_others_as_alone_on_cuda_1() -> anyhow::Result<()> {
+    cuda_batches_shard(1).await
 }
 
 #[cfg(feature = "vulkan")]
