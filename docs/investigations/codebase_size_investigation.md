@@ -3360,3 +3360,54 @@ Implication: top remaining non-deliberate duplication pairs are `inference-core/
 `deepseek_v32_tiny`/`glm_moe_dsa_tiny` (47), `qwen2vl`/`qwen3_vl` `mod.rs` (46), `responses.rs`/`events.rs` (45),
 and `gpt_oss`/`hunyuan_v1_moe` (38). `cutile/fused_moe{,_fp8}` (111) and `accelerate`/`mkl` (53) remain deliberate
 per-dtype/per-backend arms. `inference-core` (2.05M IR lines) stays the largest IR crate.
+
+## Run 110 - 2026-12-31 10:20
+
+**Round** (PRs #1988, #1989, #1990, #1991, #1992). Baseline taken at `3807d03b1` (354 commits after Run 109).
+
+Commands: `scripts/housekeeping.sh`, `scripts/housekeeping.sh --ir --incremental --crate-time`,
+`cargo llvm-lines -p <crate> --lib`, and `scripts/local_ci.sh --size`.
+
+Changes:
+- **#1988** - removed unused deps (`tokenizers` from `inference-recon`, `serde_plain` from `inference-models-diffusion`
+  and workspace `Cargo.toml`/`Cargo.lock`), ignored `serde` in `inference-models-diffusion`'s `cargo-machete` metadata,
+  and migrated the remaining runtime `#[derive(Deserialize)]` configs (`deci`, `hrm_text`, `openelm`, `voxlingua`,
+  `pocket_tts`, `gguf_imatrix`) to `inference_json::FromJson`. `cargo machete` is clean.
+  `inference-models-other` IR: `865,498 -> 848,026` (`-17,472`, `-2.0%`); `inference-core`: `2,278,723 -> 2,272,766`
+  (`-5,957`).
+- **#1989** - de-monomorphized `DecoderLayer<A, F>::forward` via private object-safe traits (`layer_dyn`) into a single
+  `forward_layer_dyn`, and made `MtpHead` non-generic over `Box<dyn MtpBlock>` (removing `BuiltinMtpHead` and
+  `ChainHead`). Combined `-115,597` LLVM IR lines across 4 crates (`inference-models-deepseek` `998,213 -> 927,038`
+  `-7.1%`, `inference-models-ssm` `946,347 -> 923,825` `-2.4%`, `inference-nn` `1,796,324 -> 1,778,235` `-1.0%`,
+  `inference-models-other` `865,498 -> 861,687`). Bundle `copies`: `5.63 MiB -> 5.56 MiB`, `.text`: `82.74 -> 82.70 MiB`.
+- **#1990** - extracted `preprocess_moonvit_media`, `MoonVitProcessor`, `prepare_moonvit_prompts`, and
+  `impl_moonvit_inputs_processor!` in `moonvit_inputs.rs` (`glm5v`, `kimi_vl`, `kimi_k3_vl`), and migrated `qwen3_asr`,
+  `vibevoice_asr`, and `granite_speech` to `inference_nn::media_inputs::audio_prompt`. Net `-166` lines (`+426 / -592`);
+  duplication `39,412 -> 39,119` (`-293`), removing all 6 input-processor pairs from the top-20.
+- **#1992** - de-monomorphized `requantize_source`, `requantize_gguf`, and `write_safetensors_gguf` in
+  `inference-quant/src/gguf/requantize.rs` via `&mut dyn FnMut` / `&dyn Fn` inner bodies, and extracted `load_with_uqff`
+  and `written_outcome` in `inference-core/src/pipeline/loading.rs` for `multimodal.rs` and `normal.rs`.
+  `inference-core` IR: `2,272,766 -> 2,197,081` (`-75,685`, `-3.3%`); `inference-api`: `1,227,198 -> 1,190,267`
+  (`-36,931`, `-3.0%`); `inference-quant`: `1,336,425 -> 1,376,621` (`+40,196`; net `-72,420`). `multimodal.rs <->
+  normal.rs` dropped `67 -> 46` duplicated windows.
+
+Baseline -> post-round measurements (`-230,445` net LLVM IR lines across all 13 tracked crates):
+- Duplication: `2,625` files, `889,197` normalized lines, `39,412` duplicated (`39,087` after #1990/#1992).
+- LLVM IR lines (`3807d03b1` -> post-#1988/#1989/#1992):
+  - `inference-core`: `2,278,723 -> 2,197,081` (`-81,642`, `-3.6%`)
+  - `inference-nn`: `1,796,324 -> 1,778,235` (`-18,089`, `-1.0%`)
+  - `inference-quant`: `1,336,425 -> 1,376,621` (`+40,196`)
+  - `inference-api`: `1,227,198 -> 1,190,267` (`-36,931`, `-3.0%`)
+  - `inference-server-core`: `1,078,995`
+  - `inference-models-deepseek`: `998,213 -> 927,038` (`-71,175`, `-7.1%`)
+  - `inference-models-ssm`: `946,347 -> 923,825` (`-22,522`, `-2.4%`)
+  - `inference-models-qwen`: `927,270 -> 923,451` (`-3,819`)
+  - `inference-models-other`: `865,498 -> 844,215` (`-21,283`, `-2.5%`)
+  - `inference-models-llama`: `615,843 -> 608,335` (`-7,508`, `-1.2%`)
+  - `inference-models-gemma`: `544,227 -> 540,394` (`-3,833`)
+  - `inference-models-phi`: `268,993 -> 265,154` (`-3,839`)
+  - `inference-drafters`: `239,544`
+
+Implication: top remaining non-deliberate duplication pairs are `inference-core/src/pipeline/{multimodal,normal}.rs`
+(67 windows), `ricursive_tiny`/`zaya1_tiny` (49), `responses.rs`/`events.rs` (45), `glm4v_tiny`/`glm5_next_vl_tiny`
+(40), and `gpt_oss`/`hunyuan_v1_moe` (38).

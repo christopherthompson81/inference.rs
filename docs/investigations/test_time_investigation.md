@@ -758,3 +758,43 @@ Finding:
 Implication: the kernel is worth having for the models, not for the suite. No single op's launches hold the sweeps up, so
 fusing more of them for the suite's sake is not worth it. The chunk sweep takes 9 s alone and took 155 s in the suite:
 what is left there is contention.
+
+## Run 28 - 2026-12-31 10:20
+
+Question: how have full local CI times moved since Run 26, and which new slow tests sit in the tail?
+
+Command: `/usr/bin/time -f "wall %e s" scripts/local_ci.sh --lint --tests --cuda --bindings --size --sweep` at
+`3807d03b1`, then `scripts/housekeeping.sh --slow-tests ci.log`.
+
+Finding:
+- Full combined run wall: `841.09 s` (CPU, CUDA, and the `3m 59s` `--size` bundle build ran concurrently).
+- CPU suite (`default`): `4,714` tests, wall `301.66 s`, test time `2,357.9 s`. Slowest:
+  `batches_tiny::a_request_is_answered_beside_others_as_alone` (`135.7 s`),
+  `op_matrix::cpu_quantized_op_matrix_matches_its_gap_list` (`109.8 s`),
+  `op_matrix::exact_cpu_quantized_op_matrix_matches_its_gap_list` (`98.0 s`),
+  `fish_s2_tiny::it_is_detected_and_speaks_through_the_engine` (`62.6 s`),
+  `image_sizes_tiny` (`204.3 s` across 9 tests).
+- CUDA suite (`cuda`): `4,514` tests, wall `530.34 s`, test time `4,231.7 s`. Slowest:
+  `batches_tiny::a_request_is_answered_beside_others_as_alone_on_cuda` (`204.6 s`),
+  `lfm2_audio_reply_tiny::a_reply_read_again_keeps_its_frames` (`187.6 s`),
+  `chunks_tiny` (`127.4 s` + `122.9 s`),
+  `fish_s2_tiny::each_part_and_the_whole_match_llama_cpp` (`94.6 s`),
+  `image_sizes_tiny` (`334.1 s` across 4 tests), `published_tiny` (`387.0 s` across 117 tests).
+
+Change (PR #1991, merged at `8a32caa8d`):
+- Sharded `batches_tiny` into 2 shards each for CPU (`6.38 s` / `6.33 s` alone) and CUDA (`80.70 s` / `78.74 s` alone)
+  using `assert_no_new_faults_shard`, matching `chunks_tiny`, and updated `scripts/local_ci.sh` `CPU_ONLY` to skip the
+  sharded CPU tests and CPU-only `fish_s2_tiny::it_is_detected_and_speaks_through_the_engine` in the CUDA suite.
+- Added `lfm2_audio_reply_tiny`, `lfm2_audio_mimi_tiny`, `fish_s2_tiny`, `chatterbox_tiny`, and `model_matrix::speech`
+  to `priority = 50` in `.config/nextest.toml` (`default` and `cuda` profiles).
+- Capped `MemoryGpuConfig::ContextSize(toks)` KV blocks to `toks.div_ceil(block_size) + 1` in
+  `inference-nn/src/paged_attention/mod.rs` (instead of rounding up to 1 MiB of blocks), letting
+  `lfm2_audio_reply_tiny::a_reply_read_again_keeps_its_frames` trigger preemption with `CROWD = 4` (`CROWD_SEEDS = 2`)
+  instead of `26` (`128.3 s -> 25.4 s` alone on CUDA), and batched `place_frames` embeddings in `lfm2_audio`.
+- Fixed `scripts/local_ci.sh` `--size` toolkit detection to honor `NVCC`/`CUDA_HOME` from `~/.cargo/config.toml`
+  `[env]` before falling back to `PATH` (which had CUDA 12.8 while cargo built with CUDA 13.5).
+
+Post-round full CI (`--lint --tests --cuda --bindings --size --sweep`, including a full `--size` bundle rebuild):
+- Total wall: `841.09 s -> 645.72 s` (`-195.37 s`, `-23.2%`).
+- Longest single CUDA test: `228.1 s -> 140.7 s` (`chunks_tiny_0`). `lfm2_audio_reply_tiny::a_reply_read_again_keeps_its_frames`
+  dropped out of the top-15 slowest tests in both CPU and CUDA suites.
