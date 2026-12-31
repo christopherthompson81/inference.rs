@@ -138,11 +138,11 @@ async fn hy4_flash_vl_answers_as_published() -> anyhow::Result<()> {
 }
 
 vlm_concurrent_cases!([
-    janus_pro_answers_as_transformers: 384,
-    janus_pro_in_its_original_layout_names_the_converted_weights: 384,
-    kimi_k3_answers_as_published: 384,
-    ling3_vl_drafts_after_images: 384,
-    ling3_vl_answers_as_published: 384,
-    glm5v_answers_as_published: 384,
-    hy4_flash_vl_answers_as_published: 384,
+    janus_pro_answers_as_transformers: 768,
+    janus_pro_in_its_original_layout_names_the_converted_weights: 768,
+    kimi_k3_answers_as_published: 768,
+    ling3_vl_drafts_after_images: 1024,
+    ling3_vl_answers_as_published: 768,
+    glm5v_answers_as_published: 768,
+    hy4_flash_vl_answers_as_published: 768,
 ]);

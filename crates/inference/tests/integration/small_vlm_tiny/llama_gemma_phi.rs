@@ -180,15 +180,15 @@ fn mage_vl_towers_encode_as_published() -> anyhow::Result<()> {
 }
 
 vlm_concurrent_cases!([
-    lighton_ocr_answers_as_transformers: 384,
-    lighton_ocr3_answers_as_transformers: 384,
-    mistral_small4_answers_as_transformers: 384,
-    sarashina2_vision_answers_as_published: 384,
-    internvl_answers_as_published: 384,
-    internvl_internlm2_answers_as_published: 384,
-    internvl_hf_answers_as_transformers: 384,
-    phi4_vision_answers_as_published: 384,
-    mage_vl_answers_as_published: 384,
-    mage_vl_reads_prompts_in_chunks: 384,
-    mage_vl_cowork_answers_as_published: 384,
+    lighton_ocr_answers_as_transformers: 768,
+    lighton_ocr3_answers_as_transformers: 768,
+    mistral_small4_answers_as_transformers: 768,
+    sarashina2_vision_answers_as_published: 768,
+    internvl_answers_as_published: 768,
+    internvl_internlm2_answers_as_published: 768,
+    internvl_hf_answers_as_transformers: 768,
+    phi4_vision_answers_as_published: 768,
+    mage_vl_answers_as_published: 768,
+    mage_vl_reads_prompts_in_chunks: 768,
+    mage_vl_cowork_answers_as_published: 768,
 ]);
