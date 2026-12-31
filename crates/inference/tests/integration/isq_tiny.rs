@@ -200,13 +200,24 @@ async fn a_model_in_afq_scores_as_its_checkpoint_on_metal() -> anyhow::Result<()
 }
 
 #[cfg(feature = "cuda")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_model_quantized_while_loading_scores_alike_on_both_devices() -> anyhow::Result<()> {
+async fn isq_both_devices_shard(shard: usize) -> anyhow::Result<()> {
     if inference_tensor::Device::new_cuda(0).is_err() {
         eprintln!("SKIP: no CUDA device");
         return Ok(());
     }
     // the default f16 cache rounds by more
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    assert_no_new_faults(AT_ONCE, GAPS, faults).await
+    crate::tiny_models::assert_no_new_faults_shard(shard, 2, AT_ONCE, GAPS, faults).await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_quantized_while_loading_scores_alike_on_both_devices_0() -> anyhow::Result<()> {
+    isq_both_devices_shard(0).await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_quantized_while_loading_scores_alike_on_both_devices_1() -> anyhow::Result<()> {
+    isq_both_devices_shard(1).await
 }

@@ -488,22 +488,20 @@ fn gap_list(backend: &str) -> String {
     )
 }
 
-// the paged cache on its own list, where the build has a paged backend for the device (a CUDA build has none on the
-// CPU, and the loader turns paging off there)
 #[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
-fn check(device: &Device, backend: &str) {
-    let run = |cases: Vec<Case>| {
-        let entries = sweep(device, &cases);
-        if device.is_cpu() && cpu_gemm_sums_in_f16() {
-            let cases = with_f16_gemm_limits(cases, &entries);
-            return apply_tolerances(entries, &cases);
-        }
+fn check_plain(device: &Device, backend: &str) {
+    let entries = sweep(device, &all());
+    let entries = if device.is_cpu() && cpu_gemm_sums_in_f16() {
+        let cases = with_f16_gemm_limits(all(), &entries);
+        apply_tolerances(entries, &cases)
+    } else {
         entries
     };
-    let plain = || {
-        check_gaps(&run(all()), &gap_list(backend));
-        Ok(())
-    };
+    check_gaps(&entries, &gap_list(backend));
+}
+
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "metal"))]
+fn check_paged_and_loaders(device: &Device, backend: &str) {
     let paged = || {
         if crate::utils::paged_attn_supported_on(device) {
             check_gaps(
@@ -514,17 +512,36 @@ fn check(device: &Device, backend: &str) {
         Ok(())
     };
     let loaders = || {
-        check_gaps(
-            &run(loaders::loader_cases()),
-            &gap_list(&format!("{backend}-loaders")),
-        );
+        let entries = sweep(device, &loaders::loader_cases());
+        let entries = if device.is_cpu() && cpu_gemm_sums_in_f16() {
+            let cases = with_f16_gemm_limits(loaders::loader_cases(), &entries);
+            apply_tolerances(entries, &cases)
+        } else {
+            entries
+        };
+        check_gaps(&entries, &gap_list(&format!("{backend}-loaders")));
+        Ok(())
+    };
+    // a list that differs does not keep the next one's cases from running
+    inference_tensor::gpu_cases::run(&[("paged", &paged), ("loaders", &loaders)]);
+}
+
+// the paged cache on its own list, where the build has a paged backend for the device (a CUDA build has none on the
+// CPU, and the loader turns paging off there)
+#[cfg(any(feature = "vulkan", feature = "metal"))]
+fn check(device: &Device, backend: &str) {
+    let plain = || {
+        check_plain(device, backend);
+        Ok(())
+    };
+    let paged_and_loaders = || {
+        check_paged_and_loaders(device, backend);
         Ok(())
     };
     // a list that differs does not keep the next one's cases from running
     inference_tensor::gpu_cases::run(&[
         ("plain", &plain),
-        ("paged", &paged),
-        ("loaders", &loaders),
+        ("paged_and_loaders", &paged_and_loaders),
     ]);
 }
 
@@ -598,7 +615,17 @@ fn cuda_quantized_op_matrix_matches_its_gap_list() {
         eprintln!("skipping: no CUDA device");
         return;
     };
-    check(&device, "cuda");
+    check_plain(&device, "cuda");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_paged_and_loader_op_matrix_matches_its_gap_list() {
+    let Ok(device) = Device::new_cuda(0) else {
+        eprintln!("skipping: no CUDA device");
+        return;
+    };
+    check_paged_and_loaders(&device, "cuda");
 }
 
 #[cfg(feature = "metal")]

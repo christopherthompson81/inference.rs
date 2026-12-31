@@ -405,7 +405,10 @@ fn each_part_and_the_whole_match_llama_cpp() -> anyhow::Result<()> {
             }
             let off = samples_off_by(&pieces, 1, &whole)?;
             assert!(off < GPU_TOL, "{device:?} {form}: pieces off by {off}");
-            hears_in_pieces(&model, &setting.clip.pcm)?;
+            // GGUF already checked the clip's codes above; piece-boundary streaming only needs one load per device
+            if form == "published" {
+                hears_in_pieces(&model, &setting.clip.pcm)?;
+            }
         }
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
