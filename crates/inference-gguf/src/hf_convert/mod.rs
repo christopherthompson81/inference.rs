@@ -391,18 +391,17 @@ impl Checkpoint {
         }
     }
 
-    /// `--outtype auto`: the first tensor of two or more dimensions decides, BF16 staying BF16 and anything else
-    /// becoming F16.
+    /// `--outtype auto`: the first BF16 or F16 tensor of two or more dimensions decides, past any in F32; F16 without one.
     fn guessed_outtype(&self) -> FloatType {
-        let first = self
-            .order
-            .iter()
-            .filter_map(|name| self.tensors.get(name))
-            .find(|t| t.shape.len() >= 2);
-        match first.map(|t| t.dtype) {
-            Some(SourceDType::Bf16) => FloatType::Bf16,
-            _ => FloatType::F16,
-        }
+        let tensors = self.order.iter().filter_map(|name| self.tensors.get(name));
+        tensors
+            .filter(|tensor| tensor.shape.len() >= 2)
+            .find_map(|tensor| match tensor.dtype {
+                SourceDType::Bf16 => Some(FloatType::Bf16),
+                SourceDType::F16 => Some(FloatType::F16),
+                _ => None,
+            })
+            .unwrap_or(FloatType::F16)
     }
 }
 
@@ -2262,6 +2261,34 @@ mod tests {
         let odd = transpose_and_deinterleave_axis1(&raw, &[1, 2, 4], 1, true).unwrap();
         assert_eq!(even, vec![0, 4, 2, 6]);
         assert_eq!(odd, vec![1, 5, 3, 7]);
+    }
+
+    #[test]
+    fn the_guessed_type_is_the_first_half_precision_matrixs() -> Result<()> {
+        use inference_tensor::{DType, Device, Tensor};
+
+        let guess = |dtypes: &[(DType, usize)]| -> Result<FloatType> {
+            let dir = tempfile::tempdir()?;
+            std::fs::write(dir.path().join("config.json"), "{}")?;
+            let mut tensors = HashMap::new();
+            for (index, &(dtype, rank)) in dtypes.iter().enumerate() {
+                let tensor = Tensor::zeros(vec![2; rank], dtype, &Device::Cpu)?;
+                tensors.insert(format!("{index}.weight"), tensor);
+            }
+            inference_tensor::safetensors::save(&tensors, dir.path().join("model.safetensors"))?;
+            Ok(Checkpoint::open(dir.path())?.guessed_outtype())
+        };
+        let (single, half, brain) = (DType::F32, DType::F16, DType::BF16);
+        assert_eq!(
+            guess(&[(single, 2), (brain, 2)])?.file_type(),
+            FILE_TYPE_BF16
+        );
+        assert_eq!(guess(&[(brain, 1), (half, 2)])?.file_type(), FILE_TYPE_F16);
+        assert_eq!(
+            guess(&[(single, 2), (brain, 1)])?.file_type(),
+            FILE_TYPE_F16
+        );
+        Ok(())
     }
 
     #[test]

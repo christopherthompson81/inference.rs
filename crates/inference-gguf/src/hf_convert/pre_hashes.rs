@@ -1,10 +1,10 @@
-//! llama.cpp's BPE pre-tokenizer detection (`get_vocab_base_pre` in `conversion/base.py`, at e24105dc9): a probe text
+//! llama.cpp's BPE pre-tokenizer detection (`get_vocab_base_pre` in `conversion/base.py`, at 525dba565): a probe text
 //! encoded with special tokens, its ids' Python list text hashed with SHA-256, the hash naming the pre-tokenizer.
 
 pub(super) const PROBE: &str = "\n \n\n \n\n\n \t \t\t \t\n  \n   \n    \n     \n\u{1f680} (normal) \u{1f636}\u{200d}\u{1f32b}\u{fe0f} (multiple emojis concatenated) \u{2705} \u{1f999}\u{1f999} 3 33 333 3333 33333 333333 3333333 33333333 3.3 3..3 3...3 \u{1780}\u{17b6}\u{1793}\u{17cb}\u{178f}\u{17c2}\u{1796}\u{17b7}\u{179f}\u{17c1}\u{179f}\u{17a2}\u{17b6}\u{1785}\u{1f601} ?\u{6211}\u{60f3}\u{5728}apple\u{5de5}\u{4f5c}1314151\u{5929}\u{ff5e} ------======= \u{43d}\u{435}\u{449}\u{43e} \u{43d}\u{430} \u{411}\u{44a}\u{43b}\u{433}\u{430}\u{440}\u{441}\u{43a}\u{438} ''''''```````\"\"\"\"......!!!!!!?????? I've been 'told he's there, 'RE you sure? 'M not sure I'll make it, 'D you like some tea? We'Ve a'lL";
 
 // (hash, `tokenizer.ggml.pre`), in llama.cpp's order; its checks are `if`s, not `elif`s, so the last match wins
-pub(super) const PRE_TOKENIZERS: [(&str, &str); 113] = [
+pub(super) const PRE_TOKENIZERS: [(&str, &str); 114] = [
     (
         "b6e8e1518dc4305be2fe39c313ed643381c4da5db34a98f6a04c093f8afbe99b",
         "chatglm-bpe",
@@ -99,6 +99,10 @@ pub(super) const PRE_TOKENIZERS: [(&str, &str); 113] = [
     ),
     (
         "df1bc34a6366466bcb36a9a1b1cc0afdb08cfe21c9250602c930f159085390a9",
+        "gpt-2",
+    ),
+    (
+        "e3601052bbf874e4485e8446b502a3b7c0ddf997401909d8171be9296a691bb6",
         "gpt-2",
     ),
     (

@@ -271,7 +271,7 @@ Upstage's Solar Open (`SolarOpenForCausalLM`, e.g. `upstage/Solar-Open-100B`) is
 
 ## Domyn Edge
 
-Domyn Edge (`DomynEdgeForCausalLM`, e.g. `domyn/Domyn-Edge-Base`, Apache 2.0) loads through auto-detection, from safetensors or from llama.cpp's `domynedge` GGUFs.
+Domyn Edge (`DomynEdgeForCausalLM`, e.g. `domyn/Domyn-Edge-Base`, Apache 2.0) loads through auto-detection, from safetensors or from llama.cpp's `domynedge` GGUFs. The published checkpoint is a base model: it continues text and has no chat template.
 
 ## Quark
 
@@ -281,12 +281,15 @@ Quark (`QuarkForCausalLM`, e.g. `empero-ai/Quark-150M-128K-Base`, Apache 2.0) mi
 
 Limite (`LimiteForCausalLM`, e.g. `paradigma-inc/limite-1b-violetto`, Apache 2.0) adds embeddings to the values of its attention, removes each head's own value from what it reads, and has layers that read earlier layers. It loads through auto-detection, from safetensors or from llama.cpp's `limite` GGUFs.
 
+Limite 1B Violetto is trained for mathematics and reasons at length before it answers, so leave it room in `max_tokens`. It predicts ordinary prose poorly, here as in llama.cpp.
+
 ## Metis 1.6
 
 Metis 1.6 (`Metis16ForCausalLM`, e.g. `Lernex/Metis-1.6-Praxis`, Apache 2.0) runs one stack of Mamba-2 and attention layers twice, with experts in a narrower width and a memory of what earlier layers left of each token. It loads through auto-detection, from safetensors or from llama.cpp's `metis16` GGUFs.
 
 - Its passes share their weights, so the model runs on one device and is not split over several.
 - The number of passes is the published one: choosing it by token is not supported, in llama.cpp either.
+- In BF16, the default for its published files, a request served beside others can take another wording than it does alone. With `--dtype f32` the two are the same, at a little over half the speed.
 
 ## MiniCPM5 MoE
 

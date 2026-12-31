@@ -1157,4 +1157,18 @@ impl NormalModel for MetisModel {
     fn supports_packed_prefill(&self) -> bool {
         true
     }
+
+    fn supports_decode_graphs(&self) -> bool {
+        self.layers
+            .iter()
+            .all(|layer| layer.moe.experts.decode_is_device_only())
+    }
+
+    // offloaded experts route a larger batch on the host
+    #[cfg(feature = "cuda")]
+    fn cuda_decode_graph_max_tokens(&self) -> Option<usize> {
+        let offloaded = |layer: &Layer| layer.moe.experts.is_offloaded();
+        let any = self.layers.iter().any(offloaded);
+        any.then_some(crate::moe::OFFLOADED_GRAPH_MAX_TOKENS)
+    }
 }

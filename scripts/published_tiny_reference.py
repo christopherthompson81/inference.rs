@@ -3591,6 +3591,9 @@ def limite_weights(c):
                         "dense2_mlp": (layers, taps, c["mudd_inter"]), "bias": (layers, taps),
                         "bias_mlp": (layers, taps)}.items():
         tensors[f"model.mudd.{name}"] = rand(*shape, std=0.5).float()
+    # the published mixes add up to about 10; one that cancels has the norm after it magnify any rounding
+    for name in ["bias", "bias_mlp"]:
+        tensors[f"model.mudd.{name}"] += 2
     for layer in range(layers):
         p = f"model.layers.{layer}"
         for name, shape in {"self_attn.q_proj": (heads * head, hidden), "self_attn.k_proj": (kv * head, hidden),

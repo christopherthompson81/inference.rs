@@ -875,6 +875,10 @@ impl NormalModel for QuarkModel {
     fn supports_packed_prefill(&self) -> bool {
         true
     }
+
+    fn supports_decode_graphs(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
