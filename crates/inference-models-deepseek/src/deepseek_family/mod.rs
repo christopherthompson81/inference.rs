@@ -856,7 +856,7 @@ pub(crate) fn build_nextn_mtp_head<T: FamilyAttention>(
     attention_mechanism: &AttentionImplementation,
     stack_mapper: &dyn DeviceMapper,
     attention: &'static str,
-) -> Result<MtpHead<StandardMtpBlock<T, MoeOrMlp>>> {
+) -> Result<MtpHead> {
     let mtp_idx = cfg.num_hidden_layers;
     let cfg = cfg.for_layer(mtp_idx);
     let vb_model = vb.pp("model");

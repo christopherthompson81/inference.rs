@@ -566,7 +566,7 @@ pub struct Model {
     norm: RmsNorm,
     lm_head: Arc<dyn QuantMethod>,
     hc_mult: usize,
-    mtp: Option<MtpHead<StandardMtpBlock<MlaAttention, MoeOrMlp>>>,
+    mtp: Option<MtpHead>,
     kda_replays: RecurrentReplays<KimiDeltaAttention>,
     text_prefix: &'static str,
     cache: EitherCache,
@@ -861,7 +861,7 @@ fn build_mtp_head(
     loading_isq: bool,
     attention_mechanism: &AttentionImplementation,
     stack_mapper: &dyn crate::device_map::DeviceMapper,
-) -> Result<MtpHead<StandardMtpBlock<MlaAttention, MoeOrMlp>>> {
+) -> Result<MtpHead> {
     let mtp_idx = cfg.num_hidden_layers;
     let vb_mtp = vb_m.pp("layers").pp(mtp_idx);
     if !contains_tensor_or_weight_source(&vb_mtp.pp("eh_proj"), "weight") {

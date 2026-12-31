@@ -326,9 +326,9 @@ pub struct MtpConcatParts<B> {
 }
 
 /// One trained head: what turns an embedding and a hidden state into a draft's, with a paged layer of its own.
-struct MtpStage<B> {
+struct MtpStage {
     input: MtpInput,
-    block: B,
+    block: Box<dyn MtpBlock>,
     final_norm: Option<Norm>,
     // the head's own `lm_head`
     lm_head: Option<Arc<dyn QuantMethod>>,
@@ -338,10 +338,10 @@ struct MtpStage<B> {
     graphs: crate::speculative::mtp_graph::MtpGraphs,
 }
 
-impl<B> MtpStage<B> {
+impl MtpStage {
     fn new(
         input: MtpInput,
-        block: B,
+        block: Box<dyn MtpBlock>,
         final_norm: Option<Norm>,
         lm_head: Option<Arc<dyn QuantMethod>>,
         kv_layer_idx: usize,
@@ -359,9 +359,9 @@ impl<B> MtpStage<B> {
     }
 }
 
-pub struct MtpHead<B: MtpBlock = StandardMtpBlock> {
+pub struct MtpHead {
     // one head for every draft of a chain, or one a draft
-    stages: Vec<MtpStage<B>>,
+    stages: Vec<MtpStage>,
     names: MtpSpec,
     prefix: Option<String>,
     // the heads' own, named by `names.embeddings`
@@ -392,7 +392,7 @@ struct Chain {
     cursor: Vec<usize>,
 }
 
-impl MtpHead<StandardMtpBlock> {
+impl MtpHead {
     /// The head on the device the stack's head and final norm use, as the paged layer after the stack's.
     pub(super) fn load<F>(
         spec: &DecoderSpec,
@@ -518,7 +518,7 @@ impl MtpHead<StandardMtpBlock> {
                     .transpose()?;
                 Ok(MtpStage::new(
                     input,
-                    block,
+                    Box::new(block),
                     final_norm,
                     lm_head,
                     kv_layer_idx,
@@ -529,7 +529,7 @@ impl MtpHead<StandardMtpBlock> {
     }
 }
 
-impl<B: MtpBlock> MtpHead<B> {
+impl MtpHead {
     // each draft step ranked, drawn and chained on the device: no read-back until the verifier's
     fn vulkan_sampled_drafts(
         &self,
@@ -600,7 +600,7 @@ impl<B: MtpBlock> MtpHead<B> {
     }
 
     fn with_stages(
-        stages: Vec<MtpStage<B>>,
+        stages: Vec<MtpStage>,
         names: MtpSpec,
         device: Device,
         dtype: inference_tensor::DType,
@@ -622,7 +622,7 @@ impl<B: MtpBlock> MtpHead<B> {
         }
     }
 
-    pub fn from_parts(parts: MtpHeadParts<B>) -> Self {
+    pub fn from_parts<B: MtpBlock + 'static>(parts: MtpHeadParts<B>) -> Self {
         let input = MtpInput::Projected {
             embedding_norm: parts.embedding_norm,
             hidden_norm: parts.hidden_norm,
@@ -630,7 +630,7 @@ impl<B: MtpBlock> MtpHead<B> {
         };
         let stage = MtpStage::new(
             input,
-            parts.block,
+            Box::new(parts.block),
             parts.final_norm,
             parts.lm_head,
             parts.kv_layer_idx,
@@ -669,7 +669,7 @@ impl<B: MtpBlock> MtpHead<B> {
     }
 
     /// A head whose block reads `concat(embedding, hidden)` itself and drafts through its own `lm_head`.
-    pub fn concat(parts: MtpConcatParts<B>) -> Self {
+    pub fn concat<B: MtpBlock + 'static>(parts: MtpConcatParts<B>) -> Self {
         let MtpConcatParts {
             block,
             final_norm,
@@ -681,7 +681,13 @@ impl<B: MtpBlock> MtpHead<B> {
             dtype,
         } = parts;
         let input = MtpInput::Concat;
-        let stage = MtpStage::new(input, block, Some(final_norm), Some(lm_head), kv_layer_idx);
+        let stage = MtpStage::new(
+            input,
+            Box::new(block),
+            Some(final_norm),
+            Some(lm_head),
+            kv_layer_idx,
+        );
         Self {
             draft_vocab: vocab,
             ..Self::with_stages(vec![stage], names, device, dtype)
@@ -694,13 +700,8 @@ impl<B: MtpBlock> MtpHead<B> {
         self
     }
 
-    /// The first head's block.
-    pub fn block(&self) -> &B {
-        &self.stages[0].block
-    }
-
     // the head that writes draft `step`
-    fn stage(&self, step: usize) -> &MtpStage<B> {
+    fn stage(&self, step: usize) -> &MtpStage {
         &self.stages[step.min(self.stages.len() - 1)]
     }
 
@@ -831,7 +832,7 @@ impl<B: MtpBlock> MtpHead<B> {
     /// each. A drafting step replays it from a CUDA graph per row count.
     fn forward_rows(
         &self,
-        stage: &MtpStage<B>,
+        stage: &MtpStage,
         pass: &MtpPass<'_>,
         rows: &[DraftRow],
         tokens: RowTokens<'_>,
@@ -923,7 +924,7 @@ impl<B: MtpBlock> MtpHead<B> {
     /// target hidden states, roped from `inputs.metadata`'s positions or else `inputs.starts`.
     fn forward_inputs(
         &self,
-        stage: &MtpStage<B>,
+        stage: &MtpStage,
         embed: &dyn Fn(&Tensor) -> Result<Tensor>,
         inputs: MtpForwardInputs<'_>,
         tables: Option<(Tensor, Tensor)>,
@@ -993,7 +994,7 @@ impl<B: MtpBlock> MtpHead<B> {
     }
 
     // the heads the configured number of drafts goes through
-    fn active_stages(&self) -> &[MtpStage<B>] {
+    fn active_stages(&self) -> &[MtpStage] {
         &self.stages[..self.stages.len().min(self.n_predict.max(1))]
     }
 
@@ -1507,102 +1508,6 @@ impl<B: MtpBlock> MtpHead<B> {
             }
             stage.block.add_residual(uvb_head);
         }
-    }
-}
-
-/// Built-in MTP head erased over its block type for storage inside [`super::CausalLm`].
-pub(super) trait BuiltinMtpHead: ChainHead {
-    fn at_root(&self) -> bool;
-    fn num_heads(&self) -> usize;
-    fn reads_pre_norm(&self) -> bool;
-    fn set_n_predict(&mut self, n_predict: usize);
-    fn set_draft_lm_head(
-        &mut self,
-        lm_head: &Arc<dyn QuantMethod>,
-        isq: Option<IsqType>,
-    ) -> Result<()>;
-    fn record(&self, full: &Tensor, selected: &Tensor);
-    fn add_residual(&self, uvb_m: &UnVarBuilder);
-    fn as_chain(&self) -> &dyn ChainHead;
-}
-
-impl<B: MtpBlock + 'static> BuiltinMtpHead for MtpHead<B> {
-    fn at_root(&self) -> bool {
-        MtpHead::at_root(self)
-    }
-    fn num_heads(&self) -> usize {
-        MtpHead::num_heads(self)
-    }
-    fn reads_pre_norm(&self) -> bool {
-        MtpHead::reads_pre_norm(self)
-    }
-    fn set_n_predict(&mut self, n_predict: usize) {
-        MtpHead::set_n_predict(self, n_predict);
-    }
-    fn set_draft_lm_head(
-        &mut self,
-        lm_head: &Arc<dyn QuantMethod>,
-        isq: Option<IsqType>,
-    ) -> Result<()> {
-        MtpHead::set_draft_lm_head(self, lm_head, isq)
-    }
-    fn record(&self, full: &Tensor, selected: &Tensor) {
-        MtpHead::record(self, full, selected);
-    }
-    fn add_residual(&self, uvb_m: &UnVarBuilder) {
-        MtpHead::add_residual(self, uvb_m);
-    }
-    fn as_chain(&self) -> &dyn ChainHead {
-        self
-    }
-}
-
-/// What a stack's drafting asks of its chained head, whatever the head's block.
-pub(super) trait ChainHead: Send + Sync {
-    fn n_predict(&self) -> usize;
-    fn take_graph_state(&self) -> Option<Box<dyn SpeculativeGraphState>>;
-    fn install(&self, state: &dyn SpeculativeGraphState) -> Result<()>;
-    fn target_hiddens(&self, rows: &[(usize, usize)]) -> Result<Option<Tensor>>;
-    fn prefill(
-        &self,
-        embed: &dyn Fn(&Tensor) -> Result<Tensor>,
-        ctx: SpeculativePrefillCtx<'_>,
-    ) -> Result<()>;
-    fn propose(
-        &self,
-        embed: &dyn Fn(&Tensor) -> Result<Tensor>,
-        lm_head: &dyn QuantMethod,
-        ctx: SpeculativeProposeBatchCtx<'_>,
-    ) -> Result<Option<SpeculativeProposalBatch>>;
-}
-
-impl<B: MtpBlock> ChainHead for MtpHead<B> {
-    fn n_predict(&self) -> usize {
-        MtpHead::n_predict(self)
-    }
-    fn take_graph_state(&self) -> Option<Box<dyn SpeculativeGraphState>> {
-        MtpHead::take_graph_state(self)
-    }
-    fn install(&self, state: &dyn SpeculativeGraphState) -> Result<()> {
-        MtpHead::install(self, state)
-    }
-    fn target_hiddens(&self, rows: &[(usize, usize)]) -> Result<Option<Tensor>> {
-        MtpHead::target_hiddens(self, rows)
-    }
-    fn prefill(
-        &self,
-        embed: &dyn Fn(&Tensor) -> Result<Tensor>,
-        ctx: SpeculativePrefillCtx<'_>,
-    ) -> Result<()> {
-        MtpHead::prefill(self, embed, ctx)
-    }
-    fn propose(
-        &self,
-        embed: &dyn Fn(&Tensor) -> Result<Tensor>,
-        lm_head: &dyn QuantMethod,
-        ctx: SpeculativeProposeBatchCtx<'_>,
-    ) -> Result<Option<SpeculativeProposalBatch>> {
-        MtpHead::propose(self, embed, lm_head, ctx)
     }
 }
 

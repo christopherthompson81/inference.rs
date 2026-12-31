@@ -341,7 +341,7 @@ pub struct Model {
     norm: RmsNorm,
     lm_head: Arc<dyn QuantMethod>,
     streams: usize,
-    mtp: Option<MtpHead<DraftBlock>>,
+    mtp: Option<MtpHead>,
     mtp_depth: usize,
     replays: RecurrentReplays<GatedDeltaProduct>,
     cache: EitherCache,
@@ -561,7 +561,7 @@ impl Model {
         self.embed_tokens.embedding_forward(input_ids, self.dtype)
     }
 
-    fn drafting(&self) -> Option<&MtpHead<DraftBlock>> {
+    fn drafting(&self) -> Option<&MtpHead> {
         self.mtp.as_ref().filter(|mtp| mtp.n_predict() > 0)
     }
 
@@ -620,7 +620,7 @@ fn load_mtp(
     aux_layer_idx: usize,
     vb: &ShardedVarBuilder,
     dtype: DType,
-) -> Result<MtpHead<DraftBlock>> {
+) -> Result<MtpHead> {
     let cfg = load.cfg;
     let vb_block = vb.pp(MTP_LAYER);
     if !contains_tensor_or_weight_source(&vb.pp(MTP_NAMES.projection), "weight") {
