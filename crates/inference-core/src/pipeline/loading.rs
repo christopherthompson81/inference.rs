@@ -551,6 +551,35 @@ pub(crate) fn load_serving_written(
     }
 }
 
+pub(crate) fn load_with_uqff(
+    from_uqff: bool,
+    write_uqff: Option<&super::isq::UqffWriteConfig>,
+    load: impl Fn(UqffLoad<'_>) -> Result<LoadOutcome>,
+) -> Result<Arc<tokio::sync::Mutex<dyn crate::Pipeline + Send + Sync>>> {
+    let uqff = UqffLoad::new(from_uqff, write_uqff)?;
+    load_serving_written(uqff, load)
+}
+
+pub(crate) fn written_outcome(
+    serve_written: bool,
+    written: Option<Vec<PathBuf>>,
+    from_prepared_source: bool,
+) -> Result<Option<LoadOutcome>> {
+    if !serve_written {
+        return Ok(None);
+    }
+    let Some(files) = written.filter(|files| !files.is_empty()) else {
+        return Ok(None);
+    };
+    if from_prepared_source {
+        anyhow::bail!(
+            "Wrote the UQFF to `{}`; a model read from GGUF serves from it on a GPU only through a load with `from_uqff`.",
+            files[0].display()
+        );
+    }
+    Ok(Some(LoadOutcome::Written(files)))
+}
+
 /// The adapter runtime a LoRA loader was built with; None for other kinds.
 pub(crate) fn lora_runtime(
     kind: &super::ModelKind,

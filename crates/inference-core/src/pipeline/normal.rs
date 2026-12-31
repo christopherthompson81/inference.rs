@@ -10,13 +10,8 @@ use crate::pipeline::isq::{UqffFullSer, UqffWriteConfig};
 use crate::pipeline::tokenizer::get_tokenizer;
 use crate::pipeline::{Modalities, SupportedModality};
 use crate::utils::progress::ProgressScopeGuard;
-use crate::{
-    DeviceMapSetting, LoraAdapterSpec, LoraRuntimeConfig, PagedAttentionConfig, Pipeline, Topology,
-    TryIntoDType,
-};
+use crate::{LoraAdapterSpec, LoraRuntimeConfig, Pipeline, Topology, TryIntoDType};
 use anyhow::Result;
-use inference_quant::IsqType;
-use inference_tensor::Device;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
@@ -221,21 +216,25 @@ impl NormalLoaderBuilder {
 }
 
 impl NormalLoader {
-    #[allow(clippy::too_many_arguments)]
     fn load_from_paths(
         &self,
         paths: &dyn ModelPaths,
-        dtype: &dyn TryIntoDType,
-        device: &Device,
-        silent: bool,
-        mapper: DeviceMapSetting,
-        in_situ_quant: Option<IsqType>,
-        mut paged_attn_config: Option<PagedAttentionConfig>,
+        options: &LoadOptions<'_>,
         uqff: super::loading::UqffLoad<'_>,
-        embeddings_on_host: bool,
-        moe_expert_cache: Option<usize>,
-        stream_device: Option<&Device>,
     ) -> Result<super::loading::LoadOutcome> {
+        let LoadOptions {
+            dtype,
+            device,
+            silent,
+            ref mapper,
+            in_situ_quant,
+            mut paged_attn_config,
+            embeddings_on_host,
+            moe_expert_cache,
+            stream_device,
+            ..
+        } = *options;
+        let mapper = mapper.clone();
         let _progress_guard = ProgressScopeGuard::new(silent);
         let serve_written = uqff.serves_written(device);
         let in_situ_quant = in_situ_quant.filter(|_| !uqff.is_reload());
@@ -438,14 +437,10 @@ impl NormalLoader {
                 },
             }),
         })?;
-        if serve_written && let Some(files) = written.filter(|files| !files.is_empty()) {
-            if self.prepared_source.is_some() {
-                anyhow::bail!(
-                    "Wrote the UQFF to `{}`; a model read from GGUF serves from it on a GPU only through a load with `from_uqff`.",
-                    files[0].display()
-                );
-            }
-            return Ok(super::loading::LoadOutcome::Written(files));
+        if let Some(outcome) =
+            super::loading::written_outcome(serve_written, written, self.prepared_source.is_some())?
+        {
+            return Ok(outcome);
         }
 
         let tracked_modules = tracker.get().clone();
@@ -552,37 +547,11 @@ impl Loader for NormalLoader {
         paths: &dyn ModelPaths,
         options: LoadOptions<'_>,
     ) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
-        let LoadOptions {
-            dtype,
-            device,
-            silent,
-            mapper,
-            in_situ_quant,
-            paged_attn_config,
-            embeddings_on_host,
-            moe_expert_cache,
-            stream_device,
-            ..
-        } = options;
-        let uqff = super::loading::UqffLoad::new(
+        super::loading::load_with_uqff(
             self.config.from_uqff.is_some(),
             self.config.write_uqff.as_ref(),
-        )?;
-        super::loading::load_serving_written(uqff, |uqff| {
-            self.load_from_paths(
-                paths,
-                dtype,
-                device,
-                silent,
-                mapper.clone(),
-                in_situ_quant,
-                paged_attn_config,
-                uqff,
-                embeddings_on_host,
-                moe_expert_cache,
-                stream_device,
-            )
-        })
+            |uqff| self.load_from_paths(paths, &options, uqff),
+        )
     }
 
     fn get_id(&self) -> String {
