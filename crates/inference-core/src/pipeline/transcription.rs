@@ -35,7 +35,8 @@ use inference_models_speech::diarization::{
     DiarizationOptions, Diarizer, Nemotron3Diarizer, Nemotron3Files, SortformerDiarizer,
     is_sortformer, release_name,
 };
-use inference_models_speech::gguf_layout::{self, Family};
+use inference_models_speech::gguf_layout::{self, Family, Found};
+use inference_models_speech::hibiki::{self, Hibiki};
 use inference_models_speech::nemo::{self, parakeet_encoder_name};
 use inference_models_speech::parakeet::{
     self, MODEL_TYPES, Parakeet, ParakeetFiles, ParakeetStream, QuantPolicy, is_asr, is_asr_gguf,
@@ -91,6 +92,9 @@ pub enum TranscriptionLoaderType {
     /// VibeVoice-ASR Streaming, from Microsoft's layout.
     #[serde(rename = "vibevoice_streaming")]
     VibeVoiceStreaming,
+    /// Translates speech, from llama.cpp's GGUFs.
+    #[serde(rename = "hibiki")]
+    Hibiki,
 }
 
 impl FromStr for TranscriptionLoaderType {
@@ -102,9 +106,10 @@ impl FromStr for TranscriptionLoaderType {
             "cohere_asr" => Ok(Self::CohereAsr),
             "cohere_asr_v2" => Ok(Self::CohereAsrV2),
             "vibevoice_streaming" => Ok(Self::VibeVoiceStreaming),
+            "hibiki" => Ok(Self::Hibiki),
             a => Err(format!(
                 "Unknown architecture `{a}`. Possible architectures: `parakeet`, `whisper`, `cohere_asr`, \
-                 `cohere_asr_v2`, `vibevoice_streaming`."
+                 `cohere_asr_v2`, `vibevoice_streaming`, `hibiki`."
             )),
         }
     }
@@ -144,6 +149,8 @@ enum AsrCheckpoint {
     // the model, then the audio projector where llama.cpp's conversion splits it off
     CohereAsrV2Gguf(Vec<PathBuf>),
     VibeVoiceStreaming(VibeVoiceStreamingFiles),
+    // the backbone, then the mmproj
+    Hibiki(Vec<PathBuf>),
     Nemo(PathBuf),
     Gguf(PathBuf),
 }
@@ -202,7 +209,7 @@ impl ModelPaths for TranscriptionModelPaths {
             AsrCheckpoint::Whisper(files) => &files.config,
             AsrCheckpoint::CohereAsr(files) => &files.config,
             AsrCheckpoint::CohereAsrV2(files) => &files.config,
-            AsrCheckpoint::CohereAsrV2Gguf(files) => &files[0],
+            AsrCheckpoint::CohereAsrV2Gguf(files) | AsrCheckpoint::Hibiki(files) => &files[0],
             AsrCheckpoint::VibeVoiceStreaming(files) => &files.config,
             AsrCheckpoint::Nemo(file) | AsrCheckpoint::Gguf(file) => file,
         }
@@ -213,7 +220,7 @@ impl ModelPaths for TranscriptionModelPaths {
             AsrCheckpoint::Whisper(files) => &files.tokenizer,
             AsrCheckpoint::CohereAsr(files) => &files.tokenizer,
             AsrCheckpoint::CohereAsrV2(files) => &files.tokenizer,
-            AsrCheckpoint::CohereAsrV2Gguf(files) => &files[0],
+            AsrCheckpoint::CohereAsrV2Gguf(files) | AsrCheckpoint::Hibiki(files) => &files[0],
             AsrCheckpoint::VibeVoiceStreaming(files) => &files.tokenizer,
             AsrCheckpoint::Nemo(file) | AsrCheckpoint::Gguf(file) => file,
         }
@@ -224,7 +231,7 @@ impl ModelPaths for TranscriptionModelPaths {
             AsrCheckpoint::Whisper(files) => &files.weights,
             AsrCheckpoint::CohereAsr(files) => &files.weights,
             AsrCheckpoint::CohereAsrV2(files) => &files.weights,
-            AsrCheckpoint::CohereAsrV2Gguf(files) => files,
+            AsrCheckpoint::CohereAsrV2Gguf(files) | AsrCheckpoint::Hibiki(files) => files,
             AsrCheckpoint::VibeVoiceStreaming(files) => &files.weights,
             AsrCheckpoint::Nemo(file) | AsrCheckpoint::Gguf(file) => std::slice::from_ref(file),
         }
@@ -380,6 +387,7 @@ enum AudioModel {
     Whisper(Box<Whisper>),
     CohereAsr(Box<CohereAsr>),
     CohereAsrV2(Box<CohereAsrV2>),
+    Hibiki(Box<Hibiki>),
     #[cfg(feature = "models-qwen")]
     VibeVoiceStreaming(Box<VibeVoiceStreaming>),
     Silero(SileroVad),
@@ -394,6 +402,7 @@ impl AudioModel {
             Self::Whisper(_) => inference_models_speech::whisper::SAMPLE_RATE,
             Self::CohereAsr(asr) => asr.sample_rate(),
             Self::CohereAsrV2(asr) => asr.sample_rate(),
+            Self::Hibiki(_) => inference_models_speech::hibiki::SAMPLE_RATE,
             #[cfg(feature = "models-qwen")]
             Self::VibeVoiceStreaming(asr) => asr.sample_rate(),
             Self::Silero(vad) => vad.sample_rate(),
@@ -408,6 +417,7 @@ impl AudioModel {
             Self::Whisper(asr) => asr.device(),
             Self::CohereAsr(asr) => asr.device(),
             Self::CohereAsrV2(asr) => asr.device(),
+            Self::Hibiki(translator) => translator.device(),
             #[cfg(feature = "models-qwen")]
             Self::VibeVoiceStreaming(asr) => asr.device(),
             Self::Silero(vad) => vad.device(),
@@ -430,6 +440,7 @@ impl AudioModel {
             Self::CohereAsrV2(_) => {
                 Err("Cohere Transcribe 2 transcribes whole recordings; it does not stream")
             }
+            Self::Hibiki(_) => Err("Hibiki translates whole recordings here; it does not stream"),
             #[cfg(feature = "models-qwen")]
             Self::VibeVoiceStreaming(asr) => Ok(Live::VibeVoice(asr)),
             Self::Silero(_) | Self::Diarizer(_) | Self::LanguageId(_) => {
@@ -540,6 +551,7 @@ fn streamed_transcription(whole: StreamingTranscript) -> inference_models_speech
         duration: whole.duration,
         language: None,
         segments: whole.segments,
+        spoken: None,
     }
 }
 
@@ -888,6 +900,34 @@ pub(crate) fn load_cohere_asr_v2_gguf(
     loader.load_model_from_path(&paths, options)
 }
 
+/// `files` as Hibiki's GGUFs.
+pub(crate) fn given_hibiki(files: &[PathBuf]) -> Option<Found> {
+    gguf_layout::given(files).filter(|found| found.layout.family == Family::Hibiki)
+}
+
+/// The local Hibiki GGUFs that `model_id` names.
+pub(crate) fn hibiki_ggufs(model_id: &str) -> Result<Option<Found>> {
+    let found = gguf_layout::find(std::path::Path::new(model_id))?;
+    Ok(found.filter(|found| found.layout.family == Family::Hibiki))
+}
+
+pub(crate) fn load_hibiki(
+    model_id: &str,
+    found: Found,
+    options: LoadOptions<'_>,
+) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
+    let loader = TranscriptionLoader {
+        model_id: model_id.to_string(),
+        arch: Some(TranscriptionLoaderType::Hibiki),
+        vad_model_id: None,
+    };
+    let paths = TranscriptionModelPaths {
+        checkpoint: AsrCheckpoint::Hibiki(found.paths),
+        vad: None,
+    };
+    loader.load_model_from_path(&paths, options)
+}
+
 /// The Streaming Sortformer `.nemo` `model_id` names.
 pub(crate) fn sortformer_nemo(
     model_id: &str,
@@ -1033,6 +1073,14 @@ impl Loader for TranscriptionLoader {
                 vad: None,
             };
             return self.load_model_from_path(&paths, options);
+        }
+        if let Some(found) = hibiki_ggufs(&self.model_id)? {
+            return load_hibiki(&self.model_id, found, options);
+        }
+        if arch == Some(TranscriptionLoaderType::Hibiki) {
+            anyhow::bail!(
+                "Hibiki loads from the local folder of llama.cpp's two GGUFs, or with `--format gguf`"
+            )
         }
         if is_cohere_asr_v2_gguf(id) {
             return load_cohere_asr_v2_gguf(&self.model_id, id.to_path_buf(), None, options);
@@ -1205,6 +1253,11 @@ impl Loader for TranscriptionLoader {
                 let model = CohereAsrV2::load_gguf(&found, device, dtype)?;
                 Some(AudioModel::CohereAsrV2(Box::new(model)))
             }
+            AsrCheckpoint::Hibiki(files) => {
+                let found = gguf_layout::given(files).context("not Hibiki's GGUFs")?;
+                let parts = hibiki::llama_cpp::parts(&found, options_dtype, device)?;
+                Some(AudioModel::Hibiki(Box::new(Hibiki::new(parts)?)))
+            }
             AsrCheckpoint::VibeVoiceStreaming(files) => {
                 Some(load_vibevoice_streaming(files, device, options_dtype)?)
             }
@@ -1222,6 +1275,7 @@ impl Loader for TranscriptionLoader {
             | AsrCheckpoint::CohereAsr(_)
             | AsrCheckpoint::CohereAsrV2(_)
             | AsrCheckpoint::CohereAsrV2Gguf(_)
+            | AsrCheckpoint::Hibiki(_)
             | AsrCheckpoint::VibeVoiceStreaming(_) => {
                 unreachable!("a decoder checkpoint loaded above")
             }
@@ -1313,6 +1367,7 @@ impl TranscriptionPipeline {
             | AudioModel::Whisper(_)
             | AudioModel::CohereAsr(_)
             | AudioModel::CohereAsrV2(_) => vec![SupportedModality::Text],
+            AudioModel::Hibiki(_) => vec![SupportedModality::Text, SupportedModality::Audio],
             #[cfg(feature = "models-qwen")]
             AudioModel::VibeVoiceStreaming(_) => vec![SupportedModality::Text],
             AudioModel::Silero(_) | AudioModel::Diarizer(_) | AudioModel::LanguageId(_) => {
@@ -1584,6 +1639,19 @@ impl Pipeline for TranscriptionPipeline {
                     })
                     .collect(),
             },
+            AudioModel::Hibiki(translator) => ForwardInputsResult::Transcription {
+                transcripts: audios
+                    .iter()
+                    .zip(&transcription)
+                    .map(|(input, request)| match input {
+                        AudioRequest::Stream(stream) => stream_step(stream),
+                        AudioRequest::Audio(audio) => translator
+                            .translate(&audio.mono(), audio.sample_rate, request)
+                            .map(TranscriptionOutcome::Whole)
+                            .map_err(|e| e.to_string()),
+                    })
+                    .collect(),
+            },
             #[cfg(feature = "models-qwen")]
             AudioModel::VibeVoiceStreaming(asr) => ForwardInputsResult::Transcription {
                 transcripts: audios
@@ -1694,7 +1762,8 @@ impl Pipeline for TranscriptionPipeline {
             AudioModel::Parakeet { .. }
             | AudioModel::Whisper(_)
             | AudioModel::CohereAsr(_)
-            | AudioModel::CohereAsrV2(_) => ModelCategory::Transcription,
+            | AudioModel::CohereAsrV2(_)
+            | AudioModel::Hibiki(_) => ModelCategory::Transcription,
             #[cfg(feature = "models-qwen")]
             AudioModel::VibeVoiceStreaming(_) => ModelCategory::Transcription,
             AudioModel::Silero(_) => ModelCategory::VoiceActivity,

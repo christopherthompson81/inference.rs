@@ -19,7 +19,8 @@ const MMPROJ_PREFIX: &str = "mmproj-";
 const NUMBER: char = '*';
 
 /// Every layout there is, for telling what a file is.
-pub static LAYOUTS: [&GgufLayout; 5] = [
+pub static LAYOUTS: [&GgufLayout; 6] = [
+    &crate::hibiki::llama_cpp::LAYOUT,
     &crate::kokoro::llama_cpp::LAYOUT,
     &crate::chatterbox::llama_cpp::MULTILINGUAL,
     &crate::chatterbox::llama_cpp::TURBO,
@@ -32,6 +33,7 @@ pub static LAYOUTS: [&GgufLayout; 5] = [
 pub enum Family {
     Chatterbox,
     CohereAsrV2,
+    Hibiki,
     Kokoro,
 }
 

@@ -534,6 +534,7 @@ impl CohereAsrV2 {
             words,
             duration: pcm.len() as f64 / f64::from(self.sample_rate),
             language: prompt.language,
+            spoken: None,
         })
     }
 

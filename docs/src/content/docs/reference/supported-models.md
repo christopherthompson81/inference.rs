@@ -299,6 +299,7 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `CohereAsr` | Cohere Transcribe (14 languages, named per request) | <details><summary><code>CohereLabs/cohere-transcribe-03-2026</code></summary><code>inference run -m CohereLabs/cohere-transcribe-03-2026</code></details> |
 | `CohereAsrV2` | Cohere Transcribe 2.0 (2B, nano; 14 languages, word times) | <details><summary><code>CohereLabs/cohere-transcribe-2.0</code>, <code>CohereLabs/cohere-transcribe-2.0-nano</code></summary><code>inference run -m CohereLabs/cohere-transcribe-2.0</code><br><code>inference run -m CohereLabs/cohere-transcribe-2.0-nano</code></details> |
 | `VibeVoiceStreaming` | VibeVoice-ASR Streaming (1.5B, 7B; speaker turns as audio arrives) | <details><summary><code>microsoft/VibeVoice-ASR-Streaming-1.5B</code>, <code>microsoft/VibeVoice-ASR-Streaming-7B</code></summary><code>inference run -m microsoft/VibeVoice-ASR-Streaming-1.5B</code><br><code>inference run -m microsoft/VibeVoice-ASR-Streaming-7B</code></details> |
+| `Hibiki` | Hibiki (French speech to English text and speech, GGUF) | <details><summary><code>ggml-org/hibiki-1b-GGUF</code></summary><code>inference run --format gguf -m ggml-org/hibiki-1b-GGUF -f hibiki-1b-BF16.gguf</code></details> |
 
 ## Diarization
 

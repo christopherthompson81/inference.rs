@@ -66,6 +66,7 @@ mod granite_speech_tiny;
 mod granite_tiny;
 mod hadamard_tiny;
 mod hf_convert_tiny;
+mod hibiki_tiny;
 mod hidream_o1_tiny;
 mod higgs_audio_tiny;
 mod image_sizes_tiny;

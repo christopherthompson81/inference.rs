@@ -411,7 +411,7 @@ fn spoken(found: Found) -> Option<(SpeechLoaderType, Found)> {
     let arch = match found.layout.family {
         Family::Chatterbox => SpeechLoaderType::Chatterbox,
         Family::Kokoro => SpeechLoaderType::Kokoro,
-        Family::CohereAsrV2 => return None,
+        Family::CohereAsrV2 | Family::Hibiki => return None,
     };
     Some((arch, found))
 }

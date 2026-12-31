@@ -20,6 +20,8 @@ use SupportedModality::{Audio, Embedding, Text, Video, Vision};
 pub struct ModelExample {
     pub repo: &'static str,
     pub label: &'static str,
+    /// The file of a repository that holds GGUFs.
+    gguf: Option<&'static str>,
 }
 
 // A macro so each call expands to a struct literal, which const-promotes to `&'static`
@@ -29,12 +31,21 @@ macro_rules! ex {
         ModelExample {
             repo: $repo,
             label: "",
+            gguf: None,
+        }
+    };
+    ($repo:expr, gguf: $file:expr) => {
+        ModelExample {
+            repo: $repo,
+            label: "",
+            gguf: Some($file),
         }
     };
     ($repo:expr, $label:expr) => {
         ModelExample {
             repo: $repo,
             label: $label,
+            gguf: None,
         }
     };
 }
@@ -1554,6 +1565,11 @@ impl SupportedArch for TranscriptionLoaderType {
                     ex!("CohereLabs/cohere-transcribe-2.0-nano"),
                 ],
             },
+            Self::Hibiki => ArchMetadata {
+                families: &["Hibiki (French speech to English text and speech, GGUF)"],
+                modalities: &[Audio, Text],
+                examples: &[ex!("ggml-org/hibiki-1b-GGUF", gguf: "hibiki-1b-BF16.gguf")],
+            },
             Self::VibeVoiceStreaming => ArchMetadata {
                 families: &["VibeVoice-ASR Streaming (1.5B, 7B; speaker turns as audio arrives)"],
                 modalities: &[Audio, Text],
@@ -1747,7 +1763,13 @@ fn examples_cell(meta: &ArchMetadata) -> String {
     let body = meta
         .examples
         .iter()
-        .map(|e| format!("<code>inference run -m {}</code>", e.repo))
+        .map(|e| {
+            let from = match e.gguf {
+                Some(file) => format!("--format gguf -m {} -f {file}", e.repo),
+                None => format!("-m {}", e.repo),
+            };
+            format!("<code>inference run {from}</code>")
+        })
         .collect::<Vec<_>>()
         .join("<br>");
     md_cell(&format!(

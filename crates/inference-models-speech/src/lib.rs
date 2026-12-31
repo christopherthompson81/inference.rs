@@ -19,6 +19,7 @@ pub mod drama3;
 pub mod ecapa;
 pub mod fish_s2;
 pub mod gguf_layout;
+pub mod hibiki;
 mod hubert;
 pub mod kokoro;
 mod llama_cpp;
@@ -51,7 +52,7 @@ pub use music::{
     ScoreMode, Stopped, Watch,
 };
 pub use transcript::{
-    ProgressFn, TRANSCRIPTION_STOPPED, TimedText, Transcription, TranscriptionOptions,
+    ProgressFn, Spoken, TRANSCRIPTION_STOPPED, TimedText, Transcription, TranscriptionOptions,
     TranscriptionProgress,
 };
 

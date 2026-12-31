@@ -2284,15 +2284,28 @@ impl Loader for GGUFLoader {
             );
         }
         if let [path] = paths.get_weight_filenames() {
-            let laid_out = match &self.mmproj_filenames {
+            let (laid_out, translator) = match &self.mmproj_filenames {
                 Some(files) => {
                     let beside = super::paths::get_paths_gguf(request(files), None)?;
                     let given =
                         [std::slice::from_ref(path), beside.get_weight_filenames()].concat();
-                    super::speech::given_layout(&given)
+                    (
+                        super::speech::given_layout(&given),
+                        super::transcription::given_hibiki(&given),
+                    )
                 }
-                None => super::speech::local_layout(&path.to_string_lossy())?,
+                None => {
+                    let path = path.to_string_lossy();
+                    (
+                        super::speech::local_layout(&path)?,
+                        super::transcription::hibiki_ggufs(&path)?,
+                    )
+                }
             };
+            if let Some(found) = translator {
+                let id = &self.quantized_model_id;
+                return super::transcription::load_hibiki(id, found, options);
+            }
             if let Some((arch, found)) = laid_out {
                 let loader = super::SpeechLoader {
                     model_id: self.quantized_model_id.clone(),

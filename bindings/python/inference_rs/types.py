@@ -648,6 +648,7 @@ class TranscriptionLoaderType(str, Enum):
     COHERE_ASR = "cohere_asr"
     COHERE_ASR_V2 = "cohere_asr_v2"
     VIBEVOICE_STREAMING = "vibevoice_streaming"
+    HIBIKI = "hibiki"
 
 
 class TranscriptionResponseFormat(str, Enum):
@@ -658,6 +659,8 @@ class TranscriptionResponseFormat(str, Enum):
     SRT = "srt"
     VERBOSE_JSON = "verbose_json"
     VTT = "vtt"
+    WAV = "wav"
+    PCM = "pcm"
 
 
 class TranscriptionTask(str, Enum):

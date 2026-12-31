@@ -66,7 +66,7 @@ The `api_key` is required by the client; an open server ignores it (any non-empt
 | `POST /v1/audio/speech` | Text to speech. |
 | `POST /v1/audio/music` | [Songs from a style and lyrics](/guides/models/use-music-models/) (an inference.rs route). |
 | `POST /v1/audio/transcriptions` | [Speech recognition](/guides/models/use-speech-models/). |
-| `POST /v1/audio/translations` | Speech recognition into English ([Whisper](/guides/models/use-speech-models/#whisper-speech-recognition)). |
+| `POST /v1/audio/translations` | Speech into English text ([Whisper](/guides/models/use-speech-models/#whisper-speech-recognition)), or spoken English ([Hibiki](/guides/models/use-speech-models/#hibiki-french-speech-into-spoken-english)). |
 | `GET /v1/realtime` | Realtime transcription sessions over WebSocket ([streamed transcription](/guides/models/use-speech-models/#streamed-transcription)). |
 | `POST /v1/rerank` | Document reranking with a [cross-encoder](/guides/models/use-embeddings/#reranking-with-a-cross-encoder) or a [ColBERT model](/guides/models/use-embeddings/#reranking-with-a-colbert-model). |
 | `POST /v1/decisions` | Answers and scores from [decision models](/guides/models/use-decision-models/). |

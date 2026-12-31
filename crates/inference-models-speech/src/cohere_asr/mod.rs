@@ -370,6 +370,7 @@ impl CohereAsr {
             words: Vec::new(),
             duration: pcm.len() as f64 / f64::from(SAMPLE_RATE),
             language: Some(language),
+            spoken: None,
         })
     }
 }

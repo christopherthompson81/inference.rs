@@ -699,6 +699,7 @@ impl Whisper {
                     .find(|(known, _)| *known == code)
                     .map_or(code.clone(), |(_, name)| (*name).to_string())
             }),
+            spoken: None,
         })
     }
 }

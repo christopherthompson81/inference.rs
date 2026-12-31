@@ -14,8 +14,10 @@ use inference_tensor::nn::{
 use inference_tensor::{D, DType, Device, Result, Tensor};
 
 mod decoder;
+mod encoder;
 
 pub use decoder::{Decoder, DecoderStream};
+pub use encoder::{Encoder, EncoderStream, FRAME};
 
 const ELU_ALPHA: f64 = 1.0;
 const CLUSTER_USAGE_EPS: f64 = 1e-5;
@@ -144,13 +146,17 @@ impl CausalConv {
         }
     }
 
-    /// `forward` of a zero-padded conv of stride 1 over steps that follow those `past` ends with.
+    /// `forward` over whole strides of steps that follow those `past` ends with.
     pub(crate) fn step(&self, xs: &Tensor, past: &mut Option<Tensor>) -> Result<Tensor> {
         if self.padding == 0 {
             return self.convolve(xs);
         }
         let xs = match past {
             Some(past) => Tensor::cat(&[&*past, xs], D::Minus1)?,
+            None if self.replicate => {
+                let edge = xs.narrow(D::Minus1, 0, 1)?;
+                Tensor::cat(&[&edge.repeat((1, 1, self.padding))?, xs], D::Minus1)?
+            }
             None => xs.pad_with_zeros(D::Minus1, self.padding, 0)?,
         };
         let kept = xs.dim(D::Minus1)? - self.padding;
@@ -433,7 +439,8 @@ impl Seanet {
         Ok(Self(layers))
     }
 
-    /// `forward` of a decoder over steps that follow others, `past` holding what each layer keeps of those.
+    /// `forward` over steps that follow others, `past` holding what each layer keeps of those. An encoder takes whole
+    /// strides of all its layers.
     fn step(&self, xs: &Tensor, past: &mut Vec<Option<Tensor>>) -> Result<Tensor> {
         past.resize(self.0.len(), None);
         let mut layers = self.0.iter().zip(past);
@@ -577,10 +584,17 @@ impl Transformer {
                     Names::Kyutai | Names::Moshi => TransformerLayer {
                         input_norm: norm(vb.pp("norm1"))?,
                         post_norm: norm(vb.pp("norm2"))?,
-                        qkv: Projections::Fused(Linear::new(
-                            attn.get((inner + 2 * kv, hidden), in_proj)?,
-                            None,
-                        )),
+                        // llama.cpp's converter splits it
+                        qkv: if attn.contains_tensor(in_proj) {
+                            let qkv = attn.get((inner + 2 * kv, hidden), in_proj)?;
+                            Projections::Fused(Linear::new(qkv, None))
+                        } else {
+                            Projections::Split {
+                                q: linear(hidden, inner, false, &attn.pp("q_proj"))?,
+                                k: linear(hidden, kv, false, &attn.pp("k_proj"))?,
+                                v: linear(hidden, kv, false, &attn.pp("v_proj"))?,
+                            }
+                        },
                         o: linear(inner, hidden, false, &attn.pp("out_proj"))?,
                         gate: None,
                         fc1: up(vb.pp("linear1"))?,
@@ -732,6 +746,41 @@ impl Module for Transformer {
     }
 }
 
+/// The first `count` codebooks of a quantizer's half, each `(codes, dim)`: `size`, or the file's own without one.
+fn tables(
+    count: usize,
+    size: Option<(usize, usize)>,
+    vb: &ShardedVarBuilder,
+) -> Result<Vec<Tensor>> {
+    let vb = vb.pp("vq");
+    // the tables themselves, which llama.cpp's converter stacks
+    if !vb.contains_tensor("layers.0._codebook.embedding_sum") {
+        let tables = vb.get_unchecked("codebooks")?;
+        if let Some((codes, dim)) = size
+            && tables.dims()[1..] != [codes, dim]
+        {
+            inference_tensor::bail!("codebooks are {:?}, not {codes} by {dim}", tables.dims())
+        }
+        return (0..count).map(|i| tables.get(i)?.contiguous()).collect();
+    }
+    let book = |i: usize| -> Result<Tensor> {
+        let vb = vb.pp("layers").pp(i).pp("_codebook");
+        let (usage, sum) = match size {
+            Some((codes, dim)) => (
+                vb.get(codes, "cluster_usage")?,
+                vb.get((codes, dim), "embedding_sum")?,
+            ),
+            None => (
+                vb.get_unchecked("cluster_usage")?,
+                vb.get_unchecked("embedding_sum")?,
+            ),
+        };
+        let usage = usage.clamp(CLUSTER_USAGE_EPS, f64::INFINITY)?;
+        sum.broadcast_div(&usage.unsqueeze(1)?)
+    };
+    (0..count).map(book).collect()
+}
+
 /// One half of the split residual quantizer: codebooks summed, then a 1x1 conv out.
 pub(crate) struct Rvq {
     codebooks: Vec<Embedding>,
@@ -747,21 +796,12 @@ impl Rvq {
         out: usize,
         vb: &ShardedVarBuilder,
     ) -> Result<Self> {
-        let codebooks = (0..count)
-            .map(|i| {
-                let vb = vb.pp("vq").pp("layers").pp(i).pp("_codebook");
-                let usage = vb.get(codes, "cluster_usage")?;
-                let sum = vb.get((codes, dim), "embedding_sum")?;
-                let table = sum.broadcast_div(
-                    &usage
-                        .clamp(CLUSTER_USAGE_EPS, f64::INFINITY)?
-                        .unsqueeze(1)?,
-                )?;
-                Ok(Embedding::new(table, dim))
-            })
-            .collect::<Result<_>>()?;
+        let tables = tables(count, Some((codes, dim)), vb)?;
         Ok(Self {
-            codebooks,
+            codebooks: tables
+                .into_iter()
+                .map(|table| Embedding::new(table, dim))
+                .collect(),
             output_proj: vb.get((out, dim, 1), "output_proj.weight")?.squeeze(2)?,
         })
     }

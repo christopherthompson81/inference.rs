@@ -153,6 +153,10 @@ impl Vocabulary {
             .ok_or_else(|| anyhow::anyhow!("the GGUF has no `{name}` token"))
     }
 
+    pub fn pieces(self) -> Vec<String> {
+        self.tokens
+    }
+
     /// The first `len` tokens as a byte-level BPE's.
     pub fn files(&self, archive: &GgufArchive, len: usize) -> anyhow::Result<BpeFiles> {
         // a vocabulary of bytes alone has no merges, and llama.cpp then writes none

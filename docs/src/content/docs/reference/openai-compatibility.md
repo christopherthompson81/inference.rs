@@ -240,8 +240,10 @@ An inference.rs route: a clip pushed while it is recorded, which a chat request 
 ### `/v1/audio/translations`
 
 - The transcription form, answered with an English translation by a model that translates (Whisper multilingual
-  checkpoints; large-v3 rather than turbo, which was not trained for it). Parakeet, Qwen3-ASR and English-only
-  Whisper refuse it.
+  checkpoints; large-v3 rather than turbo, which was not trained for it; or [Hibiki](/guides/models/use-speech-models/#hibiki-french-speech-into-spoken-english),
+  from French). Parakeet, Qwen3-ASR and English-only Whisper refuse it.
+- `response_format`: as for transcriptions. `wav` and `pcm` (inference.rs extensions) are the translation spoken, by a model
+  that speaks it (Hibiki); others refuse them.
 - `language` is the speech's language, as a hint; without it Whisper identifies it, and `verbose_json` reports the
   source language.
 - The same request on `/v1/audio/transcriptions` with `task: translate` (an inference.rs extension) does the same.
