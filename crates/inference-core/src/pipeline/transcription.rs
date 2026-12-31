@@ -43,7 +43,8 @@ use inference_models_speech::parakeet::{
 };
 use inference_models_speech::silero::{SegmentOptions, SileroVad, is_silero_gguf, read_gguf};
 use inference_models_speech::tinyasr::{
-    TinyAsr, TinyAsrFiles, TinyAsrStream, is_tinyasr_config, is_tinyasr_file,
+    TinyAsr, TinyAsrFiles, TinyAsrStream, TinyLid, TinyPar, is_tinyasr_config, is_tinyasr_file,
+    is_tinylid_file,
 };
 use inference_models_speech::voxlingua::{self, VoxLingua, VoxLinguaFiles};
 use inference_models_speech::whisper::{self, Whisper, WhisperFiles};
@@ -418,6 +419,7 @@ enum AudioModel {
     Silero(SileroVad),
     Diarizer(Diarizer),
     LanguageId(Box<VoxLingua>),
+    TinyLid(Box<TinyLid>),
 }
 
 impl AudioModel {
@@ -434,6 +436,7 @@ impl AudioModel {
             Self::Silero(vad) => vad.sample_rate(),
             Self::Diarizer(diarizer) => diarizer.sample_rate(),
             Self::LanguageId(_) => inference_models_speech::voxlingua::SAMPLE_RATE,
+            Self::TinyLid(lid) => lid.sample_rate(),
         }
     }
 
@@ -450,6 +453,7 @@ impl AudioModel {
             Self::Silero(vad) => vad.device(),
             Self::Diarizer(diarizer) => diarizer.device(),
             Self::LanguageId(lid) => lid.device(),
+            Self::TinyLid(lid) => lid.device(),
         }
     }
 
@@ -471,7 +475,7 @@ impl AudioModel {
             Self::TinyAsr { asr, .. } => Ok(Live::TinyAsr(asr)),
             #[cfg(feature = "models-qwen")]
             Self::VibeVoiceStreaming(asr) => Ok(Live::VibeVoice(asr)),
-            Self::Silero(_) | Self::Diarizer(_) | Self::LanguageId(_) => {
+            Self::Silero(_) | Self::Diarizer(_) | Self::LanguageId(_) | Self::TinyLid(_) => {
                 Err(super::NOT_A_RECOGNISER)
             }
         }
@@ -837,6 +841,37 @@ fn nemo_of_kind(
     Ok(file)
 }
 
+/// A local TinyLID `.bin` or `.bin.gz` file (or sole one inside a directory).
+pub(crate) fn local_tinylid_file(path: &std::path::Path) -> Option<PathBuf> {
+    if path.is_file() && is_tinylid_file(path) {
+        return Some(path.to_path_buf());
+    }
+    if path.is_dir() && !path.join(voxlingua::HYPERPARAMS).exists() {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(path)
+            .ok()?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && is_tinylid_file(p))
+            .collect();
+        if found.len() == 1 {
+            return found.pop();
+        }
+    }
+    None
+}
+
+fn sibling_tinypar(path: &std::path::Path) -> Option<TinyPar> {
+    let dir = if path.is_dir() { path } else { path.parent()? };
+    for name in ["tinypar.tpar.gz", "tinypar.tpar"] {
+        let candidate = dir.join(name);
+        if candidate.is_file()
+            && let Ok(par) = TinyPar::load_file(&candidate)
+        {
+            return Some(par);
+        }
+    }
+    None
+}
+
 /// A local `.tzf` or `.tzf.gz` file, or the sole one inside a directory without `config.json`.
 pub(crate) fn local_tinyasr_tzf(path: &std::path::Path) -> Option<PathBuf> {
     if path.is_file() && is_tinyasr_file(path) {
@@ -1059,6 +1094,14 @@ impl Loader for LanguageIdLoader {
             Repo::with_revision(self.model_id.clone(), RepoType::Model, revision.clone()),
         );
         let id = std::path::Path::new(&self.model_id);
+        if let Some(tinylid_path) = local_tinylid_file(id) {
+            let model = TinyLid::load_file(&tinylid_path, options.device)?;
+            return Ok(Arc::new(Mutex::new(TranscriptionPipeline::new(
+                self.model_id.clone(),
+                AudioModel::TinyLid(Box::new(model)),
+                inference_tensor::DType::F32,
+            )?)));
+        }
         let get = |file: &str| crate::pipeline::hf::get_file(&api, id, file, &revision);
         let files = VoxLinguaFiles {
             hyperparams: get(voxlingua::HYPERPARAMS)?,
@@ -1348,14 +1391,26 @@ impl Loader for TranscriptionLoader {
             AsrCheckpoint::VibeVoiceStreaming(files) => {
                 Some(load_vibevoice_streaming(files, device, options_dtype)?)
             }
-            AsrCheckpoint::TinyAsr(files) => Some(AudioModel::TinyAsr {
-                asr: Box::new(TinyAsr::load_safetensors(files, device)?),
-                vad: vad.take(),
-            }),
-            AsrCheckpoint::TinyAsrTzf(path) => Some(AudioModel::TinyAsr {
-                asr: Box::new(TinyAsr::load_tzf(path, device)?),
-                vad: vad.take(),
-            }),
+            AsrCheckpoint::TinyAsr(files) => {
+                let mut asr = TinyAsr::load_safetensors(files, device)?;
+                if let Some(par) = sibling_tinypar(&files.config) {
+                    asr = asr.with_tinypar(par);
+                }
+                Some(AudioModel::TinyAsr {
+                    asr: Box::new(asr),
+                    vad: vad.take(),
+                })
+            }
+            AsrCheckpoint::TinyAsrTzf(path) => {
+                let mut asr = TinyAsr::load_tzf(path, device)?;
+                if let Some(par) = sibling_tinypar(path) {
+                    asr = asr.with_tinypar(par);
+                }
+                Some(AudioModel::TinyAsr {
+                    asr: Box::new(asr),
+                    vad: vad.take(),
+                })
+            }
             _ => None,
         };
         if let Some(model) = decoder {
@@ -1468,9 +1523,10 @@ impl TranscriptionPipeline {
             AudioModel::Hibiki(_) => vec![SupportedModality::Text, SupportedModality::Audio],
             #[cfg(feature = "models-qwen")]
             AudioModel::VibeVoiceStreaming(_) => vec![SupportedModality::Text],
-            AudioModel::Silero(_) | AudioModel::Diarizer(_) | AudioModel::LanguageId(_) => {
-                Vec::new()
-            }
+            AudioModel::Silero(_)
+            | AudioModel::Diarizer(_)
+            | AudioModel::LanguageId(_)
+            | AudioModel::TinyLid(_) => Vec::new(),
         };
         // the models measured to hold under bf16 matmul inputs (nemo_investigation.md, Runs 46 and 48): Parakeet TDT v3's
         // offline encoder and decoder, its words unchanged over 10 minutes, and Nemotron-3's diarizer, 0.14 % moved
@@ -1834,6 +1890,16 @@ impl Pipeline for TranscriptionPipeline {
                     })
                     .collect(),
             },
+            AudioModel::TinyLid(lid) => ForwardInputsResult::LanguageId {
+                results: audios
+                    .iter()
+                    .map(|input| {
+                        let audio = input.audio();
+                        lid.identify(&audio.mono(), audio.sample_rate)
+                            .map_err(|e| e.to_string())
+                    })
+                    .collect(),
+            },
         })
     }
 
@@ -1890,7 +1956,7 @@ impl Pipeline for TranscriptionPipeline {
             AudioModel::VibeVoiceStreaming(_) => ModelCategory::Transcription,
             AudioModel::Silero(_) => ModelCategory::VoiceActivity,
             AudioModel::Diarizer(_) => ModelCategory::Diarization,
-            AudioModel::LanguageId(_) => ModelCategory::LanguageId,
+            AudioModel::LanguageId(_) | AudioModel::TinyLid(_) => ModelCategory::LanguageId,
         }
     }
 }
