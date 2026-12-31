@@ -28,7 +28,6 @@ rand_distr.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokenizers.workspace = true
 
 [build-dependencies]
 inference-kernel-build = { workspace = true, optional = true }

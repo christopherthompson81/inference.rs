@@ -1,10 +1,10 @@
+use inference_json::FromJson;
 use inference_nn::{
     decoder::{DecoderSpec, MlpKind, ModuleNames, NormKind, NormNames, RopeKind},
     layers::{Activation, Llama3RopeConfig, Llama3RopeType},
 };
 use inference_quant::QuantizedConfig;
 use inference_tensor::Result;
-use serde::Deserialize;
 
 fn default_rms_norm_eps() -> f64 {
     1e-5
@@ -16,7 +16,7 @@ fn default_hidden_act() -> Activation {
     Activation::Silu
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, FromJson)]
 pub struct DeciAttentionConfig {
     #[serde(default)]
     pub no_op: bool,
@@ -25,7 +25,7 @@ pub struct DeciAttentionConfig {
     pub n_heads_in_group: Option<usize>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, FromJson)]
 pub struct DeciFfnConfig {
     #[serde(default)]
     pub no_op: bool,
@@ -34,7 +34,7 @@ pub struct DeciFfnConfig {
     pub ffn_mult: Option<f64>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, FromJson)]
 pub struct DeciBlockConfig {
     #[serde(default)]
     pub attention: DeciAttentionConfig,
@@ -42,7 +42,7 @@ pub struct DeciBlockConfig {
     pub ffn: DeciFfnConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, FromJson)]
 pub struct DeciRopeScaling {
     #[serde(alias = "type", default)]
     pub rope_type: Option<String>,
@@ -74,7 +74,7 @@ impl DeciRopeScaling {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, FromJson)]
 pub struct DeciConfig {
     pub vocab_size: usize,
     pub hidden_size: usize,

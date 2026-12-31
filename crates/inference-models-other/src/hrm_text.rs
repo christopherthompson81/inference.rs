@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use inference_json::FromJson;
 use inference_nn::{
     amoe::{AnyMoeBaseModelMixin, MlpLayer},
     attention::{AttentionDispatch, AttentionMask, SdpaParams},
@@ -20,7 +21,6 @@ use inference_nn::{
 };
 use inference_quant::{QuantMethod, QuantizedConfig, ShardedVarBuilder};
 use inference_tensor::{D, DType, Device, Module, Result, Tensor};
-use serde::Deserialize;
 
 fn default_rms_norm_eps() -> f64 {
     1e-6
@@ -35,12 +35,12 @@ fn default_l_cycles() -> usize {
     3
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, FromJson)]
 pub struct HrmRopeParameters {
     pub rope_theta: Option<f32>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, FromJson)]
 pub struct HrmTextConfig {
     pub vocab_size: usize,
     pub hidden_size: usize,

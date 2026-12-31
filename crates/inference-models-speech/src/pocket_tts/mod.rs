@@ -143,7 +143,7 @@ pub fn is_phonon(config: &str) -> bool {
 }
 
 /// One line of `voices.jsonl`.
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, inference_json::FromJson)]
 pub struct PhononVoice {
     pub filename: String,
     pub name: String,

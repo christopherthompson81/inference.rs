@@ -14,7 +14,7 @@ pub enum Flow {
 }
 
 /// A Phonon repo's `config.json`: the languages, the end of speech and the conditions every audio frame is given.
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, inference_json::FromJson)]
 pub struct PhononConfig {
     pub languages: Vec<String>,
     pub eos_threshold: f32,
