@@ -3906,7 +3906,9 @@ pub struct GraniteMoeHybrid {
     has_sinks: bool,
     // one sequence's conv and SSM state over the Mamba layers
     recurrent_state_bytes: usize,
-    mtp: Option<MtpHead<GraniteMtpBlock>>,
+    mtp: Option<MtpHead>,
+    #[cfg(feature = "cuda")]
+    mtp_offloaded: bool,
     rebuild: BlockRebuild,
     // the last verify step's Mamba layers, which a commit replays over the rows it keeps
     mamba_replay: Mutex<Vec<MambaReplay>>,
@@ -4186,6 +4188,8 @@ impl GraniteMoeHybrid {
             has_sinks,
             recurrent_state_bytes,
             mtp: None,
+            #[cfg(feature = "cuda")]
+            mtp_offloaded: false,
             mamba_replay: Mutex::new(Vec::new()),
             root,
             drafter: Mutex::new(None),
@@ -4304,6 +4308,13 @@ impl GraniteMoeHybrid {
             Some(name) => Some(norm(name)?),
             None => None,
         };
+        #[cfg(feature = "cuda")]
+        {
+            self.mtp_offloaded = matches!(
+                block.ffn.as_ref().and_then(|ffn| ffn.moe.as_ref()),
+                Some(HybridMoe::Nemotron(moe)) if moe.experts.is_offloaded()
+            );
+        }
         let head = MtpHead::from_parts(MtpHeadParts {
             embedding_norm: norm(mtp.names.embedding_norm)?,
             hidden_norm: norm(mtp.names.hidden_norm)?,
@@ -4830,7 +4841,7 @@ impl GraniteMoeHybrid {
 }
 
 impl GraniteMoeHybrid {
-    fn mtp_drafting(&self) -> Option<&MtpHead<GraniteMtpBlock>> {
+    fn mtp_drafting(&self) -> Option<&MtpHead> {
         self.mtp.as_ref().filter(|mtp| mtp.n_predict() > 0)
     }
 
@@ -5211,12 +5222,8 @@ impl NormalModel for GraniteMoeHybrid {
             Some(HybridMoe::Nemotron(moe)) => moe.experts.is_offloaded(),
             _ => false,
         };
-        (self.layers.iter().any(|layer| offloaded(layer.ffn()))
-            || self
-                .mtp
-                .as_ref()
-                .is_some_and(|head| offloaded(head.block().block.ffn.as_ref())))
-        .then_some(crate::moe::OFFLOADED_GRAPH_MAX_TOKENS)
+        (self.layers.iter().any(|layer| offloaded(layer.ffn())) || self.mtp_offloaded)
+            .then_some(crate::moe::OFFLOADED_GRAPH_MAX_TOKENS)
     }
     fn captures_recurrent_state_mid_chunk(&self) -> bool {
         self.layer_types

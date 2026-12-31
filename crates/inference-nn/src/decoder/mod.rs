@@ -2781,6 +2781,280 @@ pub struct LoadedResidualMlp {
     mlp: Box<dyn MlpLayer>,
 }
 
+mod layer_dyn {
+    use super::{
+        AttentionMask, FlashParams, KvCache, LayerAttention, LayerFfn, ModelForwardContext, Result,
+        Tensor, TokenExperts,
+    };
+
+    pub(super) trait DynLayerAttention {
+        fn is_noop(&self) -> bool;
+        fn forward(
+            &self,
+            xs: &Tensor,
+            attention_mask: &AttentionMask,
+            kv_cache: Option<&mut KvCache>,
+            ctx: &mut ModelForwardContext<'_>,
+            layer_idx: usize,
+            flash: Option<&FlashParams>,
+        ) -> Result<Tensor>;
+        #[allow(clippy::too_many_arguments)]
+        fn forward_with_embed(
+            &self,
+            xs: &Tensor,
+            embed_skip: Option<&Tensor>,
+            attention_mask: &AttentionMask,
+            kv_cache: Option<&mut KvCache>,
+            ctx: &mut ModelForwardContext<'_>,
+            layer_idx: usize,
+            flash: Option<&FlashParams>,
+        ) -> Result<Tensor>;
+    }
+
+    impl<A: LayerAttention> DynLayerAttention for A {
+        fn is_noop(&self) -> bool {
+            LayerAttention::is_noop(self)
+        }
+        fn forward(
+            &self,
+            xs: &Tensor,
+            attention_mask: &AttentionMask,
+            kv_cache: Option<&mut KvCache>,
+            ctx: &mut ModelForwardContext<'_>,
+            layer_idx: usize,
+            flash: Option<&FlashParams>,
+        ) -> Result<Tensor> {
+            LayerAttention::forward(self, xs, attention_mask, kv_cache, ctx, layer_idx, flash)
+        }
+        fn forward_with_embed(
+            &self,
+            xs: &Tensor,
+            embed_skip: Option<&Tensor>,
+            attention_mask: &AttentionMask,
+            kv_cache: Option<&mut KvCache>,
+            ctx: &mut ModelForwardContext<'_>,
+            layer_idx: usize,
+            flash: Option<&FlashParams>,
+        ) -> Result<Tensor> {
+            LayerAttention::forward_with_embed(
+                self,
+                xs,
+                embed_skip,
+                attention_mask,
+                kv_cache,
+                ctx,
+                layer_idx,
+                flash,
+            )
+        }
+    }
+
+    pub(super) trait DynLayerFfn {
+        fn is_noop(&self) -> bool;
+        fn forward_routed(&self, xs: &Tensor, experts: Option<&TokenExperts>) -> Result<Tensor>;
+        fn forward_in_layer(
+            &self,
+            xs: &Tensor,
+            layer_input: &Tensor,
+            experts: Option<&TokenExperts>,
+        ) -> Result<Tensor>;
+        fn forward_f16_wide(&self, xs: &Tensor) -> Result<Option<Tensor>>;
+    }
+
+    impl<F: LayerFfn> DynLayerFfn for F {
+        fn is_noop(&self) -> bool {
+            LayerFfn::is_noop(self)
+        }
+        fn forward_routed(&self, xs: &Tensor, experts: Option<&TokenExperts>) -> Result<Tensor> {
+            LayerFfn::forward_routed(self, xs, experts)
+        }
+        fn forward_in_layer(
+            &self,
+            xs: &Tensor,
+            layer_input: &Tensor,
+            experts: Option<&TokenExperts>,
+        ) -> Result<Tensor> {
+            LayerFfn::forward_in_layer(self, xs, layer_input, experts)
+        }
+        fn forward_f16_wide(&self, xs: &Tensor) -> Result<Option<Tensor>> {
+            LayerFfn::forward_f16_wide(self, xs)
+        }
+    }
+}
+
+struct LayerWrap<'a> {
+    norms: &'a LayerNorms,
+    streams: Option<&'a LayerStreams>,
+    pre_hook: Option<&'a dyn PreLayerHook>,
+    gated_residuals: Option<&'a [GatedResidual; 2]>,
+    layer_gains: Option<&'a LoadedLayerGains>,
+    residual_mlp: Option<&'a LoadedResidualMlp>,
+    parallel: bool,
+}
+
+struct LayerForwardArgs<'a, 'b> {
+    xs: &'a Tensor,
+    embed_skip: Option<&'a Tensor>,
+    attention_mask: &'a AttentionMask,
+    kv_cache: Option<&'a mut KvCache>,
+    ctx: &'a mut ModelForwardContext<'b>,
+    layer_idx: usize,
+    flash: Option<&'a FlashParams>,
+}
+
+fn forward_layer_dyn(
+    self_attn: &dyn layer_dyn::DynLayerAttention,
+    mlp: &dyn layer_dyn::DynLayerFfn,
+    wrap: LayerWrap<'_>,
+    args: LayerForwardArgs<'_, '_>,
+) -> Result<Tensor> {
+    let LayerForwardArgs {
+        xs,
+        embed_skip,
+        attention_mask,
+        kv_cache,
+        ctx,
+        layer_idx,
+        flash,
+    } = args;
+    let hooked;
+    let xs = match wrap.pre_hook {
+        Some(hook) => {
+            hooked = hook.forward(xs, ctx, layer_idx)?;
+            &hooked
+        }
+        None => xs,
+    };
+    if let Some(streams) = wrap.streams {
+        let norm = |norm: &Option<Norm>, xs: Tensor| match norm {
+            Some(norm) => norm.forward(&xs),
+            None => Ok(xs),
+        };
+        let (out, mix) = streams.attn.pre_collapse(xs)?;
+        let out = norm(&wrap.norms.input, out.to_dtype(streams.dtype)?)?;
+        let out = self_attn.forward(&out, attention_mask, kv_cache, ctx, layer_idx, flash)?;
+        let out = match &wrap.norms.post {
+            Some((post_attn, _)) => post_attn.forward(&out)?,
+            None => out,
+        };
+        let xs = streams.attn.post_merge(&out, xs, &mix)?;
+        let (out, mix) = streams.ffn.pre_collapse(&xs)?;
+        let out = norm(&wrap.norms.pre_ffn, out.to_dtype(streams.dtype)?)?;
+        let out = mlp.forward_routed(&out, ctx.token_experts())?;
+        let out = match &wrap.norms.post {
+            Some((_, post_ffn)) => post_ffn.forward(&out)?,
+            None => out,
+        };
+        return streams.ffn.post_merge(&out, &xs, &mix);
+    }
+    if self_attn.is_noop() || mlp.is_noop() {
+        let mut h = xs.clone();
+        if !self_attn.is_noop() {
+            let normed = match &wrap.norms.input {
+                Some(input) => input.forward(&h)?,
+                None => h.clone(),
+            };
+            let attn_out =
+                self_attn.forward(&normed, attention_mask, kv_cache, ctx, layer_idx, flash)?;
+            h = (h + attn_out)?;
+        }
+        if !mlp.is_noop() {
+            let normed = match &wrap.norms.pre_ffn {
+                Some(pre_ffn) => pre_ffn.forward(&h)?,
+                None => h.clone(),
+            };
+            let mlp_out = mlp.forward_in_layer(&normed, xs, ctx.token_experts())?;
+            h = (h + mlp_out)?;
+        }
+        return Ok(h);
+    }
+    let residual = xs;
+    let normed = match &wrap.norms.input {
+        Some(input) => input.forward(xs)?,
+        None => xs.clone(),
+    };
+    let xs = self_attn.forward_with_embed(
+        &normed,
+        embed_skip,
+        attention_mask,
+        kv_cache,
+        ctx,
+        layer_idx,
+        flash,
+    )?;
+    let xs = match wrap.layer_gains {
+        Some(gains) => xs
+            .to_dtype(DType::F32)?
+            .broadcast_mul(&gains.attn)?
+            .to_dtype(xs.dtype())?,
+        None => xs,
+    };
+    if let Some([attn, ffn]) = wrap.gated_residuals {
+        let xs = attn.forward(&xs, residual)?;
+        let mlp_in = match &wrap.norms.pre_ffn {
+            Some(norm) => norm.forward(&xs)?,
+            None => xs.clone(),
+        };
+        let mlp_out = mlp.forward_in_layer(&mlp_in, residual, ctx.token_experts())?;
+        return ffn.forward(&mlp_out, &xs);
+    }
+    let Some(pre_ffn) = &wrap.norms.pre_ffn else {
+        if let Some((post_attn, post_ffn)) = &wrap.norms.post {
+            // post-norm: each sublayer's output is normed before its residual add
+            let xs = post_attn.forward_residual(&xs, residual)?;
+            if xs.dtype() == DType::F16
+                && let Some(mlp_out) = mlp.forward_f16_wide(&xs)?
+            {
+                return post_ffn.forward_residual_f32(&mlp_out, &xs);
+            }
+            let mlp_out = mlp.forward_in_layer(&xs, residual, ctx.token_experts())?;
+            return post_ffn.forward_residual(&mlp_out, &xs);
+        }
+        let mlp_out = mlp.forward_in_layer(&normed, residual, ctx.token_experts())?;
+        return (xs + mlp_out)? + residual;
+    };
+    if wrap.parallel {
+        if let Some(res) = wrap.residual_mlp {
+            let ffn_inp = (xs + residual)?;
+            let res_out = res.mlp.forward(&res.norm.forward(&ffn_inp)?)?;
+            let ffn_out = (res_out + ffn_inp)?;
+            let moe_in = pre_ffn.forward(residual)?;
+            let moe_out = mlp.forward_in_layer(&moe_in, residual, ctx.token_experts())?;
+            return ffn_out + moe_out;
+        }
+        let mlp_in = pre_ffn.forward(residual)?;
+        let mlp_out = mlp.forward_in_layer(&mlp_in, residual, ctx.token_experts())?;
+        return (xs + mlp_out)? + residual;
+    }
+    let Some((post_attn, post_ffn)) = &wrap.norms.post else {
+        let layer_input = residual;
+        let (residual, normed) = pre_ffn.forward_add(&xs, residual)?;
+        let mlp_out = mlp.forward_in_layer(&normed, layer_input, ctx.token_experts())?;
+        let out = match wrap.layer_gains {
+            Some(gains) => {
+                let mlp_out = mlp_out
+                    .to_dtype(DType::F32)?
+                    .broadcast_mul(&gains.mlp)?
+                    .to_dtype(mlp_out.dtype())?;
+                let mut out = (residual + mlp_out)?;
+                if let Some(skip) = embed_skip {
+                    let scaled = skip
+                        .to_dtype(DType::F32)?
+                        .broadcast_mul(&gains.embed_skip)?
+                        .to_dtype(out.dtype())?;
+                    out = (out + scaled)?;
+                }
+                out
+            }
+            None => (residual + mlp_out)?,
+        };
+        return Ok(out);
+    };
+    let (xs, mlp_in) = post_attn.forward_residual_then_norm(&xs, residual, pre_ffn)?;
+    let mlp_out = mlp.forward_in_layer(&mlp_in, residual, ctx.token_experts())?;
+    post_ffn.forward_residual(&mlp_out, &xs)
+}
+
 impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
     #[allow(clippy::too_many_arguments)]
     fn forward(
@@ -2793,166 +3067,28 @@ impl<A: LayerAttention, F: LayerFfn> DecoderLayer<A, F> {
         layer_idx: usize,
         flash: Option<&FlashParams>,
     ) -> Result<Tensor> {
-        let hooked;
-        let xs = match &self.pre_hook {
-            Some(hook) => {
-                hooked = hook.forward(xs, ctx, layer_idx)?;
-                &hooked
-            }
-            None => xs,
-        };
-        if let Some(streams) = &self.streams {
-            let norm = |norm: &Option<Norm>, xs: Tensor| match norm {
-                Some(norm) => norm.forward(&xs),
-                None => Ok(xs),
-            };
-            let (out, mix) = streams.attn.pre_collapse(xs)?;
-            let out = norm(&self.norms.input, out.to_dtype(streams.dtype)?)?;
-            let out =
-                self.self_attn
-                    .forward(&out, attention_mask, kv_cache, ctx, layer_idx, flash)?;
-            let out = match &self.norms.post {
-                Some((post_attn, _)) => post_attn.forward(&out)?,
-                None => out,
-            };
-            let xs = streams.attn.post_merge(&out, xs, &mix)?;
-            let (out, mix) = streams.ffn.pre_collapse(&xs)?;
-            let out = norm(&self.norms.pre_ffn, out.to_dtype(streams.dtype)?)?;
-            let out = self.mlp.forward_routed(&out, ctx.token_experts())?;
-            let out = match &self.norms.post {
-                Some((_, post_ffn)) => post_ffn.forward(&out)?,
-                None => out,
-            };
-            return streams.ffn.post_merge(&out, &xs, &mix);
-        }
-        if self.self_attn.is_noop() || self.mlp.is_noop() {
-            let mut h = xs.clone();
-            if !self.self_attn.is_noop() {
-                let normed = match &self.norms.input {
-                    Some(input) => input.forward(&h)?,
-                    None => h.clone(),
-                };
-                let attn_out = self.self_attn.forward(
-                    &normed,
-                    attention_mask,
-                    kv_cache,
-                    ctx,
-                    layer_idx,
-                    flash,
-                )?;
-                h = (h + attn_out)?;
-            }
-            if !self.mlp.is_noop() {
-                let normed = match &self.norms.pre_ffn {
-                    Some(pre_ffn) => pre_ffn.forward(&h)?,
-                    None => h.clone(),
-                };
-                let mlp_out = self
-                    .mlp
-                    .forward_in_layer(&normed, xs, ctx.token_experts())?;
-                h = (h + mlp_out)?;
-            }
-            return Ok(h);
-        }
-        let residual = xs;
-        let normed = match &self.norms.input {
-            Some(input) => input.forward(xs)?,
-            None => xs.clone(),
-        };
-        let xs = self.self_attn.forward_with_embed(
-            &normed,
-            embed_skip,
-            attention_mask,
-            kv_cache,
-            ctx,
-            layer_idx,
-            flash,
-        )?;
-        let xs = match &self.layer_gains {
-            Some(gains) => xs
-                .to_dtype(DType::F32)?
-                .broadcast_mul(&gains.attn)?
-                .to_dtype(xs.dtype())?,
-            None => xs,
-        };
-        if let Some([attn, ffn]) = &self.gated_residuals {
-            let xs = attn.forward(&xs, residual)?;
-            let mlp_in = match &self.norms.pre_ffn {
-                Some(norm) => norm.forward(&xs)?,
-                None => xs.clone(),
-            };
-            let mlp_out = self
-                .mlp
-                .forward_in_layer(&mlp_in, residual, ctx.token_experts())?;
-            return ffn.forward(&mlp_out, &xs);
-        }
-        let Some(pre_ffn) = &self.norms.pre_ffn else {
-            if let Some((post_attn, post_ffn)) = &self.norms.post {
-                // post-norm: each sublayer's output is normed before its residual add
-                let xs = post_attn.forward_residual(&xs, residual)?;
-                if xs.dtype() == DType::F16
-                    && let Some(mlp_out) = self.mlp.forward_f16_wide(&xs)?
-                {
-                    return post_ffn.forward_residual_f32(&mlp_out, &xs);
-                }
-                let mlp_out = self
-                    .mlp
-                    .forward_in_layer(&xs, residual, ctx.token_experts())?;
-                return post_ffn.forward_residual(&mlp_out, &xs);
-            }
-            let mlp_out = self
-                .mlp
-                .forward_in_layer(&normed, residual, ctx.token_experts())?;
-            return (xs + mlp_out)? + residual;
-        };
-        if self.parallel {
-            if let Some(res) = &self.residual_mlp {
-                let ffn_inp = (xs + residual)?;
-                let res_out = res.mlp.forward(&res.norm.forward(&ffn_inp)?)?;
-                let ffn_out = (res_out + ffn_inp)?;
-                let moe_in = pre_ffn.forward(residual)?;
-                let moe_out = self
-                    .mlp
-                    .forward_in_layer(&moe_in, residual, ctx.token_experts())?;
-                return ffn_out + moe_out;
-            }
-            let mlp_in = pre_ffn.forward(residual)?;
-            let mlp_out = self
-                .mlp
-                .forward_in_layer(&mlp_in, residual, ctx.token_experts())?;
-            return (xs + mlp_out)? + residual;
-        }
-        let Some((post_attn, post_ffn)) = &self.norms.post else {
-            let layer_input = residual;
-            let (residual, normed) = pre_ffn.forward_add(&xs, residual)?;
-            let mlp_out = self
-                .mlp
-                .forward_in_layer(&normed, layer_input, ctx.token_experts())?;
-            let out = match &self.layer_gains {
-                Some(gains) => {
-                    let mlp_out = mlp_out
-                        .to_dtype(DType::F32)?
-                        .broadcast_mul(&gains.mlp)?
-                        .to_dtype(mlp_out.dtype())?;
-                    let mut out = (residual + mlp_out)?;
-                    if let Some(skip) = embed_skip {
-                        let scaled = skip
-                            .to_dtype(DType::F32)?
-                            .broadcast_mul(&gains.embed_skip)?
-                            .to_dtype(out.dtype())?;
-                        out = (out + scaled)?;
-                    }
-                    out
-                }
-                None => (residual + mlp_out)?,
-            };
-            return Ok(out);
-        };
-        let (xs, mlp_in) = post_attn.forward_residual_then_norm(&xs, residual, pre_ffn)?;
-        let mlp_out = self
-            .mlp
-            .forward_in_layer(&mlp_in, residual, ctx.token_experts())?;
-        post_ffn.forward_residual(&mlp_out, &xs)
+        forward_layer_dyn(
+            &self.self_attn,
+            &self.mlp,
+            LayerWrap {
+                norms: &self.norms,
+                streams: self.streams.as_ref(),
+                pre_hook: self.pre_hook.as_deref(),
+                gated_residuals: self.gated_residuals.as_ref(),
+                layer_gains: self.layer_gains.as_ref(),
+                residual_mlp: self.residual_mlp.as_ref(),
+                parallel: self.parallel,
+            },
+            LayerForwardArgs {
+                xs,
+                embed_skip,
+                attention_mask,
+                kv_cache,
+                ctx,
+                layer_idx,
+                flash,
+            },
+        )
     }
 }
 
@@ -3785,7 +3921,7 @@ pub struct CausalLm<A = AttentionBlock, F = Ffn> {
     windowed_heads: bool,
     // every token of a prompt reads the whole prompt (see `DecoderSpec::bidirectional_prompt`)
     bidirectional_prompt: bool,
-    mtp: Option<Box<dyn mtp::BuiltinMtpHead>>,
+    mtp: Option<MtpHead>,
     eagle3: Option<Box<eagle3::Eagle3Drafter>>,
     external: Option<external::DrafterSlot>,
     vocab_size: usize,
@@ -3945,7 +4081,7 @@ impl CausalLm {
             model.cache = EitherCache::Normal(NormalCache::from_types(Vec::new()));
         }
         model.muted = MutedTokens::new(&spec.muted_tokens, spec.vocab_size, &model.stack.device)?;
-        model.mtp = mtp.map(|head| Box::new(head) as Box<dyn mtp::BuiltinMtpHead>);
+        model.mtp = mtp;
         Ok(model)
     }
 }
@@ -4180,8 +4316,8 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         self
     }
 
-    pub fn with_mtp<B: MtpBlock + 'static>(mut self, mtp: MtpHead<B>) -> Self {
-        self.mtp = Some(Box::new(mtp));
+    pub fn with_mtp(mut self, mtp: MtpHead) -> Self {
+        self.mtp = Some(mtp);
         self
     }
 
@@ -4264,14 +4400,11 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
     }
 
     // the head drafting now: an attached EAGLE-3 drafter, else the built-in MTP head when it is on
-    fn drafting(&self) -> Option<&dyn mtp::ChainHead> {
+    fn drafting(&self) -> Option<&MtpHead> {
         if let Some(eagle3) = self.eagle3.as_deref().filter(|e| e.head.n_predict() > 0) {
-            return Some(eagle3.head.as_chain());
+            return Some(eagle3.head.as_head());
         }
-        self.mtp
-            .as_deref()
-            .filter(|mtp| mtp.n_predict() > 0)
-            .map(mtp::BuiltinMtpHead::as_chain)
+        self.mtp.as_ref().filter(|mtp| mtp.n_predict() > 0)
     }
 
     // an EAGLE-3 `--mtp-model`, in the paged layer after the target's
@@ -4423,7 +4556,7 @@ impl<A: LayerAttention, F: LayerFfn> CausalLm<A, F> {
         let taps = std::sync::Mutex::new(Vec::new());
         let external = self.external();
         let external_taps = std::sync::Mutex::new(Vec::new());
-        let mtp = self.mtp.as_deref().filter(|mtp| mtp.n_predict() > 0);
+        let mtp = self.mtp.as_ref().filter(|mtp| mtp.n_predict() > 0);
         let last_layer = self.stack.layers.len().saturating_sub(1);
         let pre_norm = std::sync::Mutex::new(None);
         let hook = |i: usize, xs: Tensor| -> Result<Tensor> {

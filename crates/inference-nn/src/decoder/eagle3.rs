@@ -37,7 +37,7 @@ use crate::{
 use super::{
     AttentionBlock, DecoderSpec, LayerAttention, LayerLoad, MlpKind, ModuleNames, MtpBlock,
     MtpHead, MtpPlace, MtpSpec, Norm, NormKind, NormNames, QkvProj, RopeKind, ValueProj,
-    mtp::{ChainHead, DraftVocab, MtpConcatParts},
+    mtp::{DraftVocab, MtpConcatParts},
 };
 
 const CONFIG_FILE: &str = "config.json";
@@ -459,9 +459,8 @@ enum FcInput {
     Concat(Norm),
 }
 
-/// The drafter's [`MtpHead`], whose generic methods would otherwise compile again in every crate that calls them.
-// inline(never), as rustc inlines small functions across crates, and the generic call inside with them
-pub struct Eagle3Head(MtpHead<Eagle3Block>);
+/// The drafter's [`MtpHead`].
+pub struct Eagle3Head(MtpHead);
 
 impl Eagle3Head {
     pub fn n_predict(&self) -> usize {
@@ -511,8 +510,7 @@ impl Eagle3Head {
         self.0.propose(embed, lm_head, ctx)
     }
 
-    #[inline(never)]
-    pub(super) fn as_chain(&self) -> &dyn ChainHead {
+    pub(super) fn as_head(&self) -> &MtpHead {
         &self.0
     }
 }

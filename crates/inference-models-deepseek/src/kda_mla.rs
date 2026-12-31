@@ -9,7 +9,7 @@ use inference_quant::{QuantMethod, ReplicatedLayer, ShardedVarBuilder};
 use inference_tensor::{DType, Device, Module, Result, Tensor};
 
 use crate::attention::AttentionMask;
-use crate::decoder::{LayerAttention, LayerFfn, MtpHead, StandardMtpBlock};
+use crate::decoder::{LayerAttention, LayerFfn, MtpHead};
 use crate::deepseek_family::{
     FamilyAttention, FamilyConfig, LayerCtx, MlaAttention, MlaConfig, MoeOrMlp,
     build_nextn_mtp_head,
@@ -211,7 +211,7 @@ impl Layer {
     }
 }
 
-pub type KdaMlaMtp = MtpHead<StandardMtpBlock<MlaAttention, MoeOrMlp>>;
+pub type KdaMlaMtp = MtpHead;
 
 pub struct KdaMlaModel {
     // where a run builds the layers one at a time, and none are loaded
