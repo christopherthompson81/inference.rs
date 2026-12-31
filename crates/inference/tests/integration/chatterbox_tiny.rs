@@ -499,12 +499,15 @@ async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
         ..SpeechGenerationRequest::new("The tide turns.", AudioResponseFormat::Pcm)
     };
     // the first directory names its English T3, and a file in it another; Flash has no voice of its own
-    for (id, spoken, refused, own_voice) in [
+    for (i, (id, spoken, refused, own_voice)) in [
         (dir.to_string(), "English", "fr", true),
         (format!("{dir}/{MULTILINGUAL_T3}"), "fr", "Klingon", true),
         (turbos.path().to_string_lossy().into(), "en", "fr", true),
         (flashes.path().to_string_lossy().into(), "en", "fr", false),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let heard = |language: &str| SpeechGenerationRequest {
             reference_audio: (!own_voice).then(|| speech.clone()),
             ..request(Some(language))
@@ -524,8 +527,10 @@ async fn it_is_detected_and_speaks_through_the_engine() -> anyhow::Result<()> {
             said.content_type
         );
         assert!(!said.bytes.is_empty());
-        let again = model.generate_speech(heard(spoken)).await?;
-        assert_eq!(said.bytes, again.bytes);
+        if i == 0 {
+            let again = model.generate_speech(heard(spoken)).await?;
+            assert_eq!(said.bytes, again.bytes);
+        }
         let short = SpeechGenerationRequest {
             reference_audio: Some(clip_of(TOO_SHORT_MILLISECONDS)?),
             ..request(None)

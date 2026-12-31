@@ -116,7 +116,39 @@ async fn mimi_replies_are_what_the_published_code_says() -> anyhow::Result<()> {
     for (reply, samples) in replies.replies.iter_mut().zip(mimi.replies) {
         reply.samples = samples;
     }
-    assert_replies(checkpoint.path(), &replies.replies, Some(&replies.written)).await
+    let mut devs = vec![inference_tensor::Device::Cpu];
+    if cfg!(feature = "vulkan") {
+        devs.extend(inference_tensor::Device::new_vulkan(0).ok());
+    }
+    assert_replies(
+        checkpoint.path(),
+        &replies.replies,
+        Some(&replies.written),
+        &devs,
+    )
+    .await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn mimi_replies_are_what_the_published_code_says_on_cuda() -> anyhow::Result<()> {
+    let Ok(cuda) = inference_tensor::Device::new_cuda(0) else {
+        return Ok(());
+    };
+    let (mut replies, mimi) = (replies()?, mimi()?);
+    let checkpoint = replying_checkpoint(&replies.rows)?;
+    drop_detokenizer(checkpoint.path())?;
+    mimi.write(checkpoint.path())?;
+    for (reply, samples) in replies.replies.iter_mut().zip(mimi.replies) {
+        reply.samples = samples;
+    }
+    assert_replies(
+        checkpoint.path(),
+        &replies.replies,
+        Some(&replies.written),
+        &[cuda],
+    )
+    .await
 }
 
 #[tokio::test]

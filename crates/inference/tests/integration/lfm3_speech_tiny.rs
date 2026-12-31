@@ -201,13 +201,65 @@ async fn audio_reads_aloud_as_the_published_code() -> anyhow::Result<()> {
 #[tokio::test]
 async fn omni_replies_are_what_the_published_code_says() -> anyhow::Result<()> {
     let golden = golden("omni")?;
-    assert_replies(checkpoint("omni", &golden)?.path(), &golden.replies, None).await
+    let mut devs = vec![inference_tensor::Device::Cpu];
+    if cfg!(feature = "vulkan") {
+        devs.extend(inference_tensor::Device::new_vulkan(0).ok());
+    }
+    assert_replies(
+        checkpoint("omni", &golden)?.path(),
+        &golden.replies,
+        None,
+        &devs,
+    )
+    .await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn omni_replies_are_what_the_published_code_says_on_cuda() -> anyhow::Result<()> {
+    let Ok(cuda) = inference_tensor::Device::new_cuda(0) else {
+        return Ok(());
+    };
+    let golden = golden("omni")?;
+    assert_replies(
+        checkpoint("omni", &golden)?.path(),
+        &golden.replies,
+        None,
+        &[cuda],
+    )
+    .await
 }
 
 #[tokio::test]
 async fn audio_replies_are_what_the_published_code_says() -> anyhow::Result<()> {
     let golden = golden("audio")?;
-    assert_replies(checkpoint("audio", &golden)?.path(), &golden.replies, None).await
+    let mut devs = vec![inference_tensor::Device::Cpu];
+    if cfg!(feature = "vulkan") {
+        devs.extend(inference_tensor::Device::new_vulkan(0).ok());
+    }
+    assert_replies(
+        checkpoint("audio", &golden)?.path(),
+        &golden.replies,
+        None,
+        &devs,
+    )
+    .await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test]
+async fn audio_replies_are_what_the_published_code_says_on_cuda() -> anyhow::Result<()> {
+    let Ok(cuda) = inference_tensor::Device::new_cuda(0) else {
+        return Ok(());
+    };
+    let golden = golden("audio")?;
+    assert_replies(
+        checkpoint("audio", &golden)?.path(),
+        &golden.replies,
+        None,
+        &[cuda],
+    )
+    .await
 }
 
 #[tokio::test]

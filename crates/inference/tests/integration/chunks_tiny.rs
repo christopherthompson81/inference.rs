@@ -170,7 +170,7 @@ async fn cuda_chunks_shard(shard: usize) -> anyhow::Result<()> {
         eprintln!("SKIP: no CUDA device");
         return Ok(());
     }
-    assert_no_new_faults_shard(shard, 2, AT_ONCE_ON_CUDA, CUDA_GAPS, cuda_faults).await
+    assert_no_new_faults_shard(shard, 4, AT_ONCE_ON_CUDA, CUDA_GAPS, cuda_faults).await
 }
 
 #[cfg(feature = "cuda")]
@@ -183,6 +183,18 @@ async fn a_prompt_is_read_in_chunks_as_whole_on_cuda_0() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_is_read_in_chunks_as_whole_on_cuda_1() -> anyhow::Result<()> {
     cuda_chunks_shard(1).await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_is_read_in_chunks_as_whole_on_cuda_2() -> anyhow::Result<()> {
+    cuda_chunks_shard(2).await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_is_read_in_chunks_as_whole_on_cuda_3() -> anyhow::Result<()> {
+    cuda_chunks_shard(3).await
 }
 
 #[cfg(feature = "vulkan")]
