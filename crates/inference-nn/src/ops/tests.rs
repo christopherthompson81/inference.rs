@@ -1718,11 +1718,21 @@ fn cuda_topk_ranks_every_row() -> inference_tensor::Result<()> {
             expected.values.to_vec2::<f32>()?,
             "{columns} columns"
         );
+        // equal values may come in either order
+        let pointed = logits.gather(
+            &actual.indices.to_device(&Device::Cpu)?,
+            inference_tensor::D::Minus1,
+        )?;
         assert_eq!(
-            actual.indices.to_device(&Device::Cpu)?.to_vec2::<u32>()?,
-            expected.indices.to_vec2::<u32>()?,
+            pointed.to_vec2::<f32>()?,
+            expected.values.to_vec2::<f32>()?,
             "{columns} columns"
         );
+        for mut row in actual.indices.to_device(&Device::Cpu)?.to_vec2::<u32>()? {
+            row.sort_unstable();
+            row.dedup();
+            assert_eq!(row.len(), 4, "{columns} columns: a repeated index");
+        }
     }
     Ok(())
 }

@@ -206,8 +206,8 @@ fn sinks_attn_unfused(
     let k = repeat_kv(k.clone(), sdpa_params.n_kv_groups)?;
     let v = repeat_kv(v.clone(), sdpa_params.n_kv_groups)?;
 
-    // a prompt's query arrives head-transposed, which the GPU matmul cannot stride over
-    let q = q.contiguous()?;
+    // a prompt's arrive head-transposed, which a matmul of several sequences cannot stride over
+    let (q, k, v) = (q.contiguous()?, k.contiguous()?, v.contiguous()?);
     let att = super::attention_scores(&q, &k.t()?, sdpa_params.softmax_scale.into())?;
     let mask = mask.map(|m| m.to_dtype(att.dtype())).transpose()?;
     let att =

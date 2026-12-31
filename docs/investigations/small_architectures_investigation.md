@@ -87,3 +87,11 @@ test passes; does the published model do the same? Command: `llama-quantize` to 
 - Quark, Limite and Domyn Edge load from `llama-quantize`'s files as they are.
 
 Implication: a converter's file and a quantizer's differ in more than their types; run one of each.
+
+## Run 7 - 2026-12-30 19:59 (two failures in the full suite)
+
+- `batches_tiny` on the CPU: Quark failed with "non-contiguous rhs". Two prompts of one length that arrive together attend as a
+  batch, and the unfused attention with sinks made only the query contiguous. It depends on when the requests arrive, so
+  the runs before passed. Fixed in the shared path, with a test of a batch that fails without it.
+- `cuda_topk_ranks_every_row`: two equal values of 20,000 random ones came in another order. The values were right and the
+  order of equal ones is not defined, so the test now checks that each index points at its value.
