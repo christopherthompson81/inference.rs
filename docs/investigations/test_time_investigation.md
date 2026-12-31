@@ -830,3 +830,25 @@ Finding:
 - Neither `published_tiny` nor `small_vlm_tiny` appears in the top-15 slowest CUDA modules anymore.
 - Bundle size (`--size`): `159.74 MiB` (`-0.42 MiB` vs baseline, `.text -0.43 MiB`).
 
+## Run 30 - 2026-12-31 15:40
+
+Question: on a dual-GPU host (RTX 5080 `sm_120` + RTX 3090 `sm_86`, both built via `CUDA_COMPUTE_CAP=86,120`),
+how much does hash-partitioning the CUDA suite across both cards save?
+
+Change (`scripts/local_ci.sh`):
+- When more than one CUDA GPU is visible (via `CUDA_VISIBLE_DEVICES` or `nvidia-smi`), launch one nextest process per
+  GPU with `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<id> --partition hash:<i>/<N>` and `half_cpus / N`
+  threads each, instead of running the entire CUDA suite on GPU 0.
+- Added `tensor_parallel_tiny::` and `eagle3_tiny::a_drafter_drafts_for_a_target_split_across_two_gpus` to `ALONE` so
+  multi-GPU tests still run with all GPUs visible after the partitioned passes finish.
+
+Command: `/usr/bin/time -f "wall %e s" scripts/local_ci.sh --lint --tests --cuda --bindings --size --sweep`.
+
+Finding:
+- Full combined run wall: **`464.65 s`** (`7m 45s`) — `-108.22 s` (`-18.9%`) vs Run 29's `572.87 s` single-GPU run,
+  and `-376.44 s` (`-44.8%`) vs Run 28's `841.09 s` baseline.
+- CUDA suite wall: `497.15 s -> 314.56 s` (`-182.59 s`, `-36.7%`). GPU 0 (`314.56 s`, `2,129` tests) and GPU 1
+  (`312.92 s`, `2,233` tests) balanced within `1.6 s`.
+- CPU suite wall: `308.61 s -> 282.99 s` (`4,563` tests, `-25.62 s`). Alone suite: `8.19 s` (`5` tests).
+
+

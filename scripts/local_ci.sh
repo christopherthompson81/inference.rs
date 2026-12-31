@@ -96,10 +96,10 @@ half_cpus=$((cpus > 1 ? cpus / 2 : 1))
 # Per-test compute threads: keeps candle/barrier/rayon pools from multiplying by nextest's process count (and turns off
 # smt_gemm_pool) without throttling build.rs kernel compiles, which run under --no-run before nextest().
 test_rayon_threads=${RAYON_NUM_THREADS:-2}
-# RLIMIT_NPROC counts every process the user runs, and the llama_tiny ones read the device's free memory, which the
-# Vulkan suite moves on the same GPU, so these never share the machine with another suite.
+# RLIMIT_NPROC counts every process the user runs, the llama_tiny ones read the device's free memory (which the Vulkan
+# suite moves on the same GPU), and multi-GPU tests need every GPU visible, so these never share a partitioned run.
 ALONE='(package(inference-sandbox) & test(rlimit_nproc_caps_processes))
-    | (package(inference) & test(/^llama_tiny::(a_cuda_model_reports_its_memory|a_full_device_evicts_the_idle_model|a_removed_cuda_model_frees_its_memory_before_returning)$/))'
+    | (package(inference) & test(/^llama_tiny::(a_cuda_model_reports_its_memory|a_full_device_evicts_the_idle_model|a_removed_cuda_model_frees_its_memory_before_returning)$|^tensor_parallel_tiny::|^eagle3_tiny::a_drafter_drafts_for_a_target_split_across_two_gpus$/))'
 # What the CPU suite beside it covers, left out of the CUDA suite: crates no `cuda` feature reaches, whose test binaries
 # are the same files, and heavy tests that load on the CPU alone. Tests of code a CUDA build changes on the CPU stay.
 SAME_BINARY='package(inference-protocol) | package(inference-code-exec) | package(inference-sandbox)
@@ -118,7 +118,7 @@ CPU_ONLY="$SAME_BINARY"'
 # a suite's own expression narrowed by --filter; a filter matching none of a suite's tests passes it
 narrowed() { if [[ -n $filter ]]; then echo "($1) & ($filter)"; else echo "$1"; fi; }
 NO_TESTS=(--no-tests=pass)
-cuda_pid= bindings_pid= size_pid= gaps_pids= cuda_log= bindings_log= size_log= tiny=
+cuda_pids=() cuda_logs=() bindings_pid= size_pid= gaps_pids= bindings_log= size_log= tiny=
 # each nextest run's failed tests, from the JUnit report nextest.toml has it write, named again at the end
 failures=$(mktemp)
 # a test binary that dies on a signal leaves a core with systemd-coredump; its threads' stacks are kept from these
@@ -134,12 +134,12 @@ nextest() {
     return $status
 }
 cleanup() {
-    if [[ -n $cuda_pid ]]; then kill "$cuda_pid" 2> /dev/null || true; fi
+    for pid in "${cuda_pids[@]}"; do kill "$pid" 2> /dev/null || true; done
     if [[ -n $bindings_pid ]]; then kill "$bindings_pid" 2> /dev/null || true; fi
     if [[ -n $size_pid ]]; then kill "$size_pid" 2> /dev/null || true; fi
     # shellcheck disable=SC2086
     if [[ -n $gaps_pids ]]; then kill $gaps_pids 2> /dev/null || true; fi
-    rm -rf "$cuda_log" "$bindings_log" "$size_log" "$tiny" "$failures"
+    rm -rf "${cuda_logs[@]}" "$bindings_log" "$size_log" "$tiny" "$failures"
 }
 # What the wheels bundle: the default model set, fat LTO, stripped, no host-specific codegen (build_wheels.py). Its
 # fat LTO runs mostly on one core under target/bundle's own lock, so it builds while the suites run.
@@ -162,9 +162,16 @@ if [[ $cuda -eq 1 ]]; then
     cargo "${CLIPPY[@]}" --features cuda -- -D warnings
     # GPU tests skip themselves without a device
     cargo nextest run --no-run --features cuda "${TEST_TARGETS[@]}"
+    # Discover visible CUDA GPUs so multi-GPU hosts can hash-partition the suite across cards.
+    cuda_gpus=()
+    if [[ -n ${CUDA_VISIBLE_DEVICES:-} ]]; then
+        IFS=',' read -ra _devs <<< "$CUDA_VISIBLE_DEVICES"
+        for _d in "${_devs[@]}"; do [[ -n $_d && $_d != -1 ]] && cuda_gpus+=("$_d"); done
+    elif command -v nvidia-smi > /dev/null 2>&1; then
+        mapfile -t cuda_gpus < <(nvidia-smi --query-gpu=index --format=csv,noheader 2> /dev/null || true)
+    fi
     if [[ $lint -eq 1 || $tests -eq 1 || $vulkan -eq 1 ]]; then
         # The CUDA suite is GPU-bound, so it runs in the background while the CPU lint and tests use the cores.
-        cuda_log=$(mktemp)
         cuda_exclude="not ($ALONE)"
         cuda_only=0
         if [[ $tests -eq 1 ]]; then
@@ -172,12 +179,32 @@ if [[ $cuda -eq 1 ]]; then
             # The CPU suite already runs the CPU half of dual-device tests (published_tiny, small_vlm_tiny).
             cuda_only=1
         fi
-        (
-            [[ $cuda_only -eq 1 ]] && export INFERENCE_TEST_CUDA_ONLY=1
-            nextest --no-fail-fast "${NO_TESTS[@]}" --test-threads "$half_cpus" --profile cuda --features cuda "${TEST_TARGETS[@]}" \
-                -E "$(narrowed "$cuda_exclude")"
-        ) > "$cuda_log" 2>&1 &
-        cuda_pid=$!
+        if [[ ${#cuda_gpus[@]} -gt 1 ]]; then
+            ngpus=${#cuda_gpus[@]}
+            per_gpu_threads=$(( (half_cpus + ngpus - 1) / ngpus ))
+            for ((gi = 0; gi < ngpus; gi++)); do
+                log=$(mktemp)
+                cuda_logs+=("$log")
+                (
+                    [[ $cuda_only -eq 1 ]] && export INFERENCE_TEST_CUDA_ONLY=1
+                    export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${cuda_gpus[gi]}"
+                    RAYON_NUM_THREADS=$test_rayon_threads cargo nextest run --no-fail-fast "${NO_TESTS[@]}" \
+                        --test-threads "$per_gpu_threads" --profile cuda --features cuda \
+                        --partition "hash:$((gi + 1))/$ngpus" "${TEST_TARGETS[@]}" \
+                        -E "$(narrowed "$cuda_exclude")"
+                ) > "$log" 2>&1 &
+                cuda_pids+=("$!")
+            done
+        else
+            log=$(mktemp)
+            cuda_logs+=("$log")
+            (
+                [[ $cuda_only -eq 1 ]] && export INFERENCE_TEST_CUDA_ONLY=1
+                nextest --no-fail-fast "${NO_TESTS[@]}" --test-threads "$half_cpus" --profile cuda --features cuda "${TEST_TARGETS[@]}" \
+                    -E "$(narrowed "$cuda_exclude")"
+            ) > "$log" 2>&1 &
+            cuda_pids+=("$!")
+        fi
     else
         nextest --no-fail-fast "${NO_TESTS[@]}" --profile cuda --features cuda "${TEST_TARGETS[@]}" \
             -E "$(narrowed "all()")"
@@ -217,14 +244,14 @@ if [[ $vulkan -eq 1 ]]; then
             -E "$(narrowed "package(inference-vulkan) | package(vulkan-kernel-kit) | test(vulkan) | ($VULKAN_MODELS)")" || failed=1
     }
     # When CUDA is running in the background, defer Vulkan GPU tests until CUDA finishes so they do not thrash one GPU.
-    if [[ -z $cuda_pid ]]; then run_vulkan_tests; fi
+    if [[ ${#cuda_pids[@]} -eq 0 ]]; then run_vulkan_tests; fi
 fi
 if [[ $lint -eq 1 ]]; then
     cargo "${CLIPPY[@]}" -- -D warnings || failed=1
 fi
 if [[ $tests -eq 1 ]]; then
     cargo nextest run --no-run "${TEST_TARGETS[@]}"
-    if [[ -n $cuda_pid ]]; then
+    if [[ ${#cuda_pids[@]} -gt 0 ]]; then
         nextest --no-fail-fast "${NO_TESTS[@]}" --test-threads "$half_cpus" "${TEST_TARGETS[@]}" -E "$(narrowed "not ($ALONE)")" \
             || failed=1
     else
@@ -305,16 +332,30 @@ if [[ -n $bindings_pid ]]; then
     echo "---- binding tests ----"
     cat "$bindings_log"
 fi
-if [[ -n $cuda_pid ]]; then
-    wait "$cuda_pid" || failed=1
-    echo "---- CUDA suite ----"
-    cat "$cuda_log"
+if [[ ${#cuda_pids[@]} -gt 0 ]]; then
+    for ((gi = 0; gi < ${#cuda_pids[@]}; gi++)); do
+        status=0
+        wait "${cuda_pids[gi]}" || status=$?
+        if [[ ${#cuda_pids[@]} -gt 1 ]]; then
+            echo "---- CUDA suite (GPU ${cuda_gpus[gi]}, partition $((gi + 1))/${#cuda_pids[@]}) ----"
+        else
+            echo "---- CUDA suite ----"
+        fi
+        cat "${cuda_logs[gi]}"
+        if [[ $status -ne 0 ]]; then
+            failed=1
+            if [[ ${#cuda_pids[@]} -gt 1 ]]; then
+                grep -E '^ +(FAIL|TIMEOUT|SIG[A-Z]+) ' "${cuda_logs[gi]}" \
+                    | sed -E 's/^ +[A-Z]+ \[[^]]*\] *(\([^)]*\) *)?//' | sort -u >> "$failures" || true
+            fi
+        fi
+    done
     if [[ $vulkan -eq 1 ]]; then run_vulkan_tests; fi
     # Last and alone: it counts every process the user runs, the lint and binding tests above included.
     nextest --no-fail-fast "${NO_TESTS[@]}" --profile cuda --features cuda "${TEST_TARGETS[@]}" \
         -E "$(narrowed "$ALONE")" || failed=1
 fi
-cuda_pid= bindings_pid=
+cuda_pids=() bindings_pid=
 GAPS_DIR=target/nextest/gaps
 GAPS_THREADS=3
 # one card's gap lists on one backend; a log of its own, since concurrent runs of a profile share its JUnit report
