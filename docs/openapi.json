@@ -18585,7 +18585,8 @@
           "cohere_asr",
           "cohere_asr_v2",
           "vibevoice_streaming",
-          "hibiki"
+          "hibiki",
+          "tinyasr"
         ]
       },
       "TranscriptionRequest": {

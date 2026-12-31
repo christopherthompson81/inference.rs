@@ -723,6 +723,15 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
         ));
     }
 
+    if artifacts.contents.is_none()
+        && super::transcription::local_tinyasr_tzf(Path::new(model_id)).is_some()
+    {
+        info!("Detected a TinyASR `.tzf` model; routing as transcription.");
+        return Ok(Detected::Transcription(
+            crate::pipeline::TranscriptionLoaderType::TinyAsr,
+        ));
+    }
+
     // a local `.nemo` routes by its class, a Hub repo's by name (a multi-GB download to find it is not ours)
     if artifacts.contents.is_none() {
         let local = Path::new(model_id).exists();

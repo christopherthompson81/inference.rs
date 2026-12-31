@@ -42,6 +42,9 @@ use inference_models_speech::parakeet::{
     self, MODEL_TYPES, Parakeet, ParakeetFiles, ParakeetStream, QuantPolicy, is_asr, is_asr_gguf,
 };
 use inference_models_speech::silero::{SegmentOptions, SileroVad, is_silero_gguf, read_gguf};
+use inference_models_speech::tinyasr::{
+    TinyAsr, TinyAsrFiles, TinyAsrStream, is_tinyasr_config, is_tinyasr_file,
+};
 use inference_models_speech::voxlingua::{self, VoxLingua, VoxLinguaFiles};
 use inference_models_speech::whisper::{self, Whisper, WhisperFiles};
 use inference_nn::loaders::AlignedWord;
@@ -95,6 +98,9 @@ pub enum TranscriptionLoaderType {
     /// Translates speech, from llama.cpp's GGUFs.
     #[serde(rename = "hibiki")]
     Hibiki,
+    /// TelegramMessenger/TinyASR (Zipformer2 / Zapformer, safetensors or `.tzf`/`.tzf.gz`).
+    #[serde(rename = "tinyasr")]
+    TinyAsr,
 }
 
 impl FromStr for TranscriptionLoaderType {
@@ -107,9 +113,10 @@ impl FromStr for TranscriptionLoaderType {
             "cohere_asr_v2" => Ok(Self::CohereAsrV2),
             "vibevoice_streaming" => Ok(Self::VibeVoiceStreaming),
             "hibiki" => Ok(Self::Hibiki),
+            "tinyasr" => Ok(Self::TinyAsr),
             a => Err(format!(
                 "Unknown architecture `{a}`. Possible architectures: `parakeet`, `whisper`, `cohere_asr`, \
-                 `cohere_asr_v2`, `vibevoice_streaming`, `hibiki`."
+                 `cohere_asr_v2`, `vibevoice_streaming`, `hibiki`, `tinyasr`."
             )),
         }
     }
@@ -126,6 +133,9 @@ impl TranscriptionLoaderType {
         }
         if cohere_asr_v2::is_cohere_asr_v2_config(config) {
             return Some(Self::CohereAsrV2);
+        }
+        if is_tinyasr_config(config) {
+            return Some(Self::TinyAsr);
         }
         if config.contains(VIBEVOICE_STREAMING_ARCHITECTURE) {
             return Some(Self::VibeVoiceStreaming);
@@ -151,6 +161,8 @@ enum AsrCheckpoint {
     VibeVoiceStreaming(VibeVoiceStreamingFiles),
     // the backbone, then the mmproj
     Hibiki(Vec<PathBuf>),
+    TinyAsr(TinyAsrFiles),
+    TinyAsrTzf(PathBuf),
     Nemo(PathBuf),
     Gguf(PathBuf),
 }
@@ -211,7 +223,10 @@ impl ModelPaths for TranscriptionModelPaths {
             AsrCheckpoint::CohereAsrV2(files) => &files.config,
             AsrCheckpoint::CohereAsrV2Gguf(files) | AsrCheckpoint::Hibiki(files) => &files[0],
             AsrCheckpoint::VibeVoiceStreaming(files) => &files.config,
-            AsrCheckpoint::Nemo(file) | AsrCheckpoint::Gguf(file) => file,
+            AsrCheckpoint::TinyAsr(files) => &files.config,
+            AsrCheckpoint::TinyAsrTzf(file)
+            | AsrCheckpoint::Nemo(file)
+            | AsrCheckpoint::Gguf(file) => file,
         }
     }
     fn get_tokenizer_filename(&self) -> &PathBuf {
@@ -222,7 +237,10 @@ impl ModelPaths for TranscriptionModelPaths {
             AsrCheckpoint::CohereAsrV2(files) => &files.tokenizer,
             AsrCheckpoint::CohereAsrV2Gguf(files) | AsrCheckpoint::Hibiki(files) => &files[0],
             AsrCheckpoint::VibeVoiceStreaming(files) => &files.tokenizer,
-            AsrCheckpoint::Nemo(file) | AsrCheckpoint::Gguf(file) => file,
+            AsrCheckpoint::TinyAsr(files) => &files.tokens,
+            AsrCheckpoint::TinyAsrTzf(file)
+            | AsrCheckpoint::Nemo(file)
+            | AsrCheckpoint::Gguf(file) => file,
         }
     }
     fn get_weight_filenames(&self) -> &[PathBuf] {
@@ -233,7 +251,10 @@ impl ModelPaths for TranscriptionModelPaths {
             AsrCheckpoint::CohereAsrV2(files) => &files.weights,
             AsrCheckpoint::CohereAsrV2Gguf(files) | AsrCheckpoint::Hibiki(files) => files,
             AsrCheckpoint::VibeVoiceStreaming(files) => &files.weights,
-            AsrCheckpoint::Nemo(file) | AsrCheckpoint::Gguf(file) => std::slice::from_ref(file),
+            AsrCheckpoint::TinyAsr(files) => std::slice::from_ref(&files.weights),
+            AsrCheckpoint::TinyAsrTzf(file)
+            | AsrCheckpoint::Nemo(file)
+            | AsrCheckpoint::Gguf(file) => std::slice::from_ref(file),
         }
     }
     fn get_template_filename(&self) -> &Option<PathBuf> {
@@ -388,6 +409,10 @@ enum AudioModel {
     CohereAsr(Box<CohereAsr>),
     CohereAsrV2(Box<CohereAsrV2>),
     Hibiki(Box<Hibiki>),
+    TinyAsr {
+        asr: Box<TinyAsr>,
+        vad: Option<SileroVad>,
+    },
     #[cfg(feature = "models-qwen")]
     VibeVoiceStreaming(Box<VibeVoiceStreaming>),
     Silero(SileroVad),
@@ -403,6 +428,7 @@ impl AudioModel {
             Self::CohereAsr(asr) => asr.sample_rate(),
             Self::CohereAsrV2(asr) => asr.sample_rate(),
             Self::Hibiki(_) => inference_models_speech::hibiki::SAMPLE_RATE,
+            Self::TinyAsr { asr, .. } => asr.sample_rate(),
             #[cfg(feature = "models-qwen")]
             Self::VibeVoiceStreaming(asr) => asr.sample_rate(),
             Self::Silero(vad) => vad.sample_rate(),
@@ -418,6 +444,7 @@ impl AudioModel {
             Self::CohereAsr(asr) => asr.device(),
             Self::CohereAsrV2(asr) => asr.device(),
             Self::Hibiki(translator) => translator.device(),
+            Self::TinyAsr { asr, .. } => asr.device(),
             #[cfg(feature = "models-qwen")]
             Self::VibeVoiceStreaming(asr) => asr.device(),
             Self::Silero(vad) => vad.device(),
@@ -441,6 +468,7 @@ impl AudioModel {
                 Err("Cohere Transcribe 2 transcribes whole recordings; it does not stream")
             }
             Self::Hibiki(_) => Err("Hibiki translates whole recordings here; it does not stream"),
+            Self::TinyAsr { asr, .. } => Ok(Live::TinyAsr(asr)),
             #[cfg(feature = "models-qwen")]
             Self::VibeVoiceStreaming(asr) => Ok(Live::VibeVoice(asr)),
             Self::Silero(_) | Self::Diarizer(_) | Self::LanguageId(_) => {
@@ -468,6 +496,7 @@ struct StreamSession {
 // a session's decoding state, on the model that opened it
 enum StreamState {
     Parakeet(Box<ParakeetStream>),
+    TinyAsr(Box<TinyAsrStream>),
     #[cfg(feature = "models-qwen")]
     VibeVoice(Box<VibeVoiceSession>),
 }
@@ -476,6 +505,7 @@ enum StreamState {
 #[derive(Clone, Copy)]
 enum Live<'a> {
     Parakeet(&'a Parakeet),
+    TinyAsr(&'a TinyAsr),
     #[cfg(feature = "models-qwen")]
     VibeVoice(&'a VibeVoiceStreaming),
 }
@@ -484,6 +514,7 @@ impl Live<'_> {
     fn sample_rate(self) -> u32 {
         match self {
             Self::Parakeet(asr) => asr.sample_rate(),
+            Self::TinyAsr(asr) => asr.sample_rate(),
             #[cfg(feature = "models-qwen")]
             Self::VibeVoice(asr) => asr.sample_rate(),
         }
@@ -495,6 +526,9 @@ impl Live<'_> {
     ) -> std::result::Result<StreamState, String> {
         match self {
             Self::Parakeet(asr) => Ok(StreamState::Parakeet(Box::new(
+                asr.stream(options).map_err(|e| e.to_string())?,
+            ))),
+            Self::TinyAsr(asr) => Ok(StreamState::TinyAsr(Box::new(
                 asr.stream(options).map_err(|e| e.to_string())?,
             ))),
             #[cfg(feature = "models-qwen")]
@@ -511,6 +545,7 @@ impl Live<'_> {
             (Self::Parakeet(asr), StreamState::Parakeet(stream)) => {
                 Ok(asr.stream_push(stream, pcm)?)
             }
+            (Self::TinyAsr(asr), StreamState::TinyAsr(stream)) => Ok(asr.stream_push(stream, pcm)?),
             #[cfg(feature = "models-qwen")]
             (Self::VibeVoice(asr), StreamState::VibeVoice(session)) => Ok(asr
                 .push(session, pcm)?
@@ -529,6 +564,7 @@ impl Live<'_> {
     ) -> anyhow::Result<(String, inference_models_speech::Transcription)> {
         match (self, state) {
             (Self::Parakeet(asr), StreamState::Parakeet(stream)) => Ok(asr.stream_finish(*stream)?),
+            (Self::TinyAsr(asr), StreamState::TinyAsr(stream)) => Ok(asr.stream_finish(*stream)?),
             #[cfg(feature = "models-qwen")]
             (Self::VibeVoice(asr), StreamState::VibeVoice(session)) => {
                 let (windows, whole) = asr.finish(*session)?;
@@ -799,6 +835,24 @@ fn nemo_of_kind(
         anyhow::bail!("`{}` is not a {what} `.nemo`", file.display())
     }
     Ok(file)
+}
+
+/// A local `.tzf` or `.tzf.gz` file, or the sole one inside a directory without `config.json`.
+pub(crate) fn local_tinyasr_tzf(path: &std::path::Path) -> Option<PathBuf> {
+    if path.is_file() && is_tinyasr_file(path) {
+        return Some(path.to_path_buf());
+    }
+    if path.is_dir() && !path.join(CONFIG).exists() {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(path)
+            .ok()?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && is_tinyasr_file(p))
+            .collect();
+        if found.len() == 1 {
+            return found.pop();
+        }
+    }
+    None
 }
 
 /// The recogniser `.nemo` `model_id` names (Parakeet, hybrid, streaming).
@@ -1116,6 +1170,39 @@ impl Loader for TranscriptionLoader {
             };
             return self.load_model_from_path(&paths, options);
         }
+        if is_tinyasr_file(id) {
+            let paths = TranscriptionModelPaths {
+                checkpoint: AsrCheckpoint::TinyAsrTzf(id.to_path_buf()),
+                vad: self
+                    .vad_model_id
+                    .as_deref()
+                    .map(|id| silero_gguf(id, None, &token_source, options.silent))
+                    .transpose()?,
+            };
+            return self.load_model_from_path(&paths, options);
+        }
+        if arch == Some(TranscriptionLoaderType::TinyAsr) {
+            let checkpoint = if let Some(tzf) = local_tinyasr_tzf(id) {
+                AsrCheckpoint::TinyAsrTzf(tzf)
+            } else {
+                let weight_file =
+                    get("model.safetensors").or_else(|_| get("model.dequantized.safetensors"))?;
+                AsrCheckpoint::TinyAsr(TinyAsrFiles {
+                    config: get(CONFIG)?,
+                    tokens: get("tokens.json")?,
+                    weights: weight_file,
+                })
+            };
+            let paths = TranscriptionModelPaths {
+                checkpoint,
+                vad: self
+                    .vad_model_id
+                    .as_deref()
+                    .map(|id| silero_gguf(id, None, &token_source, options.silent))
+                    .transpose()?,
+            };
+            return self.load_model_from_path(&paths, options);
+        }
         if arch == Some(TranscriptionLoaderType::Whisper) {
             let paths = TranscriptionModelPaths {
                 checkpoint: AsrCheckpoint::Whisper(WhisperFiles {
@@ -1222,7 +1309,7 @@ impl Loader for TranscriptionLoader {
         // a Qwen2 decoder keeps its release dtype (bf16 where the device takes it), not the encoders' f16
         let options_dtype = dtype.try_into_dtype(&[device])?;
         let dtype = audio_dtype(dtype, device)?;
-        let vad = match (&paths.vad, self.vad_model_id.as_deref()) {
+        let mut vad = match (&paths.vad, self.vad_model_id.as_deref()) {
             (Some(file), _) => Some(read_silero(file, device)?),
             (None, Some(id)) => Some(read_silero(
                 &silero_gguf(id, None, &TokenSource::CacheToken, silent)?,
@@ -1261,6 +1348,14 @@ impl Loader for TranscriptionLoader {
             AsrCheckpoint::VibeVoiceStreaming(files) => {
                 Some(load_vibevoice_streaming(files, device, options_dtype)?)
             }
+            AsrCheckpoint::TinyAsr(files) => Some(AudioModel::TinyAsr {
+                asr: Box::new(TinyAsr::load_safetensors(files, device)?),
+                vad: vad.take(),
+            }),
+            AsrCheckpoint::TinyAsrTzf(path) => Some(AudioModel::TinyAsr {
+                asr: Box::new(TinyAsr::load_tzf(path, device)?),
+                vad: vad.take(),
+            }),
             _ => None,
         };
         if let Some(model) = decoder {
@@ -1276,6 +1371,8 @@ impl Loader for TranscriptionLoader {
             | AsrCheckpoint::CohereAsrV2(_)
             | AsrCheckpoint::CohereAsrV2Gguf(_)
             | AsrCheckpoint::Hibiki(_)
+            | AsrCheckpoint::TinyAsr(_)
+            | AsrCheckpoint::TinyAsrTzf(_)
             | AsrCheckpoint::VibeVoiceStreaming(_) => {
                 unreachable!("a decoder checkpoint loaded above")
             }
@@ -1366,7 +1463,8 @@ impl TranscriptionPipeline {
             AudioModel::Parakeet { .. }
             | AudioModel::Whisper(_)
             | AudioModel::CohereAsr(_)
-            | AudioModel::CohereAsrV2(_) => vec![SupportedModality::Text],
+            | AudioModel::CohereAsrV2(_)
+            | AudioModel::TinyAsr { .. } => vec![SupportedModality::Text],
             AudioModel::Hibiki(_) => vec![SupportedModality::Text, SupportedModality::Audio],
             #[cfg(feature = "models-qwen")]
             AudioModel::VibeVoiceStreaming(_) => vec![SupportedModality::Text],
@@ -1652,6 +1750,29 @@ impl Pipeline for TranscriptionPipeline {
                     })
                     .collect(),
             },
+            AudioModel::TinyAsr { asr, vad } => ForwardInputsResult::Transcription {
+                transcripts: audios
+                    .iter()
+                    .zip(&transcription)
+                    .zip(&progress)
+                    .map(|((input, request), progress)| match input {
+                        AudioRequest::Stream(stream) => stream_step(stream),
+                        AudioRequest::Audio(_) if request.translate => {
+                            Err("TinyASR transcribes; it does not translate".to_string())
+                        }
+                        AudioRequest::Audio(audio) => asr
+                            .transcribe_reporting(
+                                &audio.mono(),
+                                audio.sample_rate,
+                                request,
+                                vad.as_ref(),
+                                progress.as_ref().map(|hook| &*hook.0),
+                            )
+                            .map(TranscriptionOutcome::Whole)
+                            .map_err(|e| e.to_string()),
+                    })
+                    .collect(),
+            },
             #[cfg(feature = "models-qwen")]
             AudioModel::VibeVoiceStreaming(asr) => ForwardInputsResult::Transcription {
                 transcripts: audios
@@ -1763,7 +1884,8 @@ impl Pipeline for TranscriptionPipeline {
             | AudioModel::Whisper(_)
             | AudioModel::CohereAsr(_)
             | AudioModel::CohereAsrV2(_)
-            | AudioModel::Hibiki(_) => ModelCategory::Transcription,
+            | AudioModel::Hibiki(_)
+            | AudioModel::TinyAsr { .. } => ModelCategory::Transcription,
             #[cfg(feature = "models-qwen")]
             AudioModel::VibeVoiceStreaming(_) => ModelCategory::Transcription,
             AudioModel::Silero(_) => ModelCategory::VoiceActivity,

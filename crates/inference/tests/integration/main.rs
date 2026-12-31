@@ -152,6 +152,7 @@ mod t5_tiny;
 mod tensor_parallel_tiny;
 mod tiny_harness;
 mod tiny_models;
+mod tinyasr_tiny;
 mod tool_definitions_tiny;
 mod transcription_card_tiny;
 mod transformers_parity;
