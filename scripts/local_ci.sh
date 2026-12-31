@@ -108,7 +108,7 @@ SAME_BINARY='package(inference-protocol) | package(inference-code-exec) | packag
 CPU_ONLY="$SAME_BINARY"'
     | test(/cpu_.*_matrix_matches_its_gap_list$/)
     | (package(inference) & test(/^(whisper|reply_formats|silero|in_order|gguf_sweep|uqff_reload)_tiny::/))
-    | (package(inference) & test(/^(measure_tiny::a_streamed_measurement_is_the_resident_one|batches_tiny::a_request_is_answered_beside_others_as_alone_[01]|lfm2_audio_reply_tiny::replies_are_what_the_published_code_says|lfm2_audio_mimi_tiny::mimi_replies_are_what_the_published_code_says|lfm3_speech_tiny::(omni|audio)_replies_are_what_the_published_code_says)$/))
+    | (package(inference) & test(/^(measure_tiny::a_streamed_measurement_is_the_resident_one|batches_tiny::a_request_is_answered_beside_others_as_alone_[0-3]|isq_tiny::a_model_in_afq_scores_as_its_checkpoint|kept_prefix_tiny::deepseek_v4_kept_prefix_cpu_many_prompts|qwen4exp_text_tiny::flash_next_exact_cpu_gathered_prefill_scores_as_decode|lfm2_audio_reply_tiny::replies_are_what_the_published_code_says|lfm2_audio_mimi_tiny::mimi_replies_are_what_the_published_code_says|lfm3_speech_tiny::(omni|audio)_replies_are_what_the_published_code_says)$/))
     | (package(inference) & test(/^kokoro_tiny::/) & !test(on_the_default_device))
     | (package(inference) & test(/^image_sizes_tiny::/) & !test(a_kept_prefix))
     | (package(inference) & test(/^chatterbox_tiny::(an_audiocpp_package|it_is_detected)|^fish_s2_tiny::it_is_detected/))

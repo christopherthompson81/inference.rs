@@ -248,8 +248,7 @@ async fn text_faults(
     Ok(found)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_kept_prefix_changes_no_text_models_scores() -> anyhow::Result<()> {
+async fn kept_prefix_text_shard(shard: usize, shards: usize) -> anyhow::Result<()> {
     let mut checkpoints = Vec::new();
     for (name, build, multimodal) in built() {
         checkpoints.push((name.to_string(), build()?, multimodal));
@@ -262,9 +261,13 @@ async fn a_kept_prefix_changes_no_text_models_scores() -> anyhow::Result<()> {
             checkpoints.push((name, dir, false));
         }
     }
+    checkpoints.sort_by(|a, b| a.0.cmp(&b.0));
     let mut found = Vec::new();
     let mut running = JoinSet::new();
-    for (name, dir, multimodal) in checkpoints {
+    for (i, (name, dir, multimodal)) in checkpoints.into_iter().enumerate() {
+        if i % shards != shard {
+            continue;
+        }
         if running.len() == AT_ONCE {
             found.extend(running.join_next().await.expect("one runs")??);
         }
@@ -275,6 +278,16 @@ async fn a_kept_prefix_changes_no_text_models_scores() -> anyhow::Result<()> {
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_prefix_changes_no_text_models_scores_0() -> anyhow::Result<()> {
+    kept_prefix_text_shard(0, 2).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_prefix_changes_no_text_models_scores_1() -> anyhow::Result<()> {
+    kept_prefix_text_shard(1, 2).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

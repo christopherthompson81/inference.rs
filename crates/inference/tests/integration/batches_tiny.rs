@@ -192,7 +192,7 @@ async fn cpu_faults(model: TinyModel) -> Vec<Fault> {
 async fn cpu_batches_shard(shard: usize) -> anyhow::Result<()> {
     // the default f16 cache rounds by more
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    assert_no_new_faults_shard(shard, 2, AT_ONCE, GAPS, cpu_faults).await
+    assert_no_new_faults_shard(shard, 4, AT_ONCE, GAPS, cpu_faults).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -203,6 +203,16 @@ async fn a_request_is_answered_beside_others_as_alone_0() -> anyhow::Result<()> 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_is_answered_beside_others_as_alone_1() -> anyhow::Result<()> {
     cpu_batches_shard(1).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_answered_beside_others_as_alone_2() -> anyhow::Result<()> {
+    cpu_batches_shard(2).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_answered_beside_others_as_alone_3() -> anyhow::Result<()> {
+    cpu_batches_shard(3).await
 }
 
 // Without paged attention, Metal's default, only equal lengths share a step, which the requests above seldom reach

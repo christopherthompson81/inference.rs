@@ -22,6 +22,8 @@ use inference_tensor::{Device, Tensor};
 
 use crate::tiny_harness::{convert_hf_to_gguf, float_plan};
 #[cfg(feature = "cuda")]
+use crate::tiny_models::assert_no_new_faults_shard;
+#[cfg(feature = "cuda")]
 use crate::tiny_models::{AT_ONCE_ON_CUDA, CUDA, Tolerances, tolerance};
 use crate::tiny_models::{
     Fault, TinyModel, assert_no_new_faults, one_device, prompt, prompt_scores, tiny_models,
@@ -316,13 +318,24 @@ async fn vulkan_faults(model: TinyModel) -> Vec<Fault> {
 }
 
 #[cfg(feature = "cuda")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_streamed_measurement_is_the_resident_one_on_cuda() -> anyhow::Result<()> {
+async fn cuda_measure_shard(shard: usize) -> anyhow::Result<()> {
     if Device::new_cuda(0).is_err() {
         return Ok(());
     }
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    assert_no_new_faults(AT_ONCE_ON_CUDA, GAPS, cuda_faults).await
+    assert_no_new_faults_shard(shard, 2, AT_ONCE_ON_CUDA, GAPS, cuda_faults).await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streamed_measurement_is_the_resident_one_on_cuda_0() -> anyhow::Result<()> {
+    cuda_measure_shard(0).await
+}
+
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streamed_measurement_is_the_resident_one_on_cuda_1() -> anyhow::Result<()> {
+    cuda_measure_shard(1).await
 }
 
 #[cfg(feature = "vulkan")]

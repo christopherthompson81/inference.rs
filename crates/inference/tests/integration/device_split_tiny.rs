@@ -10,8 +10,8 @@ use inference_tensor::quantized::gguf_file;
 
 use crate::published_tiny::{FIXTURES, GGUF, quantized_experts};
 use crate::tiny_models::{
-    Fault, Load, Medium, Split, Steps, TinyModel, answer, apart, assert_no_new_faults, layers,
-    load, media_answer, positions_apart, prompt, prompt_scores,
+    Fault, Load, Medium, Split, Steps, TinyModel, answer, apart, assert_no_new_faults,
+    assert_no_new_faults_shard, layers, load, media_answer, positions_apart, prompt, prompt_scores,
 };
 
 const AT_ONCE: usize = 12;
@@ -144,15 +144,24 @@ async fn faults(model: TinyModel) -> Vec<Fault> {
     faults
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_model_split_across_gpu_and_cpu_answers_as_on_one() -> anyhow::Result<()> {
+async fn device_split_shard(shard: usize) -> anyhow::Result<()> {
     if inference_tensor::Device::new_cuda(0).is_err() {
         eprintln!("SKIP: no CUDA device");
         return Ok(());
     }
     // the default f16 cache rounds by more
     unsafe { std::env::set_var(CPU_KV_F32_ENV, "1") };
-    assert_no_new_faults(AT_ONCE, GAPS, faults).await
+    assert_no_new_faults_shard(shard, 2, AT_ONCE, GAPS, faults).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_split_across_gpu_and_cpu_answers_as_on_one_0() -> anyhow::Result<()> {
+    device_split_shard(0).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_split_across_gpu_and_cpu_answers_as_on_one_1() -> anyhow::Result<()> {
+    device_split_shard(1).await
 }
 
 /// Whether the model's fixture has a GGUF with experts, the format whose experts host memory holds.
