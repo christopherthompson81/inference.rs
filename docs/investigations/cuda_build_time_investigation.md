@@ -1122,3 +1122,24 @@ rest ccache hits (they do not include `fattn-mma-f16.cuh`).
 
 What remains is each case's own weight (the inline bf16 and paged loads, implicit masks): about twice upstream's
 instructions per kernel, and every one of those paths is hot.
+
+## Run 55 - 2026-12-31 10:20
+
+Question: how have incremental rebuilds and whole-crate compile times moved since Run 109 (2026-12-21)?
+
+Command: `scripts/housekeeping.sh --incremental --crate-time` at `3807d03b1`.
+
+Finding (`3807d03b1` -> post-#1988/#1989):
+- Incremental rebuilds (`cargo check --workspace --tests` / nextest `--no-run`, s):
+  - `crates/inference-nn/src/lib.rs`: `11 / 20` -> `9 / 20` (Run 109: `7 / 14`)
+  - `crates/inference-core/src/lib.rs`: `12 / 13` -> `10 / 14` (Run 109: `8 / 11`)
+  - `crates/inference-models-other/src/lib.rs`: `8 / 14` -> `7 / 15` (Run 109: `6 / 11`)
+- Whole-crate compile (fresh incremental dir, deps built, s):
+  - `inference-core`: `22` -> `23` (Run 109: `21`)
+  - `inference-api`: `11` -> `12` (Run 109: `9`)
+  - `inference-server-core`: `9` -> `10`
+  - `inference-webui`: `4` -> `5`
+  - `inference-http`: `2` -> `1`
+
+Implication: PRs #1988 and #1989 cut `158,025` LLVM IR lines across the 13 tracked crates and trimmed 1-2 s off
+incremental `cargo check --workspace --tests`.
