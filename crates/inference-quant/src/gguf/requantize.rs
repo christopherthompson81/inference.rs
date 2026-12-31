@@ -1130,9 +1130,9 @@ pub fn requantize_gguf(
     src: &Path,
     dst: &Path,
     plan: &RequantizePlan,
-    progress: impl FnMut(usize, usize, &str),
+    mut progress: impl FnMut(usize, usize, &str),
 ) -> Result<RequantizeSummary> {
-    requantize_source(&GgufFileSource::open(src)?, dst, plan, progress)
+    requantize_source_inner(&GgufFileSource::open(src)?, dst, plan, &mut progress)
 }
 
 /// `source` written to `dst` under `plan`, its metadata as it gives it. `progress` hears each tensor's name as it
@@ -1142,6 +1142,15 @@ pub fn requantize_source(
     dst: &Path,
     plan: &RequantizePlan,
     mut progress: impl FnMut(usize, usize, &str),
+) -> Result<RequantizeSummary> {
+    requantize_source_inner(source, dst, plan, &mut progress)
+}
+
+fn requantize_source_inner(
+    source: &dyn RequantizeSource,
+    dst: &Path,
+    plan: &RequantizePlan,
+    progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Result<RequantizeSummary> {
     let header = source.header();
     // a source's per-expert scales for a stack the checkpoint rewrites: dropped, the stack taking its own (or none)
@@ -1536,6 +1545,16 @@ pub fn write_safetensors_gguf(
     dst: &Path,
     keep: impl Fn(&str) -> bool,
     dims: impl Fn(&str, &[usize]) -> Vec<usize>,
+    metadata: &[(&str, &gguf_file::Value)],
+) -> Result<usize> {
+    write_safetensors_gguf_inner(src, dst, &keep, &dims, metadata)
+}
+
+fn write_safetensors_gguf_inner(
+    src: &Path,
+    dst: &Path,
+    keep: &dyn Fn(&str) -> bool,
+    dims: &dyn Fn(&str, &[usize]) -> Vec<usize>,
     metadata: &[(&str, &gguf_file::Value)],
 ) -> Result<usize> {
     use safetensors::Dtype;
