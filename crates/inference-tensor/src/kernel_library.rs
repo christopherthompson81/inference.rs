@@ -51,6 +51,12 @@ impl Library {
         }
         Ok(address)
     }
+
+    /// The address of NUL-terminated `symbol_nul`, or null when this arch's build omits it.
+    pub fn symbol_ptr(&self, symbol_nul: &[u8]) -> *mut libc::c_void {
+        // SAFETY: the handle is open, and callers pass a NUL-terminated identifier
+        unsafe { libc::dlsym(self.handle, symbol_nul.as_ptr().cast()) }
+    }
 }
 
 // the directory of the binary or library this code was linked into
@@ -425,30 +431,25 @@ macro_rules! kernel_library {
             KERNEL_TABLES
                 .get_or_init(|| {
                     let libraries = $crate::kernel_library::open_all($lib, $path, $id)?;
-                    libraries
-                        .into_iter()
-                        .map(|library| {
-                            ::std::result::Result::Ok(KernelTable {
+                    ::std::result::Result::Ok(
+                        libraries
+                            .into_iter()
+                            .map(|library| KernelTable {
                                 kernel_library_path: library.path().to_path_buf(),
                                 $(
                                     $(#[$attr])*
-                                    // SAFETY: `open_all` checked each library is this binary's own build, from the same header
-                                    $name: library
-                                        .symbol(
-                                            ::std::ffi::CStr::from_bytes_with_nul(concat!(stringify!($name), "\0").as_bytes())
-                                                .map_err(|error| error.to_string())?,
-                                        )
-                                        .ok()
-                                        .map(|address| unsafe {
-                                            ::std::mem::transmute::<
-                                                *mut ::std::ffi::c_void,
-                                                unsafe extern "C" fn( $( $ty ),* ) $( -> $ret )?,
-                                            >(address)
-                                        }),
+                                    // SAFETY: `open_all` checked each library is this binary's own build, from the same
+                                    // header; `Option<extern "C" fn(...)>` has the null-pointer layout
+                                    $name: unsafe {
+                                        ::std::mem::transmute::<
+                                            *mut ::std::ffi::c_void,
+                                            ::std::option::Option<unsafe extern "C" fn( $( $ty ),* ) $( -> $ret )?>,
+                                        >(library.symbol_ptr(concat!(stringify!($name), "\0").as_bytes()))
+                                    },
                                 )*
                             })
-                        })
-                        .collect()
+                            .collect(),
+                    )
                 })
                 .as_deref()
                 .map_err(::std::clone::Clone::clone)
