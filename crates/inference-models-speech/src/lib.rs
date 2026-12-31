@@ -35,6 +35,7 @@ pub mod qwen3_tts;
 pub mod silero;
 mod stack;
 mod text_decoder;
+pub mod tinyasr;
 mod transcript;
 pub mod utils;
 pub mod voxcpm2;

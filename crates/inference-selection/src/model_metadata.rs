@@ -1578,6 +1578,13 @@ impl SupportedArch for TranscriptionLoaderType {
                     ex!("microsoft/VibeVoice-ASR-Streaming-7B"),
                 ],
             },
+            Self::TinyAsr => ArchMetadata {
+                families: &[
+                    "TinyASR (Zipformer2 / Zapformer, 75 languages, streaming, `.tzf.gz` or safetensors)",
+                ],
+                modalities: &[Audio, Text],
+                examples: &[ex!("TelegramMessenger/TinyASR")],
+            },
         }
     }
 }
