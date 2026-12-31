@@ -152,7 +152,12 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `FlintForCausalLM` | Flint | <details><summary><code>RecursiveSI/flint</code></summary><code>inference run -m RecursiveSI/flint</code></details> |
 | `MellumForCausalLM` | Mellum 2 | <details><summary><code>JetBrains/Mellum2-12B-A2.5B-Instruct</code></summary><code>inference run -m JetBrains/Mellum2-12B-A2.5B-Instruct</code></details> |
 | `AionInstructForCausalLM` | Aion 1.0, Relic-Y2K | <details><summary><code>microsoft/Aion-1.0-Instruct-2.3B</code>, <code>GeneralReasoning/Relic-Y2K-20B-Chat</code></summary><code>inference run -m microsoft/Aion-1.0-Instruct-2.3B</code><br><code>inference run -m GeneralReasoning/Relic-Y2K-20B-Chat</code></details> |
+| `DomynEdgeForCausalLM` | Domyn Edge | <details><summary><code>domyn/Domyn-Edge-Base</code></summary><code>inference run -m domyn/Domyn-Edge-Base</code></details> |
+| `MiniCPM5MoEForCausalLM` | MiniCPM5 MoE | <details><summary><code>openbmb/MiniCPM5-15B-A2.5B</code></summary><code>inference run -m openbmb/MiniCPM5-15B-A2.5B</code></details> |
 | `RicursiveForCausalLM` | Ripple | <details><summary><code>ricursiveAI/Ripple-65B-Preview</code></summary><code>inference run -m ricursiveAI/Ripple-65B-Preview</code></details> |
+| `Metis16ForCausalLM` | Metis 1.6 | <details><summary><code>Lernex/Metis-1.6-Praxis</code></summary><code>inference run -m Lernex/Metis-1.6-Praxis</code></details> |
+| `LimiteForCausalLM` | Limite | <details><summary><code>paradigma-inc/limite-1b-violetto</code></summary><code>inference run -m paradigma-inc/limite-1b-violetto</code></details> |
+| `QuarkForCausalLM` | Quark | <details><summary><code>empero-ai/Quark-150M-128K-Base</code></summary><code>inference run -m empero-ai/Quark-150M-128K-Base</code></details> |
 | `ZayaForCausalLM` | ZAYA1 | <details><summary><code>Zyphra/ZAYA1-8B</code></summary><code>inference run -m Zyphra/ZAYA1-8B</code></details> |
 | `K2HorizonForCausalLM` | K2 Horizon | <details><summary><code>IFM/K2-Horizon-7B</code></summary><code>inference run -m IFM/K2-Horizon-7B</code></details> |
 | `PlamoForCausalLM` | PLaMo 1 | <details><summary><code>pfnet/plamo-13b</code></summary><code>inference run -m pfnet/plamo-13b</code></details> |

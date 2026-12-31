@@ -1,9 +1,9 @@
 mod routed_decoders;
 
 use self::routed_decoders::{
-    build_afmoe_family, build_aion, build_bailing_moe, build_bailing_moe_v3, build_flint,
-    build_grovemoe, build_k2_horizon, build_maion_coder, build_mellum, build_ricursive,
-    build_smallthinker, build_spark2_5,
+    build_afmoe_family, build_aion, build_bailing_moe, build_bailing_moe_v3, build_domyn_edge,
+    build_flint, build_grovemoe, build_k2_horizon, build_maion_coder, build_mellum,
+    build_minicpm5_moe, build_ricursive, build_smallthinker, build_spark2_5,
 };
 use super::normal_registry::{
     CanonicalGgufArchitecture, GGUF_LOADER_COUNT, GgufDescriptor, schema_for,
@@ -463,6 +463,26 @@ pub const NORMAL_CONFIG_BUILDERS: &[NormalConfigBuilder; GGUF_LOADER_COUNT] = &[
     NormalConfigBuilder {
         loader: NormalLoaderType::MaionCoder,
         build: build_maion_coder,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::MiniCpm5Moe,
+        build: build_minicpm5_moe,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Metis16,
+        build: build_metis16,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Limite,
+        build: build_limite,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::Quark,
+        build: build_quark,
+    },
+    NormalConfigBuilder {
+        loader: NormalLoaderType::DomynEdge,
+        build: build_domyn_edge,
     },
     NormalConfigBuilder {
         loader: NormalLoaderType::ChatGlm,
@@ -5919,6 +5939,170 @@ fn build_kimi_k3(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     Ok(JsonValue::Object(obj))
 }
 
+fn build_metis16(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    // the file counts a layer again for each pass
+    let slots = transformer_block_count(metadata)?;
+    let passes = metadata.required_usize("metis.pass_count")?;
+    let kv_heads = metadata
+        .per_layer_usize("attention.head_count_kv", slots)?
+        .unwrap_or_default();
+    let hidden = metadata.required_usize("embedding_length")?;
+    let inner = metadata.required_usize("ssm.inner_size")?;
+    let mamba_heads = metadata.required_usize("ssm.time_step_rank")?;
+    let consistent = passes > 0 && slots.is_multiple_of(passes) && kv_heads.len() == slots;
+    if !consistent || hidden == 0 || mamba_heads == 0 {
+        return Err(NormalConfigSynthesisError::new(format!(
+            "Metis has {passes} passes over {slots} layers, {mamba_heads} Mamba heads and a width of {hidden}",
+        )));
+    }
+    let layers = slots / passes;
+    let attention: Vec<usize> = (0..layers).filter(|&layer| kv_heads[layer] > 0).collect();
+    Ok(json!({
+        "vocab_size": metadata.vocab_size()?,
+        "hidden_size": hidden,
+        "num_hidden_layers": layers,
+        "attention_layer_indices": attention,
+        "num_attention_heads": metadata.required_uniform_usize("attention.head_count")?,
+        "num_key_value_heads": kv_heads.iter().max(),
+        "head_dim": metadata.required_usize("attention.key_length")?,
+        "attention_pass_lora_rank": metadata.required_usize("attention.pass_lora_rank")?,
+        "mamba_d_state": metadata.required_usize("ssm.state_size")?,
+        "mamba_d_conv": metadata.required_usize("ssm.conv_kernel")?,
+        "mamba_expand": inner / hidden,
+        "mamba_head_dim": inner / mamba_heads,
+        "mamba_n_groups": metadata.required_usize("ssm.group_count")?,
+        "mamba_norm_eps": metadata.optional_f64("ssm.norm_epsilon")?.unwrap_or(1e-5),
+        "n_streams": metadata.required_usize("hyper_connection.count")?,
+        "latent_dim": metadata.required_usize("moe_latent_size")?,
+        "n_routed_experts": metadata.required_usize("expert_count")?,
+        "num_experts_per_tok": metadata.required_usize("expert_used_count")?,
+        "expert_intermediate_size": metadata.required_usize("expert_feed_forward_length")?,
+        "shared_expert_intermediate_size":
+            metadata.required_usize("expert_shared_feed_forward_length")?,
+        "route_feature_dim": metadata.required_usize("metis.route_length")?,
+        "memory_dim": metadata.required_usize("metis.memory_length")?,
+        "num_passes": passes,
+        "continuation_logit_limit": metadata.required_f64("metis.continuation_logit_limit")?,
+        "rms_norm_eps": metadata.required_f64("attention.layer_norm_rms_epsilon")?,
+        "max_position_embeddings": metadata.required_usize("context_length")?,
+        "tie_word_embeddings": metadata.tie_word_embeddings(),
+    }))
+}
+
+fn build_limite(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let layers = transformer_block_count(metadata)?;
+    let slides = metadata
+        .sliding_pattern(layers)?
+        .ok_or_else(|| NormalConfigSynthesisError::new("Limite needs its layers' windows"))?;
+    let global: Vec<usize> = (0..layers).filter(|&layer| !slides[layer]).collect();
+    // the window counts the token itself, which the published one does not
+    let window = metadata.required_usize("attention.sliding_window")?;
+    let pairs = metadata.required_usize("rope.dimension_count")? / 2;
+    if window == 0 || pairs < 2 {
+        return Err(NormalConfigSynthesisError::new(
+            "Limite needs a window and two rotated pairs or more",
+        ));
+    }
+    let steps = (pairs - 1) as f64 / pairs as f64;
+    let mut taps = serde_json::Map::new();
+    let each = metadata.optional_usize("mudd.tap_count")?.unwrap_or(0);
+    if let Some(GgufValue::Array(indices)) = metadata.value("mudd.tap_indices")
+        && each > 0
+    {
+        for (layer, read) in indices.chunks(each).enumerate() {
+            // -1 in a layer that reads no other
+            let read: Option<Vec<usize>> = read
+                .iter()
+                .map(|tap| match tap {
+                    GgufValue::I32(tap) => usize::try_from(*tap).ok(),
+                    _ => None,
+                })
+                .collect();
+            if let Some(read) = read {
+                taps.insert(layer.to_string(), json!(read));
+            }
+        }
+    }
+    let key = metadata.key("final_logit_sigmoid_capping");
+    let cap = metadata
+        .optional_raw_f64_values(&key)?
+        .filter(|cap| cap.len() == 3 && cap[0] != 0.0 && cap[2] != 0.0)
+        .map(|cap| json!({ "a": cap[0], "b": cap[1], "c": cap[2] }));
+    let head_dim = metadata.required_usize("attention.key_length")?;
+    let heads = metadata.required_uniform_usize("attention.head_count")?;
+    Ok(json!({
+        "vocab_size": metadata.vocab_size()?,
+        "hidden_size": metadata.required_usize("embedding_length")?,
+        "intermediate_size": metadata.required_uniform_usize("feed_forward_length")?,
+        "num_hidden_layers": layers,
+        "num_attention_heads": heads,
+        "num_key_value_heads": metadata.required_uniform_usize("attention.head_count_kv")?,
+        "head_dim": head_dim,
+        "max_position_embeddings": metadata.required_usize("context_length")?,
+        "attention_softmax_scale": metadata.required_f64("attention.scale")?,
+        "global_layers": global,
+        "sliding_window": window - 1,
+        "rope_n_pairs": pairs,
+        "rope_base_local": metadata.required_f64("rope.freq_base")?.powf(steps),
+        "inverse_rope": false,
+        "ve_dim": head_dim,
+        "xsa": metadata.has_tensor_marker(".attn_xsa_alpha."),
+        "xsa_normalize_eps": metadata.optional_f64("attention.xsa_epsilon")?.unwrap_or(0.0),
+        "mudd_tap_idx": taps,
+        "softcap_logits": cap,
+        "tie_word_embeddings": metadata.tie_word_embeddings(),
+    }))
+}
+
+fn build_quark(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
+    let layers = transformer_block_count(metadata)?;
+    let slides = metadata
+        .sliding_pattern(layers)?
+        .ok_or_else(|| NormalConfigSynthesisError::new("Quark needs its layers' windows"))?;
+    // every so many layers one attends its whole context
+    let every = slides.iter().position(|&slides| !slides).unwrap_or(layers) + 1;
+    let kv_heads = metadata.required_usize_values("attention.head_count_kv")?;
+    let of_layer = |layer: usize| {
+        let heads = kv_heads.get(layer).or(kv_heads.first());
+        heads.copied().unwrap_or_default()
+    };
+    let global = every - 1;
+    let (local_heads, global_heads) = (of_layer(0), of_layer(global.min(layers - 1)));
+    if every == 1 || every > layers {
+        return Err(NormalConfigSynthesisError::new(
+            "Quark needs both sliding and full-attention layers",
+        ));
+    }
+    for (layer, &slides) in slides.iter().enumerate() {
+        let is_global = (layer + 1).is_multiple_of(every);
+        let heads = if is_global { global_heads } else { local_heads };
+        if slides == is_global || of_layer(layer) != heads {
+            return Err(NormalConfigSynthesisError::new(format!(
+                "Quark's layer {layer} does not follow the pattern of the first {every}"
+            )));
+        }
+    }
+    Ok(json!({
+        "vocab_size": metadata.vocab_size()?,
+        "hidden_size": metadata.required_usize("embedding_length")?,
+        "intermediate_size": metadata.required_uniform_usize("feed_forward_length")?,
+        "num_hidden_layers": layers,
+        "num_attention_heads": metadata.required_uniform_usize("attention.head_count")?,
+        "num_key_value_heads": global_heads,
+        "num_local_key_value_heads": local_heads,
+        "head_dim": metadata.required_usize("attention.key_length")?,
+        "global_every": every,
+        "sliding_window": metadata.required_usize("attention.sliding_window")?,
+        "conv_kernel_size": metadata.required_usize("shortconv.l_cache")?,
+        "max_position_embeddings": metadata.required_usize("context_length")?,
+        "rms_norm_eps": metadata.required_f64("attention.layer_norm_rms_epsilon")?,
+        "rope_theta_global": metadata.required_f64("rope.freq_base")?,
+        "rope_theta_local": metadata.required_f64("rope.freq_base_swa")?,
+        "rope_attn_factor": metadata.optional_f64("rope.scaling.attn_factor")?,
+        "tie_word_embeddings": metadata.tie_word_embeddings(),
+    }))
+}
+
 fn build_zaya1(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, None)?;
     let head_dim = fields.head_dim;
@@ -7825,11 +8009,12 @@ mod tests {
         };
         pub use inference_models_other::{
             afmoe, aion, arctic, baichuan, bailing_moe, beam, bigcode, bitnet, bloom, chatglm,
-            cohere, dbrx, deci, ergo, ernie4_5, exaone, exaone_moe, exaone4, falcon, flint,
-            gpt_neox, gpt_oss, gpt2, grok, hrm_text, hunyuan_v1_dense, hunyuan_v1_moe, hy3, jais,
-            jais2, k2_horizon, maincoder, maion_coder, maple, mellum, mimo_v2, minimax_01,
-            minimax_m2, minimax_m3, mpt, nemotron, olmo, openelm, plamo, plamo3, refact, ricursive,
-            seed_oss, smallthinker, spark2_5, stablelm, starcoder2, step3p5, t5, talkie, xverse,
+            cohere, dbrx, deci, domyn_edge, ergo, ernie4_5, exaone, exaone_moe, exaone4, falcon,
+            flint, gpt_neox, gpt_oss, gpt2, grok, hrm_text, hunyuan_v1_dense, hunyuan_v1_moe, hy3,
+            jais, jais2, k2_horizon, limite, maincoder, maion_coder, maple, mellum, mimo_v2,
+            minicpm5_moe, minimax_01, minimax_m2, minimax_m3, mpt, nemotron, olmo, openelm, plamo,
+            plamo3, refact, ricursive, seed_oss, smallthinker, spark2_5, stablelm, starcoder2,
+            step3p5, t5, talkie, xverse,
         };
         pub use inference_models_phi::{phi2, phi3, phi3_5_moe};
         pub use inference_models_qwen::{
@@ -7837,8 +8022,8 @@ mod tests {
             qwen3_next, rnd1,
         };
         pub use inference_models_ssm::{
-            falcon_h1, granite, inkling2, jamba, lfm2, mamba, mamba2, nemotron_h, plamo2,
-            rwkv_hybrid, rwkv6, rwkv7, zaya1,
+            falcon_h1, granite, inkling2, jamba, lfm2, mamba, mamba2, metis, nemotron_h, plamo2,
+            quark, rwkv_hybrid, rwkv6, rwkv7, zaya1,
         };
     }
     use std::collections::HashSet;
@@ -7922,6 +8107,7 @@ mod tests {
                 | NormalLoaderType::Xing4_0
                 | NormalLoaderType::BailingMoe
                 | NormalLoaderType::BailingMoeV2
+                | NormalLoaderType::MiniCpm5Moe
                 | NormalLoaderType::BailingMoeV3
                 | NormalLoaderType::SarvamMoe
                 | NormalLoaderType::Dots1
@@ -8087,6 +8273,7 @@ mod tests {
                         | NormalLoaderType::MinimaxM3
                         | NormalLoaderType::Afmoe
                         | NormalLoaderType::BailingMoeV2
+                        | NormalLoaderType::MiniCpm5Moe
                         | NormalLoaderType::BailingMoeV3
                         | NormalLoaderType::SarvamMoe
                 ) {
@@ -8131,6 +8318,77 @@ mod tests {
                 "attention.sliding_window_pattern",
                 4,
             );
+        }
+        if matches!(loader, NormalLoaderType::Metis16) {
+            for (key, value) in [
+                ("metis.pass_count", 2),
+                ("metis.memory_length", 8),
+                ("metis.route_length", 8),
+                ("attention.pass_lora_rank", 2),
+                ("hyper_connection.count", 4),
+                ("moe_latent_size", 16),
+                ("expert_count", 4),
+                ("expert_used_count", 2),
+                ("expert_feed_forward_length", 16),
+                ("expert_shared_feed_forward_length", 16),
+                ("ssm.conv_kernel", 4),
+                ("ssm.inner_size", 128),
+                ("ssm.state_size", 16),
+                ("ssm.time_step_rank", 2),
+                ("ssm.group_count", 2),
+            ] {
+                insert_u32(&mut metadata, architecture, key, value);
+            }
+            insert_f32(
+                &mut metadata,
+                architecture,
+                "metis.continuation_logit_limit",
+                4.0,
+            );
+        }
+        if matches!(loader, NormalLoaderType::Limite) {
+            insert_f32(&mut metadata, architecture, "attention.scale", 0.1);
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "attention.sliding_window",
+                1025,
+            );
+            insert_u32(&mut metadata, architecture, "rope.dimension_count", 8);
+            metadata.insert(
+                format!("{}.attention.sliding_window_pattern", architecture.as_str()),
+                GgufValue::Array([true, true, true, false].map(GgufValue::Bool).to_vec()),
+            );
+        }
+        if matches!(loader, NormalLoaderType::Quark) {
+            insert_u32(&mut metadata, architecture, "attention.sliding_window", 256);
+            insert_u32(&mut metadata, architecture, "shortconv.l_cache", 4);
+            insert_f32(&mut metadata, architecture, "rope.freq_base_swa", 10_000.0);
+            metadata.insert(
+                format!("{}.attention.sliding_window_pattern", architecture.as_str()),
+                GgufValue::Array([true, true, true, false].map(GgufValue::Bool).to_vec()),
+            );
+        }
+        if matches!(loader, NormalLoaderType::DomynEdge) {
+            insert_u32(
+                &mut metadata,
+                architecture,
+                "attention.sliding_window",
+                1025,
+            );
+            for key in [
+                "attention.key_length_swa",
+                "attention.value_length_swa",
+                "rope.dimension_count_swa",
+            ] {
+                insert_u32(&mut metadata, architecture, key, 32);
+            }
+            for key in ["attention.sliding_window_pattern", "attention.rope_pattern"] {
+                metadata.insert(
+                    format!("{}.{key}", architecture.as_str()),
+                    GgufValue::Array([false, true, true, false].map(GgufValue::Bool).to_vec()),
+                );
+            }
         }
         if matches!(loader, NormalLoaderType::MaionCoder) {
             insert_u32(&mut metadata, architecture, "attention.sliding_window", 512);
@@ -9176,6 +9434,16 @@ mod tests {
                 config,
                 models::maion_coder::MaionCoderConfig::from_json,
             ),
+            NormalLoaderType::MiniCpm5Moe => assert_deserializes(
+                loader,
+                config,
+                models::minicpm5_moe::MiniCpm5MoeConfig::from_json,
+            ),
+            NormalLoaderType::DomynEdge => assert_deserializes(
+                loader,
+                config,
+                models::domyn_edge::DomynEdgeConfig::from_json,
+            ),
             NormalLoaderType::ChatGlm => {
                 assert_deserializes(loader, config, models::chatglm::ChatGlmConfig::from_json)
             }
@@ -9202,6 +9470,15 @@ mod tests {
                 config,
                 models::ricursive::RicursiveConfig::from_json,
             ),
+            NormalLoaderType::Metis16 => {
+                assert_deserializes(loader, config, models::metis::MetisConfig::from_json)
+            }
+            NormalLoaderType::Limite => {
+                assert_deserializes(loader, config, models::limite::LimiteConfig::from_json)
+            }
+            NormalLoaderType::Quark => {
+                assert_deserializes(loader, config, models::quark::QuarkConfig::from_json)
+            }
             NormalLoaderType::Zaya1 => {
                 assert_deserializes(loader, config, models::zaya1::Zaya1Config::from_json)
             }

@@ -16,6 +16,9 @@ const PROJECTOR: &str = "mmproj.gguf";
 const NEMOCHONK: &str = "nemochonk_tiny";
 const PRE: &str = "tokenizer.ggml.pre";
 const FILE_TYPE: &str = "general.file_type";
+const FILE_TYPE_F32: u32 = 0;
+const VECTORIZED: [&str; 2] = [".local_mix.weight", ".ssm_a"];
+const VECTORIZED_ULPS: u32 = 2;
 // what llama.cpp derives from the directory's name and the model card, and a template only we write
 const UNCOMPARED: [&str; 4] = [
     CHAT_TEMPLATE_KEY,
@@ -54,10 +57,13 @@ fn described(metadata: impl Iterator<Item = (String, Value)>) -> BTreeMap<String
         .collect()
 }
 
-/// A GGUF's metadata and tensors as (type, shape, bytes).
+/// A tensor's type, shape and bytes.
+type Stored = (u32, Vec<usize>, Vec<u8>);
+
+/// A GGUF's metadata and tensors.
 struct Contents {
     metadata: BTreeMap<String, String>,
-    tensors: BTreeMap<String, (u32, Vec<usize>, Vec<u8>)>,
+    tensors: BTreeMap<String, Stored>,
 }
 
 fn read_gguf(path: &Path) -> Result<(Header, Contents)> {
@@ -78,6 +84,20 @@ fn read_gguf(path: &Path) -> Result<(Header, Contents)> {
     Ok((header, Contents { metadata, tensors }))
 }
 
+/// Whether the bytes are the same, or values from torch's vectorized `exp`, which rounds its own way.
+fn same_values(name: &str, ours: &Stored, theirs: &Stored) -> bool {
+    let bits = |bytes: &[u8]| -> Vec<u32> {
+        let (words, _) = bytes.as_chunks::<4>();
+        words.iter().map(|&word| u32::from_le_bytes(word)).collect()
+    };
+    ours.2 == theirs.2
+        || VECTORIZED.iter().any(|end| name.ends_with(end))
+            && bits(&ours.2)
+                .iter()
+                .zip(bits(&theirs.2))
+                .all(|(ours, theirs)| ours.abs_diff(theirs) <= VECTORIZED_ULPS)
+}
+
 fn differences(ours: &Contents, theirs: &Contents) -> Vec<String> {
     let mut found = Vec::new();
     let keys: BTreeSet<_> = ours.metadata.keys().chain(theirs.metadata.keys()).collect();
@@ -96,7 +116,7 @@ fn differences(ours: &Contents, theirs: &Contents) -> Vec<String> {
                 let (ours, theirs) = ((ours.0, &ours.1), (theirs.0, &theirs.1));
                 found.push(format!("{name}: {ours:?}, llama.cpp {theirs:?}"));
             }
-            (Some(ours), Some(theirs)) if ours.2 != theirs.2 => {
+            (Some(ours), Some(theirs)) if !same_values(name, ours, theirs) => {
                 found.push(format!("{name}: other bytes than llama.cpp's"));
             }
             _ => {}
@@ -109,6 +129,7 @@ fn text_differences(name: &str) -> Result<Vec<String>> {
     let fixture = PathBuf::from(FIXTURES).join(name);
     let (reference, theirs) = read_gguf(&fixture.join(REFERENCE))?;
     let outtype = match reference.metadata.get(FILE_TYPE) {
+        Some(Value::U32(FILE_TYPE_F32)) => Some(FloatType::F32),
         Some(Value::U32(FILE_TYPE_BF16)) => Some(FloatType::Bf16),
         Some(Value::U32(FILE_TYPE_F16)) => Some(FloatType::F16),
         _ => None,
@@ -210,6 +231,11 @@ fn a_tiny_checkpoint_converts_as_llama_cpp_converts_it() {
             "published_tiny/mimo_v2_flash",
             "published_tiny/solar_open",
             "published_tiny/spark2_5",
+            "published_tiny/domyn_edge",
+            "published_tiny/quark",
+            "published_tiny/limite",
+            "published_tiny/metis16",
+            "published_tiny/minicpm5_moe",
             "published_tiny/stablelm",
             "published_tiny/stablelm_12b",
             "published_tiny/starcoder",

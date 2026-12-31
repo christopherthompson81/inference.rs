@@ -35,6 +35,7 @@ mod cohere;
 mod cohere_vision;
 mod dbrx;
 mod deci;
+mod domyn_edge;
 mod ergo;
 mod ernie4_5;
 mod exaone;
@@ -54,12 +55,14 @@ mod hy3;
 mod jais;
 mod jais2;
 mod k2_horizon;
+mod limite;
 mod maincoder;
 mod maion_coder;
 mod maple;
 mod mellum;
 mod mimo_v2;
 mod mimo_v2_mm;
+mod minicpm5_moe;
 mod minimax_01;
 mod minimax_m2;
 mod minimax_m3;
@@ -107,6 +110,7 @@ pub use cohere::*;
 pub use cohere_vision::*;
 pub use dbrx::*;
 pub use deci::*;
+pub use domyn_edge::*;
 pub use ergo::*;
 pub use ernie4_5::*;
 pub use exaone::*;
@@ -126,12 +130,14 @@ pub use hy3::*;
 pub use jais::*;
 pub use jais2::*;
 pub use k2_horizon::*;
+pub use limite::*;
 pub use maincoder::*;
 pub use maion_coder::*;
 pub use maple::*;
 pub use mellum::*;
 pub use mimo_v2::*;
 pub use mimo_v2_mm::*;
+pub use minicpm5_moe::*;
 pub use minimax_01::*;
 pub use minimax_m2::*;
 pub use minimax_m3::*;
@@ -187,6 +193,9 @@ inference_nn::boxed_loaders!(
     ChatGlmLoader,
     MaincoderLoader,
     MaionCoderLoader,
+    DomynEdgeLoader,
+    LimiteLoader,
+    MiniCpm5MoeLoader,
     GrokLoader,
     NemotronLoader,
     DbrxLoader,

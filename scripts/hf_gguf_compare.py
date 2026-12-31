@@ -22,7 +22,7 @@ TYPES = {0: "u8", 1: "i8", 2: "u16", 3: "i16", 4: "u32", 5: "i32", 6: "f32", 7: 
 FMT = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 CARD_KEYS = ("general.name", "general.basename", "general.size_label", "general.license", "general.base_model",
              "general.tags", "general.finetune", "general.version", "general.organization", "general.languages",
-             "general.datasets", "general.repo_url", "general.description", "general.author", "general.quantized_by",
+             "general.dataset", "general.repo_url", "general.description", "general.author", "general.quantized_by",
              "general.url", "general.doi", "general.uuid", "general.source")
 # GGML block sizes (elements, bytes) for the float types a conversion writes
 TYPE_SIZE = {0: (1, 4), 1: (1, 2), 30: (1, 2), 8: (32, 34), 39: (32, 17)}

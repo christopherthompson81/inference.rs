@@ -66,6 +66,17 @@ fn starcoder2_sizing() {
     );
 }
 
+// gates count every input feature, as a GGUF has them, where the checkpoint keeps the first few
+#[test]
+fn limite_sizing() {
+    let config =
+        include_str!("../../../inference/tests/fixtures/published_tiny/limite/config.json");
+    let config: Value = serde_json::from_str(config).unwrap();
+    let whole = inference_quant::PackFactor::ONE;
+    let sizes = LimiteLoader.layer_sizes_in_bytes(&config.to_string(), DType::U8, whole, None);
+    assert_eq!(sizes.unwrap(), [15556; 6]);
+}
+
 #[test]
 fn hunyuan_v1_dense_sizing() {
     let mut config = decoder_text();
@@ -121,7 +132,7 @@ const LOADED_AS: [(&str, &str); 11] = [
 /// projection quantized but the routers and the embeddings.
 #[test]
 fn decoder_specs_account_for_their_checkpoints() {
-    let loaders: [(&str, &dyn NormalModelLoader); 41] = [
+    let loaders: [(&str, &dyn NormalModelLoader); 43] = [
         ("hy3", &Hy3Loader),
         ("step3p5", &Step3p5Loader),
         ("kolibri", &AfmoeLoader),
@@ -150,6 +161,8 @@ fn decoder_specs_account_for_their_checkpoints() {
         ("chatglm4", &ChatGlmLoader),
         ("maincoder", &MaincoderLoader),
         ("maion_coder", &MaionCoderLoader),
+        ("domyn_edge", &DomynEdgeLoader),
+        ("minicpm5_moe", &MiniCpm5MoeLoader),
         ("grok", &GrokLoader),
         ("nemotron", &NemotronLoader),
         ("dbrx", &DbrxLoader),

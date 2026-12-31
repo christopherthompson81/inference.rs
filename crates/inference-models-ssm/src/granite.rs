@@ -893,7 +893,7 @@ impl GraniteMoE {
 /// Per-layer Mamba state cache (local to granite model).
 /// Stores conv state and SSM state for recurrent processing.
 #[derive(Debug)]
-struct MambaLayerCache {
+pub(crate) struct MambaLayerCache {
     /// Convolution state: (batch, conv_dim, d_conv)
     pub conv_state: Tensor,
     /// SSM state: (batch, n_heads, head_dim, d_state)
@@ -1210,7 +1210,7 @@ impl Selection {
 }
 
 /// The Mamba mixer: Mamba-2's, or Mamba 1's with a `selection`
-struct MambaLayer {
+pub(crate) struct MambaLayer {
     in_proj: Arc<dyn QuantMethod>,
     selection: Option<Selection>,
     conv1d_weight: Tensor,
@@ -1251,7 +1251,7 @@ impl MambaLayer {
         Ok(slots)
     }
 
-    fn load(
+    pub(crate) fn load(
         vb: ShardedVarBuilder,
         cfg: &Config,
         isq_target_device: Option<&Device>,
@@ -1565,7 +1565,7 @@ impl MambaLayer {
         )
     }
 
-    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+    pub(crate) fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
         uvb.pp("in_proj").add(&self.in_proj);
         let uvb_conv = uvb.pp("conv1d");
@@ -1597,7 +1597,7 @@ impl MambaLayer {
     }
 
     // `pool_slots`: `cache` holds the recurrent pool itself, a decode step updating these rows of it in place
-    fn forward(
+    pub(crate) fn forward(
         &self,
         x: &Tensor,
         cache: &mut MambaLayerCache,
@@ -1631,7 +1631,7 @@ impl MambaLayer {
         self.output(&y, &gate, dtype)
     }
 
-    fn forward_packed_prefill(
+    pub(crate) fn forward_packed_prefill(
         &self,
         x: &Tensor,
         cache: &mut MambaLayerCache,

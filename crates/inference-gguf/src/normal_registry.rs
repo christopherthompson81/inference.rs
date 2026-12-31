@@ -2,7 +2,7 @@ use inference_nn::loaders::NormalLoaderType;
 pub use inference_nn::model::RopePairing;
 use std::{error::Error, fmt, str::FromStr};
 
-pub const NORMAL_LOADER_TYPE_COUNT: usize = 144;
+pub const NORMAL_LOADER_TYPE_COUNT: usize = 149;
 
 /// Models with no GGUF binding of their own: naming another's architecture here would make that one ambiguous. InternLM's
 /// GGUFs load as Llama, whose layout llama.cpp converts them to.
@@ -12,7 +12,7 @@ pub const LOADERS_WITHOUT_GGUF: &[NormalLoaderType] = &[
     NormalLoaderType::SarvamMla,
 ];
 pub const GGUF_LOADER_COUNT: usize = NORMAL_LOADER_TYPE_COUNT - LOADERS_WITHOUT_GGUF.len();
-pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 143;
+pub const CANONICAL_GGUF_ARCHITECTURE_COUNT: usize = 148;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalGgufArchitecture {
@@ -117,6 +117,11 @@ pub enum CanonicalGgufArchitecture {
     ChatGlm,
     Maincoder,
     MaionCoder,
+    DomynEdge,
+    Quark,
+    Limite,
+    Metis16,
+    MiniCpm5Moe,
     Grok,
     Nemotron,
     Dbrx,
@@ -267,6 +272,11 @@ impl CanonicalGgufArchitecture {
             Self::ChatGlm => "chatglm",
             Self::Maincoder => "maincoder",
             Self::MaionCoder => "maion-coder",
+            Self::DomynEdge => "domynedge",
+            Self::Quark => "quark",
+            Self::Limite => "limite",
+            Self::Metis16 => "metis16",
+            Self::MiniCpm5Moe => "minicpm5_moe",
             Self::Grok => "grok",
             Self::Nemotron => "nemotron",
             Self::Dbrx => "dbrx",
@@ -425,6 +435,11 @@ impl FromStr for CanonicalGgufArchitecture {
             "chatglm" => Ok(Self::ChatGlm),
             "maincoder" => Ok(Self::Maincoder),
             "maion-coder" => Ok(Self::MaionCoder),
+            "domynedge" => Ok(Self::DomynEdge),
+            "quark" => Ok(Self::Quark),
+            "limite" => Ok(Self::Limite),
+            "metis16" => Ok(Self::Metis16),
+            "minicpm5_moe" => Ok(Self::MiniCpm5Moe),
             "grok" => Ok(Self::Grok),
             "nemotron" => Ok(Self::Nemotron),
             "dbrx" => Ok(Self::Dbrx),
@@ -714,6 +729,47 @@ const MAION_CODER_METADATA: &[&str] = &[
     "{arch}.moe_latent_size",
     "{arch}.interleave_moe_layer_step",
 ];
+const MINICPM5_MOE_METADATA: &[&str] = &[
+    "{arch}.expert_count",
+    "{arch}.expert_used_count",
+    "{arch}.expert_feed_forward_length",
+    "{arch}.expert_weights_scale",
+];
+const METIS16_METADATA: &[&str] = &[
+    "{arch}.metis.pass_count",
+    "{arch}.metis.memory_length",
+    "{arch}.metis.route_length",
+    "{arch}.metis.continuation_logit_limit",
+    "{arch}.attention.pass_lora_rank",
+    "{arch}.hyper_connection.count",
+    "{arch}.moe_latent_size",
+    "{arch}.expert_count",
+    "{arch}.expert_used_count",
+    "{arch}.expert_feed_forward_length",
+    "{arch}.expert_shared_feed_forward_length",
+    "{arch}.ssm.conv_kernel",
+    "{arch}.ssm.inner_size",
+    "{arch}.ssm.state_size",
+    "{arch}.ssm.time_step_rank",
+    "{arch}.ssm.group_count",
+];
+const LIMITE_METADATA: &[&str] = &[
+    "{arch}.attention.scale",
+    "{arch}.attention.sliding_window",
+    "{arch}.attention.sliding_window_pattern",
+    "{arch}.rope.dimension_count",
+];
+const QUARK_METADATA: &[&str] = &[
+    "{arch}.attention.sliding_window",
+    "{arch}.attention.sliding_window_pattern",
+    "{arch}.shortconv.l_cache",
+    "{arch}.rope.freq_base_swa",
+];
+const DOMYN_EDGE_METADATA: &[&str] = &[
+    "{arch}.attention.rope_pattern",
+    "{arch}.attention.sliding_window_pattern",
+    "{arch}.attention.key_length_swa",
+];
 const MAION_CODER_TENSORS: &[&str] = &[
     ".ffn_gate_inp.",
     ".ffn_gate_exps.",
@@ -975,6 +1031,11 @@ const PLM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Plm];
 const HRM_TEXT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::HrmText];
 const MAINCODER_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Maincoder];
 const MAION_CODER_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MaionCoder];
+const MINICPM5_MOE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::MiniCpm5Moe];
+const METIS16_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Metis16];
+const LIMITE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Limite];
+const QUARK_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Quark];
+const DOMYN_EDGE_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::DomynEdge];
 const CHAT_GLM_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::ChatGlm];
 const REFACT_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Refact];
 const BAICHUAN_LOADERS: &[NormalLoaderType] = &[NormalLoaderType::Baichuan];
@@ -1792,6 +1853,46 @@ pub const GGUF_SCHEMAS: &[GgufSchema; CANONICAL_GGUF_ARCHITECTURE_COUNT] = &[
         rope_pairing: RopePairing::HalfSplit,
         required_metadata: MAION_CODER_METADATA,
         required_tensors: MAION_CODER_TENSORS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::MiniCpm5Moe,
+        compatible_loaders: MINICPM5_MOE_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: MINICPM5_MOE_METADATA,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Metis16,
+        compatible_loaders: METIS16_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: METIS16_METADATA,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Limite,
+        compatible_loaders: LIMITE_LOADERS,
+        rope_pairing: RopePairing::Adjacent,
+        required_metadata: LIMITE_METADATA,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::Quark,
+        compatible_loaders: QUARK_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: QUARK_METADATA,
+        required_tensors: NO_REQUIREMENTS,
+        unsupported_metadata: NO_REQUIREMENTS,
+    },
+    GgufSchema {
+        architecture: CanonicalGgufArchitecture::DomynEdge,
+        compatible_loaders: DOMYN_EDGE_LOADERS,
+        rope_pairing: RopePairing::HalfSplit,
+        required_metadata: DOMYN_EDGE_METADATA,
+        required_tensors: NO_REQUIREMENTS,
         unsupported_metadata: NO_REQUIREMENTS,
     },
     GgufSchema {
@@ -2884,6 +2985,31 @@ pub const NORMAL_MODEL_ADAPTERS: &[NativeModelAdapter; GGUF_LOADER_COUNT] = &[
         layouts: &[GgufLayout::Direct],
     },
     NativeModelAdapter {
+        loader: NormalLoaderType::MiniCpm5Moe,
+        architectures: &[CanonicalGgufArchitecture::MiniCpm5Moe],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Metis16,
+        architectures: &[CanonicalGgufArchitecture::Metis16],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Limite,
+        architectures: &[CanonicalGgufArchitecture::Limite],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::Quark,
+        architectures: &[CanonicalGgufArchitecture::Quark],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
+        loader: NormalLoaderType::DomynEdge,
+        architectures: &[CanonicalGgufArchitecture::DomynEdge],
+        layouts: &[GgufLayout::Direct],
+    },
+    NativeModelAdapter {
         loader: NormalLoaderType::ChatGlm,
         architectures: &[CanonicalGgufArchitecture::ChatGlm],
         layouts: &[GgufLayout::Direct],
@@ -3613,6 +3739,7 @@ mod tests {
             CanonicalGgufArchitecture::Arctic,
             CanonicalGgufArchitecture::Deci,
             CanonicalGgufArchitecture::Plm,
+            CanonicalGgufArchitecture::Limite,
         ];
         for architecture in adjacent {
             assert_eq!(schema_for(architecture).rope_pairing, RopePairing::Adjacent);

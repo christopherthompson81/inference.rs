@@ -597,12 +597,14 @@ mod tests {
                 within: "both",
                 index: 0,
                 of: 2,
+                runs: 1,
             },
             StoredPart {
                 module: "gate",
                 within: "both",
                 index: 1,
                 of: 2,
+                runs: 1,
             },
         ];
         let dir = tempfile::tempdir()?;

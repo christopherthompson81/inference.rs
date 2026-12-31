@@ -1,5 +1,5 @@
-//! Kolibri, Laguna, Flint, Mellum 2, Aion, Ling 3, MiMo V2 and Spark X2.5 HF-to-GGUF converters matching llama.cpp's
-//! `conversion/{bienenelfe1,laguna,flint,mellum,aion,bailingmoe3,mimo,spark2_5}.py`.
+//! Kolibri, Laguna, Flint, Mellum 2, Aion, Ling 3, MiMo V2, Spark X2.5, MiniCPM5 MoE and Domyn Edge HF-to-GGUF converters matching llama.cpp's
+//! `conversion/{bienenelfe1,laguna,flint,mellum,aion,bailingmoe3,mimo,spark2_5,minicpm,domynedge}.py`.
 
 use std::collections::BTreeMap;
 
@@ -83,6 +83,14 @@ const BLOCK_TENSORS: &[(&str, &str)] = &[
     ("attention.o_norm.weight", "ssm_norm.weight"),
     ("attention.b_proj.weight", "ssm_beta.weight"),
     ("attention.f_proj.weight", "ssm_f_a.weight"),
+    ("attention.k_norm.weight", "attn_k_norm.weight"),
+    ("pre_attention_norm.weight", "attn_norm.weight"),
+    ("post_attention_norm.weight", "post_attention_norm.weight"),
+    ("pre_feedforward_norm.weight", "ffn_norm.weight"),
+    ("post_feedforward_norm.weight", "post_ffw_norm.weight"),
+    ("feedforward.gate_proj.weight", "ffn_gate.weight"),
+    ("feedforward.up_proj.weight", "ffn_up.weight"),
+    ("feedforward.down_proj.weight", "ffn_down.weight"),
     ("mlp.gate_proj.weight", "ffn_gate.weight"),
     ("mlp.up_proj.weight", "ffn_up.weight"),
     ("mlp.down_proj.weight", "ffn_down.weight"),
@@ -130,6 +138,8 @@ pub(super) enum GatedFamily {
     Ling3,
     MimoV2,
     Spark25,
+    DomynEdge,
+    MiniCpm5Moe,
 }
 
 impl GatedFamily {
@@ -143,6 +153,8 @@ impl GatedFamily {
             Self::Ling3 => "bailingmoe3",
             Self::MimoV2 => "mimo2",
             Self::Spark25 => "spark2_5",
+            Self::DomynEdge => "domynedge",
+            Self::MiniCpm5Moe => "minicpm5_moe",
         }
     }
 }
@@ -197,6 +209,8 @@ pub(super) fn convert(
         GatedFamily::Ling3 => decoder.ling3(&mut w)?,
         GatedFamily::MimoV2 => decoder.mimo(&mut w)?,
         GatedFamily::Spark25 => decoder.spark(&mut w)?,
+        GatedFamily::DomynEdge => decoder.domyn(&mut w)?,
+        GatedFamily::MiniCpm5Moe => decoder.minicpm5(&mut w)?,
     }
     w.u32("general.quantization_version", QUANTIZATION_VERSION)?;
     let vocab_size = decoder.hp.find_count(&["vocab_size"])?;
@@ -672,6 +686,95 @@ impl Decoder<'_> {
         self.rotary_dims(w)
     }
 
+    fn domyn(&self, w: &mut MetadataWriter) -> Result<()> {
+        let hp = &self.hp;
+        let positions = self
+            .array("position_layers", self.layers)?
+            .context("the config has no `position_layers`")?;
+        let rotates: Vec<_> = positions.iter().map(|kind| kind == "rope").collect();
+        let sizes = self
+            .counts("head_sizes", self.layers)?
+            .context("the config has no `head_sizes`")?;
+        let head_size = |rotated: bool| -> Result<usize> {
+            let mut sizes = sizes.iter().zip(&rotates);
+            let mut sizes = sizes.by_ref().filter(|&(_, &rope)| rope == rotated);
+            let size = sizes.next().map(|(&size, _)| size);
+            let size = size.context("Domyn Edge has layers with a rotation and layers without")?;
+            anyhow::ensure!(
+                sizes.all(|(&other, _)| other == size),
+                "Domyn Edge's GGUF layout has one head size for its rotated layers and one for the others"
+            );
+            Ok(size)
+        };
+        w.u32(self.key("vocab_size"), hp.count("vocab_size")?)?;
+        w.bool_array(self.key("attention.rope_pattern"), &rotates);
+        w.bool_array(self.key("attention.sliding_window_pattern"), &rotates);
+        let window = hp.count("sliding_window")?;
+        w.u32(self.key("attention.sliding_window"), window)?;
+        let (full, local) = (head_size(false)?, head_size(true)?);
+        w.u32(self.key("attention.key_length"), full)?;
+        w.u32(self.key("attention.value_length"), full)?;
+        w.u32(self.key("attention.key_length_swa"), local)?;
+        w.u32(self.key("attention.value_length_swa"), local)?;
+        w.u32(self.key("rope.dimension_count_swa"), local)
+    }
+
+    fn head_dim(&self) -> Result<usize> {
+        match self.hp.find_count(&["head_dim"])? {
+            Some(size) => Ok(size),
+            None => Ok(self.hp.count("hidden_size")? / self.hp.count("num_attention_heads")?),
+        }
+    }
+
+    fn minicpm5(&self, w: &mut MetadataWriter) -> Result<()> {
+        let hp = &self.hp;
+        anyhow::ensure!(
+            hp.get("use_gated_attention") == Some(Json::Bool(true)),
+            "MiniCPM5 MoE's GGUF layout has gated attention, the config not"
+        );
+        w.u32(self.key("vocab_size"), hp.count("vocab_size")?)?;
+        w.u32(self.key("rope.dimension_count"), self.head_dim()?)?;
+        let moe = hp.count("moe_intermediate_size")?;
+        w.u32(self.key("expert_feed_forward_length"), moe)?;
+        w.u32(
+            self.key("expert_shared_count"),
+            hp.count("n_shared_experts")?,
+        )?;
+        let dense = hp.count("first_k_dense_replace")?;
+        w.u32(self.key("leading_dense_block_count"), dense)?;
+        let norm = hp.get("norm_topk_prob") != Some(Json::Bool(false));
+        w.bool(self.key("expert_weights_norm"), norm);
+        let scale = self.required_float("routed_scaling_factor")?;
+        w.f32(self.key("expert_weights_scale"), scale);
+        Ok(())
+    }
+
+    /// Each head of the published `q_proj` is its query's rows and then its gate's.
+    fn split_query_gate(&self, source: &str, layer: usize) -> Result<[Emitted; 2]> {
+        let heads = self.hp.count("num_attention_heads")?;
+        let head_dim = self.head_dim()?;
+        let part = |name: &str, take_z| -> Result<Emitted> {
+            let mut emitted = self.whole(source, format!("blk.{layer}.{name}"))?;
+            emitted.shape[0] = heads * head_dim;
+            emitted.parts = vec![Part::with_op(
+                source,
+                PartOp::SplitQkvz {
+                    num_k_heads: heads,
+                    q_dim: head_dim,
+                    k_dim: 0,
+                    v_dim: 0,
+                    z_dim: head_dim,
+                    take_z,
+                },
+            )];
+            Ok(emitted)
+        };
+        Ok([
+            part("attn_q.weight", false)?,
+            part("attn_gate.weight", true)?,
+        ])
+    }
+
     fn gate_widths(&self) -> Result<Option<Vec<usize>>> {
         Ok(match self.family {
             GatedFamily::Laguna => Some(self.laguna_gates(&self.laguna_heads()?)?),
@@ -735,6 +838,10 @@ impl Decoder<'_> {
                     rows == width,
                     "{source}: a gate of {rows} outputs, the config says {width}"
                 );
+            }
+            if self.family == GatedFamily::MiniCpm5Moe && suffix == "self_attn.q_proj.weight" {
+                out.extend(self.split_query_gate(source, layer)?);
+                continue;
             }
             if suffix == "attention.kv_b_proj.weight" {
                 out.extend(self.split_kv_b(source, layer)?);

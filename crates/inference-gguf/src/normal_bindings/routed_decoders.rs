@@ -1,4 +1,4 @@
-//! Tensor names of AFMoE, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE, Spark 2.5, MAI-Code and Ling, whose GGUF
+//! Tensor names of AFMoE, Laguna, Kolibri-1, K2 Horizon, SmallThinker, GroveMoE, Spark 2.5, MAI-Code, Domyn Edge and Ling, whose GGUF
 //! roles map to names of each one's own.
 
 use anyhow::{Result, bail};
@@ -79,6 +79,22 @@ const MAION_CODER: Roles = &[
     ("ffn_latent_up", "mlp.latent_up_proj"),
 ];
 
+const MINICPM5_MOE: Roles = &[("attn_gate", "self_attn.gate_proj")];
+const DOMYN_EDGE: Roles = &[
+    ("attn_norm", "pre_attention_norm"),
+    ("post_attention_norm", "post_attention_norm"),
+    ("ffn_norm", "pre_feedforward_norm"),
+    ("post_ffw_norm", "post_feedforward_norm"),
+    ("attn_q", "attention.q_proj"),
+    ("attn_k", "attention.k_proj"),
+    ("attn_v", "attention.v_proj"),
+    ("attn_output", "attention.o_proj"),
+    ("attn_k_norm", "attention.k_norm"),
+    ("ffn_gate", "feedforward.gate_proj"),
+    ("ffn_up", "feedforward.up_proj"),
+    ("ffn_down", "feedforward.down_proj"),
+];
+
 const LING: Roles = &[
     ("attn_q", "attention.q_proj"),
     ("attn_k", "attention.k_proj"),
@@ -139,6 +155,8 @@ fn names(loader: &NormalLoaderType, architecture: CanonicalGgufArchitecture) -> 
         NormalLoaderType::GroveMoe => (GROVEMOE, None),
         NormalLoaderType::Spark2_5 => (SPARK2_5, None),
         NormalLoaderType::MaionCoder => (MAION_CODER, None),
+        NormalLoaderType::DomynEdge => (DOMYN_EDGE, None),
+        NormalLoaderType::MiniCpm5Moe => (MINICPM5_MOE, Some("mlp.gate.e_score_correction_bias")),
         NormalLoaderType::BailingMoe
         | NormalLoaderType::BailingMoeV2
         | NormalLoaderType::SarvamMoe => (LING, Some(LING_BIAS)),

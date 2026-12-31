@@ -438,13 +438,15 @@ impl StoredLayout {
     }
 }
 
-/// A module whose rows are one of `of` equal parts of the module `within`, stored beside it (Refact's `kv`).
+/// A module whose rows are one of `of` equal parts of the module `within`, stored beside it (Refact's `kv`), or of each of
+/// its `runs` equal runs of rows (MiniCPM5 MoE's heads, each a query and then its gate).
 #[derive(Clone, Copy, Debug)]
 pub struct StoredPart {
     pub module: &'static str,
     pub within: &'static str,
     pub index: usize,
     pub of: usize,
+    pub runs: usize,
 }
 
 impl StoredPart {
@@ -455,6 +457,7 @@ impl StoredPart {
             within,
             index: 0,
             of: 1,
+            runs: 1,
         }
     }
 
@@ -468,11 +471,20 @@ impl StoredPart {
 
     fn read(self, stored: &Tensor) -> Result<Tensor> {
         let rows = stored.dim(0)?;
-        if !rows.is_multiple_of(self.of) {
-            inference_tensor::bail!("{rows} rows of `{}` in {} parts", self.within, self.of);
+        let parts = self.of * self.runs;
+        if !rows.is_multiple_of(parts) {
+            inference_tensor::bail!("{rows} rows of `{}` in {parts} parts", self.within);
         }
-        let rows = rows / self.of;
-        stored.narrow(0, self.index * rows, rows)?.contiguous()
+        let rows = rows / parts;
+        if self.runs == 1 {
+            return stored.narrow(0, self.index * rows, rows)?.contiguous();
+        }
+        let rest = &stored.dims()[1..];
+        stored
+            .reshape([&[self.runs, self.of, rows], rest].concat())?
+            .narrow(1, self.index, 1)?
+            .contiguous()?
+            .reshape([&[self.runs * rows], rest].concat())
     }
 }
 
@@ -541,7 +553,8 @@ impl ShardedVarBuilder {
         self
     }
 
-    /// Modules the checkpoint stores as parts of others; one it has under the module's own name is read as it is.
+    /// Modules the checkpoint stores as parts of others; one it has under the module's own name is read as it is, unless
+    /// that is what it is a part of.
     pub fn with_stored_parts(mut self, parts: &[StoredPart]) -> Self {
         self.stored_parts = parts.into();
         self
@@ -549,16 +562,17 @@ impl ShardedVarBuilder {
 
     // the full name of the tensor that holds `name`, and which part of it that is
     fn stored_part(&self, name: &str) -> Option<(String, StoredPart)> {
-        if self.stored_parts.is_empty() || self.base.contains_tensor(name) {
+        if self.stored_parts.is_empty() {
             return None;
         }
+        let own = self.base.contains_tensor(name);
         let name = crate::safetensors::full_tensor_name(self, name);
         let (module, kind) = name.rsplit_once('.')?;
         let (parent, module) = module.rsplit_once('.')?;
         let part = *self
             .stored_parts
             .iter()
-            .find(|part| part.module == module)?;
+            .find(|part| part.module == module && (!own || part.within == module))?;
         let source = format!("{parent}.{}.{kind}", part.within);
         let stored = self.base.root().contains_tensor(&source);
         stored.then_some((source, part))
@@ -931,6 +945,7 @@ mod tests {
             within: "kv",
             index,
             of: 2,
+            runs: 1,
         };
         let vb = ShardedSafeTensors::wrap(backend, DType::F32, Device::Cpu)
             .with_stored_parts(&[part("k_proj", 0), part("v_proj", 1)]);
@@ -941,6 +956,31 @@ mod tests {
         assert!(attn(0).pp("v_proj").contains_tensor("weight"));
         assert!(!attn(1).pp("v_proj").contains_tensor("weight"));
         assert_eq!(attn(1).pp("k_proj").get((4, 2), "weight")?.dims(), [4, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn modules_read_their_parts_of_every_head() -> Result<()> {
+        let stored = Tensor::arange(0f32, 8., &Device::Cpu)?.reshape((8, 1))?;
+        let backend = HashMap::from([("attn.q_proj.weight".to_string(), stored)]);
+        let part = |module, index| StoredPart {
+            module,
+            within: "q_proj",
+            index,
+            of: 2,
+            runs: 2,
+        };
+        let vb = ShardedSafeTensors::wrap(backend, DType::F32, Device::Cpu)
+            .with_stored_parts(&[part("q_proj", 0), part("gate_proj", 1)])
+            .pp("attn");
+        let read = |name: &str| {
+            vb.pp(name)
+                .get((4, 1), "weight")?
+                .flatten_all()?
+                .to_vec1::<f32>()
+        };
+        assert_eq!(read("q_proj")?, [0., 1., 4., 5.]);
+        assert_eq!(read("gate_proj")?, [2., 3., 6., 7.]);
         Ok(())
     }
 

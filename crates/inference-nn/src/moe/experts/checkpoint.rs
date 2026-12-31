@@ -47,7 +47,7 @@ impl<'a> ExpertCheckpoint<'a> {
         let cfg = self.cfg;
         let num_experts = cfg.num_experts;
         match &self.layout {
-            ExpertSourceLayout::Fused { .. } => match proj {
+            ExpertSourceLayout::Fused { names, .. } => match proj {
                 ExpertProj::Gate | ExpertProj::Up => {
                     let inter_shard = cfg.moe_intermediate_size / self.world_size;
                     if !cfg.moe_intermediate_size.is_multiple_of(self.world_size) {
@@ -65,7 +65,7 @@ impl<'a> ExpertCheckpoint<'a> {
                     self.read_proj_offset(
                         (num_experts, cfg.moe_intermediate_size * 2, cfg.hidden_size),
                         (num_experts, cfg.hidden_size, cfg.moe_intermediate_size * 2),
-                        "gate_up_proj",
+                        names.gate_up,
                         1,
                         2,
                         half_offset + self.rank * inter_shard,
@@ -75,7 +75,7 @@ impl<'a> ExpertCheckpoint<'a> {
                 ExpertProj::Down => self.read_proj(
                     (num_experts, cfg.hidden_size, cfg.moe_intermediate_size),
                     (num_experts, cfg.moe_intermediate_size, cfg.hidden_size),
-                    "down_proj",
+                    names.down,
                     2,
                     1,
                 ),
@@ -164,7 +164,7 @@ impl<'a> ExpertCheckpoint<'a> {
             )?;
             return Ok((gate_up, self.stacked_proj(ExpertProj::Down)?));
         }
-        if let ExpertSourceLayout::Fused { .. } = self.layout {
+        if let ExpertSourceLayout::Fused { names, .. } = self.layout {
             // gate_up concatenates gate and up along the inter dim, so a naive shard of that dim
             // would hand whole gate/up halves to different ranks. Shard each half separately.
             let gate_up = if self.world_size > 1 {
@@ -179,7 +179,7 @@ impl<'a> ExpertCheckpoint<'a> {
                 let gate = self.read_proj_offset(
                     (num_experts, cfg.moe_intermediate_size * 2, cfg.hidden_size),
                     (num_experts, cfg.hidden_size, cfg.moe_intermediate_size * 2),
-                    "gate_up_proj",
+                    names.gate_up,
                     1,
                     2,
                     self.rank * inter_shard,
@@ -188,7 +188,7 @@ impl<'a> ExpertCheckpoint<'a> {
                 let up = self.read_proj_offset(
                     (num_experts, cfg.moe_intermediate_size * 2, cfg.hidden_size),
                     (num_experts, cfg.hidden_size, cfg.moe_intermediate_size * 2),
-                    "gate_up_proj",
+                    names.gate_up,
                     1,
                     2,
                     cfg.moe_intermediate_size + self.rank * inter_shard,
@@ -199,7 +199,7 @@ impl<'a> ExpertCheckpoint<'a> {
                 self.read_proj(
                     (num_experts, cfg.moe_intermediate_size * 2, cfg.hidden_size),
                     (num_experts, cfg.hidden_size, cfg.moe_intermediate_size * 2),
-                    "gate_up_proj",
+                    names.gate_up,
                     1,
                     2,
                 )?
@@ -207,7 +207,7 @@ impl<'a> ExpertCheckpoint<'a> {
             let down = self.read_proj(
                 (num_experts, cfg.hidden_size, cfg.moe_intermediate_size),
                 (num_experts, cfg.moe_intermediate_size, cfg.hidden_size),
-                "down_proj",
+                names.down,
                 2,
                 1,
             )?;
@@ -389,7 +389,11 @@ pub(super) enum ExpertSourceLayout {
         count: usize,
     },
     /// Fused 3D `gate_up_proj`/`down_proj`; `transposed` = conv-A `[E, in, out]` orientation.
-    Fused { transposed: bool, inter: usize },
+    Fused {
+        names: FusedNames,
+        transposed: bool,
+        inter: usize,
+    },
     /// `{gate,up,down}_proj.weight`, each a `[E, out, in]` stack (Step-3.5).
     Stacked,
     /// Flat 2D `[E * inter, hidden]` tensors without `.weight` (DBRX: `w1`, `v1`, `w2` with `w2` transposed).
@@ -400,6 +404,25 @@ pub(super) enum ExpertSourceLayout {
         down_transposed: bool,
     },
 }
+
+/// What a checkpoint calls its fused stacks.
+#[derive(Clone, Copy)]
+pub(super) struct FusedNames {
+    gate_up: &'static str,
+    down: &'static str,
+}
+
+const FUSED_NAMES: [FusedNames; 2] = [
+    FusedNames {
+        gate_up: "gate_up_proj",
+        down: "down_proj",
+    },
+    // Metis 1.6
+    FusedNames {
+        gate_up: "gate_up.weight",
+        down: "down.weight",
+    },
+];
 
 // a stack's name is its canonical key's last part
 fn stacked_name(proj: ExpertProj) -> &'static str {
@@ -438,19 +461,22 @@ impl ExpertSourceLayout {
             });
         }
 
-        let gu = shape_of("gate_up_proj")?;
-        let dn = shape_of("down_proj")?;
+        let (names, gu, dn) = FUSED_NAMES
+            .into_iter()
+            .find_map(|names| Some((names, shape_of(names.gate_up)?, shape_of(names.down)?)))?;
         let (&[_, a, b], &[_, c, d]) = (&gu[..], &dn[..]) else {
             return None;
         };
         // Canonical ENK: gate_up [E, 2I, H], down [E, H, I]; transposed: [E, H, 2I] / [E, I, H].
         if a == 2 * d && b == c {
             Some(Self::Fused {
+                names,
                 transposed: false,
                 inter: d,
             })
         } else if b == 2 * c && a == d {
             Some(Self::Fused {
+                names,
                 transposed: true,
                 inter: c,
             })
@@ -488,10 +514,14 @@ impl ExpertSourceLayout {
                     .collect::<Result<Vec<_>>>()?;
                 Tensor::stack(&slabs, 0)
             }
-            Self::Fused { transposed, inter } => {
+            Self::Fused {
+                names,
+                transposed,
+                inter,
+            } => {
                 let tensor_name = match proj {
-                    ExpertProj::Down => format!("{prefix}.down_proj"),
-                    _ => format!("{prefix}.gate_up_proj"),
+                    ExpertProj::Down => format!("{prefix}.{}", names.down),
+                    _ => format!("{prefix}.{}", names.gate_up),
                 };
                 let mut t = source.load(&tensor_name, &inference_tensor::Device::Cpu, None)?;
                 if *transposed {

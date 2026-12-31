@@ -417,7 +417,8 @@ impl MtpHead<StandardMtpBlock> {
             Some(local) if window.is_some() => local,
             _ => &spec.rope,
         };
-        let rope = spec.rope(rope, vb_m, &device, is_gptx, dtype)?;
+        let head_dim = spec.head_dim_of(window.is_some());
+        let rope = spec.rope(rope, head_dim, vb_m, &device, is_gptx, dtype)?;
         let builder = StandardLayers {
             spec: &block_spec,
             ropes: HashMap::from([(device.location(), Arc::new(rope))]),

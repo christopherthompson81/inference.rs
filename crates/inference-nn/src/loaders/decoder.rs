@@ -360,7 +360,13 @@ fn mtp_bytes(spec: &DecoderSpec, dtype: DType, pack: PackFactor) -> usize {
         Some(heads) if mtp.sliding => heads,
         _ => spec.num_heads,
     };
-    let heads = (heads, spec.kv_heads_of(mtp.sliding));
+    let (head_dim, value_dim) = spec.head_dims_of(mtp.sliding);
+    let heads = Heads {
+        heads,
+        kv_heads: spec.kv_heads_of(mtp.sliding),
+        head_dim,
+        value_dim,
+    };
     let moe = spec.moe.as_ref().filter(|_| !mtp.dense_block);
     let head = mtp.lm_head.map_or(0, |_| hidden * spec.vocab_size / pack);
     let around = 2 * hidden * hidden / pack + MTP_NORMS * hidden + head;
@@ -369,9 +375,23 @@ fn mtp_bytes(spec: &DecoderSpec, dtype: DType, pack: PackFactor) -> usize {
             + around * dtype.size_in_bytes())
 }
 
+/// A layer's attention heads and their widths.
+#[derive(Clone, Copy)]
+struct Heads {
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    value_dim: usize,
+}
+
 fn block_shape(
     spec: &DecoderSpec,
-    (heads, kv_heads): (usize, usize),
+    Heads {
+        heads,
+        kv_heads,
+        head_dim,
+        ..
+    }: Heads,
     dense_intermediate: usize,
     moe: Option<&MoeSpec>,
 ) -> DecoderLayerShape {
@@ -398,7 +418,7 @@ fn block_shape(
         hidden_size: spec.hidden_size,
         num_attention_heads: heads,
         num_key_value_heads: kv_heads,
-        head_dim: spec.head_dim,
+        head_dim,
         qkv_bias: spec.qkv_bias,
         o_bias: spec.o_bias,
         qk_norm: spec.qk_norm.is_some() && kv_heads > 0,
@@ -415,18 +435,28 @@ fn block_shape(
 
 fn block_bytes(
     spec: &DecoderSpec,
-    (heads, kv_heads): (usize, usize),
+    attention: Heads,
     dense_intermediate: usize,
     moe: Option<&MoeSpec>,
     dtype: DType,
     pack: PackFactor,
 ) -> usize {
     let hidden = spec.hidden_size;
+    let Heads {
+        heads,
+        kv_heads,
+        head_dim,
+        value_dim,
+    } = attention;
     // linear-attention layers (`heads > 0 && kv_heads == 0`) have one `hidden x hidden` projection instead of q/k/v/o
     let shape_heads = if heads > 0 && kv_heads == 0 {
-        (0, 0)
+        Heads {
+            heads: 0,
+            kv_heads: 0,
+            ..attention
+        }
     } else {
-        (heads, kv_heads)
+        attention
     };
     let mut shape = block_shape(spec, shape_heads, dense_intermediate, moe);
     if heads > 0 && kv_heads == 0 && spec.norm_names.input.is_some() {
@@ -442,19 +472,15 @@ fn block_bytes(
     ) {
         elems = elems.saturating_sub(shape.norms * hidden);
     }
-    if matches!(
-        spec.qk_norm_kind.unwrap_or(spec.norm),
-        NormKind::RmsNoWeight
-    ) && spec.qk_norm.is_some()
-        && kv_heads > 0
-    {
-        elems = elems.saturating_sub(2 * spec.head_dim);
+    if spec.qk_norm.is_some() && kv_heads > 0 {
+        let bare = spec.qk_norm_kinds();
+        let bare = bare.iter().filter(|kind| **kind == NormKind::RmsNoWeight);
+        elems = elems.saturating_sub(bare.count() * head_dim);
     }
     // the shape's v and output projections are as wide as `head_dim`
     if kv_heads > 0 {
         for heads in [heads, kv_heads] {
-            elems -=
-                hidden * heads * spec.head_dim / pack - hidden * heads * spec.value_width() / pack;
+            elems -= hidden * heads * head_dim / pack - hidden * heads * value_dim / pack;
         }
     }
     elems += spec.sinks.map_or(0, |_| heads);
@@ -468,7 +494,7 @@ fn block_bytes(
     if let Some(res) = spec.residual_mlp {
         elems += 3 * hidden * res.intermediate_size / pack + hidden + norm_bias(spec);
     }
-    let qk_kind = spec.qk_norm_kind.unwrap_or(spec.norm);
+    let [_, qk_kind] = spec.qk_norm_kinds();
     let per_head = matches!(
         qk_kind,
         NormKind::LayerPerHead | NormKind::LayerPerHeadNoBias
@@ -477,14 +503,14 @@ fn block_bytes(
     if kv_heads > 0 && (full_width || (per_head && spec.qk_norm.is_some())) {
         // the shape's norms are one head wide
         let bias = matches!(qk_kind, NormKind::Layer | NormKind::LayerPerHead);
-        elems += (heads + kv_heads) * spec.head_dim * (1 + usize::from(bias)) - 2 * spec.head_dim;
+        elems += (heads + kv_heads) * head_dim * (1 + usize::from(bias)) - 2 * head_dim;
     }
     if let Some(gate) = spec.output_gate
         && kv_heads > 0
     {
         let width = match gate.per_head {
             true => heads,
-            false => heads * spec.value_width(),
+            false => heads * value_dim,
         };
         elems += hidden * width / pack + gate.bias.map_or(0, |_| heads);
     }
@@ -507,7 +533,7 @@ fn block_bytes(
         }
         if let Some(values) = spec.value_experts {
             // one projection of them is in the shape already
-            let kv = kv_heads * spec.value_width();
+            let kv = kv_heads * value_dim;
             elems += values.num_experts.saturating_sub(1) * hidden * kv / pack;
             f32_elems += values.num_experts * (hidden + 1);
         }
@@ -520,14 +546,14 @@ fn layer_bytes(spec: &DecoderSpec, layer: usize, dtype: DType, pack: PackFactor)
         .moe
         .as_ref()
         .filter(|moe| !moe.dense_layers.contains(&layer));
-    block_bytes(
-        spec,
-        (spec.heads(layer), spec.kv_heads(layer)),
-        spec.intermediate_size(layer),
-        moe,
-        dtype,
-        pack,
-    )
+    let (head_dim, value_dim) = spec.head_dims(layer);
+    let heads = Heads {
+        heads: spec.heads(layer),
+        kv_heads: spec.kv_heads(layer),
+        head_dim,
+        value_dim,
+    };
+    block_bytes(spec, heads, spec.intermediate_size(layer), moe, dtype, pack)
 }
 
 pub fn spec_layer_bytes(spec: &DecoderSpec, dtype: DType, pack: PackFactor) -> Vec<usize> {
@@ -553,7 +579,12 @@ pub fn spec_prompt_bytes_per_token(spec: &DecoderSpec) -> Option<usize> {
 pub fn spec_model_config(spec: &DecoderSpec) -> WindowedModelConfig {
     let mut config = block_shape(
         spec,
-        (spec.num_heads, spec.num_kv_heads),
+        Heads {
+            heads: spec.num_heads,
+            kv_heads: spec.num_kv_heads,
+            head_dim: spec.head_dim,
+            value_dim: spec.value_width(),
+        },
         spec.intermediate_size,
         None,
     )

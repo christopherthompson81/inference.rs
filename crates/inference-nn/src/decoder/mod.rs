@@ -575,6 +575,8 @@ pub struct DecoderSpec {
     pub local_heads: Option<usize>,
     /// The sliding layers' K/V heads, where they have their own count (MiMo V2).
     pub local_kv_heads: Option<usize>,
+    /// The sliding layers' `head_dim`, where it is their own (Domyn Edge).
+    pub local_head_dim: Option<usize>,
     /// A value's width, where it is narrower than a query's and a key's `head_dim`.
     pub value_dim: Option<usize>,
     /// Multiplies the values.
@@ -601,6 +603,8 @@ pub struct DecoderSpec {
     pub last_norm_kind: Option<NormKind>,
     /// The q/k norms' kind, when not the layer norms'.
     pub qk_norm_kind: Option<NormKind>,
+    /// The q norm's, when not the k norm's.
+    pub q_norm_kind: Option<NormKind>,
     pub norm_names: NormNames,
     /// The feed-forward reads the layer's input through `pre_ffn`, not what the attention left (GPT-NeoX).
     pub parallel_residual: bool,
@@ -765,15 +769,43 @@ impl DecoderSpec {
         self.value_dim.unwrap_or(self.head_dim)
     }
 
+    fn head_dim_of(&self, sliding: bool) -> usize {
+        self.local_head_dim
+            .filter(|_| sliding)
+            .unwrap_or(self.head_dim)
+    }
+
+    /// Layer `layer`'s query and key width, and its values'.
+    pub(crate) fn head_dims(&self, layer: usize) -> (usize, usize) {
+        self.head_dims_of(self.layer_windows[layer].is_some())
+    }
+
+    pub(crate) fn head_dims_of(&self, sliding: bool) -> (usize, usize) {
+        let head_dim = self.head_dim_of(sliding);
+        (head_dim, self.value_dim.unwrap_or(head_dim))
+    }
+
+    /// The kinds of the q norm and of the k norm.
+    pub(crate) fn qk_norm_kinds(&self) -> [NormKind; 2] {
+        let k = self.qk_norm_kind.unwrap_or(self.norm);
+        [self.q_norm_kind.unwrap_or(k), k]
+    }
+
     /// The paged K/V metadata of the sliding layers, where it differs from `full`'s; both for `world_size` ranks.
     pub(crate) fn windowed_metadata(
         &self,
         full: &ModelConfigMetadata,
         world_size: usize,
     ) -> Option<ModelConfigMetadata> {
-        (self.local_heads.is_some() || self.local_kv_heads.is_some()).then(|| ModelConfigMetadata {
+        let own = self.local_heads.is_some()
+            || self.local_kv_heads.is_some()
+            || self.local_head_dim.is_some();
+        let (head_dim, value_dim) = self.head_dims_of(true);
+        own.then(|| ModelConfigMetadata {
             num_attn_heads: self.local_heads.unwrap_or(self.num_heads) / world_size,
             num_kv_heads: (self.kv_heads_of(true) / world_size).max(1),
+            k_head_dim: head_dim,
+            v_head_dim: value_dim,
             ..full.clone()
         })
     }
@@ -781,6 +813,7 @@ impl DecoderSpec {
     fn rope(
         &self,
         kind: &RopeKind,
+        head_dim: usize,
         vb_m: &ShardedVarBuilder,
         device: &Device,
         is_gptx: bool,
@@ -795,7 +828,7 @@ impl DecoderSpec {
         } = kind
         {
             let (theta, sections) = (*theta, sections.clone());
-            let rotary_dim = rotary_dim.unwrap_or(self.head_dim);
+            let rotary_dim = rotary_dim.unwrap_or(head_dim);
             return Ok(if *interleaved {
                 LayerRope::InterleavedMRope(Qwen3VLRotaryEmbedding::new(
                     theta, rotary_dim, device, sections,
@@ -834,13 +867,14 @@ impl DecoderSpec {
             )?;
             return Ok(LayerRope::Phi(rope.with_pairing(is_gptx)));
         }
-        self.plain_rope(kind, vb_m, device, is_gptx, dtype)
+        self.plain_rope(kind, head_dim, vb_m, device, is_gptx, dtype)
             .map(LayerRope::Plain)
     }
 
     fn plain_rope(
         &self,
         kind: &RopeKind,
+        head_dim: usize,
         vb_m: &ShardedVarBuilder,
         device: &Device,
         is_gptx: bool,
@@ -849,7 +883,7 @@ impl DecoderSpec {
         match kind {
             RopeKind::Default { theta } => RotaryEmbedding::new(
                 *theta,
-                self.head_dim,
+                head_dim,
                 self.max_position_embeddings,
                 device,
                 is_gptx,
@@ -859,7 +893,7 @@ impl DecoderSpec {
             | RopeKind::PartialLlama3 { theta, scaling, .. } => {
                 let head_dim = match kind {
                     RopeKind::PartialLlama3 { rotary_dim, .. } => *rotary_dim,
-                    _ => self.head_dim,
+                    _ => head_dim,
                 };
                 let freq_factors = vb_m
                     .contains_tensor(ROPE_FREQS)
@@ -901,10 +935,10 @@ impl DecoderSpec {
                 dtype,
             ),
             RopeKind::FastestPairs { theta, rotary_dim } => {
-                let pairs = self.head_dim / 2;
+                let pairs = head_dim / 2;
                 let rotated = rotary_dim / 2;
                 if rotated > pairs {
-                    inference_tensor::bail!("{rotary_dim} rotated features of {}", self.head_dim);
+                    inference_tensor::bail!("{rotary_dim} rotated features of {}", head_dim);
                 }
                 let mut inv_freq = vec![0f32; pairs];
                 for (i, freq) in inv_freq[..rotated].iter_mut().enumerate() {
@@ -922,7 +956,7 @@ impl DecoderSpec {
             RopeKind::Gemma3 { theta, scaling } => {
                 let spec = Gemma3RopeSpec {
                     rope_theta: *theta,
-                    head_dim: self.head_dim,
+                    head_dim,
                     max_position_embeddings: self.max_position_embeddings,
                     scaling: scaling.as_ref(),
                 };
@@ -1632,13 +1666,14 @@ impl FullAttention {
             comm,
             ..
         } = *load;
-        let (hidden, head_dim) = (spec.hidden_size, spec.head_dim);
+        let hidden = spec.hidden_size;
+        let (head_dim, value_dim) = spec.head_dims(layer_idx);
         let input = spec.attention_input_size.unwrap_or(hidden);
         let qc = &spec.quantization_config;
         let place = |name| mapper.set_device(layer_idx, vb.pp(name), loading_isq);
         let o_proj_name = spec.o_proj_name.unwrap_or(O_PROJ);
         let num_heads = spec.heads(layer_idx);
-        let (num_kv_heads, value_dim) = (spec.kv_heads(layer_idx), spec.value_width());
+        let num_kv_heads = spec.kv_heads(layer_idx);
         let (q_size, k_size) = (num_heads * head_dim, num_kv_heads * head_dim);
         let v_size = num_kv_heads * value_dim;
         let attended = num_heads * value_dim;
@@ -1717,7 +1752,7 @@ impl FullAttention {
                     QkNorm::FullWidth { .. } => (q_size, k_size),
                     _ => (head_dim, head_dim),
                 };
-                let kind = spec.qk_norm_kind.unwrap_or(spec.norm);
+                let [q_kind, kind] = spec.qk_norm_kinds();
                 if let NormKind::LayerPerHead | NormKind::LayerPerHeadNoBias = kind {
                     if world_size > 1 {
                         inference_tensor::bail!(
@@ -1730,7 +1765,7 @@ impl FullAttention {
                     };
                     return Ok((placement, norm(&q, num_heads)?, norm(&k, num_kv_heads)?));
                 }
-                let norm = |names: Vec<&str>, width: usize| -> Result<Norm> {
+                let norm = |kind, names: Vec<&str>, width: usize| -> Result<Norm> {
                     let width = width / names.len();
                     let mut norms = names
                         .into_iter()
@@ -1748,7 +1783,11 @@ impl FullAttention {
                         _ => Norm::Split(norms),
                     })
                 };
-                Ok((placement, norm(q, q_width)?, norm(k, k_width)?))
+                Ok((
+                    placement,
+                    norm(q_kind, q, q_width)?,
+                    norm(kind, k, k_width)?,
+                ))
             })
             .transpose()?;
         let output_gate = spec
@@ -3112,14 +3151,18 @@ impl DecoderStack {
         let rebuild = {
             let (spec, vb_rope) = (spec.clone(), vb_m.clone());
             Box::new(move |load: &LayerLoad<'_>, vb: ShardedVarBuilder| {
-                let rope = |kind| -> Result<_> {
-                    let rope = spec.rope(kind, &vb_rope, load.device, is_gptx, dtype)?;
+                let rope = |kind, head_dim| -> Result<_> {
+                    let rope = spec.rope(kind, head_dim, &vb_rope, load.device, is_gptx, dtype)?;
                     Ok(HashMap::from([(load.device.location(), Arc::new(rope))]))
                 };
                 let builder = StandardLayers {
                     spec: &spec,
-                    ropes: rope(&spec.rope)?,
-                    local_ropes: spec.local_rope.as_ref().map(rope).transpose()?,
+                    ropes: rope(&spec.rope, spec.head_dim)?,
+                    local_ropes: spec
+                        .local_rope
+                        .as_ref()
+                        .map(|kind| rope(kind, spec.head_dim_of(true)))
+                        .transpose()?,
                 };
                 build_layer(&builder, &spec.shape(), load, vb)
             })
@@ -3132,21 +3175,25 @@ impl DecoderStack {
             attention_mechanism,
             rebuild,
             |mapper, real_device| {
-                let ropes_of = |kind: &RopeKind| {
+                let ropes_of = |kind: &RopeKind, head_dim| {
                     crate::device_map::per_layer_device(
                         mapper,
                         spec.num_layers(),
                         real_device,
                         |device| {
                             let dtype = mapper.activation_dtype_on(device).unwrap_or(dtype);
-                            spec.rope(kind, &vb_rope, device, is_gptx, dtype)
+                            spec.rope(kind, head_dim, &vb_rope, device, is_gptx, dtype)
                         },
                     )
                 };
                 Ok(StandardLayers {
                     spec,
-                    ropes: ropes_of(&spec.rope)?,
-                    local_ropes: spec.local_rope.as_ref().map(ropes_of).transpose()?,
+                    ropes: ropes_of(&spec.rope, spec.head_dim)?,
+                    local_ropes: spec
+                        .local_rope
+                        .as_ref()
+                        .map(|kind| ropes_of(kind, spec.head_dim_of(true)))
+                        .transpose()?,
                 })
             },
         )

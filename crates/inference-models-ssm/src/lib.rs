@@ -28,10 +28,12 @@ pub mod lfm3_vl;
 pub mod loaders;
 pub mod mamba;
 pub mod mamba2;
+pub mod metis;
 pub mod nemotron_h;
 pub mod nemotron_omni;
 pub mod nemotron_transcribe;
 pub mod plamo2;
+pub mod quark;
 pub mod rwkv;
 pub mod rwkv6;
 pub mod rwkv7;
@@ -59,5 +61,7 @@ inference_nn::json_config!(
     rwkv7::Config,
     rwkv_hybrid::ArwkvConfig,
     rwkv_hybrid::Qrwkv6Config,
+    metis::MetisConfig,
+    quark::QuarkConfig,
     zaya1::Zaya1Config,
 );

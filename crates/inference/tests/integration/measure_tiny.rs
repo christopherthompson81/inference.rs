@@ -80,6 +80,7 @@ const DENSE_INPUT: &str = "model.layers.1.self_attn.o_proj.safetensors";
 // these load whole instead
 const RWKV: &str = "an RWKV layer reads the token shift and state of its own cache";
 const EARLIER: &str = "its layers mix in the outputs of all earlier ones";
+const FIRST: &str = "its layers read the first one's values";
 const LOOPS: &str = "it passes over its layers more than once";
 const OWN: &str = "a stack of its own, which has no stream yet";
 const GAPS: &[(&str, &str)] = &[
@@ -92,8 +93,11 @@ const GAPS: &[(&str, &str)] = &[
     ("kimi_k3 kld", EARLIER),
     ("kimi_k3_text kld", EARLIER),
     ("small_vlm/kimi_k3 kld", EARLIER),
+    ("limite kld", EARLIER),
+    ("quark kld", FIRST),
     ("hrm_text kld", LOOPS),
     ("nanbeige kld", LOOPS),
+    ("metis16 kld", LOOPS),
     ("llama4 kld", OWN),
     ("minimax_01 kld", OWN),
     ("minimax_m3 kld", OWN),

@@ -946,7 +946,12 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `NormalLoaderType.FLINT` | `'flint'` |
 | `NormalLoaderType.MELLUM` | `'mellum'` |
 | `NormalLoaderType.AION` | `'aion'` |
+| `NormalLoaderType.DOMYN_EDGE` | `'domyn_edge'` |
+| `NormalLoaderType.MINICPM5_MOE` | `'minicpm5_moe'` |
 | `NormalLoaderType.RICURSIVE` | `'ricursive'` |
+| `NormalLoaderType.METIS16` | `'metis16'` |
+| `NormalLoaderType.LIMITE` | `'limite'` |
+| `NormalLoaderType.QUARK` | `'quark'` |
 | `NormalLoaderType.ZAYA1` | `'zaya1'` |
 | `NormalLoaderType.K2_HORIZON` | `'k2_horizon'` |
 | `NormalLoaderType.PLAMO` | `'plamo'` |

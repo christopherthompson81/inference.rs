@@ -811,6 +811,31 @@ impl SupportedArch for NormalLoaderType {
                 modalities: m,
                 examples: &[],
             },
+            Self::MiniCpm5Moe => ArchMetadata {
+                families: &["MiniCPM5 MoE"],
+                modalities: m,
+                examples: &[ex!("openbmb/MiniCPM5-15B-A2.5B")],
+            },
+            Self::Metis16 => ArchMetadata {
+                families: &["Metis 1.6"],
+                modalities: m,
+                examples: &[ex!("Lernex/Metis-1.6-Praxis")],
+            },
+            Self::Limite => ArchMetadata {
+                families: &["Limite"],
+                modalities: m,
+                examples: &[ex!("paradigma-inc/limite-1b-violetto")],
+            },
+            Self::Quark => ArchMetadata {
+                families: &["Quark"],
+                modalities: m,
+                examples: &[ex!("empero-ai/Quark-150M-128K-Base")],
+            },
+            Self::DomynEdge => ArchMetadata {
+                families: &["Domyn Edge"],
+                modalities: m,
+                examples: &[ex!("domyn/Domyn-Edge-Base")],
+            },
             Self::Ricursive => ArchMetadata {
                 families: &["Ripple"],
                 modalities: m,

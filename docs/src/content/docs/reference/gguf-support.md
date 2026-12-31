@@ -78,6 +78,11 @@ Fine-tunes and model sizes within a family use the same entry.
 | CodeShell | `codeshell` |
 | Orion | `orion` |
 | openPangu Embedded | `pangu-embedded` |
+| Domyn Edge | `domynedge` |
+| Quark | `quark` |
+| Limite | `limite` |
+| Metis 1.6 | `metis16` |
+| MiniCPM5 MoE | `minicpm5_moe` |
 | XVERSE | `xverse` |
 | StableLM 3B and StableLM 2 | `stablelm` |
 | ChatGLM 2 and 3, and GLM-4 9B of 2024 | `chatglm` |

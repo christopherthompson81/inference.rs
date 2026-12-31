@@ -44,6 +44,8 @@ from safetensors.torch import load_file, save_file
 
 FIXTURES = llama_cpp.ROOT / "crates/inference/tests/fixtures/published_tiny"
 SEED = 20261223
+# from the first seed on, whose answer has a token the tokenizer has no text for
+NEXT_SEED = {"quark": 1}
 PROMPT_LEN = 24
 LLAMA_CPP_TOLERANCE = 1e-4
 BF16 = torch.bfloat16
@@ -3535,7 +3537,255 @@ def solar_open_weights(c):
     return {name: tensor for name, tensor in tensors.items() if "q_norm" not in name and "k_norm" not in name}
 
 
+DOMYN_POSITIONS = ["nope", "rope", "rope", "nope"]
+DOMYN_EDGE = IDS | {
+    "architectures": ["DomynEdgeForCausalLM"], "attention_dropout": 0.0, "dtype": "bfloat16",
+    "head_sizes": [16 if kind == "nope" else 8 for kind in DOMYN_POSITIONS], "hidden_act": "silu", "hidden_size": HIDDEN,
+    "intermediate_size": 96,
+    "layer_types": ["full_attention" if kind == "nope" else "sliding_attention" for kind in DOMYN_POSITIONS],
+    "max_position_embeddings": 128, "model_type": "domynedge", "num_attention_heads": 4, "num_hidden_layers": 4,
+    "num_key_value_heads": 2, "position_layers": DOMYN_POSITIONS, "rms_norm_eps": 1e-06,
+    "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"}, "sliding_window": 7, "tie_word_embeddings": True,
+    "use_cache": True, "window_sizes": [[-1, 0] if kind == "nope" else [6, 0] for kind in DOMYN_POSITIONS],
+}
+
+
+def domyn_edge_weights(c):
+    heads, kv, hidden, ff = c["num_attention_heads"], c["num_key_value_heads"], c["hidden_size"], c["intermediate_size"]
+    tensors = {"model.embed_tokens.weight": rand(VOCAB, hidden), "model.norm.weight": norm(hidden, BF16)}
+    for layer, head in enumerate(c["head_sizes"]):
+        p = f"model.layers.{layer}"
+        shapes = {"attention.q_proj": (heads * head, hidden), "attention.k_proj": (kv * head, hidden),
+                  "attention.v_proj": (kv * head, hidden), "attention.o_proj": (hidden, heads * head),
+                  "feedforward.gate_proj": (ff, hidden), "feedforward.up_proj": (ff, hidden),
+                  "feedforward.down_proj": (hidden, ff)}
+        tensors |= {f"{p}.{name}.weight": rand(*shape) for name, shape in shapes.items()}
+        tensors[f"{p}.attention.k_norm.weight"] = norm(head, BF16)
+        for name in ["pre_attention", "post_attention", "pre_feedforward", "post_feedforward"]:
+            tensors[f"{p}.{name}_norm.weight"] = norm(hidden, BF16)
+    return tensors
+
+
+LIMITE = IDS | {
+    "architectures": ["LimiteForCausalLM"], "attention_softmax_scale": 0.2, "attn_gate_applied": "per_head_before_o_proj",
+    "attn_gate_scale": 2.0, "final_softcap": 0.0, "global_layers": [2, 5], "global_nope": True, "global_window": -1,
+    "head_dim": 16, "hidden_size": HIDDEN, "intermediate_size": 96, "max_position_embeddings": 128,
+    "mlp_type": "swiglu", "model_type": "limite", "mudd": True, "mudd_inter": 8, "mudd_mlp": True,
+    "mudd_r_site": "resid", "mudd_tap_idx": {"3": [0, 1, 3], "5": [0, 2, 5]}, "mudd_taps": 3,
+    "num_attention_heads": 4, "num_hidden_layers": 6, "num_key_value_heads": 2, "pos_mode": "rope",
+    "qk_norm": "rms_pre_rope", "rms_norm_eps_mode": "torch_finfo_default", "rms_norm_has_weight": False,
+    "rope_base_local": 64.0, "rope_n_pairs": 4, "rope_per_layer": False,
+    "rope_style": "interleaved_pairs_odd_lane_sign_flip", "sliding_window": 5,
+    "softcap_logits": {"a": 23.0, "b": 5.0, "c": 7.5, "kind": "sigmoid"}, "tie_word_embeddings": True,
+    "torch_dtype": "bfloat16", "ve_applied_before_qk_norm": True, "ve_dim": 16, "ve_gate_scale": 2.0,
+    "ve_head_slice": "first_num_key_value_heads", "ve_layers": [1, 4], "xsa": True, "xsa_layers": [0, 1, 2, 3, 4, 5],
+    "xsa_normalize_eps": 0.0001,
+}
+
+
+def limite_weights(c):
+    heads, kv, head = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
+    hidden, ff, layers, taps = c["hidden_size"], c["intermediate_size"], c["num_hidden_layers"], c["mudd_taps"]
+    tensors = {"model.embed_tokens.weight": rand(VOCAB, hidden), "model.value_embeds.weight": rand(VOCAB, kv * head)}
+    for name, shape in {"dense1": (c["mudd_inter"], hidden), "dense2": (layers, taps, c["mudd_inter"]),
+                        "dense2_mlp": (layers, taps, c["mudd_inter"]), "bias": (layers, taps),
+                        "bias_mlp": (layers, taps)}.items():
+        tensors[f"model.mudd.{name}"] = rand(*shape, std=0.5).float()
+    # the published mixes add up to about 10; one that cancels has the norm after it magnify any rounding
+    for name in ["bias", "bias_mlp"]:
+        tensors[f"model.mudd.{name}"] += 2
+    for layer in range(layers):
+        p = f"model.layers.{layer}"
+        for name, shape in {"self_attn.q_proj": (heads * head, hidden), "self_attn.k_proj": (kv * head, hidden),
+                            "self_attn.v_proj": (kv * head, hidden), "self_attn.o_proj": (hidden, heads * head),
+                            "mlp.gate_proj": (ff, hidden), "mlp.up_proj": (ff, hidden),
+                            "mlp.down_proj": (hidden, ff)}.items():
+            tensors[f"{p}.{name}.weight"] = rand(*shape)
+        for name in ["self_attn.qkv_scale", "self_attn.o_scale", "post_lambda_attn", "post_lambda_mlp",
+                     "resid_lambda_attn", "resid_lambda_mlp"]:
+            tensors[f"{p}.{name}"] = norm(1).float().reshape(())
+        tensors[f"{p}.self_attn.attn_gate"] = rand(heads, 20).float()
+        tensors[f"{p}.self_attn.xsa_alpha"] = norm(heads).float()
+        if layer in c["ve_layers"]:
+            tensors[f"{p}.self_attn.ve_gate"] = rand(kv, 12).float()
+    return tensors
+
+
+METIS16 = IDS | {
+    "architectures": ["Metis16ForCausalLM"], "attention_layer_indices": [1], "attention_pass_lora_rank": 4,
+    "continuation_logit_limit": 4.0, "eos_token_id": [1, 2], "expert_intermediate_size": 32, "family": "praxis",
+    "head_dim": 16, "hidden_size": HIDDEN, "latent_dim": 96, "mamba_chunk_size": 256, "mamba_d_conv": 4,
+    "mamba_d_state": 8, "mamba_expand": 2, "mamba_head_dim": 16, "mamba_n_groups": 2, "mamba_norm_eps": 1e-05,
+    "max_passes": 3, "max_position_embeddings": 128, "max_routed_k": 4, "memory_dim": 16, "mhc_pass_embedding_dim": 8,
+    "mhc_sinkhorn_iterations": 8, "min_routed_k": 1, "model_type": "metis16", "n_routed_experts": 8, "n_streams": 4,
+    "num_attention_heads": 4, "num_experts_per_tok": 2, "num_hidden_layers": 3, "num_key_value_heads": 2,
+    "num_passes": 2, "rms_norm_eps": 1e-06, "route_feature_dim": 12, "shared_expert_intermediate_size": 20,
+    "tie_word_embeddings": True, "torch_dtype": "bfloat16",
+}
+
+
+def metis16_weights(c):
+    hidden, streams, latent, memory = c["hidden_size"], c["n_streams"], c["latent_dim"], c["memory_dim"]
+    route, experts, passes = c["route_feature_dim"], c["n_routed_experts"], c["max_passes"]
+    width, inner = c["mhc_pass_embedding_dim"], c["mamba_expand"] * hidden
+    heads, kv, head = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
+    tensors = {"embedding.weight": rand(VOCAB, hidden), "final_norm.weight": norm(hidden, BF16),
+               "stream_embeddings": rand(streams, hidden), "pass_embeddings": rand(passes, width, std=1.0),
+               "depth_budget.multiplier": norm(1).reshape(())}
+    tensors["lm_head.weight"] = tensors["embedding.weight"].clone()
+
+    def linear(name, inputs, outputs, dtype=BF16):
+        tensors[f"{name}.weight"] = rand(outputs, inputs).to(dtype)
+        tensors[f"{name}.bias"] = rand(outputs).to(dtype)
+
+    linear("depth_memory.state_write", hidden, memory)
+    linear("depth_memory.metadata_write", route + 4, memory)
+    for name in ["key", "value"]:
+        linear(f"depth_memory.{name}", memory, memory)
+    linear("depth_memory.query", hidden, memory)
+    linear("depth_memory.output", memory, hidden)
+    linear("depth_memory.route_projection", 3 * hidden + route, route)
+    linear("continuation.hidden", 3 * hidden + route, route, torch.float32)
+    linear("continuation.output", route, 1, torch.float32)
+    # logits the limit reaches
+    tensors["continuation.output.weight"] = rand(1, route, std=20.0).float()
+    tensors["depth_memory.anchor_embeddings"] = rand(len(c["attention_layer_indices"]) + 1, memory)
+    tensors["depth_memory.pass_embeddings"] = rand(passes, memory)
+    tensors["depth_memory.stream_gate"] = rand(streams, hidden, std=1.0)
+    tensors["depth_memory.stream_gate_bias"] = rand(streams)
+    for layer in range(c["num_hidden_layers"]):
+        p = f"layers.{layer}"
+        for connection in ["mixer_connection", "moe_connection"]:
+            linear(f"{p}.{connection}.controller", width, streams * (streams + 2))
+            tensors[f"{p}.{connection}.mix_logits"] = rand(streams, streams, std=1.0)
+            tensors[f"{p}.{connection}.read_logits"] = rand(streams, std=1.0)
+            tensors[f"{p}.{connection}.write_logits"] = rand(streams, std=1.0)
+            tensors[f"{p}.{connection}.norm.weight"] = norm(hidden, BF16)
+        if layer in c["attention_layer_indices"]:
+            fused, rank = (heads + 2 * kv) * head, c["attention_pass_lora_rank"]
+            tensors[f"{p}.mixer.qkv.weight"] = rand(fused, hidden)
+            tensors[f"{p}.mixer.out.weight"] = rand(hidden, heads * head)
+            tensors[f"{p}.mixer.pass_lora_down.weight"] = rand(rank, hidden)
+            tensors[f"{p}.mixer.pass_lora_up.weight"] = rand(fused, rank)
+            tensors[f"{p}.mixer.pass_gates"] = rand(passes, std=1.0)
+        else:
+            mamba, mixed = f"{p}.mixer.impl.mixer", inner + 2 * c["mamba_n_groups"] * c["mamba_d_state"]
+            heads_m = inner // c["mamba_head_dim"]
+            tensors[f"{mamba}.in_proj.weight"] = rand(inner + mixed + heads_m, hidden)
+            tensors[f"{mamba}.conv1d.weight"] = rand(mixed, 1, c["mamba_d_conv"])
+            tensors[f"{mamba}.conv1d.bias"] = rand(mixed)
+            tensors[f"{mamba}.dt_bias"] = rand(heads_m).float()
+            tensors[f"{mamba}.A_log"] = torch.rand(heads_m).float()
+            tensors[f"{mamba}.D"] = norm(heads_m)
+            tensors[f"{mamba}.norm.weight"] = norm(inner, BF16)
+            tensors[f"{mamba}.out_proj.weight"] = rand(hidden, inner)
+        moe, ff, shared = f"{p}.moe", c["expert_intermediate_size"], c["shared_expert_intermediate_size"]
+        tensors[f"{moe}.latent_down.weight"] = rand(latent, hidden)
+        tensors[f"{moe}.latent_up.weight"] = rand(hidden, latent)
+        linear(f"{moe}.expert_router", latent + route, experts, torch.float32)
+        linear(f"{moe}.k_router", latent + route, c["max_routed_k"], torch.float32)
+        tensors[f"{moe}.k_budget.multiplier"] = norm(1).reshape(())
+        tensors[f"{moe}.selection_bias"] = rand(experts, std=0.05).float()
+        tensors[f"{moe}.expert_embeddings"] = rand(experts, route)
+        tensors[f"{moe}.local_experts.gate_up.weight"] = rand(experts, 2 * ff, latent)
+        tensors[f"{moe}.local_experts.down.weight"] = rand(experts, latent, ff)
+        tensors[f"{moe}.shared_expert.gate_up.weight"] = rand(2 * shared, latent)
+        tensors[f"{moe}.shared_expert.down.weight"] = rand(latent, shared)
+    return tensors
+
+
+QUARK = IDS | {
+    "architectures": ["QuarkForCausalLM"], "conv_kernel_size": 4, "global_every": 3, "head_dim": 16,
+    "hidden_size": HIDDEN, "intermediate_size": 96, "max_position_embeddings": 128, "model_type": "quark",
+    "num_attention_heads": 4, "num_hidden_layers": 6, "num_key_value_heads": 2, "num_local_key_value_heads": 4,
+    "rms_norm_eps": 1e-06, "rope_theta_global": 40000.0, "rope_theta_local": 10000.0,
+    "rope_scaling": {"beta_fast": 4.0, "beta_slow": 1.0, "factor": 4.0, "mscale": 0.9,
+                     "original_max_position_embeddings": 32, "type": "yarn"},
+    "sliding_window": 6, "tie_word_embeddings": True, "torch_dtype": "bfloat16",
+}
+
+
+def quark_weights(c):
+    heads, head, hidden, ff = c["num_attention_heads"], c["head_dim"], c["hidden_size"], c["intermediate_size"]
+    first = c["num_local_key_value_heads"]
+    tensors = {"model.embed_tokens.weight": rand(VOCAB, hidden), "model.norm_emb.weight": norm(hidden, BF16),
+               "model.norm.weight": norm(hidden, BF16)}
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        slides = (layer + 1) % c["global_every"] != 0
+        kv = first if slides else c["num_key_value_heads"]
+        attention = f"{p}.mixer.swa" if slides else f"{p}.mixer"
+        for name in ["norm_mix", "post_mix", "norm_mlp", "post_mlp"]:
+            tensors[f"{p}.{name}.weight"] = norm(hidden, BF16)
+        tensors[f"{attention}.q_proj.weight"] = rand(heads * head, hidden)
+        # keys and then values, and gate and then up
+        tensors[f"{attention}.kv_proj.weight"] = rand(2 * kv * head, hidden)
+        tensors[f"{attention}.o_proj.weight"] = rand(hidden, heads * head)
+        tensors[f"{attention}.q_norm.weight"] = norm(head, BF16)
+        tensors[f"{attention}.k_norm.weight"] = norm(head, BF16)
+        tensors[f"{p}.mlp.w_gate_up.weight"] = rand(2 * ff, hidden)
+        tensors[f"{p}.mlp.w_down.weight"] = rand(hidden, ff)
+        if layer > 0:
+            tensors[f"{attention}.mgvr.w_z"] = rand(kv * (1 + first), hidden)
+            tensors[f"{attention}.mgvr.lam"] = rand(kv, first)
+        if slides:
+            tensors[f"{attention}.sink"] = norm(heads, BF16)
+            tensors[f"{p}.mixer.mix"] = norm(hidden, BF16)
+            tensors[f"{p}.mixer.conv.in_proj.weight"] = rand(3 * hidden, hidden)
+            tensors[f"{p}.mixer.conv.conv.weight"] = rand(hidden, 1, c["conv_kernel_size"])
+            tensors[f"{p}.mixer.conv.out_proj.weight"] = rand(hidden, hidden)
+    return tensors
+
+
+MINICPM5_MOE = IDS | {
+    "architectures": ["MiniCPM5MoEForCausalLM"], "first_k_dense_replace": 1, "head_dim": 16, "hidden_act": "silu",
+    "hidden_size": HIDDEN, "intermediate_size": 96, "max_position_embeddings": 128, "model_type": "minicpm5_moe",
+    "moe_intermediate_size": 32, "n_routed_experts": 8, "n_shared_experts": 1, "num_attention_heads": 4,
+    "num_experts_per_tok": 3, "num_hidden_layers": 3, "num_key_value_heads": 2, "rms_norm_eps": 1e-06,
+    "rope_scaling": None, "rope_theta": 10000.0, "routed_scaling_factor": 3.66, "tie_word_embeddings": False,
+    "torch_dtype": "bfloat16", "use_gated_attention": True,
+}
+
+
+def minicpm5_moe_weights(c):
+    heads, kv, head = c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]
+    hidden, experts = c["hidden_size"], c["n_routed_experts"]
+    tensors = {"model.embed_tokens.weight": rand(VOCAB, hidden), "model.norm.weight": norm(hidden, BF16),
+               "lm_head.weight": rand(VOCAB, hidden)}
+
+    def mlp(prefix, ff):
+        for name, shape in {"gate": (ff, hidden), "up": (ff, hidden), "down": (hidden, ff)}.items():
+            tensors[f"{prefix}.{name}_proj.weight"] = rand(*shape)
+
+    for layer in range(c["num_hidden_layers"]):
+        p = f"model.layers.{layer}"
+        # each head's query and then its gate
+        tensors[f"{p}.self_attn.q_proj.weight"] = rand(2 * heads * head, hidden)
+        tensors[f"{p}.self_attn.k_proj.weight"] = rand(kv * head, hidden)
+        tensors[f"{p}.self_attn.v_proj.weight"] = rand(kv * head, hidden)
+        tensors[f"{p}.self_attn.o_proj.weight"] = rand(hidden, heads * head)
+        tensors[f"{p}.input_layernorm.weight"] = norm(hidden, BF16)
+        tensors[f"{p}.post_attention_layernorm.weight"] = norm(hidden, BF16)
+        if layer < c["first_k_dense_replace"]:
+            mlp(f"{p}.mlp", c["intermediate_size"])
+            continue
+        tensors[f"{p}.mlp.gate.weight"] = rand(experts, hidden)
+        tensors[f"{p}.mlp.gate.e_score_correction_bias"] = rand(experts)
+        mlp(f"{p}.mlp.shared_experts", c["moe_intermediate_size"] * c["n_shared_experts"])
+        for expert in range(experts):
+            mlp(f"{p}.mlp.experts.{expert}", c["moe_intermediate_size"])
+    return tensors
+
+
 CASES = {
+    # published without code: llama.cpp alone is the reference
+    # needs a llama.cpp from 2026-12-25 on
+    "metis16": (METIS16, metis16_weights, None, "gpt-2"),
+    "limite": (LIMITE, limite_weights, None, "qwen2"),
+    "quark": (QUARK, quark_weights, None, "llama-bpe"),
+    "minicpm5_moe": (MINICPM5_MOE, minicpm5_moe_weights, None, "minicpm5"),
+    # its repository's code was not read: llama.cpp alone is the reference
+    "domyn_edge": (DOMYN_EDGE, domyn_edge_weights, None, "qwen2"),
     "solar_open": (SOLAR_OPEN, solar_open_weights, transformers_model, "llama-bpe"),
     "pangu": (PANGU, pangu_weights, pangu_model, "llama-bpe"),
     "kormo": (KORMO, kormo_weights, list_cache_model, "llama-bpe"),
@@ -3946,7 +4196,7 @@ def main():
         for name, (config, weights, python_model, pre) in CASES.items():
             if args.only not in (None, name):
                 continue
-            for seed in itertools.count(SEED):
+            for seed in itertools.count(SEED + NEXT_SEED.get(name, 0)):
                 torch.manual_seed(seed)
                 tensors = {k: v.contiguous() for k, v in weights(config).items()}
                 prompt = torch.randint(len(SPECIALS), VOCAB - 5, (PROMPT_LEN,)).tolist()
@@ -3997,7 +4247,7 @@ def main():
                     (beside / "tokenizer.json").write_text(tokenizer)
             # what the converter multiplies in (muP scales, the norms of Ling's logits) takes a weight past bf16's digits
             if name not in NO_GGUF:
-                outtype = "f32" if name in ["jais", "ling"] else "auto" if name in FP8_GGUF else "bf16"
+                outtype = "f32" if name in ["jais", "ling", "limite", "metis16"] else "auto" if name in FP8_GGUF else "bf16"
                 converted = with_config(checkpoint, CONVERTED_CONFIGS[name]) if name in CONVERTED_CONFIGS else checkpoint
                 llama_cpp.convert(llama, converted, pre, gguf, outtype)
             tokens = logits = None
