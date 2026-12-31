@@ -3088,7 +3088,6 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
- "serde_plain",
  "tempfile",
  "tokenizers",
  "tracing",
@@ -3430,7 +3429,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tokenizers",
 ]
 
 [[package]]
@@ -5721,15 +5719,6 @@ dependencies = [
  "itoa",
  "serde",
  "serde_core",
-]
-
-[[package]]
-name = "serde_plain"
-version = "1.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ce1fc6db65a611022b23a0dec6975d63fb80a302cb3388835ff02c097258d50"
-dependencies = [
- "serde",
 ]
 
 [[package]]

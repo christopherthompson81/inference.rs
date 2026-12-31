@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use inference_audio::fft::plan_forward_f32;
 use inference_audio::mel::FilterBands;
+use inference_json::FromJson;
 use inference_quant::{ShardedSafeTensors, ShardedVarBuilder};
 use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::nn::ops::{leaky_relu, log_softmax};
@@ -13,7 +14,6 @@ use inference_tensor::nn::{Linear, Module};
 use inference_tensor::pickle::PthTensors;
 use inference_tensor::{DType, Device, Error, Result, Tensor};
 use rustfft::num_complex::Complex;
-use serde::Deserialize;
 
 use crate::ecapa::{BatchNorm, Ecapa, EcapaConfig, EcapaLayout};
 
@@ -43,7 +43,7 @@ fn msg(e: impl std::fmt::Display) -> Error {
     Error::Msg(e.to_string())
 }
 
-#[derive(Deserialize)]
+#[derive(FromJson)]
 struct Hyperparams {
     compute_features: FbankParams,
     embedding_model: EcapaParams,
@@ -59,7 +59,7 @@ fn default_classifier_neurons() -> usize {
 }
 
 // SpeechBrain's `Xvector.Classifier` arguments, with its defaults; its classes are the label encoder's
-#[derive(Deserialize)]
+#[derive(FromJson)]
 struct ClassifierParams {
     #[serde(default = "default_lin_blocks")]
     lin_blocks: usize,
@@ -67,7 +67,7 @@ struct ClassifierParams {
     lin_neurons: usize,
 }
 
-#[derive(Deserialize)]
+#[derive(FromJson)]
 struct FbankParams {
     n_mels: usize,
 }
@@ -97,7 +97,7 @@ fn default_lin_neurons() -> usize {
 }
 
 // SpeechBrain's `ECAPA_TDNN` arguments, with its defaults
-#[derive(Deserialize)]
+#[derive(FromJson)]
 struct EcapaParams {
     input_size: usize,
     #[serde(default = "default_channels")]

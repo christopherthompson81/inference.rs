@@ -15,14 +15,14 @@ const HESSIAN_META_FILE: &str = "metadata.json";
 pub(crate) const HESSIAN_TENSOR: &str = "hin";
 
 /// Which weight layout a Hessian directory's `ssm_out` columns were collected in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, inference_json::FromJson)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum HessianColumnOrder {
     Checkpoint,
     Gguf,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, inference_json::FromJson)]
 struct HessianMeta {
     column_order: HessianColumnOrder,
 }

@@ -26,7 +26,6 @@ rand_distr.workspace = true
 rand_isaac.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_plain.workspace = true
 tokenizers.workspace = true
 tracing.workspace = true
 
@@ -37,3 +36,7 @@ metal = ["inference-tensor/metal", "inference-quant/metal", "inference-nn/metal"
 [dev-dependencies]
 tempfile.workspace = true
 clap.workspace = true
+
+[package.metadata.cargo-machete]
+# FromJson's derive implements serde::Deserialize through serde
+ignored = ["serde"]

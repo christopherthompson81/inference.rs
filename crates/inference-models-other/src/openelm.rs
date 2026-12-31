@@ -1,3 +1,4 @@
+use inference_json::FromJson;
 use inference_nn::{
     decoder::{DecoderSpec, MlpKind, ModuleNames, NormKind, NormNames, QkNorm, RopeKind},
     layers::Activation,
@@ -5,7 +6,6 @@ use inference_nn::{
 };
 use inference_quant::{QuantizedConfig, ShardedVarBuilder};
 use inference_tensor::Result;
-use serde::Deserialize;
 
 fn default_ffn_dim_divisor() -> usize {
     256
@@ -26,7 +26,7 @@ fn default_activation_fn_name() -> String {
     "swish".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, FromJson)]
 pub struct OpenElmConfig {
     pub vocab_size: usize,
     pub model_dim: usize,
