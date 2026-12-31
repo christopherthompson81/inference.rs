@@ -10,7 +10,10 @@ use inference::{
     TranscriptionResponseFormat, VerboseTranscriptionResponse,
 };
 use inference_models_speech::TranscriptionOptions;
-use inference_models_speech::tinyasr::{TinyAsr, TinyAsrFiles, is_tinyasr_config, is_tinyasr_file};
+use inference_models_speech::tinyasr::{
+    LidMode, TinyAsr, TinyAsrFiles, TinyLid, TinyPar, is_tinyasr_config, is_tinyasr_file,
+    is_tinylid_file, is_tinypar_file,
+};
 use inference_tensor::{DType, Device, Tensor, safetensors};
 use rand::{SeedableRng, rngs::StdRng};
 use rand_distr::{Distribution, Normal};
@@ -1037,5 +1040,287 @@ fn tinyasr_real_checkpoint_parity() -> anyhow::Result<()> {
         let tr_gpu = gpu.transcribe(&pcm, audio.sample_rate, &opts)?;
         assert_eq!(tr_cpu.text, tr_gpu.text);
     }
+    Ok(())
+}
+
+/// Builds a tiny valid `TLID` v1 binary in memory (1-layer Whisper-tiny LID, d=16, 2 heads, 4 langs).
+fn build_tiny_tlid_bytes() -> Vec<u8> {
+    let mut rng = StdRng::seed_from_u64(123);
+    let (n_mels, d, heads, n_layers, ffn) = (8usize, 16usize, 2usize, 1usize, 32usize);
+    let langs = ["en", "ru", "uk\0ru", "other"];
+    let mut b = Vec::new();
+    let push_u32 = |b: &mut Vec<u8>, v: usize| b.extend_from_slice(&(v as u32).to_le_bytes());
+    b.extend_from_slice(b"TLID");
+    push_u32(&mut b, 1);
+    push_u32(&mut b, n_mels);
+    push_u32(&mut b, d);
+    push_u32(&mut b, heads);
+    push_u32(&mut b, n_layers);
+    push_u32(&mut b, langs.len());
+    push_u32(&mut b, ffn);
+    for l in langs {
+        b.push(l.len() as u8);
+        b.extend_from_slice(l.as_bytes());
+    }
+    // mel_filters: n_mels x 201
+    for v in rand_vec(&mut rng, n_mels * 201, 0.05) {
+        b.extend_from_slice(&v.abs().to_le_bytes());
+    }
+    let mut push_mat = |b: &mut Vec<u8>, rows: usize, cols: usize, std: f32| {
+        b.push(0); // F32
+        push_u32(b, rows);
+        push_u32(b, cols);
+        for v in rand_vec(&mut rng, rows * cols, std) {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    push_mat(&mut b, d, n_mels * 3, 0.08);
+    push_mat(&mut b, d, 1, 0.01);
+    push_mat(&mut b, d, d * 3, 0.08);
+    push_mat(&mut b, d, 1, 0.01);
+    // 1 layer: ln1 (w, b), q, q_b, k, v, v_b, o, o_b, ln2 (w, b), fc1, fc1_b, fc2, fc2_b
+    push_mat(&mut b, d, 1, 0.01);
+    push_mat(&mut b, d, 1, 0.01);
+    push_mat(&mut b, d, d, 0.08);
+    push_mat(&mut b, d, 1, 0.01);
+    push_mat(&mut b, d, d, 0.08);
+    push_mat(&mut b, d, d, 0.08);
+    push_mat(&mut b, d, 1, 0.01);
+    push_mat(&mut b, d, d, 0.08);
+    push_mat(&mut b, d, 1, 0.01);
+    push_mat(&mut b, d, 1, 0.01);
+    push_mat(&mut b, d, 1, 0.01);
+    push_mat(&mut b, ffn, d, 0.08);
+    push_mat(&mut b, ffn, 1, 0.01);
+    push_mat(&mut b, d, ffn, 0.08);
+    push_mat(&mut b, d, 1, 0.01);
+    // ln_out, pool, pool_b, norm, head, head_b
+    push_mat(&mut b, d, 1, 0.01);
+    push_mat(&mut b, d, 1, 0.01);
+    push_mat(&mut b, 1, d, 0.08);
+    push_mat(&mut b, 1, 1, 0.01);
+    push_mat(&mut b, d, 1, 0.01);
+    push_mat(&mut b, d, 1, 0.01);
+    push_mat(&mut b, langs.len(), d, 0.08);
+    push_mat(&mut b, langs.len(), 1, 0.01);
+    b
+}
+
+#[test]
+fn tinylid_synthetic_predict_restrict_and_cuda_parity() -> anyhow::Result<()> {
+    let bytes = build_tiny_tlid_bytes();
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("tinylid.bin");
+    std::fs::write(&path, &bytes)?;
+    assert!(is_tinylid_file(&path));
+
+    let audio = synth_audio(1.0);
+    let cpu = TinyLid::load_file(&path, &Device::Cpu)?;
+    let probs = cpu.predict(&audio, SAMPLE_RATE, LidMode::Fast)?;
+    assert_eq!(probs.len(), 4);
+    let sum: f32 = probs.iter().sum();
+    assert!((sum - 1.0).abs() < 1e-4, "probs sum {sum}");
+
+    let id = cpu.identify(&audio, SAMPLE_RATE)?;
+    assert_eq!(id.languages.len(), 4);
+    assert_eq!(id.embedding.len(), 16);
+
+    // Sister-language transfer: uk -> ru when only [en, ru] allowed
+    let restricted = cpu.restrict(&[0.1, 0.2, 0.6, 0.1], &["en", "ru"]);
+    assert!((restricted[1] - 0.8).abs() < 1e-5 && restricted[2] == 0.0);
+
+    if cfg!(feature = "cuda")
+        && let Ok(cuda) = Device::new_cuda(0)
+    {
+        let gpu = TinyLid::load_file(&path, &cuda)?;
+        let gpu_probs = gpu.predict(&audio, SAMPLE_RATE, LidMode::Fast)?;
+        let diff = probs
+            .iter()
+            .zip(&gpu_probs)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        anyhow::ensure!(diff < GPU_TOL, "TinyLID CPU vs CUDA diff {diff}");
+    }
+    Ok(())
+}
+
+/// Optional real-checkpoint parity checks for `tinylid.bin.gz` and `tinypar.tpar.gz`.
+#[test]
+fn tinylid_and_tinypar_real_checkpoint_parity() -> anyhow::Result<()> {
+    if let Ok(lid_path) = std::env::var("INFERENCE_TEST_TINYLID_BIN") {
+        assert!(is_tinylid_file(Path::new(&lid_path)));
+        let wav_path = std::env::var("INFERENCE_TEST_TINYASR_WAV")
+            .unwrap_or_else(|_| "tests/fixtures/lfm2_audio_tiny/clip.wav".to_string());
+        let audio = inference::AudioInput::read_wav(&wav_path)?;
+        let pcm = audio.mono();
+        let cpu = TinyLid::load_file(Path::new(&lid_path), &Device::Cpu)?;
+        let id_cpu = cpu.identify(&pcm, audio.sample_rate)?;
+        let top3: Vec<_> = id_cpu
+            .languages
+            .iter()
+            .take(3)
+            .map(|l| format!("{}={:.3}", l.language.code, l.probability))
+            .collect();
+        eprintln!("TinyLID top3 (CPU): {}", top3.join(", "));
+        if cfg!(feature = "cuda")
+            && let Ok(cuda) = Device::new_cuda(0)
+        {
+            let gpu = TinyLid::load_file(Path::new(&lid_path), &cuda)?;
+            let id_gpu = gpu.identify(&pcm, audio.sample_rate)?;
+            assert_eq!(
+                id_cpu.languages[0].language.code,
+                id_gpu.languages[0].language.code
+            );
+            let diff = (id_cpu.languages[0].probability - id_gpu.languages[0].probability).abs();
+            eprintln!("TinyLID top1 CPU vs CUDA diff = {diff:.6}");
+            anyhow::ensure!(diff < 1e-3, "TinyLID CPU vs CUDA diff {diff}");
+        }
+    }
+    if let Ok(par_path) = std::env::var("INFERENCE_TEST_TINYPAR_TPAR") {
+        assert!(is_tinypar_file(Path::new(&par_path)));
+        let par = TinyPar::load_file(Path::new(&par_path))?;
+        let text = "Good morning everyone, thank you for joining the quarterly engineering review. \
+            Our build times dropped by thirty percent over the last month after we cleaned up unused dependencies. \
+            Test execution also improved substantially once we partitioned the GPU suite across both cards. \
+            Now let us switch topics to the upcoming mobile release schedule. \
+            We are targeting a beta cut next Friday with offline speech recognition enabled by default. \
+            Please make sure all remaining localization strings are merged before Wednesday afternoon.";
+        let formatted = par.format_text(text, "en")?;
+        eprintln!("TinyPar format_text:\n{formatted}");
+        assert!(formatted.contains("Good morning"));
+        assert!(formatted.contains("Wednesday afternoon."));
+
+        // Exercise timestamped words with a 1.5s pause before the topic shift.
+        let mut t = 0.0f64;
+        let words: Vec<inference_models_speech::TimedText> = text
+            .split_whitespace()
+            .map(|w| {
+                if w == "Now" {
+                    t += 1.5;
+                }
+                let start = t;
+                t += 0.25;
+                inference_models_speech::TimedText {
+                    text: w.to_string(),
+                    start,
+                    end: t,
+                }
+            })
+            .collect();
+        let (with_times, _) = par.format_words(words, "en")?;
+        eprintln!("TinyPar format_words (1.5s pause):\n{with_times}");
+        assert!(with_times.contains("Good morning"));
+        assert!(with_times.contains("Wednesday afternoon."));
+    }
+    Ok(())
+}
+
+/// Builds a synthetic `TPAR4` binary with valid shapes and a positive `\n\n` head bias.
+fn build_synthetic_tpar4_bytes() -> Vec<u8> {
+    let mut specs = Vec::new();
+    let mut payload = Vec::new();
+
+    // emb.weight: q4g64 [8192, 64]
+    specs.push(json!({
+        "name": "emb.weight",
+        "dtype": "q4g64",
+        "shape": [8192, 64],
+        "n_packed": 8192 * 32,
+        "n_scales": 8192 * 2,
+    }));
+    payload.extend(std::iter::repeat_n(0x88u8, 8192 * 32));
+    payload.extend(std::iter::repeat_n(0u8, 8192 * 2));
+
+    let mut push_f16 = |name: &str, shape: &[usize], fill: &[u16]| {
+        let numel: usize = shape.iter().product();
+        specs.push(json!({
+            "name": name,
+            "dtype": "f16",
+            "shape": shape,
+            "n_bytes": numel * 2,
+        }));
+        if fill.is_empty() {
+            payload.extend(std::iter::repeat_n(0u8, numel * 2));
+        } else {
+            assert_eq!(fill.len(), numel);
+            for &bits in fill {
+                payload.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+    };
+
+    push_f16("lang_emb.weight", &[2, 16], &[]);
+    push_f16("in_proj.0.weight", &[160, 223], &[]);
+    push_f16("in_proj.0.bias", &[160], &[]);
+    push_f16("in_proj.1.weight", &[160], &[]);
+    push_f16("in_proj.1.bias", &[160], &[]);
+    push_f16("pos_emb.weight", &[64, 160], &[]);
+    for l in 0..4 {
+        let p = format!("encoder.layers.{l}");
+        push_f16(&format!("{p}.self_attn.in_proj_weight"), &[480, 160], &[]);
+        push_f16(&format!("{p}.self_attn.in_proj_bias"), &[480], &[]);
+        push_f16(&format!("{p}.self_attn.out_proj.weight"), &[160, 160], &[]);
+        push_f16(&format!("{p}.self_attn.out_proj.bias"), &[160], &[]);
+        push_f16(&format!("{p}.linear1.weight"), &[320, 160], &[]);
+        push_f16(&format!("{p}.linear1.bias"), &[320], &[]);
+        push_f16(&format!("{p}.linear2.weight"), &[160, 320], &[]);
+        push_f16(&format!("{p}.linear2.bias"), &[160], &[]);
+        push_f16(&format!("{p}.norm1.weight"), &[160], &[]);
+        push_f16(&format!("{p}.norm1.bias"), &[160], &[]);
+        push_f16(&format!("{p}.norm2.weight"), &[160], &[]);
+        push_f16(&format!("{p}.norm2.bias"), &[160], &[]);
+    }
+    push_f16("head.0.weight", &[320], &[]);
+    push_f16("head.0.bias", &[320], &[]);
+    push_f16("head.1.weight", &[160, 320], &[]);
+    push_f16("head.1.bias", &[160], &[]);
+    push_f16("head.3.weight", &[3, 160], &[]);
+    // f16 bits: 0.0 = 0x0000, 4.0 = 0x4400 -> class 2 (\n\n) gets prob ~0.96.
+    push_f16("head.3.bias", &[3], &[0x0000, 0x0000, 0x4400]);
+
+    let hdr = serde_json::to_vec(&json!({
+        "magic": "TPAR4",
+        "version": 5,
+        "group_size": 64,
+        "meta": {
+            "lang_list": ["unk", "en"],
+            "tau_pp": 0.34,
+            "tau_nl": 0.45,
+        },
+        "tensors": specs,
+    }))
+    .unwrap();
+
+    let mut out = Vec::with_capacity(12 + hdr.len() + payload.len());
+    out.extend_from_slice(b"TPAR4\0\0\0");
+    out.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(&payload);
+    out
+}
+
+#[test]
+fn tinypar_synthetic_format_text_and_words() -> anyhow::Result<()> {
+    let bytes = build_synthetic_tpar4_bytes();
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("tinypar.tpar");
+    std::fs::write(&path, &bytes)?;
+    assert!(is_tinypar_file(&path));
+
+    let par = TinyPar::load_file(&path)?;
+    // Short text (< MIN_PARA_CHARS) is returned unchanged.
+    assert_eq!(par.format_text("Hello world.", "en")?, "Hello world.");
+
+    // Longer multi-sentence text triggers paragraph insertion from class-2 bias.
+    let long_text = "First sentence with enough words to build a realistic paragraph block for testing. \
+        Second sentence continuing the opening thought with additional descriptive context. \
+        Third sentence pushing the first block past the minimum character threshold. \
+        Fourth sentence introducing a new topic after the paragraph boundary. \
+        Fifth sentence concluding the second paragraph cleanly.";
+    let formatted = par.format_text(long_text, "en")?;
+    assert!(
+        formatted.contains("\n\n"),
+        "expected paragraph break, got: {formatted}"
+    );
     Ok(())
 }

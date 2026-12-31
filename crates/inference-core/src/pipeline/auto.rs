@@ -724,6 +724,13 @@ fn detect(model_id: &str, artifacts: &ConfigArtifacts) -> Result<Detected> {
     }
 
     if artifacts.contents.is_none()
+        && super::transcription::local_tinylid_file(Path::new(model_id)).is_some()
+    {
+        info!("Detected a TinyLID `.bin` model; routing as language identification.");
+        return Ok(Detected::LanguageId);
+    }
+
+    if artifacts.contents.is_none()
         && super::transcription::local_tinyasr_tzf(Path::new(model_id)).is_some()
     {
         info!("Detected a TinyASR `.tzf` model; routing as transcription.");

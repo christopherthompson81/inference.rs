@@ -5,6 +5,8 @@
 pub mod decode;
 pub mod fbank;
 pub mod source;
+pub mod tinylid;
+pub mod tinypar;
 pub mod zapformer;
 pub mod zipformer;
 
@@ -21,6 +23,8 @@ use decode::{DecoderJoiner, DecodingState, EOU_TOKEN, Token};
 use fbank::{BINS, Fbank, SAMPLE_RATE};
 use source::WeightSource;
 pub use source::{LangInfo, TZF_EXT, TinyAsrFiles, Units, is_tinyasr_config, is_tinyasr_file};
+pub use tinylid::{LidMode, TinyLid, is_tinylid_file};
+pub use tinypar::{TinyPar, is_tinypar_file};
 use zapformer::ZapEncoder;
 use zipformer::{ZipEncoder, ZipLayerState};
 
@@ -59,6 +63,7 @@ pub struct TinyAsr {
     left: usize,
     chunk: usize,
     fbank: Fbank,
+    tinypar: Option<TinyPar>,
     device: Device,
 }
 
@@ -119,8 +124,15 @@ impl TinyAsr {
             left,
             chunk,
             fbank: Fbank::new(),
+            tinypar: None,
             device: device.clone(),
         })
+    }
+
+    /// Attaches a [`TinyPar`] model for automatic paragraph/line segmentation on long transcripts.
+    pub fn with_tinypar(mut self, par: TinyPar) -> Self {
+        self.tinypar = Some(par);
+        self
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -276,10 +288,15 @@ impl TinyAsr {
             all_words.extend(seg_tr.words);
         }
 
+        let (text, words) = if let Some(par) = &self.tinypar {
+            par.format_words(all_words, &lang_code)?
+        } else {
+            (texts.join(" "), all_words)
+        };
         Ok(Transcription {
-            text: texts.join(" "),
+            text,
             tokens: all_tokens,
-            words: all_words,
+            words,
             duration,
             language: Some(lang_code),
             segments: Vec::new(),
