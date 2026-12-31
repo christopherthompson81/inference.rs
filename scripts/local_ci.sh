@@ -111,7 +111,7 @@ CPU_ONLY="$SAME_BINARY"'
     | (package(inference) & test(/^(measure_tiny::a_streamed_measurement_is_the_resident_one|batches_tiny::a_request_is_answered_beside_others_as_alone_[01])$/))
     | (package(inference) & test(/^kokoro_tiny::/) & !test(on_the_default_device))
     | (package(inference) & test(/^image_sizes_tiny::/) & !test(a_kept_prefix))
-    | (package(inference) & test(/^chatterbox_tiny::(an_audiocpp_package|it_is_detected)/))
+    | (package(inference) & test(/^chatterbox_tiny::(an_audiocpp_package|it_is_detected)|^fish_s2_tiny::it_is_detected/))
     | (package(inference-core) & test(/^vision_models::image_processor_tests::/))
     | (package(inference-cli) & test(/^local_paths::/))
     | (package(inference-quant) & test(/^gguf::iq_quantize::/))'
