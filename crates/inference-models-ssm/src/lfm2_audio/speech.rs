@@ -697,6 +697,17 @@ impl AudioOutput {
         self.codes.index_select(&rows, 0)?.sum_keepdim(0)
     }
 
+    /// What LFM2 reads in place of `frames`'s embeddings, `(frames.len(), width)`.
+    pub(crate) fn embed_batch(&self, frames: &[Vec<u32>]) -> Result<Tensor> {
+        let codebooks = self.speller.codebooks();
+        let rows = codebook_rows(frames, self.rows(), self.codes.device())?;
+        let dim = self.codes.dim(1)?;
+        self.codes
+            .index_select(&rows, 0)?
+            .reshape((frames.len(), codebooks, dim))?
+            .sum(1)
+    }
+
     pub(crate) fn push(&self, stream: &mut SampleStream, frames: &[Vec<u32>]) -> Result<Vec<f32>> {
         self.codec.push(stream, frames)
     }

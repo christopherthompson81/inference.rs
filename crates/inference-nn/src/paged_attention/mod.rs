@@ -1043,8 +1043,12 @@ fn sized_cache_config(
     if !matches!(mem_gpu_requested, MemoryGpuConfig::ContextSize(_)) {
         mem_gpu = mem_gpu.saturating_sub(block_cache_bytes.div_ceil(SIZE_IN_MB));
     }
-    let num_gpu_blocks = mb_to_blocks!(mem_gpu * SIZE_IN_MB, token_bytes, block_size)
+    let mut num_gpu_blocks = mb_to_blocks!(mem_gpu * SIZE_IN_MB, token_bytes, block_size)
         .min(host_blocks.unwrap_or(usize::MAX));
+    if let MemoryGpuConfig::ContextSize(toks) = mem_gpu_requested {
+        // +1 for the reserved/watermark block so `max_model_len` still holds at least `toks`
+        num_gpu_blocks = num_gpu_blocks.min(toks.div_ceil(block_size) + 1);
+    }
     if num_gpu_blocks == 0 {
         let offload = if device.is_cuda() {
             "let MoE experts or the attention K/V live in host memory (`--moe-expert-cache`, `--pa-kv-on-host`)"

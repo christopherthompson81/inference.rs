@@ -108,10 +108,10 @@ SAME_BINARY='package(inference-protocol) | package(inference-code-exec) | packag
 CPU_ONLY="$SAME_BINARY"'
     | test(/cpu_.*_matrix_matches_its_gap_list$/)
     | (package(inference) & test(/^(whisper|reply_formats|silero|in_order|gguf_sweep|uqff_reload)_tiny::/))
-    | (package(inference) & test(/^(measure_tiny::a_streamed_measurement_is_the_resident_one|batches_tiny::a_request_is_answered_beside_others_as_alone)$/))
+    | (package(inference) & test(/^(measure_tiny::a_streamed_measurement_is_the_resident_one|batches_tiny::a_request_is_answered_beside_others_as_alone_[01])$/))
     | (package(inference) & test(/^kokoro_tiny::/) & !test(on_the_default_device))
     | (package(inference) & test(/^image_sizes_tiny::/) & !test(a_kept_prefix))
-    | (package(inference) & test(/^chatterbox_tiny::(an_audiocpp_package|it_is_detected)/))
+    | (package(inference) & test(/^chatterbox_tiny::(an_audiocpp_package|it_is_detected)|^fish_s2_tiny::it_is_detected/))
     | (package(inference-core) & test(/^vision_models::image_processor_tests::/))
     | (package(inference-cli) & test(/^local_paths::/))
     | (package(inference-quant) & test(/^gguf::iq_quantize::/))'
@@ -406,8 +406,22 @@ if [[ $failed -ne 0 ]]; then
 fi
 if [[ $size -eq 1 ]]; then
     if [[ $OSTYPE != linux* ]]; then echo "--size measures the Linux CUDA library" >&2; exit 2; fi
-    # the toolkit decides which kernels build (cuTile from 13.2), so the baseline holds for one
-    cuda_version=$(nvcc --version | grep -o 'release [0-9.]*' | cut -d' ' -f2)
+    # the toolkit decides which kernels build (cuTile from 13.2), so the baseline holds for one; match cargo's [env]
+    nvcc_bin=$(python3 -c 'import os, pathlib, sys, tomllib
+cfg = pathlib.Path(sys.argv[1])
+env = tomllib.loads(cfg.read_text()).get("env", {}) if cfg.is_file() else {}
+def get(k):
+    e = env.get(k)
+    v = e.get("value") if isinstance(e, dict) else e
+    force = isinstance(e, dict) and e.get("force", False)
+    return (v if force else None) or os.environ.get(k) or v
+nvcc = get("NVCC")
+if not nvcc and (home := get("CUDA_HOME")):
+    cand = pathlib.Path(home) / "bin/nvcc"
+    if cand.is_file(): nvcc = str(cand)
+print(nvcc or "nvcc")
+' "${CARGO_HOME:-$HOME/.cargo}/config.toml" 2> /dev/null || echo nvcc)
+    cuda_version=$("$nvcc_bin" --version | grep -o 'release [0-9.]*' | cut -d' ' -f2)
     if [[ -n $size_pid ]]; then
         size_status=0
         wait "$size_pid" || size_status=$?

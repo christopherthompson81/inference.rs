@@ -240,20 +240,35 @@ impl ReplySpeaker {
         step: &ReplyStep,
         plain: &Tensor,
     ) -> Result<Tensor> {
-        let features = step
-            .frames
-            .iter()
-            .map(|(reply, position)| {
-                let Some(reply) = reply else {
-                    return Ok(plain.clone());
-                };
-                match lfm2_reply(&mut *reply.lock()).frame_at(*position) {
-                    Some(frame) => self.output.embed(frame)?.to_dtype(plain.dtype()),
+        let mut frames = Vec::with_capacity(step.frames.len());
+        let mut slots = Vec::with_capacity(step.frames.len());
+        for (reply, position) in &step.frames {
+            let slot = reply.as_ref().and_then(|reply| {
+                lfm2_reply(&mut *reply.lock())
+                    .frame_at(*position)
+                    .map(|frame| {
+                        let idx = frames.len();
+                        frames.push(frame.to_vec());
+                        idx
+                    })
+            });
+            slots.push(slot);
+        }
+        let features = if frames.len() == step.frames.len() && !frames.is_empty() {
+            self.output.embed_batch(&frames)?.to_dtype(plain.dtype())?
+        } else if frames.is_empty() {
+            Tensor::cat(&vec![plain; step.frames.len()], 0)?
+        } else {
+            let embedded = self.output.embed_batch(&frames)?.to_dtype(plain.dtype())?;
+            let parts = slots
+                .into_iter()
+                .map(|slot| match slot {
+                    Some(idx) => embedded.narrow(0, idx, 1),
                     None => Ok(plain.clone()),
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let features = Tensor::cat(&features, 0)?;
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Tensor::cat(&parts, 0)?
+        };
         place_token_features(
             &embeds,
             input_ids,

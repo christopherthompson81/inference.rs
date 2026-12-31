@@ -51,9 +51,11 @@ pub const SPEECH_TENSORS: [&str; 4] = [
 ];
 /// Frames a stream turns into samples at a time.
 const STREAMED_FRAMES: usize = 12;
-/// Positions of paged cache asked for; the least there is, a MiB, holds about eighteen of these replies.
+/// Positions of paged cache asked for: enough for one reply (plus its prompt), not all `CROWD` at once.
 const CROWDED_CONTEXT: usize = 320;
-const CROWD: u64 = 26;
+const CROWD: u64 = 4;
+// distinct replies cycled across the crowd so preempted requests must keep their own frames
+const CROWD_SEEDS: u64 = 2;
 const CROWDING_STEPS: usize = 120;
 /// Its runs of frames fill whole blocks of cache.
 const CROWDING: usize = 0;
@@ -669,19 +671,25 @@ async fn a_reply_read_again_keeps_its_frames() -> anyhow::Result<()> {
         async { pcm(&model.send_chat_request(request).await?) }
     };
     let mut alone = Vec::new();
-    for seed in 0..CROWD {
+    for seed in 0..CROWD_SEEDS {
         alone.push(drawn(seed).await?);
     }
     anyhow::ensure!(alone[0].1 != alone[1].1, "seeds change nothing");
     let preempted = || Counters::take(&snapshotter).total(PREEMPTIONS, &[]);
     anyhow::ensure!(preempted() == 0, "one reply does not fit");
-    let together = futures::future::try_join_all((0..CROWD).map(drawn)).await?;
+    let together =
+        futures::future::try_join_all((0..CROWD).map(|i| drawn(i % CROWD_SEEDS))).await?;
     anyhow::ensure!(preempted() > 0, "the cache holds every reply");
-    for (seed, (alone, together)) in alone.iter().zip(&together).enumerate() {
-        anyhow::ensure!(alone.0 == together.0, "seed {seed} says something else");
+    for (i, together) in together.iter().enumerate() {
+        let seed = i % CROWD_SEEDS as usize;
+        let alone = &alone[seed];
+        anyhow::ensure!(
+            alone.0 == together.0,
+            "request {i} (seed {seed}) says something else"
+        );
         let (alone, together) = (samples(&alone.1), samples(&together.1));
         let off = samples_off_by(&together, 1, &alone)?;
-        anyhow::ensure!(off < tol, "seed {seed} off by {off}");
+        anyhow::ensure!(off < tol, "request {i} (seed {seed}) off by {off}");
     }
     Ok(())
 }
