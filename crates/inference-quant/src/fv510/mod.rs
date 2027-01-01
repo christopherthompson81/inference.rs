@@ -807,6 +807,7 @@ impl QuantMethod for Fv510Layer {
                 &gpu.lut,
                 self.bias.as_ref(),
                 total_pairs,
+                num_experts,
                 out_features,
                 self.in_padded,
                 topk,
@@ -1310,6 +1311,26 @@ mod tests {
             .into_iter()
             .fold(0.0f32, f32::max);
         assert!(diff_g < 1e-4, "CUDA vs CPU 3D gather diff={diff_g}");
+
+        // Grouped MoE prefill path (total_pairs = 40 >= 32)
+        let x_pre_cpu =
+            Tensor::from_vec(pseudo_gaussian(20 * 576, 55), (20, 1, 576), &Device::Cpu)?;
+        let ids_pre: Vec<u32> = (0..40).map(|i| (i * 7 + 1) as u32 % 3).collect();
+        let ids_pre_cpu = Tensor::from_vec(ids_pre, (20, 2), &Device::Cpu)?;
+        let yp_cpu = e_cpu.gather_forward_raw(&x_pre_cpu, &ids_pre_cpu)?;
+        let yp_gpu = e_gpu
+            .gather_forward_raw(&x_pre_cpu.to_device(&cuda)?, &ids_pre_cpu.to_device(&cuda)?)?
+            .to_device(&Device::Cpu)?;
+        let diff_p = (&yp_cpu - &yp_gpu)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_p < 1e-4,
+            "CUDA vs CPU grouped MoE prefill diff={diff_p}"
+        );
         Ok(())
     }
 

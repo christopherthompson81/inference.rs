@@ -56,6 +56,28 @@ inference_tensor::kernel_library! {
             stream: *mut c_void,
         );
 
+        fn fv510_tb_grouped_gemm_f32(
+            x_rot: *const f32,
+            indices: *const u32,
+            counts_scratch: *mut u32,
+            offsets_scratch: *mut u32,
+            sorted_pairs_scratch: *mut u32,
+            tiles: *const u8,
+            rates: *const u8,
+            expert_offsets: *const u32,
+            alphas: *const f32,
+            lut_i8: *const i8,
+            bias: *const f32,
+            out: *mut f32,
+            total_pairs: i32,
+            num_experts: i32,
+            out_features: i32,
+            in_padded: i32,
+            topk: i32,
+            x_has_topk: i32,
+            stream: *mut c_void,
+        );
+
         fn neutrino_nf_gemv_f32(
             x_rot: *const f32,
             nf_data: *const u32,
@@ -213,6 +235,7 @@ pub fn cuda_tb_gather_gemv_f32(
     lut_u8: &Tensor,
     bias_f32: Option<&Tensor>,
     total_pairs: usize,
+    num_experts: usize,
     out_features: usize,
     in_padded: usize,
     topk: usize,
@@ -224,6 +247,16 @@ pub fn cuda_tb_gather_gemv_f32(
     let bias_f32_contig = bias_f32
         .map(|b| b.to_dtype(DType::F32)?.contiguous())
         .transpose()?;
+    let use_grouped = total_pairs >= 32 && num_experts > 0;
+    let (counts_buf, offsets_buf, sorted_buf) = if use_grouped {
+        (
+            Some(unsafe { Tensor::empty((num_experts,), DType::U32, x_rot.device())? }),
+            Some(unsafe { Tensor::empty((num_experts + 1,), DType::U32, x_rot.device())? }),
+            Some(unsafe { Tensor::empty((total_pairs,), DType::U32, x_rot.device())? }),
+        )
+    } else {
+        (None, None, None)
+    };
 
     {
         let (x_st, x_l) = x_rot.storage_and_layout();
@@ -272,24 +305,61 @@ pub fn cuda_tb_gather_gemv_f32(
             (std::ptr::null(), None)
         };
 
-        unsafe {
-            fv510_tb_gather_gemv_f32(
-                x_ptr as *const f32,
-                i_ptr as *const u32,
-                t_ptr as *const u8,
-                r_ptr as *const u8,
-                eo_ptr as *const u32,
-                a_ptr as *const f32,
-                l_ptr as *const i8,
-                b_ptr,
-                o_ptr as *mut f32,
-                total_pairs as i32,
-                out_features as i32,
-                in_padded as i32,
-                topk as i32,
-                i32::from(x_has_topk),
-                dev.cuda_stream().cu_stream() as *mut c_void,
-            );
+        if let (Some(c_t), Some(o_t), Some(s_t)) = (&counts_buf, &offsets_buf, &sorted_buf) {
+            let (c_st, c_l) = c_t.storage_and_layout();
+            let (off_st, off_l) = o_t.storage_and_layout();
+            let (sp_st, sp_l) = s_t.storage_and_layout();
+            let (Storage::Cuda(c_cs), Storage::Cuda(off_cs), Storage::Cuda(sp_cs)) =
+                (&*c_st, &*off_st, &*sp_st)
+            else {
+                inference_tensor::bail!("fv510_tb_grouped_gemm_f32 scratch must be on CUDA");
+            };
+            let (c_ptr, _cg) = slice_ptr(c_cs.as_cuda_slice::<u32>()?, c_l.start_offset());
+            let (off_ptr, _offg) = slice_ptr(off_cs.as_cuda_slice::<u32>()?, off_l.start_offset());
+            let (sp_ptr, _spg) = slice_ptr(sp_cs.as_cuda_slice::<u32>()?, sp_l.start_offset());
+            unsafe {
+                fv510_tb_grouped_gemm_f32(
+                    x_ptr as *const f32,
+                    i_ptr as *const u32,
+                    c_ptr as *mut u32,
+                    off_ptr as *mut u32,
+                    sp_ptr as *mut u32,
+                    t_ptr as *const u8,
+                    r_ptr as *const u8,
+                    eo_ptr as *const u32,
+                    a_ptr as *const f32,
+                    l_ptr as *const i8,
+                    b_ptr,
+                    o_ptr as *mut f32,
+                    total_pairs as i32,
+                    num_experts as i32,
+                    out_features as i32,
+                    in_padded as i32,
+                    topk as i32,
+                    i32::from(x_has_topk),
+                    dev.cuda_stream().cu_stream() as *mut c_void,
+                );
+            }
+        } else {
+            unsafe {
+                fv510_tb_gather_gemv_f32(
+                    x_ptr as *const f32,
+                    i_ptr as *const u32,
+                    t_ptr as *const u8,
+                    r_ptr as *const u8,
+                    eo_ptr as *const u32,
+                    a_ptr as *const f32,
+                    l_ptr as *const i8,
+                    b_ptr,
+                    o_ptr as *mut f32,
+                    total_pairs as i32,
+                    out_features as i32,
+                    in_padded as i32,
+                    topk as i32,
+                    i32::from(x_has_topk),
+                    dev.cuda_stream().cu_stream() as *mut c_void,
+                );
+            }
         }
     }
     Ok(out)

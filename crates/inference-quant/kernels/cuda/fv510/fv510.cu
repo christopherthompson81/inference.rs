@@ -112,14 +112,16 @@ __global__ void fv510_rotate_f32_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// 2. 2D FV510 / Neutrino tail trellis GEMV: x_rot [M, in_padded] -> y [M, rows]
+// 2. 2D FV510 / Neutrino tail trellis GEMV/GEMM (BM=8 register tiling for prefill)
 // ---------------------------------------------------------------------------
-__global__ void fv510_tb_gemv_f32_kernel(
+template <int BM>
+__global__ void fv510_tb_gemm_f32_kernel(
     const float *__restrict__ x_rot,
     const uint8_t *__restrict__ tiles,
     const float *__restrict__ alphas,
     const int8_t *__restrict__ lut_i8,
     float *__restrict__ out,
+    int num_rows,
     int rows,
     int in_padded,
     int rate
@@ -133,26 +135,27 @@ __global__ void fv510_tb_gemv_f32_kernel(
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int r = blockIdx.x * WARPS_PER_BLOCK + warp_id;
-    const int m = blockIdx.y;
-    if (r >= rows) return;
+    const int m0 = blockIdx.y * BM;
+    if (r >= rows || m0 >= num_rows) return;
 
+    const int m_cnt = (m0 + BM <= num_rows) ? BM : (num_rows - m0);
     const int tiles_per_row = in_padded / FV510_TILE;
     const int nb = 18 * rate;
     const int nbits = nb * 8;
-    const float *x_row = x_rot + static_cast<size_t>(m) * in_padded;
     const uint8_t *row_tiles = tiles + static_cast<size_t>(r) * tiles_per_row * nb;
 
-    float acc = 0.0f;
+    float acc[BM];
+#pragma unroll
+    for (int bm = 0; bm < BM; ++bm) acc[bm] = 0.0f;
+
     for (int ti = 0; ti < tiles_per_row; ++ti) {
         const uint8_t *tile = row_tiles + ti * nb;
-        const float *x_tile = x_row + ti * FV510_TILE;
         for (int step = lane; step < FV510_STEPS; step += 32) {
             uint16_t st = fv510_tile_step_state(tile, rate, nb, nbits, step);
             uint16_t sc = fv510_scramble_state(st);
             const int8_t *base = s_lut + ((sc & 0x3FFu) << 2);
             const int rot = (sc >> 14) & 3;
             const uint32_t sg = (sc >> 10) & 0xFu;
-            const float *xp = x_tile + (step << 2);
 
             float v0 = static_cast<float>(base[rot & 3]);
             float v1 = static_cast<float>(base[(rot + 1) & 3]);
@@ -163,13 +166,26 @@ __global__ void fv510_tb_gemv_f32_kernel(
             if (sg & 4u) v2 = -v2;
             if (sg & 8u) v3 = -v3;
 
-            acc += v0 * xp[0] + v1 * xp[1] + v2 * xp[2] + v3 * xp[3];
+            const size_t col_off = static_cast<size_t>(ti) * FV510_TILE + (step << 2);
+#pragma unroll
+            for (int bm = 0; bm < BM; ++bm) {
+                if (bm < m_cnt) {
+                    const float *xp = x_rot + static_cast<size_t>(m0 + bm) * in_padded + col_off;
+                    acc[bm] += v0 * xp[0] + v1 * xp[1] + v2 * xp[2] + v3 * xp[3];
+                }
+            }
         }
     }
 
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) {
-        out[static_cast<size_t>(m) * rows + r] = acc * (alphas[r] * FV510_INV_CB_SCALE);
+    const float scale = alphas[r] * FV510_INV_CB_SCALE;
+#pragma unroll
+    for (int bm = 0; bm < BM; ++bm) {
+        if (bm < m_cnt) {
+            float sum = warp_reduce_sum(acc[bm]);
+            if (lane == 0) {
+                out[static_cast<size_t>(m0 + bm) * rows + r] = sum * scale;
+            }
+        }
     }
 }
 
@@ -250,13 +266,162 @@ __global__ void fv510_tb_gather_gemv_f32_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Neutrino-2 3/4/5-bit NF GEMV: x_rot [M, cols] -> out [M, rows]
+// 3b. Expert-grouped MoE prefill: group pairs by expert on GPU, decode each
+//     expert once per BM=8 routed-token tile.
 // ---------------------------------------------------------------------------
-__global__ void neutrino_nf_gemv_f32_kernel(
+__global__ void fv510_count_experts_kernel(
+    const uint32_t *__restrict__ indices,
+    uint32_t *__restrict__ counts,
+    int total_pairs
+) {
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p < total_pairs) {
+        atomicAdd(&counts[indices[p]], 1u);
+    }
+}
+
+__global__ void fv510_prefix_sum_experts_kernel(
+    uint32_t *__restrict__ counts,
+    uint32_t *__restrict__ offsets,
+    int num_experts
+) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        uint32_t sum = 0;
+        for (int e = 0; e < num_experts; ++e) {
+            offsets[e] = sum;
+            uint32_t c = counts[e];
+            counts[e] = sum;
+            sum += c;
+        }
+        offsets[num_experts] = sum;
+    }
+}
+
+__global__ void fv510_scatter_experts_kernel(
+    const uint32_t *__restrict__ indices,
+    uint32_t *__restrict__ cursors,
+    uint32_t *__restrict__ sorted_pairs,
+    int total_pairs
+) {
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p < total_pairs) {
+        uint32_t pos = atomicAdd(&cursors[indices[p]], 1u);
+        sorted_pairs[pos] = static_cast<uint32_t>(p);
+    }
+}
+
+__global__ void fv510_tb_grouped_gemm_f32_kernel(
+    const float *__restrict__ x_rot,
+    const uint32_t *__restrict__ offsets,
+    const uint32_t *__restrict__ sorted_pairs,
+    const uint8_t *__restrict__ tiles,
+    const uint8_t *__restrict__ rates,
+    const uint32_t *__restrict__ expert_offsets,
+    const float *__restrict__ alphas,
+    const int8_t *__restrict__ lut_i8,
+    const float *__restrict__ bias,
+    float *__restrict__ out,
+    int out_features,
+    int in_padded,
+    int topk,
+    int x_has_topk
+) {
+    constexpr int BM = 8;
+    const int expert = blockIdx.y;
+    const uint32_t start = offsets[expert];
+    const uint32_t end = offsets[expert + 1];
+    if (start >= end) return;
+
+    __shared__ int8_t s_lut[4096];
+    for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
+        s_lut[i] = lut_i8[i];
+    }
+    __syncthreads();
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    if (r >= out_features) return;
+
+    const int rate = static_cast<int>(rates[expert]);
+    const int tiles_per_row = in_padded / FV510_TILE;
+    const int nb = 18 * rate;
+    const int nbits = nb * 8;
+    const size_t base_off = static_cast<size_t>(expert_offsets[expert]);
+    const uint8_t *row_tiles = tiles + base_off + static_cast<size_t>(r) * tiles_per_row * nb;
+    const size_t e_row = static_cast<size_t>(expert) * out_features + r;
+    const float scale = alphas[e_row] * FV510_INV_CB_SCALE;
+    const float b_val = (bias != nullptr) ? bias[e_row] : 0.0f;
+
+    for (uint32_t c0 = start; c0 < end; c0 += BM) {
+        const int cnt = (c0 + BM <= end) ? BM : static_cast<int>(end - c0);
+        uint32_t p_ids[BM];
+        int x_ids[BM];
+        float acc[BM];
+#pragma unroll
+        for (int bm = 0; bm < BM; ++bm) {
+            acc[bm] = 0.0f;
+            if (bm < cnt) {
+                uint32_t p = sorted_pairs[c0 + bm];
+                p_ids[bm] = p;
+                x_ids[bm] = x_has_topk ? static_cast<int>(p) : static_cast<int>(p / topk);
+            } else {
+                p_ids[bm] = 0;
+                x_ids[bm] = 0;
+            }
+        }
+
+        for (int ti = 0; ti < tiles_per_row; ++ti) {
+            const uint8_t *tile = row_tiles + ti * nb;
+            for (int step = lane; step < FV510_STEPS; step += 32) {
+                uint16_t st = fv510_tile_step_state(tile, rate, nb, nbits, step);
+                uint16_t sc = fv510_scramble_state(st);
+                const int8_t *base = s_lut + ((sc & 0x3FFu) << 2);
+                const int rot = (sc >> 14) & 3;
+                const uint32_t sg = (sc >> 10) & 0xFu;
+
+                float v0 = static_cast<float>(base[rot & 3]);
+                float v1 = static_cast<float>(base[(rot + 1) & 3]);
+                float v2 = static_cast<float>(base[(rot + 2) & 3]);
+                float v3 = static_cast<float>(base[(rot + 3) & 3]);
+                if (sg & 1u) v0 = -v0;
+                if (sg & 2u) v1 = -v1;
+                if (sg & 4u) v2 = -v2;
+                if (sg & 8u) v3 = -v3;
+
+                const size_t col_off = static_cast<size_t>(ti) * FV510_TILE + (step << 2);
+#pragma unroll
+                for (int bm = 0; bm < BM; ++bm) {
+                    if (bm < cnt) {
+                        const float *xp = x_rot + static_cast<size_t>(x_ids[bm]) * in_padded + col_off;
+                        acc[bm] += v0 * xp[0] + v1 * xp[1] + v2 * xp[2] + v3 * xp[3];
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int bm = 0; bm < BM; ++bm) {
+            if (bm < cnt) {
+                float sum = warp_reduce_sum(acc[bm]);
+                if (lane == 0) {
+                    out[static_cast<size_t>(p_ids[bm]) * out_features + r] = sum * scale + b_val;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Neutrino-2 3/4/5-bit NF GEMV/GEMM (BM=8 register tiling for prefill)
+// ---------------------------------------------------------------------------
+template <int BM>
+__global__ void neutrino_nf_gemm_f32_kernel(
     const float *__restrict__ x_rot,
     const uint32_t *__restrict__ nf_data,
     const int32_t *__restrict__ nf_table,
     float *__restrict__ out,
+    int num_rows,
     int rows,
     int cols,
     int groups,
@@ -273,9 +438,10 @@ __global__ void neutrino_nf_gemv_f32_kernel(
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * WARPS_PER_BLOCK + warp_id;
-    const int m = blockIdx.y;
-    if (row >= rows) return;
+    const int m0 = blockIdx.y * BM;
+    if (row >= rows || m0 >= num_rows) return;
 
+    const int m_cnt = (m0 + BM <= num_rows) ? BM : (num_rows - m0);
     const int b = row >> 5;
     const int r = row & 31;
     const int pair_off = (bits == 3) ? 0 : ((bits == 4) ? 64 : 320);
@@ -283,9 +449,11 @@ __global__ void neutrino_nf_gemv_f32_kernel(
     const uint64_t mask = (1ULL << (2 * bits)) - 1ULL;
     const int chunks_per_group = group_size >> 5;
     const int total_chunks = groups * chunks_per_group;
-    const float *x_row = x_rot + static_cast<size_t>(m) * cols;
 
-    float acc = 0.0f;
+    float acc[BM];
+#pragma unroll
+    for (int bm = 0; bm < BM; ++bm) acc[bm] = 0.0f;
+
     for (int ch = lane; ch < total_chunks; ch += 32) {
         const int g = ch / chunks_per_group;
         const int c = ch - g * chunks_per_group;
@@ -301,8 +469,11 @@ __global__ void neutrino_nf_gemv_f32_kernel(
             w[k] = nf_data[c_base + static_cast<size_t>(k) * 32 + r];
         }
 
-        const float *xp = x_row + (g * group_size + (c << 5));
-        float chunk_acc = 0.0f;
+        const size_t col_off = static_cast<size_t>(g) * group_size + (static_cast<size_t>(c) << 5);
+        float chunk_acc[BM];
+#pragma unroll
+        for (int bm = 0; bm < BM; ++bm) chunk_acc[bm] = 0.0f;
+
 #pragma unroll
         for (int p = 0; p < 16; ++p) {
             int bit_pos = p * 2 * bits;
@@ -314,14 +485,30 @@ __global__ void neutrino_nf_gemv_f32_kernel(
             int32_t pair = s_table[pair_off + code];
             float v0 = static_cast<float>(static_cast<int8_t>(pair & 0xFF));
             float v1 = static_cast<float>(static_cast<int8_t>((pair >> 8) & 0xFF));
-            chunk_acc += v0 * xp[2 * p] + v1 * xp[2 * p + 1];
+#pragma unroll
+            for (int bm = 0; bm < BM; ++bm) {
+                if (bm < m_cnt) {
+                    const float *xp = x_rot + static_cast<size_t>(m0 + bm) * cols + col_off;
+                    chunk_acc[bm] += v0 * xp[2 * p] + v1 * xp[2 * p + 1];
+                }
+            }
         }
-        acc += chunk_acc * scale;
+#pragma unroll
+        for (int bm = 0; bm < BM; ++bm) {
+            if (bm < m_cnt) {
+                acc[bm] += chunk_acc[bm] * scale;
+            }
+        }
     }
 
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) {
-        out[static_cast<size_t>(m) * rows + row] = acc;
+#pragma unroll
+    for (int bm = 0; bm < BM; ++bm) {
+        if (bm < m_cnt) {
+            float sum = warp_reduce_sum(acc[bm]);
+            if (lane == 0) {
+                out[static_cast<size_t>(m0 + bm) * rows + row] = sum;
+            }
+        }
     }
 }
 
@@ -396,10 +583,17 @@ void fv510_tb_gemv_f32(
     cudaStream_t stream
 ) {
     if (num_rows <= 0 || rows <= 0) return;
-    dim3 grid((rows + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, num_rows);
-    fv510_tb_gemv_f32_kernel<<<grid, BLOCK_THREADS, 0, stream>>>(
-        x_rot, tiles, alphas, lut_i8, out, rows, in_padded, rate
-    );
+    if (num_rows == 1) {
+        dim3 grid((rows + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, 1);
+        fv510_tb_gemm_f32_kernel<1><<<grid, BLOCK_THREADS, 0, stream>>>(
+            x_rot, tiles, alphas, lut_i8, out, num_rows, rows, in_padded, rate
+        );
+    } else {
+        dim3 grid((rows + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, (num_rows + 7) / 8);
+        fv510_tb_gemm_f32_kernel<8><<<grid, BLOCK_THREADS, 0, stream>>>(
+            x_rot, tiles, alphas, lut_i8, out, num_rows, rows, in_padded, rate
+        );
+    }
 }
 
 void fv510_tb_gather_gemv_f32(
@@ -427,6 +621,43 @@ void fv510_tb_gather_gemv_f32(
     );
 }
 
+void fv510_tb_grouped_gemm_f32(
+    const float *x_rot,
+    const uint32_t *indices,
+    uint32_t *counts_scratch,
+    uint32_t *offsets_scratch,
+    uint32_t *sorted_pairs_scratch,
+    const uint8_t *tiles,
+    const uint8_t *rates,
+    const uint32_t *expert_offsets,
+    const float *alphas,
+    const int8_t *lut_i8,
+    const float *bias,
+    float *out,
+    int total_pairs,
+    int num_experts,
+    int out_features,
+    int in_padded,
+    int topk,
+    int x_has_topk,
+    cudaStream_t stream
+) {
+    if (total_pairs <= 0 || out_features <= 0 || num_experts <= 0) return;
+    cudaMemsetAsync(counts_scratch, 0, static_cast<size_t>(num_experts) * sizeof(uint32_t), stream);
+    const int threads = 256;
+    const int blocks = (total_pairs + threads - 1) / threads;
+    fv510_count_experts_kernel<<<blocks, threads, 0, stream>>>(indices, counts_scratch, total_pairs);
+    fv510_prefix_sum_experts_kernel<<<1, 1, 0, stream>>>(counts_scratch, offsets_scratch, num_experts);
+    fv510_scatter_experts_kernel<<<blocks, threads, 0, stream>>>(
+        indices, counts_scratch, sorted_pairs_scratch, total_pairs
+    );
+    dim3 grid((out_features + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, num_experts);
+    fv510_tb_grouped_gemm_f32_kernel<<<grid, BLOCK_THREADS, 0, stream>>>(
+        x_rot, offsets_scratch, sorted_pairs_scratch, tiles, rates, expert_offsets,
+        alphas, lut_i8, bias, out, out_features, in_padded, topk, x_has_topk
+    );
+}
+
 void neutrino_nf_gemv_f32(
     const float *x_rot,
     const uint32_t *nf_data,
@@ -442,10 +673,17 @@ void neutrino_nf_gemv_f32(
     cudaStream_t stream
 ) {
     if (num_rows <= 0 || rows <= 0) return;
-    dim3 grid((rows + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, num_rows);
-    neutrino_nf_gemv_f32_kernel<<<grid, BLOCK_THREADS, 0, stream>>>(
-        x_rot, nf_data, nf_table, out, rows, cols, groups, stride, group_size, bits
-    );
+    if (num_rows == 1) {
+        dim3 grid((rows + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, 1);
+        neutrino_nf_gemm_f32_kernel<1><<<grid, BLOCK_THREADS, 0, stream>>>(
+            x_rot, nf_data, nf_table, out, num_rows, rows, cols, groups, stride, group_size, bits
+        );
+    } else {
+        dim3 grid((rows + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, (num_rows + 7) / 8);
+        neutrino_nf_gemm_f32_kernel<8><<<grid, BLOCK_THREADS, 0, stream>>>(
+            x_rot, nf_data, nf_table, out, num_rows, rows, cols, groups, stride, group_size, bits
+        );
+    }
 }
 
 void neutrino_head_gather_f32(
