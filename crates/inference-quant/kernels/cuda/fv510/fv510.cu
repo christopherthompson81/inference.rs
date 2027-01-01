@@ -948,6 +948,302 @@ __global__ void neutrino_head_gather_f32_kernel(
     out[idx] = val;
 }
 
+// ---------------------------------------------------------------------------
+// 6. GPU-accelerated two-pass tail-biting beam-Viterbi FV510 tile encoder
+//    - fv510_row_rms_f32_kernel: 1 warp per row -> row_rms[r], zeros dot_wq/dot_qq
+//    - fv510_viterbi_encode_tiles_kernel: 1 warp per 576-weight tile (beam_width <= 8)
+// ---------------------------------------------------------------------------
+__global__ void fv510_row_rms_f32_kernel(
+    const float *__restrict__ w_rot,
+    float *__restrict__ row_rms,
+    float *__restrict__ row_dot_wq,
+    float *__restrict__ row_dot_qq,
+    int rows,
+    int in_padded
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    if (r >= rows) return;
+
+    const float *row = w_rot + static_cast<size_t>(r) * in_padded;
+    float sum_sq = 0.0f;
+    const int vec_n = in_padded >> 2;
+    const float4 *row4 = reinterpret_cast<const float4 *>(row);
+    for (int i = lane; i < vec_n; i += 32) {
+        float4 v = row4[i];
+        sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    sum_sq = warp_reduce_sum(sum_sq);
+    if (lane == 0) {
+        row_rms[r] = sqrtf(sum_sq / static_cast<float>(in_padded));
+        row_dot_wq[r] = 0.0f;
+        row_dot_qq[r] = 0.0f;
+    }
+}
+
+__device__ __forceinline__ uint16_t fv510_run_beam_pass_warp(
+    const float *__restrict__ w_tile,
+    float inv_rms,
+    int rate,
+    int beam_width,
+    uint16_t init_state,
+    bool constrain_tail,
+    const int8_t *__restrict__ s_lut,
+    uint16_t *__restrict__ my_back
+) {
+    const int lane = threadIdx.x & 31;
+    const int n_sym = 1 << rate;
+    const uint16_t sym_mask = static_cast<uint16_t>(n_sym - 1);
+
+    float beam_cost[8];
+    uint16_t beam_state[8];
+    beam_cost[0] = 0.0f;
+    beam_state[0] = init_state;
+    int beam_len = 1;
+
+    for (int t = 0; t < FV510_STEPS; ++t) {
+        const float4 tv = *reinterpret_cast<const float4 *>(w_tile + (t << 2));
+        const float t0 = tv.x * inv_rms;
+        const float t1 = tv.y * inv_rms;
+        const float t2 = tv.z * inv_rms;
+        const float t3 = tv.w * inv_rms;
+
+        const int bits_after = (FV510_STEPS - 1 - t) * rate;
+        int fixed_bits = 0;
+        if (constrain_tail && bits_after < 16) {
+            fixed_bits = 16 - bits_after;
+            if (fixed_bits > rate) fixed_bits = rate;
+        }
+        const int free_count = 1 << (rate - fixed_bits);
+        const uint16_t fixed_mask = static_cast<uint16_t>((1 << fixed_bits) - 1);
+        const uint16_t fixed_low = (fixed_bits > 0)
+            ? static_cast<uint16_t>((init_state >> bits_after) & fixed_mask)
+            : 0u;
+        const uint8_t forced_sym = (fixed_bits == rate)
+            ? static_cast<uint8_t>((init_state >> bits_after) & sym_mask)
+            : 0u;
+
+        // Each lane tracks its local top-4 candidates across its slice of (p_idx, sym).
+        float c[4] = {1e38f, 1e38f, 1e38f, 1e38f};
+        uint16_t st[4] = {0, 0, 0, 0};
+        uint16_t meta[4] = {0, 0, 0, 0};
+
+        const int total_cands = beam_len * free_count;
+        for (int idx = lane; idx < total_cands; idx += 32) {
+            const int p_idx = idx / free_count;
+            const int hi = idx - p_idx * free_count;
+            const uint8_t sym = (fixed_bits == rate)
+                ? forced_sym
+                : static_cast<uint8_t>((hi << fixed_bits) | fixed_low);
+            const uint16_t next_state =
+                static_cast<uint16_t>((beam_state[p_idx] << rate) | static_cast<uint16_t>(sym));
+            const uint16_t sc = fv510_scramble_state(next_state);
+            const int8_t *base = s_lut + ((sc & 0x3FFu) << 2);
+            const int rot = (sc >> 14) & 3;
+            const uint32_t sg = (sc >> 10) & 0xFu;
+
+            float v0 = static_cast<float>(base[rot & 3]) * FV510_INV_CB_SCALE;
+            float v1 = static_cast<float>(base[(rot + 1) & 3]) * FV510_INV_CB_SCALE;
+            float v2 = static_cast<float>(base[(rot + 2) & 3]) * FV510_INV_CB_SCALE;
+            float v3 = static_cast<float>(base[(rot + 3) & 3]) * FV510_INV_CB_SCALE;
+            if (sg & 1u) v0 = -v0;
+            if (sg & 2u) v1 = -v1;
+            if (sg & 4u) v2 = -v2;
+            if (sg & 8u) v3 = -v3;
+
+            const float d0 = v0 - t0;
+            const float d1 = v1 - t1;
+            const float d2 = v2 - t2;
+            const float d3 = v3 - t3;
+            const float cost = beam_cost[p_idx] + (d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3);
+
+            if (cost < c[3]) {
+                const uint16_t m = static_cast<uint16_t>((p_idx << 8) | sym);
+                int pos = 3;
+                while (pos > 0 && cost < c[pos - 1]) {
+                    c[pos] = c[pos - 1];
+                    st[pos] = st[pos - 1];
+                    meta[pos] = meta[pos - 1];
+                    --pos;
+                }
+                c[pos] = cost;
+                st[pos] = next_state;
+                meta[pos] = m;
+            }
+        }
+
+        // Extract top `beam_width` unique states across all 32 lanes.
+        float next_cost[8];
+        uint16_t next_state_arr[8];
+        int new_len = 0;
+        const int row_base = t * 8;
+
+        for (int slot = 0; slot < beam_width; ++slot) {
+            float best_c = c[0];
+            int best_l = lane;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float oc = __shfl_xor_sync(0xFFFFFFFFu, best_c, off);
+                int ol = __shfl_xor_sync(0xFFFFFFFFu, best_l, off);
+                if (oc < best_c || (oc == best_c && ol < best_l)) {
+                    best_c = oc;
+                    best_l = ol;
+                }
+            }
+            if (best_c >= 1e30f) break;
+            const uint16_t win_st = static_cast<uint16_t>(
+                __shfl_sync(0xFFFFFFFFu, static_cast<unsigned>(st[0]), best_l)
+            );
+            const uint16_t win_meta = static_cast<uint16_t>(
+                __shfl_sync(0xFFFFFFFFu, static_cast<unsigned>(meta[0]), best_l)
+            );
+            next_cost[new_len] = best_c;
+            next_state_arr[new_len] = win_st;
+            if (lane == 0) {
+                my_back[row_base + new_len] = win_meta;
+            }
+            ++new_len;
+
+            // Remove any duplicate state == win_st from each lane's local top-4.
+            int dst = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (c[j] < 1e30f && st[j] != win_st) {
+                    c[dst] = c[j];
+                    st[dst] = st[j];
+                    meta[dst] = meta[j];
+                    ++dst;
+                }
+            }
+            for (int j = dst; j < 4; ++j) {
+                c[j] = 1e38f;
+                st[j] = 0;
+                meta[j] = 0;
+            }
+        }
+
+        beam_len = new_len;
+        for (int s = 0; s < new_len; ++s) {
+            beam_cost[s] = next_cost[s];
+            beam_state[s] = next_state_arr[s];
+        }
+    }
+    return beam_state[0];
+}
+
+__global__ void fv510_viterbi_encode_tiles_kernel(
+    const float *__restrict__ w_rot,
+    const float *__restrict__ row_rms,
+    const int8_t *__restrict__ lut_i8,
+    uint8_t *__restrict__ out_tiles,
+    float *__restrict__ row_dot_wq,
+    float *__restrict__ row_dot_qq,
+    int rows,
+    int tiles_per_row,
+    int in_padded,
+    int rate,
+    int beam_width
+) {
+    __shared__ int8_t s_lut[4096];
+    __shared__ uint16_t s_back[WARPS_PER_BLOCK][FV510_STEPS * 8];
+    for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
+        s_lut[i] = lut_i8[i];
+    }
+    __syncthreads();
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int tile_idx = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    const int total_tiles = rows * tiles_per_row;
+    if (tile_idx >= total_tiles) return;
+
+    const int r = tile_idx / tiles_per_row;
+    const int ti = tile_idx - r * tiles_per_row;
+    const int nb = 18 * rate;
+    const int nbits = nb * 8;
+    uint8_t *tile_out = out_tiles + static_cast<size_t>(tile_idx) * nb;
+
+    const float rms = row_rms[r];
+    if (rms < 1e-12f) {
+        for (int bi = lane; bi < nb; bi += 32) {
+            tile_out[bi] = 0u;
+        }
+        return;
+    }
+
+    const float inv_rms = 1.0f / rms;
+    const float *w_tile = w_rot + static_cast<size_t>(r) * in_padded + static_cast<size_t>(ti) * FV510_TILE;
+    uint16_t *my_back = s_back[warp_id];
+
+    // Pass 1: unconstrained to find tail-biting ring state
+    const uint16_t tail_state = fv510_run_beam_pass_warp(
+        w_tile, inv_rms, rate, beam_width, 0u, false, s_lut, my_back
+    );
+    // Pass 2: constrained to start & end at tail_state
+    fv510_run_beam_pass_warp(
+        w_tile, inv_rms, rate, beam_width, tail_state, true, s_lut, my_back
+    );
+
+    // Zero output tile bytes across all 32 lanes
+    for (int bi = lane; bi < nb; bi += 32) {
+        tile_out[bi] = 0u;
+    }
+    __syncwarp();
+
+    // Lane 0 backtracks 144 steps and packs MSB-first circular bit string
+    if (lane == 0) {
+        uint8_t syms[FV510_STEPS];
+        int cur = 0;
+        for (int t = FV510_STEPS - 1; t >= 0; --t) {
+            const uint16_t bp = my_back[t * 8 + cur];
+            syms[t] = static_cast<uint8_t>(bp & 0xFFu);
+            cur = static_cast<int>(bp >> 8);
+        }
+        int bit_pos = 0;
+        for (int t = 0; t < FV510_STEPS; ++t) {
+            const uint8_t sym = syms[t];
+            for (int sh = rate - 1; sh >= 0; --sh) {
+                if ((sym >> sh) & 1u) {
+                    tile_out[bit_pos >> 3] |= static_cast<uint8_t>(1u << (7 - (bit_pos & 7)));
+                }
+                ++bit_pos;
+            }
+        }
+    }
+    __syncwarp();
+
+    // All 32 lanes compute exact least-squares dot_wq & dot_qq for alpha refit
+    float dot_wq = 0.0f;
+    float dot_qq = 0.0f;
+    for (int step = lane; step < FV510_STEPS; step += 32) {
+        const uint16_t st = fv510_tile_step_state(tile_out, rate, nb, nbits, step);
+        const uint16_t sc = fv510_scramble_state(st);
+        const int8_t *base = s_lut + ((sc & 0x3FFu) << 2);
+        const int rot = (sc >> 14) & 3;
+        const uint32_t sg = (sc >> 10) & 0xFu;
+
+        float v0 = static_cast<float>(base[rot & 3]) * FV510_INV_CB_SCALE;
+        float v1 = static_cast<float>(base[(rot + 1) & 3]) * FV510_INV_CB_SCALE;
+        float v2 = static_cast<float>(base[(rot + 2) & 3]) * FV510_INV_CB_SCALE;
+        float v3 = static_cast<float>(base[(rot + 3) & 3]) * FV510_INV_CB_SCALE;
+        if (sg & 1u) v0 = -v0;
+        if (sg & 2u) v1 = -v1;
+        if (sg & 4u) v2 = -v2;
+        if (sg & 8u) v3 = -v3;
+
+        const float4 wv = *reinterpret_cast<const float4 *>(w_tile + (step << 2));
+        dot_wq += wv.x * v0 + wv.y * v1 + wv.z * v2 + wv.w * v3;
+        dot_qq += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+    }
+    dot_wq = warp_reduce_sum(dot_wq);
+    dot_qq = warp_reduce_sum(dot_qq);
+    if (lane == 0) {
+        atomicAdd(row_dot_wq + r, dot_wq);
+        atomicAdd(row_dot_qq + r, dot_qq);
+    }
+}
+
 extern "C" {
 
 void fv510_rotate_f32(
@@ -1157,6 +1453,33 @@ void neutrino_head_gather_f32(
     const int blocks = (total + threads - 1) / threads;
     neutrino_head_gather_f32_kernel<<<blocks, threads, 0, stream>>>(
         y4, y3, y_tail, y_rest, nf_pos, out, num_rows, vocab, n4, n3, n_tail, n_rest
+    );
+}
+
+void fv510_viterbi_encode_f32(
+    const float *w_rot,
+    const int8_t *lut_i8,
+    float *row_rms,
+    float *row_dot_wq,
+    float *row_dot_qq,
+    uint8_t *out_tiles,
+    int rows,
+    int in_padded,
+    int rate,
+    int beam_width,
+    cudaStream_t stream
+) {
+    if (rows <= 0 || in_padded <= 0) return;
+    const int tiles_per_row = in_padded / FV510_TILE;
+    const int total_tiles = rows * tiles_per_row;
+    const int rms_blocks = (rows + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+    fv510_row_rms_f32_kernel<<<rms_blocks, BLOCK_THREADS, 0, stream>>>(
+        w_rot, row_rms, row_dot_wq, row_dot_qq, rows, in_padded
+    );
+    const int tile_blocks = (total_tiles + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+    fv510_viterbi_encode_tiles_kernel<<<tile_blocks, BLOCK_THREADS, 0, stream>>>(
+        w_rot, row_rms, lut_i8, out_tiles, row_dot_wq, row_dot_qq,
+        rows, tiles_per_row, in_padded, rate, beam_width
     );
 }
 

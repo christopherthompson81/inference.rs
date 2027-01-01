@@ -167,13 +167,67 @@ impl Fv510Layer {
         device: &Device,
     ) -> Result<Self> {
         let (out_features, in_features) = weight.dims2()?;
+        let lut_u8 = codebook::lut_to_u8_vec(default_lut_i8());
+
+        #[cfg(feature = "cuda")]
+        let cuda_dev: Option<&Device> = if beam_width <= 8 {
+            if device.is_cuda() {
+                Some(device)
+            } else if weight.device().is_cuda() {
+                Some(weight.device())
+            } else if out_features * in_features >= 576 * 64 {
+                cuda_ops::default_cuda_encode_device()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(feature = "cuda")]
+        if let Some(cuda_dev) = cuda_dev {
+            codec::validate_rate(rate)?;
+            let in_padded = rotation::pad_in_features(in_features);
+            let (had_size, q_size) = rotation::choose_rotation_dims(in_padded);
+            let (rot_sign, rot_q) = rotation::generate_rotation(in_padded, seed);
+            let (tiles, alpha) = cuda_ops::cuda_encode_2d_slice(
+                weight,
+                &rot_sign,
+                &rot_q,
+                &lut_u8,
+                out_features,
+                in_features,
+                had_size,
+                q_size,
+                rate,
+                beam_width,
+                cuda_dev,
+            )?;
+            let encoded = codec::EncodedMatrix {
+                tiles,
+                rates: vec![rate],
+                expert_offsets: vec![0],
+                alpha,
+                rot_sign,
+                rot_q,
+                had_size,
+                q_size,
+                in_padded,
+            };
+            return Self::from_encoded(
+                encoded,
+                lut_u8,
+                Shape::from_dims(&[out_features, in_features]),
+                bias,
+                device,
+            );
+        }
+
         let w_f32: Vec<f32> = weight
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1()?;
         let encoded = encode_matrix_2d(&w_f32, out_features, in_features, rate, seed, beam_width)?;
-        let lut_u8 = codebook::lut_to_u8_vec(default_lut_i8());
         Self::from_encoded(
             encoded,
             lut_u8,
@@ -192,6 +246,82 @@ impl Fv510Layer {
         device: &Device,
     ) -> Result<Self> {
         let (num_experts, out_features, in_features) = weight.dims3()?;
+        let lut_u8 = codebook::lut_to_u8_vec(default_lut_i8());
+
+        #[cfg(feature = "cuda")]
+        let cuda_dev: Option<&Device> = if beam_width <= 8 {
+            if device.is_cuda() {
+                Some(device)
+            } else if weight.device().is_cuda() {
+                Some(weight.device())
+            } else if num_experts * out_features * in_features >= 576 * 64 {
+                cuda_ops::default_cuda_encode_device()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(feature = "cuda")]
+        if let Some(cuda_dev) = cuda_dev {
+            if rates.len() != num_experts {
+                inference_tensor::bail!(
+                    "FV510 3D experts rates length {} != num_experts {}",
+                    rates.len(),
+                    num_experts
+                );
+            }
+            for &r in rates {
+                codec::validate_rate(r)?;
+            }
+            let in_padded = rotation::pad_in_features(in_features);
+            let (had_size, q_size) = rotation::choose_rotation_dims(in_padded);
+            let (rot_sign, rot_q) = rotation::generate_rotation(in_padded, seed);
+            let mut all_tiles = Vec::new();
+            let mut expert_offsets = Vec::with_capacity(num_experts);
+            let mut all_alphas = Vec::with_capacity(num_experts * out_features);
+            for (e, &rate) in rates.iter().enumerate() {
+                let offset = u32::try_from(all_tiles.len()).map_err(|_| {
+                    inference_tensor::Error::Msg("FV510 encoded tiles exceed u32".into())
+                })?;
+                expert_offsets.push(offset);
+                let w_e = weight.narrow(0, e, 1)?.squeeze(0)?;
+                let (e_tiles, e_alphas) = cuda_ops::cuda_encode_2d_slice(
+                    &w_e,
+                    &rot_sign,
+                    &rot_q,
+                    &lut_u8,
+                    out_features,
+                    in_features,
+                    had_size,
+                    q_size,
+                    rate,
+                    beam_width,
+                    cuda_dev,
+                )?;
+                all_tiles.extend_from_slice(&e_tiles);
+                all_alphas.extend_from_slice(&e_alphas);
+            }
+            let encoded = codec::EncodedMatrix {
+                tiles: all_tiles,
+                rates: rates.to_vec(),
+                expert_offsets,
+                alpha: all_alphas,
+                rot_sign,
+                rot_q,
+                had_size,
+                q_size,
+                in_padded,
+            };
+            return Self::from_encoded(
+                encoded,
+                lut_u8,
+                Shape::from_dims(&[num_experts, out_features, in_features]),
+                bias,
+                device,
+            );
+        }
+
         let w_f32: Vec<f32> = weight
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
@@ -206,7 +336,6 @@ impl Fv510Layer {
             seed,
             beam_width,
         )?;
-        let lut_u8 = codebook::lut_to_u8_vec(default_lut_i8());
         Self::from_encoded(
             encoded,
             lut_u8,
@@ -1373,8 +1502,15 @@ mod tests {
             (3, 16, 576),
             &Device::Cpu,
         )?;
-        let e_cpu = Fv510Layer::quantize_3d(&w3, None, &[4, 5, 7], 9, 8, &Device::Cpu)?;
-        let e_gpu = Fv510Layer::quantize_3d(&w3, None, &[4, 5, 7], 9, 8, &cuda)?;
+        let e_cpu = Arc::new(Fv510Layer::quantize_3d(
+            &w3,
+            None,
+            &[4, 5, 7],
+            9,
+            8,
+            &Device::Cpu,
+        )?);
+        let e_gpu = e_cpu.clone().move_to_device(&cuda)?;
         let x3_bcast_cpu =
             Tensor::from_vec(pseudo_gaussian(2 * 576, 54), (2, 1, 576), &Device::Cpu)?;
         let ids_cpu = Tensor::from_vec(vec![0u32, 2, 1, 0], (2, 2), &Device::Cpu)?;
@@ -1411,6 +1547,71 @@ mod tests {
             diff_p < 5e-2,
             "CUDA vs CPU grouped MoE prefill diff={diff_p}"
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_viterbi_encoder_matches_cpu_quality() -> Result<()> {
+        let Ok(cuda) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let w = Tensor::from_vec(pseudo_gaussian(32 * 576, 88), (32, 576), &Device::Cpu)?;
+        let w_vec: Vec<f32> = w.flatten_all()?.to_vec1()?;
+        let x = Tensor::from_vec(pseudo_gaussian(2 * 576, 89), (2, 576), &Device::Cpu)?;
+
+        let mut prev_mse = f32::INFINITY;
+        for rate in [4u8, 6, 8] {
+            let l_cpu = Fv510Layer::quantize_2d(&w, None, rate, 123, 8, &Device::Cpu)?;
+            let l_gpu = Fv510Layer::quantize_2d(&w, None, rate, 123, 8, &cuda)?;
+
+            let deq_cpu: Vec<f32> = l_cpu.dequantize_w()?.flatten_all()?.to_vec1()?;
+            let deq_gpu: Vec<f32> = l_gpu
+                .dequantize_w()?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1()?;
+
+            let mse_cpu: f32 = w_vec
+                .iter()
+                .zip(deq_cpu.iter())
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>()
+                / w_vec.len() as f32;
+            let mse_gpu: f32 = w_vec
+                .iter()
+                .zip(deq_gpu.iter())
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>()
+                / w_vec.len() as f32;
+
+            eprintln!(
+                "FV510 Viterbi rate={rate}: cpu_mse={mse_cpu:.6}, gpu_mse={mse_gpu:.6} (ratio={:.4})",
+                mse_gpu / mse_cpu
+            );
+            assert!(
+                mse_gpu <= mse_cpu * 1.02,
+                "GPU Viterbi MSE regressed vs CPU at rate={rate}: gpu={mse_gpu} cpu={mse_cpu}"
+            );
+            assert!(
+                mse_gpu < prev_mse,
+                "GPU Viterbi MSE should decrease with rate: rate={rate} mse={mse_gpu} >= prev={prev_mse}"
+            );
+            prev_mse = mse_gpu;
+
+            // Verify GPU-encoded layer forward_raw matches its own dequantize_w
+            let y_gpu = l_gpu
+                .forward_raw(&x.to_device(&cuda)?)?
+                .to_device(&Device::Cpu)?;
+            let y_ref = x.matmul(&l_gpu.dequantize_w()?.to_device(&Device::Cpu)?.t()?)?;
+            let diff = (&y_gpu - &y_ref)?
+                .abs()?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(diff < 1e-4, "GPU encoded forward vs dequant diff={diff}");
+        }
         Ok(())
     }
 

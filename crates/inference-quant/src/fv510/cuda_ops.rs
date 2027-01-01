@@ -132,6 +132,20 @@ inference_tensor::kernel_library! {
             n_rest: i32,
             stream: *mut c_void,
         );
+
+        fn fv510_viterbi_encode_f32(
+            w_rot: *const f32,
+            lut_i8: *const i8,
+            row_rms: *mut f32,
+            row_dot_wq: *mut f32,
+            row_dot_qq: *mut f32,
+            out_tiles: *mut u8,
+            rows: i32,
+            in_padded: i32,
+            rate: i32,
+            beam_width: i32,
+            stream: *mut c_void,
+        );
     }
 }
 
@@ -577,4 +591,126 @@ pub fn cuda_head_gather_f32(
         }
     }
     Ok(out)
+}
+
+/// Returns a cached CUDA device 0 for accelerating offline FV510 weight encoding
+/// (e.g. `inference quantize --isq fv510`, where weights are loaded on CPU),
+/// unless disabled via `INFERENCE_FV510_CPU_ENCODE=1`.
+pub fn default_cuda_encode_device() -> Option<&'static Device> {
+    static DEV: std::sync::OnceLock<Option<Device>> = std::sync::OnceLock::new();
+    DEV.get_or_init(|| {
+        if std::env::var_os("INFERENCE_FV510_CPU_ENCODE").is_some() {
+            return None;
+        }
+        Device::new_cuda(0).ok()
+    })
+    .as_ref()
+}
+
+/// GPU-accelerated two-pass tail-biting beam-Viterbi encoder for a 2D `[rows, in_features]` slice.
+/// Returns `(tiles_bytes, alphas_f16)` on host ready for `EncodedMatrix`.
+pub fn cuda_encode_2d_slice(
+    w_2d: &Tensor,
+    rot_sign: &[f32],
+    rot_q: &[f32],
+    lut_u8: &[u8],
+    out_features: usize,
+    in_features: usize,
+    had_size: usize,
+    q_size: usize,
+    rate: u8,
+    beam_width: usize,
+    cuda_device: &Device,
+) -> Result<(Vec<u8>, Vec<half::f16>)> {
+    let dev = cuda_dev(cuda_device)?;
+    let in_padded = had_size * q_size;
+    let tiles_per_row = in_padded / 576;
+    let tile_bytes = 18 * usize::from(rate);
+    let total_tile_bytes = out_features * tiles_per_row * tile_bytes;
+
+    let w_f32 = w_2d
+        .to_device(cuda_device)?
+        .to_dtype(DType::F32)?
+        .reshape((out_features, in_features))?
+        .contiguous()?;
+    let signs_gpu = Tensor::from_slice(rot_sign, (rot_sign.len(),), cuda_device)?;
+    let q_gpu = Tensor::from_slice(rot_q, (rot_q.len(),), cuda_device)?;
+    let w_rot = cuda_rotate_f32(
+        &w_f32,
+        &signs_gpu,
+        &q_gpu,
+        out_features,
+        in_features,
+        had_size,
+        q_size,
+    )?;
+
+    let lut_gpu = Tensor::from_slice(lut_u8, (lut_u8.len(),), cuda_device)?;
+    let row_rms = alloc_f32_cuda(cuda_device, vec![out_features])?;
+    let row_dot_wq = alloc_f32_cuda(cuda_device, vec![out_features])?;
+    let row_dot_qq = alloc_f32_cuda(cuda_device, vec![out_features])?;
+    let out_tiles = unsafe { Tensor::empty((total_tile_bytes,), DType::U8, cuda_device)? };
+
+    {
+        let (w_st, w_l) = w_rot.storage_and_layout();
+        let (l_st, l_l) = lut_gpu.storage_and_layout();
+        let (rms_st, rms_l) = row_rms.storage_and_layout();
+        let (wq_st, wq_l) = row_dot_wq.storage_and_layout();
+        let (qq_st, qq_l) = row_dot_qq.storage_and_layout();
+        let (t_st, t_l) = out_tiles.storage_and_layout();
+
+        let (
+            Storage::Cuda(w_cs),
+            Storage::Cuda(l_cs),
+            Storage::Cuda(rms_cs),
+            Storage::Cuda(wq_cs),
+            Storage::Cuda(qq_cs),
+            Storage::Cuda(t_cs),
+        ) = (&*w_st, &*l_st, &*rms_st, &*wq_st, &*qq_st, &*t_st)
+        else {
+            inference_tensor::bail!("fv510_viterbi_encode_f32 expects CUDA tensors");
+        };
+
+        let (w_ptr, _wg) = slice_ptr(w_cs.as_cuda_slice::<f32>()?, w_l.start_offset());
+        let (l_ptr, _lg) = slice_ptr(l_cs.as_cuda_slice::<u8>()?, l_l.start_offset());
+        let (rms_ptr, _rg) = slice_ptr(rms_cs.as_cuda_slice::<f32>()?, rms_l.start_offset());
+        let (wq_ptr, _wqg) = slice_ptr(wq_cs.as_cuda_slice::<f32>()?, wq_l.start_offset());
+        let (qq_ptr, _qqg) = slice_ptr(qq_cs.as_cuda_slice::<f32>()?, qq_l.start_offset());
+        let (t_ptr, _tg) = slice_ptr(t_cs.as_cuda_slice::<u8>()?, t_l.start_offset());
+
+        unsafe {
+            fv510_viterbi_encode_f32(
+                w_ptr as *const f32,
+                l_ptr as *const i8,
+                rms_ptr as *mut f32,
+                wq_ptr as *mut f32,
+                qq_ptr as *mut f32,
+                t_ptr as *mut u8,
+                out_features as i32,
+                in_padded as i32,
+                i32::from(rate),
+                beam_width as i32,
+                dev.cuda_stream().cu_stream() as *mut c_void,
+            );
+        }
+    }
+
+    let tiles_host = out_tiles.to_device(&Device::Cpu)?.to_vec1::<u8>()?;
+    let rms_host = row_rms.to_device(&Device::Cpu)?.to_vec1::<f32>()?;
+    let wq_host = row_dot_wq.to_device(&Device::Cpu)?.to_vec1::<f32>()?;
+    let qq_host = row_dot_qq.to_device(&Device::Cpu)?.to_vec1::<f32>()?;
+
+    let alphas: Vec<half::f16> = (0..out_features)
+        .map(|r| {
+            if rms_host[r] < 1e-12 {
+                half::f16::ZERO
+            } else if qq_host[r] > 1e-12 {
+                half::f16::from_f32(wq_host[r] / qq_host[r])
+            } else {
+                half::f16::from_f32(rms_host[r])
+            }
+        })
+        .collect();
+
+    Ok((tiles_host, alphas))
 }
