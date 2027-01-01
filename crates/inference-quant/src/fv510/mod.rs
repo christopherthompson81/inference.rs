@@ -222,6 +222,12 @@ impl Fv510Layer {
             );
         }
 
+        if !device.is_cpu() {
+            inference_tensor::cpu_fallback::note_cpu_fallback(
+                "fv510_viterbi_encode",
+                weight.dtype(),
+            );
+        }
         let w_f32: Vec<f32> = weight
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
@@ -322,6 +328,12 @@ impl Fv510Layer {
             );
         }
 
+        if !device.is_cpu() {
+            inference_tensor::cpu_fallback::note_cpu_fallback(
+                "fv510_viterbi_encode_3d",
+                weight.dtype(),
+            );
+        }
         let w_f32: Vec<f32> = weight
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
@@ -897,6 +909,9 @@ impl QuantMethod for Fv510Layer {
             }
         }
 
+        if !in_device.is_cpu() {
+            inference_tensor::cpu_fallback::note_cpu_fallback("fv510_forward", in_dtype);
+        }
         let x_f32: Vec<f32> = a
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
@@ -1026,6 +1041,9 @@ impl QuantMethod for Fv510Layer {
             }
         }
 
+        if !in_device.is_cpu() {
+            inference_tensor::cpu_fallback::note_cpu_fallback("fv510_gather_forward", in_dtype);
+        }
         let x_f32: Vec<f32> = x
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?

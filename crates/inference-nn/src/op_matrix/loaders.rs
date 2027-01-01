@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use float8::F8E4M3;
 use inference_quant::{
-    CheckpointLinearSpec, IsqType, MXFP4Layer, QuantMethod, QuantMethodConfig, QuantizeOntoGuard,
-    QuantizedConfig, Shard, ShardedSafeTensors, UnquantLinear, UqffReader, linear_no_bias,
-    uqff_version_tensors,
+    CheckpointLinearSpec, Fv510Layer, IsqType, MXFP4Layer, QuantMethod, QuantMethodConfig,
+    QuantizeOntoGuard, QuantizedConfig, Shard, ShardedSafeTensors, UnquantLinear, UqffReader,
+    linear_no_bias, uqff_version_tensors,
 };
 use inference_tensor::cpu_fallback::ForwardScope;
 use inference_tensor::nn::Linear;
@@ -61,7 +61,7 @@ const AWQ_ORDER: [usize; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
 const AFQ_GROUP: usize = 64;
 const EXL3_TILE: usize = 16;
 
-const ISQ_TYPES: [IsqType; 22] = [
+const ISQ_TYPES: [IsqType; 23] = [
     IsqType::Q4_0,
     IsqType::Q4_1,
     IsqType::Q5_0,
@@ -84,6 +84,7 @@ const ISQ_TYPES: [IsqType; 22] = [
     IsqType::AFQ2,
     IsqType::F8Q8,
     IsqType::MXFP4,
+    IsqType::FV510,
 ];
 
 type Reference = Arc<dyn Fn() -> Result<Tensor> + Send + Sync>;
@@ -705,6 +706,7 @@ fn isq_cases() -> Vec<Case> {
         let dev_isq: LayerOutcomeCache = new_cache();
         let dev_uqff: LayerOutcomeCache = new_cache();
         let hqq = matches!(ty, IsqType::HQQ4 | IsqType::HQQ8);
+        let fv510 = matches!(ty, IsqType::FV510);
         // AFQ8's levels are fine enough to hold Metal to the CPU's product
         let coarse_afq = name.starts_with("afq") && name != "afq8";
         // F8E4M3 quantizes activations dynamically to E4M3 on sm_89+ (~3% RMS error vs F32 activations).
@@ -725,7 +727,11 @@ fn isq_cases() -> Vec<Case> {
                         return x.broadcast_matmul(&weight_t);
                     }
                     // HQQ quantizes on device, so Vulkan's dispatch trace includes apply_isq per case.
-                    let q = if hqq && i.device().is_vulkan() {
+                    // FV510 runs apply_isq inside the 1-row case on GPU devices so missing GPU Viterbi
+                    // encoders surface as `cpu:fv510_viterbi_encode` in the backend gap list.
+                    let q = if (hqq && i.device().is_vulkan())
+                        || (fv510 && rows == 1 && !i.device().is_cpu())
+                    {
                         isq_layer(i, ty)?
                     } else {
                         cached_outcome(&dev_isq_c, (i.device().location(), i.dtype()), || {
@@ -942,11 +948,99 @@ fn pth_cases() -> Vec<Case> {
         .collect()
 }
 
+// FV510 3D stacked MoE experts (quantize_3d + gather_forward), covering both small-batch gather
+// and grouped prefill (rows = 70 -> 140 pairs >= 32).
+fn fv510_expert_cases() -> Vec<Case> {
+    const FV_OUT: usize = 64;
+    const FV_COLS: usize = 576;
+    let w3 = Arc::new(
+        host(
+            spread(GPTOSS_EXPERTS * FV_OUT * FV_COLS, WEIGHT_SEED + 7),
+            &[GPTOSS_EXPERTS, FV_OUT, FV_COLS],
+        )
+        .expect("fv510 3d weights"),
+    );
+    let cpu_layer: Arc<dyn QuantMethod> =
+        Fv510Layer::quantize(&w3, None, &Device::Cpu).expect("fv510 3d cpu");
+    let uqff_file = Arc::new({
+        let mut tensors = uqff_version_tensors();
+        tensors.extend(
+            cpu_layer
+                .serialize_uqff(PREFIX, IsqType::FV510)
+                .expect("serialize fv510 3d"),
+        );
+        let file = tempfile::Builder::new()
+            .suffix(".uqff")
+            .tempfile()
+            .expect("temp fv510 uqff");
+        safetensors::serialize_to_file(tensors.iter().map(|t| (t.name(), t)), None, file.path())
+            .expect("write fv510 3d uqff");
+        file
+    });
+    let decoded: Cache<(), Vec<Tensor>> = new_cache();
+    let loaded: Cache<DeviceKey, Arc<dyn QuantMethod>> = new_cache();
+    ROWS.into_iter()
+        .map(|rows| {
+            let (cpu_layer, uqff_file, decoded, loaded) = (
+                cpu_layer.clone(),
+                uqff_file.clone(),
+                decoded.clone(),
+                loaded.clone(),
+            );
+            Case::new(format!("fv510_experts_{rows}_rows"), move |i| {
+                let x = i.x(&[rows, FV_COLS], ACTIVATION_SEED)?;
+                let routes = gptoss_expert_routes(rows);
+                if i.is_reference() {
+                    let experts = cached(&decoded, (), || {
+                        let deq = cpu_layer.dequantize_w()?.to_dtype(DType::F32)?;
+                        (0..GPTOSS_EXPERTS)
+                            .map(|e| deq.narrow(0, e, 1)?.squeeze(0)?.t())
+                            .collect::<Result<Vec<_>>>()
+                    })?;
+                    let mut out = vec![0f32; rows * GPTOSS_TOP_K * FV_OUT];
+                    for (expert, w_t) in experts.iter().enumerate() {
+                        let slots: Vec<usize> = routes
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(slot, &e)| (e as usize == expert).then_some(slot))
+                            .collect();
+                        if slots.is_empty() {
+                            continue;
+                        }
+                        let row_ids: Vec<u32> = slots
+                            .iter()
+                            .map(|&slot| u32::try_from(slot / GPTOSS_TOP_K).expect("a row"))
+                            .collect();
+                        let idx = Tensor::from_vec(row_ids, slots.len(), &Device::Cpu)?;
+                        let y = x.index_select(&idx, 0)?.matmul(w_t)?.to_vec2::<f32>()?;
+                        for (slot, row) in slots.into_iter().zip(y) {
+                            out[slot * FV_OUT..(slot + 1) * FV_OUT].copy_from_slice(&row);
+                        }
+                    }
+                    return Tensor::from_vec(out, (rows, GPTOSS_TOP_K, FV_OUT), &Device::Cpu);
+                }
+                let layer = cached(&loaded, (i.device().location(), i.dtype()), || {
+                    let reader = UqffReader::open(&[uqff_file.path().to_path_buf()])?;
+                    reader
+                        .load_linear(PREFIX, i.device(), Shard::default())?
+                        .ok_or_else(|| {
+                            inference_tensor::Error::Msg(format!("no {PREFIX} in FV510 UQFF"))
+                        })
+                })?;
+                let ids = Tensor::from_vec(routes, (rows, GPTOSS_TOP_K), i.device())?;
+                layer.gather_forward(&x.unsqueeze(1)?, &ids)
+            })
+            .with_tolerance(QUANTIZED_TOLERANCE)
+        })
+        .collect()
+}
+
 pub(super) fn loader_cases() -> Vec<Case> {
     [
         checkpoint_cases(),
         isq_cases(),
         gptoss_expert_cases(),
+        fv510_expert_cases(),
         pth_cases(),
     ]
     .concat()

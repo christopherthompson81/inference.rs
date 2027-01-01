@@ -606,6 +606,9 @@ impl QuantMethod for NeutrinoNfLayer {
             }
         }
 
+        if !in_device.is_cpu() {
+            inference_tensor::cpu_fallback::note_cpu_fallback("neutrino_nf_forward", in_dtype);
+        }
         let x_f32: Vec<f32> = a
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
@@ -1037,6 +1040,9 @@ impl QuantMethod for NeutrinoHeadLayer {
             }
         }
 
+        if !in_device.is_cpu() {
+            inference_tensor::cpu_fallback::note_cpu_fallback("neutrino_head_forward", in_dtype);
+        }
         let x_f32: Vec<f32> = a
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
