@@ -16,6 +16,9 @@ const FINAL_QUERY: &str = "output_res_query.weight";
 pub fn build_inkling2_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> {
     let mut bindings = GgufBindingMap::new();
     for (source, native) in ROOT {
+        if source == "output.weight" && !archive.tensors().contains_key(source) {
+            continue;
+        }
         bindings.insert(native.to_string(), GgufTensorBinding::tensor(source));
     }
     let row = |source: &str| -> Result<GgufTensorBinding> {
@@ -31,6 +34,21 @@ pub fn build_inkling2_bindings(archive: &GgufArchive) -> Result<GgufBindingMap> 
         let Some((layer, role, suffix)) = super::normal_bindings::parse_block_tensor(name) else {
             continue;
         };
+        if matches!(
+            suffix,
+            "tb_data"
+                | "tb_index"
+                | "tb_scale"
+                | "tb_rot_sign"
+                | "tb_rot_q"
+                | "nf_data"
+                | "nf_rot_sign"
+                | "nf_rot_q"
+                | "corr_a"
+                | "corr_b"
+        ) {
+            continue;
+        }
         let p = format!("model.layers.{layer}");
         let a = format!("{p}.self_attn");
         let target = match role {

@@ -233,6 +233,17 @@ Half-quadratic quantization.
 | `hqq4` | 4 |
 | `hqq8` | 8 |
 
+### FV510
+
+Sub-2-bit tail-biting trellis quantization (`v51_hyb_l16_tb` tiles of 576 weights with
+`R = diag(s) (Q^T kron H)` incoherence rotation and a self-contained 1024x4 Gaussian codebook),
+stored natively in UQFF. Supports 2D dense linears and 3D stacked MoE experts with per-expert
+variable rates from 1.0 to 2.0 bpw (default 1.5 bpw, rate 6).
+
+| Type | Bits |
+|---|---|
+| `fv510` | 1.0-2.0 (default 1.5) |
+
 ## GPTQ and AWQ
 
 Not ISQ types, pre-quantized formats. Load directly when a Hugging Face model is available as GPTQ or AWQ:

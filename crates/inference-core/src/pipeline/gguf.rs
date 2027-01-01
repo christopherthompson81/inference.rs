@@ -1145,6 +1145,18 @@ impl GGUFLoader {
         } else {
             None
         };
+        let weights = if inference_quant::fv510::is_neutrino_packed_gguf(archive) {
+            let wrapped: Arc<dyn inference_quant::QuantizedWeightSource> =
+                Arc::new(inference_quant::fv510::NeutrinoGgufWeightSource::new(
+                    source.clone(),
+                    archive.clone(),
+                )?);
+            source
+                .sharded_var_builder(Device::Cpu)
+                .with_weight_source(wrapped)
+        } else {
+            source.sharded_var_builder(Device::Cpu)
+        };
         Ok(PreparedSource {
             general_name: match archive.metadata().get("general.name") {
                 Some(inference_tensor::quantized::gguf_file::Value::String(name)) => {
@@ -1153,7 +1165,7 @@ impl GGUFLoader {
                 _ => None,
             },
             config,
-            weights: source.sharded_var_builder(Device::Cpu),
+            weights,
             tokenizer: tokenizer.conversion.tokenizer,
             generation_config,
             chat_template,
