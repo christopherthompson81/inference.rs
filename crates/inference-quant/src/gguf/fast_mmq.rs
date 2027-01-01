@@ -1159,6 +1159,10 @@ pub fn grouped(
     };
 
     let stream = dev.cuda_stream();
+    {
+        use inference_tensor::cuda_backend::WrapErr;
+        stream.context().bind_to_thread().w()?;
+    }
     let stream_ptr = stream.cu_stream() as *mut std::ffi::c_void;
     let k_padded = pad(pad(k, MATRIX_ROW_PADDING), 4 * QK8_1);
 
@@ -1382,6 +1386,10 @@ fn grouped_from_glu(run: GroupedGluRun<'_>) -> Result<Tensor> {
     }
 
     let stream = dev.cuda_stream();
+    {
+        use inference_tensor::cuda_backend::WrapErr;
+        stream.context().bind_to_thread().w()?;
+    }
     let stream_ptr = stream.cu_stream() as *mut std::ffi::c_void;
     let k_padded = pad(pad(k, MATRIX_ROW_PADDING), 4 * QK8_1);
 
@@ -1680,6 +1688,10 @@ pub fn grouped_pair_packed(
     };
 
     let stream = dev.cuda_stream();
+    {
+        use inference_tensor::cuda_backend::WrapErr;
+        stream.context().bind_to_thread().w()?;
+    }
     let stream_ptr = stream.cu_stream() as *mut std::ffi::c_void;
     let k_padded = pad(pad(k, MATRIX_ROW_PADDING), 4 * QK8_1);
 

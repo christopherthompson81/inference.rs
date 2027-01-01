@@ -42,10 +42,15 @@ impl BlockMlp {
         norm_eps: f64,
         vb: &ShardedVarBuilder,
     ) -> Result<Self> {
+        let (l1_vb, l2_vb) = if vb.contains_tensor("mlp.0.weight") {
+            (vb.pp("mlp").pp(0), vb.pp("mlp").pp(2))
+        } else {
+            (vb.pp("linear_1"), vb.pp("linear_2"))
+        };
         Ok(Self {
             pre_norm: layer_norm(channels, norm_eps, vb.pp("pre_norm"))?,
-            linear_1: linear(channels, inner, vb.pp("linear_1"))?,
-            linear_2: linear(inner, out, vb.pp("linear_2"))?,
+            linear_1: linear(channels, inner, l1_vb)?,
+            linear_2: linear(inner, out, l2_vb)?,
         })
     }
 
@@ -114,9 +119,11 @@ pub struct MiniCpmVTower {
 impl MiniCpmVTower {
     /// `vb` is at the checkpoint's `model`.
     pub fn new(cfg: &MiniCpmVConfig, vb: &ShardedVarBuilder) -> Result<Self> {
+        let tower = vb.pp("vision_tower");
         Self::new_with_prefixes(
             cfg,
-            &vb.pp("vision_tower"),
+            &tower,
+            &tower.pp("vit_merger"),
             &vb.pp("merger").pp("mlp").pp(0),
             vec!["model", "vision_tower"],
             vec!["model", "merger", "mlp", "0"],
@@ -126,6 +133,7 @@ impl MiniCpmVTower {
     pub fn new_with_prefixes(
         cfg: &MiniCpmVConfig,
         tower: &ShardedVarBuilder,
+        merger: &ShardedVarBuilder,
         projector: &ShardedVarBuilder,
         tower_prefix: Vec<&'static str>,
         projector_prefix: Vec<&'static str>,
@@ -140,10 +148,9 @@ impl MiniCpmVTower {
         };
         let window_merger = match cfg.downsample_mode {
             DownsampleMode::Four => None,
-            DownsampleMode::Sixteen => Some((
-                cfg.insert_layer_id + 1,
-                WindowMerger::new(cfg, &tower.pp("vit_merger"))?,
-            )),
+            DownsampleMode::Sixteen => {
+                Some((cfg.insert_layer_id + 1, WindowMerger::new(cfg, merger)?))
+            }
         };
         let merged = BLOCK * hidden;
         Ok(Self {

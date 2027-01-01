@@ -79,12 +79,22 @@ fn blocks(
 ) -> Result<(Vec<u8>, [usize; 2])> {
     let vb = vb.clone().set_device(Device::Cpu);
     let range = crate::shard_range(hints, &[out_dim, in_dim])?;
-    let aligned = |n: usize| n.is_multiple_of(GROUP_SIZE);
-    if !aligned(in_dim)
+    let scale_cols = vb
+        .tensor_shape(SCALE)
+        .and_then(|s| s.last().copied())
+        .unwrap_or(in_dim / GROUP_SIZE);
+    let group_size = if scale_cols > 0 && in_dim.is_multiple_of(scale_cols) {
+        in_dim / scale_cols
+    } else {
+        GROUP_SIZE
+    };
+    let aligned = |n: usize| n.is_multiple_of(group_size);
+    if !group_size.is_multiple_of(GROUP_SIZE)
+        || !aligned(in_dim)
         || range.is_some_and(|(axis, start, len)| axis == 1 && !(aligned(start) && aligned(len)))
     {
         inference_tensor::bail!(
-            "int4 weight `{}` of {in_dim} columns does not split into groups of {GROUP_SIZE}",
+            "int4 weight `{}` of {in_dim} columns does not split into groups of {group_size}",
             vb.prefix()
         );
     }
@@ -96,27 +106,31 @@ fn blocks(
         DType::I32,
     )?;
     let scales = vb.get_with_hints_dtype(
-        (out_dim, in_dim / GROUP_SIZE),
+        (out_dim, in_dim / group_size),
         SCALE,
-        packed(GROUP_SIZE),
+        packed(group_size),
         DType::F32,
     )?;
     let (rows, row_words) = words.dims2()?;
-    let bytes = q4_0_blocks(&words, &scales).map_err(|e| e.context(vb.prefix()))?;
+    let repeat = group_size / GROUP_SIZE;
+    let bytes = q4_0_blocks(&words, &scales, repeat).map_err(|e| e.context(vb.prefix()))?;
     Ok((bytes, [rows, row_words * VALUES_PER_WORD]))
 }
 
-fn q4_0_blocks(words: &Tensor, scales: &Tensor) -> Result<Vec<u8>> {
+fn q4_0_blocks(words: &Tensor, scales: &Tensor, repeat: usize) -> Result<Vec<u8>> {
     let words = words.flatten_all()?.to_vec1::<i32>()?;
     let scales = scales.flatten_all()?.to_vec1::<f32>()?;
-    let mut out = Vec::with_capacity(scales.len() * BLOCK_BYTES);
-    for (group, &scale) in words.as_chunks::<WORDS_PER_GROUP>().0.iter().zip(&scales) {
+    let num_blocks = scales.len() * repeat;
+    let mut out = Vec::with_capacity(num_blocks * BLOCK_BYTES);
+    for (blk_idx, group) in words.as_chunks::<WORDS_PER_GROUP>().0.iter().enumerate() {
+        let scale = scales[blk_idx / repeat];
         let mut pairs = [0u8; GROUP_SIZE / 2];
         for (bytes, word) in pairs.as_chunks_mut().0.iter_mut().zip(group) {
             *bytes = word.to_le_bytes();
         }
         let stored = f16::from_f32(scale);
-        if stored.to_f32() != scale && pairs.iter().any(|&codes| codes != ZERO_CODES) {
+        let non_zero = pairs.iter().any(|&codes| codes != ZERO_CODES);
+        if non_zero && (!stored.is_finite() || (repeat == 1 && stored.to_f32() != scale)) {
             inference_tensor::bail!("int4 weight scale {scale:e} is not exact in 16-bit floats");
         }
         out.extend(stored.to_le_bytes());
@@ -158,7 +172,7 @@ mod tests {
         let layer = crate::gguf_linear_b(
             GgufType::Q4_0,
             &[1, COLS],
-            q4_0_blocks(&words, &scales)?,
+            q4_0_blocks(&words, &scales, 1)?,
             None,
             &Device::Cpu,
         )?;
@@ -170,9 +184,45 @@ mod tests {
     #[test]
     fn a_scale_half_floats_cannot_hold_is_refused() -> Result<()> {
         let (words, scales, _) = checkpoint([0.01, 2f32.powi(-30)])?;
-        assert!(q4_0_blocks(&words, &scales).is_err());
+        assert!(q4_0_blocks(&words, &scales, 1).is_err());
         let zeros = Tensor::full(-0x7777_7778i32, (1, COLS / VALUES_PER_WORD), &Device::Cpu)?;
-        assert!(q4_0_blocks(&zeros, &scales).is_ok());
+        assert!(q4_0_blocks(&zeros, &scales, 1).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn group_128_repeats_scales_and_allows_sub_f16_bf16_scales() -> Result<()> {
+        const COLS_128: usize = 256;
+        let code = |i: usize| (i * 5 + i / 32) % 16;
+        let words = (0..COLS_128 / VALUES_PER_WORD)
+            .map(|w| {
+                (0..VALUES_PER_WORD).fold(0u32, |word, i| {
+                    word | (code(w * VALUES_PER_WORD + i) as u32) << (4 * i)
+                }) as i32
+            })
+            .collect::<Vec<_>>();
+        let s0 = half::bf16::from_f32(0.015_625).to_f32();
+        let s1 = 1e-38f32; // AWQ zero-group floor below f16 subnormal range
+        let words = Tensor::from_vec(words, (1, COLS_128 / VALUES_PER_WORD), &Device::Cpu)?;
+        let scales = Tensor::from_vec(vec![s0, s1], (1, 2), &Device::Cpu)?;
+        let bytes = q4_0_blocks(&words, &scales, 4)?;
+        let layer =
+            crate::gguf_linear_b(GgufType::Q4_0, &[1, COLS_128], bytes, None, &Device::Cpu)?;
+        let read = layer
+            .dequantize_w()?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let expected = (0..COLS_128)
+            .map(|i| {
+                let s = if i < 128 { s0 } else { 0.0 };
+                (code(i) as f32 - 8.0) * s
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(read, expected);
+        // Non-finite scales are still rejected even for repeat > 1.
+        let nan_scales = Tensor::from_vec(vec![s0, f32::NAN], (1, 2), &Device::Cpu)?;
+        assert!(q4_0_blocks(&words, &nan_scales, 4).is_err());
         Ok(())
     }
 }

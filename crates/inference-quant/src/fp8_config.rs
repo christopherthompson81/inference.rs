@@ -1441,10 +1441,14 @@ fn unsupported_int4(
         object.get(key).is_some_and(|value| !value.is_null())
     };
     let group_size = crate::packed_int4::GROUP_SIZE;
-    if weights.get("strategy").and_then(Value::as_str) != Some("group")
-        || weights.get("group_size").and_then(Value::as_u64) != Some(group_size as u64)
-    {
-        return Some(format!("is not in groups of {group_size} values"));
+    let valid_group = weights
+        .get("group_size")
+        .and_then(Value::as_u64)
+        .is_some_and(|g| g >= group_size as u64 && g.is_multiple_of(group_size as u64));
+    if weights.get("strategy").and_then(Value::as_str) != Some("group") || !valid_group {
+        return Some(format!(
+            "is not in groups of a multiple of {group_size} values"
+        ));
     }
     if weights.get("symmetric").and_then(Value::as_bool) == Some(false) {
         return Some("has asymmetric weights".to_string());

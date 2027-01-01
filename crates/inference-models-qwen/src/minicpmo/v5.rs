@@ -197,9 +197,16 @@ impl MiniCpmO5Model {
 
         let vision = if cfg.init_vision {
             let v_cfg = cfg.as_vision_config(0);
+            let tower_vb = media_vb.pp("vpm");
+            let merger_vb = if media_vb.contains_tensor("vit_merger.layer_norm1.weight") {
+                media_vb.pp("vit_merger")
+            } else {
+                tower_vb.pp("vit_merger")
+            };
             Some(MiniCpmVTower::new_with_prefixes(
                 &v_cfg,
-                &media_vb.pp("vpm"),
+                &tower_vb,
+                &merger_vb,
                 &media_vb.pp("resampler").pp("mlp").pp(0),
                 vec!["vpm"],
                 vec!["resampler", "mlp", "0"],
