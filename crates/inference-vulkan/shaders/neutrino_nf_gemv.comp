@@ -1,10 +1,12 @@
 #version 450
-// Coalesced split-group Neutrino-2 3/4/5-bit NF GEMV:
-// 1 workgroup = 32 rows (4 warps split `groups` and reduce in smem), gl_WorkGroupID.y = m.
+#extension GL_EXT_control_flow_attributes : require
+// Coalesced split-group Neutrino-2 3/4/5-bit NF GEMV with compile-time BITS
+// specialization (zero register spills), 8 warps/block splitting groups, and vec4 x loads.
 
-layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint BITS = 4u;
+layout(local_size_x = 256) in;
 
-layout(std430, binding = 0) readonly buffer XRot { float x_rot[]; };
+layout(std430, binding = 0) readonly buffer XRot4 { vec4 x_rot4[]; };
 layout(std430, binding = 1) readonly buffer NfData { uint nf_data[]; };
 layout(std430, binding = 2) readonly buffer NfTable { int nf_table[]; };
 layout(std430, binding = 3) writeonly buffer Out { float out_buf[]; };
@@ -20,18 +22,18 @@ layout(push_constant) uniform PushConstants {
     uint stride;
     uint group_size;
     uint bits;
-    uint x_base;
+    uint x_vec4_base;
     uint data_base;
     uint table_base;
     uint out_base;
 } pc;
 
 shared int s_table[NF_TABLE_LEN];
-shared float s_partial[4][32];
+shared float s_partial[8][32];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    for (uint i = tid; i < NF_TABLE_LEN; i += 128u) {
+    for (uint i = tid; i < NF_TABLE_LEN; i += 256u) {
         s_table[i] = nf_table[pc.table_base + i];
     }
     barrier();
@@ -45,15 +47,15 @@ void main() {
         return;
     }
 
-    uint pair_off = (pc.bits == 3u) ? 0u : ((pc.bits == 4u) ? 64u : 320u);
-    float inv_f = intBitsToFloat(s_table[NF_FACTORS_OFF + (pc.bits - 3u)]);
-    uint mask = (1u << (2u * pc.bits)) - 1u;
+    const uint pair_off = (BITS == 3u) ? 0u : ((BITS == 4u) ? 64u : 320u);
+    float inv_f = intBitsToFloat(s_table[NF_FACTORS_OFF + (BITS - 3u)]);
+    const uint mask = (1u << (2u * BITS)) - 1u;
     uint chunks_per_group = pc.group_size >> 5;
-    uint xm_base = pc.x_base + m * pc.cols;
+    uint xm_v4_base = pc.x_vec4_base + m * (pc.cols >> 2);
 
     float acc = 0.0;
     if (row < pc.rows) {
-        for (uint g = warp_id; g < pc.groups; g += 4u) {
+        for (uint g = warp_id; g < pc.groups; g += 8u) {
             uint base = pc.data_base + (b * pc.groups + g) * pc.stride;
             uint sc_word = nf_data[base + (r >> 1)];
             vec2 sc_pair = unpackHalf2x16(sc_word);
@@ -62,24 +64,43 @@ void main() {
 
             for (uint c = 0u; c < chunks_per_group; ++c) {
                 uint w[5];
-                uint c_base = base + 16u + c * pc.bits * 32u;
-                for (uint k = 0u; k < pc.bits; ++k) {
+                uint c_base = base + 16u + c * BITS * 32u;
+                [[unroll]] for (uint k = 0u; k < BITS; ++k) {
                     w[k] = nf_data[c_base + k * 32u + r];
                 }
-                uint col_base = xm_base + g * pc.group_size + (c << 5);
-                for (uint p = 0u; p < 16u; ++p) {
-                    uint bit_pos = p * 2u * pc.bits;
-                    uint wi = bit_pos >> 5;
-                    uint sh = bit_pos & 31u;
-                    uint code = w[wi] >> sh;
-                    if (sh + 2u * pc.bits > 32u) {
-                        code |= w[wi + 1u] << (32u - sh);
+                uint col_v4_base = xm_v4_base + ((g * pc.group_size) >> 2) + (c << 3);
+                [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                    vec4 xv = x_rot4[col_v4_base + q];
+
+                    uint p0 = q * 2u;
+                    uint bp0 = p0 * 2u * BITS;
+                    uint wi0 = bp0 >> 5;
+                    uint sh0 = bp0 & 31u;
+                    uint code0 = w[wi0] >> sh0;
+                    if (sh0 + 2u * BITS > 32u) {
+                        code0 |= w[wi0 + 1u] << (32u - sh0);
                     }
-                    code &= mask;
-                    int pair = s_table[pair_off + code];
-                    float v0 = float(bitfieldExtract(pair, 0, 8));
-                    float v1 = float(bitfieldExtract(pair, 8, 8));
-                    g_acc += v0 * x_rot[col_base + 2u * p] + v1 * x_rot[col_base + 2u * p + 1u];
+                    code0 &= mask;
+                    int pair0 = s_table[pair_off + code0];
+
+                    uint p1 = p0 + 1u;
+                    uint bp1 = p1 * 2u * BITS;
+                    uint wi1 = bp1 >> 5;
+                    uint sh1 = bp1 & 31u;
+                    uint code1 = w[wi1] >> sh1;
+                    if (sh1 + 2u * BITS > 32u) {
+                        code1 |= w[wi1 + 1u] << (32u - sh1);
+                    }
+                    code1 &= mask;
+                    int pair1 = s_table[pair_off + code1];
+
+                    vec4 wv = vec4(
+                        float(bitfieldExtract(pair0, 0, 8)),
+                        float(bitfieldExtract(pair0, 8, 8)),
+                        float(bitfieldExtract(pair1, 0, 8)),
+                        float(bitfieldExtract(pair1, 8, 8))
+                    );
+                    g_acc += dot(wv, xv);
                 }
             }
             acc += g_acc * scale;
@@ -90,7 +111,8 @@ void main() {
     barrier();
 
     if (warp_id == 0u && row < pc.rows) {
-        float sum = s_partial[0][r] + s_partial[1][r] + s_partial[2][r] + s_partial[3][r];
+        float sum = s_partial[0][r] + s_partial[1][r] + s_partial[2][r] + s_partial[3][r]
+                  + s_partial[4][r] + s_partial[5][r] + s_partial[6][r] + s_partial[7][r];
         out_buf[pc.out_base + m * pc.rows + row] = sum;
     }
 }

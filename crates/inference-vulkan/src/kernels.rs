@@ -739,8 +739,14 @@ kernels! {
     fv510_rotate: FV510_ROTATE, crate::fv510::FV510_ROTATE_BINDINGS, crate::fv510::FV510_ROTATE_PUSH_BYTES;
     fv510_tb_gemv: FV510_TB_GEMV, crate::fv510::FV510_TB_GEMV_BINDINGS, crate::fv510::FV510_TB_GEMV_PUSH_BYTES;
     fv510_tb_gather_gemv: FV510_TB_GATHER_GEMV, crate::fv510::FV510_TB_GATHER_GEMV_BINDINGS, crate::fv510::FV510_TB_GATHER_GEMV_PUSH_BYTES;
+    fv510_group_count: FV510_GROUP_COUNT, crate::fv510::FV510_GROUP_COUNT_BINDINGS, crate::fv510::FV510_GROUP_COUNT_PUSH_BYTES;
+    fv510_group_prefix: FV510_GROUP_PREFIX, crate::fv510::FV510_GROUP_PREFIX_BINDINGS, crate::fv510::FV510_GROUP_PREFIX_PUSH_BYTES;
+    fv510_group_scatter: FV510_GROUP_SCATTER, crate::fv510::FV510_GROUP_SCATTER_BINDINGS, crate::fv510::FV510_GROUP_SCATTER_PUSH_BYTES;
+    fv510_tb_grouped_gemm: FV510_TB_GROUPED_GEMM, crate::fv510::FV510_TB_GROUPED_GEMM_BINDINGS, crate::fv510::FV510_TB_GROUPED_GEMM_PUSH_BYTES;
     fv510_tb_dequant: FV510_TB_DEQUANT, crate::fv510::FV510_TB_DEQUANT_BINDINGS, crate::fv510::FV510_TB_DEQUANT_PUSH_BYTES;
-    neutrino_nf_gemv: NEUTRINO_NF_GEMV, crate::fv510::NEUTRINO_NF_GEMV_BINDINGS, crate::fv510::NEUTRINO_NF_GEMV_PUSH_BYTES;
+    neutrino_nf_gemv_3: NEUTRINO_NF_GEMV, crate::fv510::NEUTRINO_NF_GEMV_BINDINGS, crate::fv510::NEUTRINO_NF_GEMV_PUSH_BYTES, 3;
+    neutrino_nf_gemv_4: NEUTRINO_NF_GEMV, crate::fv510::NEUTRINO_NF_GEMV_BINDINGS, crate::fv510::NEUTRINO_NF_GEMV_PUSH_BYTES, 4;
+    neutrino_nf_gemv_5: NEUTRINO_NF_GEMV, crate::fv510::NEUTRINO_NF_GEMV_BINDINGS, crate::fv510::NEUTRINO_NF_GEMV_PUSH_BYTES, 5;
     neutrino_nf_dequant: NEUTRINO_NF_DEQUANT, crate::fv510::NEUTRINO_NF_DEQUANT_BINDINGS, crate::fv510::NEUTRINO_NF_DEQUANT_PUSH_BYTES;
     neutrino_head_gather: NEUTRINO_HEAD_GATHER, crate::fv510::NEUTRINO_HEAD_GATHER_BINDINGS, crate::fv510::NEUTRINO_HEAD_GATHER_PUSH_BYTES;
     matmul_f32_dot_vec4: MATMUL_F32_DOT_VEC4, ops::BINDINGS, ops::MATMUL_PUSH_BYTES;
@@ -1393,6 +1399,8 @@ pub(crate) struct CoopKernels {
     pub(crate) matmul_cm64: [Pipeline; 4],
     // prompt attention with a relative-position term
     pub(crate) flash_attn_relpos: Pipeline,
+    // FV510 TB grouped MoE prefill on matrix cores (f16 16x16x16 -> f32)
+    pub(crate) fv510_tb_grouped_cm: Pipeline,
     // Q4_0 experts on NV_cooperative_matrix2, where the device has it: a build a tile width, 16 to 128 routes
     // by BlockType, where the type has decode functions
     moe_mm_cm2: Vec<Option<[Pipeline; 4]>>,
@@ -1920,6 +1928,15 @@ impl CoopKernels {
                 ops::RELPOS_BINDINGS,
                 ops::RELPOS_PUSH_BYTES,
                 "flash_attn_relpos_cm",
+            )
+            .subgroup(subgroup),
+        );
+        specs.push(
+            PipelineSpec::new(
+                shaders::FV510_TB_GROUPED_CM,
+                crate::fv510::FV510_TB_GROUPED_GEMM_BINDINGS,
+                crate::fv510::FV510_TB_GROUPED_GEMM_PUSH_BYTES,
+                "fv510_tb_grouped_cm",
             )
             .subgroup(subgroup),
         );
@@ -2456,6 +2473,10 @@ impl CoopKernels {
             .try_into()
             .ok()
             .expect("one relative-position pipeline");
+        let [fv510_tb_grouped_cm]: [Pipeline; 1] = take(1)
+            .try_into()
+            .ok()
+            .expect("one fv510 grouped cooperative-matrix pipeline");
         let [
             convert_f16,
             convert_f16_bf16,
@@ -2533,6 +2554,7 @@ impl CoopKernels {
             matmul_f16_cm,
             matmul_cm64,
             flash_attn_relpos,
+            fv510_tb_grouped_cm,
             moe_mm_cm2,
             mul_mm_cm2,
             paged_prefill_cm2,
@@ -2746,6 +2768,7 @@ impl CoopKernels {
                 &self.matmul_bf16_cm,
                 &self.matmul_f16_cm,
                 &self.flash_attn_relpos,
+                &self.fv510_tb_grouped_cm,
             ])
             .chain(&self.matmul_cm64)
             .chain(&self.paged_prefill)

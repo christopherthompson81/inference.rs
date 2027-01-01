@@ -1,0 +1,19 @@
+#version 450
+// Pass 1 of GPU expert grouping for FV510 MoE prefill: count pairs per expert.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Indices { uint indices[]; };
+layout(std430, binding = 1) buffer Counts { uint counts[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint total_pairs;
+    uint indices_base;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx < pc.total_pairs) {
+        atomicAdd(counts[indices[pc.indices_base + idx]], 1u);
+    }
+}

@@ -1,6 +1,9 @@
 #version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
 // FV510 input rotation: zero-pad [in_features -> in_padded], sign-flip, in-place FWHT
-// over q_size blocks of had_size, normalize by 1/sqrt(had_size), and multiply by Q.
+// over q_size blocks of had_size (using subgroupShuffleXor for stages h=1..16 and
+// power-of-two bit shifts with zero integer divisions), normalize by 1/sqrt(had_size),
+// and multiply by Q (staged in shared memory).
 
 layout(local_size_x = 256) in;
 
@@ -21,6 +24,7 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 shared float s_buf[8192];
+shared float s_q[256];
 
 void main() {
     uint row = gl_WorkGroupID.x;
@@ -32,28 +36,73 @@ void main() {
     uint src_off = pc.src_base + row * pc.in_features;
     uint dst_off = pc.dst_base + row * n;
 
-    for (uint i = tid; i < n; i += 256u) {
-        float v = (i < pc.in_features) ? src[src_off + i] : 0.0;
-        s_buf[i] = v * signs[pc.signs_base + i];
+    uint q_elems = pc.q_size * pc.q_size;
+    if (q_elems <= 256u && tid < q_elems) {
+        s_q[tid] = q_mat[pc.q_base + tid];
     }
-    barrier();
 
+    uint log2_had = uint(findMSB(pc.had_size));
+    uint had_mask = pc.had_size - 1u;
     uint half_had = pc.had_size >> 1;
+    uint log2_half_had = log2_had - 1u;
+    uint half_had_mask = half_had - 1u;
     uint half_total = half_had * pc.q_size;
-    for (uint h = 1u; h < pc.had_size; h <<= 1) {
-        for (uint p = tid; p < half_total; p += 256u) {
-            uint blk = p / half_had;
-            uint rem = p - blk * half_had;
-            uint group = rem / h;
-            uint off = rem - group * h;
-            uint idx0 = blk * pc.had_size + (group * h << 1) + off;
-            uint idx1 = idx0 + h;
-            float a = s_buf[idx0];
-            float b = s_buf[idx1];
-            s_buf[idx0] = a + b;
-            s_buf[idx1] = a - b;
+
+    // Fast path: fuse sign-flip + first 5 FWHT stages (h = 1..16) in registers via subgroupShuffleXor.
+    if (pc.had_size >= 32u && gl_SubgroupSize >= 32u && (n & 255u) == 0u) {
+        for (uint base = 0u; base < n; base += 256u) {
+            uint i = base + tid;
+            float v = (i < pc.in_features) ? src[src_off + i] : 0.0;
+            v *= signs[pc.signs_base + i];
+            for (uint h = 1u; h < 32u; h <<= 1) {
+                float other = subgroupShuffleXor(v, h);
+                v = ((tid & h) == 0u) ? (v + other) : (other - v);
+            }
+            s_buf[i] = v;
         }
         barrier();
+
+        for (uint s = 5u; s < log2_had; ++s) {
+            uint h = 1u << s;
+            uint h_mask = h - 1u;
+            for (uint p = tid; p < half_total; p += 256u) {
+                uint blk = p >> log2_half_had;
+                uint rem = p & half_had_mask;
+                uint group = rem >> s;
+                uint off = rem & h_mask;
+                uint idx0 = (blk << log2_had) + (group << (s + 1u)) + off;
+                uint idx1 = idx0 + h;
+                float a = s_buf[idx0];
+                float b = s_buf[idx1];
+                s_buf[idx0] = a + b;
+                s_buf[idx1] = a - b;
+            }
+            barrier();
+        }
+    } else {
+        for (uint i = tid; i < n; i += 256u) {
+            float v = (i < pc.in_features) ? src[src_off + i] : 0.0;
+            s_buf[i] = v * signs[pc.signs_base + i];
+        }
+        barrier();
+
+        for (uint s = 0u; s < log2_had; ++s) {
+            uint h = 1u << s;
+            uint h_mask = h - 1u;
+            for (uint p = tid; p < half_total; p += 256u) {
+                uint blk = p >> log2_half_had;
+                uint rem = p & half_had_mask;
+                uint group = rem >> s;
+                uint off = rem & h_mask;
+                uint idx0 = (blk << log2_had) + (group << (s + 1u)) + off;
+                uint idx1 = idx0 + h;
+                float a = s_buf[idx0];
+                float b = s_buf[idx1];
+                s_buf[idx0] = a + b;
+                s_buf[idx1] = a - b;
+            }
+            barrier();
+        }
     }
 
     float inv_sqrt_h = inversesqrt(float(pc.had_size));
@@ -61,14 +110,25 @@ void main() {
         for (uint i = tid; i < n; i += 256u) {
             dst[dst_off + i] = s_buf[i] * inv_sqrt_h;
         }
+    } else if (q_elems <= 256u) {
+        for (uint i = tid; i < n; i += 256u) {
+            uint q_idx = i >> log2_had;
+            uint h_idx = i & had_mask;
+            float acc = 0.0;
+            uint q_row = q_idx * pc.q_size;
+            for (uint k = 0u; k < pc.q_size; ++k) {
+                acc += s_q[q_row + k] * s_buf[(k << log2_had) + h_idx];
+            }
+            dst[dst_off + i] = acc * inv_sqrt_h;
+        }
     } else {
         for (uint i = tid; i < n; i += 256u) {
-            uint q_idx = i / pc.had_size;
-            uint h_idx = i - q_idx * pc.had_size;
+            uint q_idx = i >> log2_had;
+            uint h_idx = i & had_mask;
             float acc = 0.0;
             uint q_row = pc.q_base + q_idx * pc.q_size;
             for (uint k = 0u; k < pc.q_size; ++k) {
-                acc += q_mat[q_row + k] * s_buf[k * pc.had_size + h_idx];
+                acc += q_mat[q_row + k] * s_buf[(k << log2_had) + h_idx];
             }
             dst[dst_off + i] = acc * inv_sqrt_h;
         }

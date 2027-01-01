@@ -3119,6 +3119,7 @@ pub(crate) fn fv510_tb_gather_gemv_f32(
     lut: &Tensor,
     bias: Option<&Tensor>,
     total_pairs: usize,
+    num_experts: usize,
     out_features: usize,
     in_padded: usize,
     topk: usize,
@@ -3155,35 +3156,74 @@ pub(crate) fn fv510_tb_gather_gemv_f32(
         count,
         dtype: DType::F32,
     };
-    device
-        .context
-        .record(|r| {
-            r.fv510_tb_gather_gemv(&inference_vulkan::Fv510TbGatherGemv {
-                x_rot: &xb.0,
-                x_offset: xb.1,
-                indices: &ib.0,
-                indices_offset: ib.1,
-                tiles: &tb.0,
-                tiles_byte_offset: tb.1,
-                rates: &rb.0,
-                rates_byte_offset: rb.1,
-                expert_offsets: &ob.0,
-                offsets_offset: ob.1,
-                alphas: &ab.0,
-                alphas_offset: ab.1,
-                lut: &lb.0,
-                lut_word_offset: lb.1 / 4,
-                bias: bb.as_ref().map(|(buf, off)| (buf, *off)),
-                out: &out.buffer,
-                out_offset: 0,
-                total_pairs,
-                out_features,
-                in_padded,
-                topk,
-                x_has_topk,
+    if total_pairs >= 32 && num_experts > 0 {
+        let counts_scratch = Arc::new(device.buffer(word_bytes(num_experts * 4))?);
+        let offsets_scratch = Arc::new(device.buffer(word_bytes((num_experts + 1) * 4))?);
+        let sorted_pairs_scratch = Arc::new(device.buffer(word_bytes(total_pairs * 4))?);
+        device
+            .context
+            .record(|r| {
+                r.fv510_tb_grouped_gemm(&inference_vulkan::Fv510TbGroupedGemm {
+                    x_rot: &xb.0,
+                    x_offset: xb.1,
+                    indices: &ib.0,
+                    indices_offset: ib.1,
+                    counts_scratch: &counts_scratch,
+                    offsets_scratch: &offsets_scratch,
+                    sorted_pairs_scratch: &sorted_pairs_scratch,
+                    tiles: &tb.0,
+                    tiles_byte_offset: tb.1,
+                    rates: &rb.0,
+                    rates_byte_offset: rb.1,
+                    expert_offsets: &ob.0,
+                    offsets_offset: ob.1,
+                    alphas: &ab.0,
+                    alphas_offset: ab.1,
+                    lut: &lb.0,
+                    lut_word_offset: lb.1 / 4,
+                    bias: bb.as_ref().map(|(buf, off)| (buf, *off)),
+                    out: &out.buffer,
+                    out_offset: 0,
+                    total_pairs,
+                    num_experts,
+                    out_features,
+                    in_padded,
+                    topk,
+                    x_has_topk,
+                })
             })
-        })
-        .map_err(vk_err)?;
+            .map_err(vk_err)?;
+    } else {
+        device
+            .context
+            .record(|r| {
+                r.fv510_tb_gather_gemv(&inference_vulkan::Fv510TbGatherGemv {
+                    x_rot: &xb.0,
+                    x_offset: xb.1,
+                    indices: &ib.0,
+                    indices_offset: ib.1,
+                    tiles: &tb.0,
+                    tiles_byte_offset: tb.1,
+                    rates: &rb.0,
+                    rates_byte_offset: rb.1,
+                    expert_offsets: &ob.0,
+                    offsets_offset: ob.1,
+                    alphas: &ab.0,
+                    alphas_offset: ab.1,
+                    lut: &lb.0,
+                    lut_word_offset: lb.1 / 4,
+                    bias: bb.as_ref().map(|(buf, off)| (buf, *off)),
+                    out: &out.buffer,
+                    out_offset: 0,
+                    total_pairs,
+                    out_features,
+                    in_padded,
+                    topk,
+                    x_has_topk,
+                })
+            })
+            .map_err(vk_err)?;
+    }
     Ok(Some(tensor_of(out, vec![total_pairs, out_features])))
 }
 

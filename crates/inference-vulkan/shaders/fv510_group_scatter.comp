@@ -1,0 +1,22 @@
+#version 450
+// Pass 3 of GPU expert grouping: scatter pair indices grouped by expert.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Indices { uint indices[]; };
+layout(std430, binding = 1) buffer Cursors { uint cursors[]; };
+layout(std430, binding = 2) writeonly buffer SortedPairs { uint sorted_pairs[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint total_pairs;
+    uint indices_base;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx < pc.total_pairs) {
+        uint e = indices[pc.indices_base + idx];
+        uint pos = atomicAdd(cursors[e], 1u);
+        sorted_pairs[pos] = idx;
+    }
+}

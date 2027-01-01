@@ -2496,7 +2496,7 @@ pub fn fv510_tb_dequant_f32(
     }
 }
 
-/// FV510 TB 3D MoE gather GEMV on Vulkan (`[total_pairs, out_features]` in F32).
+/// FV510 TB 3D MoE gather GEMV / grouped prefill GEMM on Vulkan (`[total_pairs, out_features]` in F32).
 #[allow(clippy::too_many_arguments)]
 pub fn fv510_tb_gather_gemv_f32(
     x_rot: &Tensor,
@@ -2508,6 +2508,7 @@ pub fn fv510_tb_gather_gemv_f32(
     lut: &Tensor,
     bias: Option<&Tensor>,
     total_pairs: usize,
+    num_experts: usize,
     out_features: usize,
     in_padded: usize,
     topk: usize,
@@ -2524,6 +2525,7 @@ pub fn fv510_tb_gather_gemv_f32(
         lut,
         bias,
         total_pairs,
+        num_experts,
         out_features,
         in_padded,
         topk,
@@ -2541,6 +2543,7 @@ pub fn fv510_tb_gather_gemv_f32(
             lut,
             bias,
             total_pairs,
+            num_experts,
             out_features,
             in_padded,
             topk,

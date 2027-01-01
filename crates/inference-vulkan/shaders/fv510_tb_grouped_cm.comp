@@ -1,0 +1,257 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+// VK_KHR_cooperative_matrix (f16 16x16x16 -> f32) GPU-grouped FV510 TB MoE prefill.
+// Tiles M by 32 (2 cooperative-matrix M-tiles per pass), shares s_x[2][256] across all
+// 4 subgroups, and cooperatively stages 16 rows x nb tile bytes into shared memory.
+// Grid: ((out_features + 63) / 64, num_experts, 1), local_size_x = 128 (4 subgroups of 32).
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer XRot4 { vec4 x_rot4[]; };
+layout(std430, binding = 1) readonly buffer Offsets { uint offsets[]; };
+layout(std430, binding = 2) readonly buffer SortedPairs { uint sorted_pairs[]; };
+layout(std430, binding = 3) readonly buffer Tiles { uint tiles_u32[]; };
+layout(std430, binding = 4) readonly buffer Rates { uint rates_u32[]; };
+layout(std430, binding = 5) readonly buffer ExpertOffsets { uint expert_offsets[]; };
+layout(std430, binding = 6) readonly buffer Alphas { float alphas[]; };
+layout(std430, binding = 7) readonly buffer Lut { uint lut_u32[]; };
+layout(std430, binding = 8) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 9) writeonly buffer Out { float out_buf[]; };
+
+#include "fv510_common.glsl"
+
+layout(push_constant) uniform PushConstants {
+    uint out_features;
+    uint in_padded;
+    uint topk;
+    uint flags; // bit 0: x_has_topk, bit 1: has_bias
+    uint x_vec4_base;
+    uint tiles_byte_base;
+    uint rates_byte_base;
+    uint offsets_base;
+    uint alphas_base;
+    uint lut_word_base;
+    uint bias_base;
+    uint out_base;
+} pc;
+
+shared uint s_lut[1024];
+shared float16_t s_x[2][256];
+shared float16_t s_w[4][256];
+shared float s_c[4][256];
+// 16 rows * 37 uints (up to 144 bytes + up to 3 bytes alignment slack) per subgroup
+shared uint s_tile[4][16 * 37];
+shared uint s_align[4][16];
+
+uint read_staged_u8(uint warp_id, uint rr, uint byte_in_tile, uint align_off) {
+    uint b = byte_in_tile + align_off;
+    return (s_tile[warp_id][rr * 37u + (b >> 2)] >> ((b & 3u) << 3)) & 0xFFu;
+}
+
+uint step_state_staged(uint warp_id, uint rr, uint align_off, uint rate, uint nb, uint nbits, uint step) {
+    uint off = step * rate + rate + nbits - 16u;
+    if (off >= nbits) off -= nbits;
+    uint b = off >> 3;
+    uint sh = off & 7u;
+    uint b1 = b + 1u;
+    if (b1 >= nb) b1 -= nb;
+    uint b2 = b1 + 1u;
+    if (b2 >= nb) b2 -= nb;
+    uint word = (read_staged_u8(warp_id, rr, b, align_off) << 16)
+              | (read_staged_u8(warp_id, rr, b1, align_off) << 8)
+              | read_staged_u8(warp_id, rr, b2, align_off);
+    return (word >> (8u - sh)) & 0xFFFFu;
+}
+
+void main() {
+    uint expert = gl_WorkGroupID.y;
+    uint start = offsets[expert];
+    uint end = offsets[expert + 1u];
+    if (start >= end) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < 1024u; i += 128u) {
+        s_lut[i] = lut_u32[pc.lut_word_base + i];
+    }
+    barrier();
+
+    uint warp_id = tid >> 5;
+    uint lane = tid & 31u;
+    uint r0 = (gl_WorkGroupID.x * 4u + warp_id) * 16u;
+
+    uint rate_byte = pc.rates_byte_base + expert;
+    uint rate = (rates_u32[rate_byte >> 2] >> ((rate_byte & 3u) << 3)) & 0xFFu;
+    uint tiles_per_row = pc.in_padded / FV510_TILE;
+    uint nb = 18u * rate;
+    uint nbits = nb * 8u;
+    uint row_bytes = tiles_per_row * nb;
+    uint base_off = pc.tiles_byte_base + expert_offsets[pc.offsets_base + expert];
+    uint in_vec4 = pc.in_padded >> 2;
+
+    for (uint c0 = start; c0 < end; c0 += 32u) {
+        uint cnt = min(32u, end - c0);
+        uint cnt0 = min(16u, cnt);
+        uint cnt1 = (cnt > 16u) ? (cnt - 16u) : 0u;
+
+        uint p_ids[32];
+        uint x_bases[32];
+        for (uint mm = 0u; mm < 32u; ++mm) {
+            if (mm < cnt) {
+                uint p = sorted_pairs[c0 + mm];
+                p_ids[mm] = p;
+                uint x_idx = ((pc.flags & 1u) != 0u) ? p : (p / pc.topk);
+                x_bases[mm] = pc.x_vec4_base + x_idx * in_vec4;
+            } else {
+                p_ids[mm] = 0u;
+                x_bases[mm] = pc.x_vec4_base;
+            }
+        }
+
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c_frag0 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c_frag1 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+        for (uint ti = 0u; ti < tiles_per_row; ++ti) {
+            uint ti_byte_off = ti * nb;
+            uint ti_vec4 = ti * FV510_STEPS;
+
+            // Cooperatively stage this subgroup's 16 rows x nb tile bytes into smem
+            if (r0 < pc.out_features) {
+                for (uint rr = 0u; rr < 16u; ++rr) {
+                    uint abs_r = r0 + rr;
+                    if (abs_r < pc.out_features) {
+                        uint g_byte_off = base_off + abs_r * row_bytes + ti_byte_off;
+                        uint align_off = g_byte_off & 3u;
+                        uint word_base = g_byte_off >> 2;
+                        uint n_words = (nb + align_off + 3u) >> 2;
+                        if (lane == 0u) {
+                            s_align[warp_id][rr] = align_off;
+                        }
+                        for (uint wi = lane; wi < n_words; wi += 32u) {
+                            s_tile[warp_id][rr * 37u + wi] = tiles_u32[word_base + wi];
+                        }
+                    }
+                }
+            }
+            barrier();
+
+            for (uint k_blk = 0u; k_blk < 36u; ++k_blk) {
+                uint step_base = k_blk << 2;
+                uint col_v4_base = ti_vec4 + step_base;
+
+                // All 4 subgroups cooperatively load up to 32 tokens x 16 cols into s_x[2][256]
+                uint n_x_vec = (cnt1 > 0u) ? 128u : 64u;
+                for (uint idx = tid; idx < n_x_vec; idx += 128u) {
+                    uint mm = idx >> 2;
+                    uint ff = idx & 3u;
+                    uint half_idx = mm >> 4;
+                    uint local_m = mm & 15u;
+                    uint xp = (local_m << 4) + (ff << 2);
+                    if (mm < cnt) {
+                        vec4 xv = x_rot4[x_bases[mm] + col_v4_base + ff];
+                        s_x[half_idx][xp] = float16_t(xv.x);
+                        s_x[half_idx][xp + 1u] = float16_t(xv.y);
+                        s_x[half_idx][xp + 2u] = float16_t(xv.z);
+                        s_x[half_idx][xp + 3u] = float16_t(xv.w);
+                    } else {
+                        s_x[half_idx][xp] = float16_t(0.0);
+                        s_x[half_idx][xp + 1u] = float16_t(0.0);
+                        s_x[half_idx][xp + 2u] = float16_t(0.0);
+                        s_x[half_idx][xp + 3u] = float16_t(0.0);
+                    }
+                }
+
+                // Decode 16 rows x 4 steps (= 256 f16 weights) into s_w[warp_id] [16, 16] (row-major N x K = col-major K x N)
+                if (r0 < pc.out_features) {
+                    for (uint idx = lane; idx < 64u; idx += 32u) {
+                        uint rr = idx >> 2;
+                        uint ss = idx & 3u;
+                        uint abs_r = r0 + rr;
+                        uint wp = (rr << 4) + (ss << 2);
+                        if (abs_r < pc.out_features) {
+                            uint align_off = s_align[warp_id][rr];
+                            uint st = step_state_staged(warp_id, rr, align_off, rate, nb, nbits, step_base + ss);
+                            uint sc = fv510_scramble_state(st);
+                            vec4 w = fv510_decode_step(s_lut[sc & 0x3FFu], sc);
+                            s_w[warp_id][wp] = float16_t(w.x);
+                            s_w[warp_id][wp + 1u] = float16_t(w.y);
+                            s_w[warp_id][wp + 2u] = float16_t(w.z);
+                            s_w[warp_id][wp + 3u] = float16_t(w.w);
+                        } else {
+                            s_w[warp_id][wp] = float16_t(0.0);
+                            s_w[warp_id][wp + 1u] = float16_t(0.0);
+                            s_w[warp_id][wp + 2u] = float16_t(0.0);
+                            s_w[warp_id][wp + 3u] = float16_t(0.0);
+                        }
+                    }
+                }
+                barrier();
+
+                if (r0 < pc.out_features) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b_frag;
+                    coopMatLoad(b_frag, s_w[warp_id], 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
+
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a_frag0;
+                    coopMatLoad(a_frag0, s_x[0], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+                    c_frag0 = coopMatMulAdd(a_frag0, b_frag, c_frag0);
+
+                    if (cnt1 > 0u) {
+                        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a_frag1;
+                        coopMatLoad(a_frag1, s_x[1], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+                        c_frag1 = coopMatMulAdd(a_frag1, b_frag, c_frag1);
+                    }
+                }
+                barrier();
+            }
+        }
+
+        if (r0 < pc.out_features) {
+            coopMatStore(c_frag0, s_c[warp_id], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupBarrier();
+            for (uint idx = lane; idx < cnt0 * 16u; idx += 32u) {
+                uint mm = idx >> 4;
+                uint rr = idx & 15u;
+                uint abs_r = r0 + rr;
+                if (abs_r < pc.out_features) {
+                    uint e_row = expert * pc.out_features + abs_r;
+                    float val = s_c[warp_id][(mm << 4) + rr] * (alphas[pc.alphas_base + e_row] * FV510_INV_CB_SCALE);
+                    if ((pc.flags & 2u) != 0u) {
+                        val += bias[pc.bias_base + e_row];
+                    }
+                    out_buf[pc.out_base + p_ids[mm] * pc.out_features + abs_r] = val;
+                }
+            }
+            subgroupBarrier();
+
+            if (cnt1 > 0u) {
+                coopMatStore(c_frag1, s_c[warp_id], 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+                subgroupBarrier();
+                for (uint idx = lane; idx < cnt1 * 16u; idx += 32u) {
+                    uint mm = idx >> 4;
+                    uint rr = idx & 15u;
+                    uint abs_r = r0 + rr;
+                    if (abs_r < pc.out_features) {
+                        uint e_row = expert * pc.out_features + abs_r;
+                        float val = s_c[warp_id][(mm << 4) + rr] * (alphas[pc.alphas_base + e_row] * FV510_INV_CB_SCALE);
+                        if ((pc.flags & 2u) != 0u) {
+                            val += bias[pc.bias_base + e_row];
+                        }
+                        out_buf[pc.out_base + p_ids[16u + mm] * pc.out_features + abs_r] = val;
+                    }
+                }
+                subgroupBarrier();
+            }
+        }
+        barrier();
+    }
+}

@@ -11,6 +11,14 @@ pub(crate) const FV510_TB_GEMV_BINDINGS: usize = 5;
 pub(crate) const FV510_TB_GEMV_PUSH_BYTES: u32 = 9 * 4;
 pub(crate) const FV510_TB_GATHER_GEMV_BINDINGS: usize = 9;
 pub(crate) const FV510_TB_GATHER_GEMV_PUSH_BYTES: u32 = 14 * 4;
+pub(crate) const FV510_GROUP_COUNT_BINDINGS: usize = 2;
+pub(crate) const FV510_GROUP_COUNT_PUSH_BYTES: u32 = 2 * 4;
+pub(crate) const FV510_GROUP_PREFIX_BINDINGS: usize = 2;
+pub(crate) const FV510_GROUP_PREFIX_PUSH_BYTES: u32 = 4;
+pub(crate) const FV510_GROUP_SCATTER_BINDINGS: usize = 3;
+pub(crate) const FV510_GROUP_SCATTER_PUSH_BYTES: u32 = 2 * 4;
+pub(crate) const FV510_TB_GROUPED_GEMM_BINDINGS: usize = 10;
+pub(crate) const FV510_TB_GROUPED_GEMM_PUSH_BYTES: u32 = 12 * 4;
 pub(crate) const FV510_TB_DEQUANT_BINDINGS: usize = 4;
 pub(crate) const FV510_TB_DEQUANT_PUSH_BYTES: u32 = 7 * 4;
 pub(crate) const NEUTRINO_NF_GEMV_BINDINGS: usize = 4;
@@ -77,6 +85,38 @@ pub struct Fv510TbGatherGemv<'a> {
     pub out: &'a Arc<Buffer>,
     pub out_offset: usize,
     pub total_pairs: usize,
+    pub out_features: usize,
+    pub in_padded: usize,
+    pub topk: usize,
+    pub x_has_topk: bool,
+}
+
+/// FV510 TB 3D MoE GPU-grouped prefill GEMM (`[total_pairs, out_features]` in F32).
+/// Uses `VK_KHR_cooperative_matrix` (`f16 16x16x16 -> f32`) when available and `total_pairs >= num_experts * 4`,
+/// falling back to the portable `BM=8` grouped kernel otherwise.
+pub struct Fv510TbGroupedGemm<'a> {
+    pub x_rot: &'a Arc<Buffer>,
+    pub x_offset: usize,
+    pub indices: &'a Arc<Buffer>,
+    pub indices_offset: usize,
+    pub counts_scratch: &'a Arc<Buffer>,
+    pub offsets_scratch: &'a Arc<Buffer>,
+    pub sorted_pairs_scratch: &'a Arc<Buffer>,
+    pub tiles: &'a Arc<Buffer>,
+    pub tiles_byte_offset: usize,
+    pub rates: &'a Arc<Buffer>,
+    pub rates_byte_offset: usize,
+    pub expert_offsets: &'a Arc<Buffer>,
+    pub offsets_offset: usize,
+    pub alphas: &'a Arc<Buffer>,
+    pub alphas_offset: usize,
+    pub lut: &'a Arc<Buffer>,
+    pub lut_word_offset: usize,
+    pub bias: Option<(&'a Arc<Buffer>, usize)>,
+    pub out: &'a Arc<Buffer>,
+    pub out_offset: usize,
+    pub total_pairs: usize,
+    pub num_experts: usize,
     pub out_features: usize,
     pub in_padded: usize,
     pub topk: usize,
@@ -181,6 +221,11 @@ impl Recorder<'_> {
             op.q_offset,
             op.dst_offset,
         ])?;
+        self.profile_shape(
+            || format!("{}x{} -> {}", op.num_rows, op.in_features, in_padded),
+            0,
+        );
+        self.profile_bytes((op.num_rows * (op.in_features + in_padded) + in_padded) * 4);
         self.context.kernels.fv510_rotate.dispatch(
             self,
             &[
@@ -199,10 +244,13 @@ impl Recorder<'_> {
         if op.num_rows == 0 || op.rows == 0 {
             return Ok(());
         }
-        if !op.in_padded.is_multiple_of(576) || !(1..=8).contains(&op.rate) {
+        if !op.in_padded.is_multiple_of(576)
+            || !(1..=8).contains(&op.rate)
+            || !op.x_offset.is_multiple_of(4)
+        {
             return Err(Error::Invalid(format!(
-                "fv510_tb_gemv invalid in_padded={} rate={}",
-                op.in_padded, op.rate
+                "fv510_tb_gemv invalid in_padded={} rate={} x_offset={}",
+                op.in_padded, op.rate, op.x_offset
             )));
         }
         let push = crate::fp8::push(&[
@@ -210,13 +258,26 @@ impl Recorder<'_> {
             op.rows,
             op.in_padded,
             op.rate,
-            op.x_offset,
+            op.x_offset / 4,
             op.tiles_byte_offset,
             op.alphas_offset,
             op.lut_word_offset,
             op.out_offset,
         ])?;
-        let gx = op.rows.div_ceil(4) as u32;
+        let gx = op.rows.div_ceil(8) as u32;
+        self.profile_shape(
+            || {
+                format!(
+                    "m={} {}x{} r={}",
+                    op.num_rows, op.rows, op.in_padded, op.rate
+                )
+            },
+            op.num_rows * op.rows * op.in_padded,
+        );
+        self.profile_bytes(
+            op.rows * (op.in_padded / 576) * (18 * op.rate)
+                + (op.num_rows * (op.in_padded + op.rows) + op.rows) * 4,
+        );
         self.context.kernels.fv510_tb_gemv.dispatch(
             self,
             &[
@@ -236,10 +297,10 @@ impl Recorder<'_> {
         if op.total_pairs == 0 || op.out_features == 0 {
             return Ok(());
         }
-        if !op.in_padded.is_multiple_of(576) {
+        if !op.in_padded.is_multiple_of(576) || !op.x_offset.is_multiple_of(4) {
             return Err(Error::Invalid(format!(
-                "fv510_tb_gather_gemv invalid in_padded={}",
-                op.in_padded
+                "fv510_tb_gather_gemv invalid in_padded={} x_offset={}",
+                op.in_padded, op.x_offset
             )));
         }
         let (bias_buf, bias_offset, has_bias) = match op.bias {
@@ -253,7 +314,7 @@ impl Recorder<'_> {
             op.in_padded,
             op.topk,
             flags,
-            op.x_offset,
+            op.x_offset / 4,
             op.indices_offset,
             op.tiles_byte_offset,
             op.rates_byte_offset,
@@ -263,7 +324,20 @@ impl Recorder<'_> {
             bias_offset,
             op.out_offset,
         ])?;
-        let gx = op.out_features.div_ceil(4) as u32;
+        let gx = op.out_features.div_ceil(8) as u32;
+        self.profile_shape(
+            || {
+                format!(
+                    "pairs={} {}x{} topk={}",
+                    op.total_pairs, op.out_features, op.in_padded, op.topk
+                )
+            },
+            op.total_pairs * op.out_features * op.in_padded,
+        );
+        self.profile_bytes(
+            op.total_pairs * op.out_features * (op.in_padded / 576) * 108
+                + op.total_pairs * (op.in_padded + op.out_features) * 4,
+        );
         self.context.kernels.fv510_tb_gather_gemv.dispatch(
             self,
             &[
@@ -280,6 +354,109 @@ impl Recorder<'_> {
             &push,
             [gx, op.total_pairs as u32, 1],
         );
+        Ok(())
+    }
+
+    pub fn fv510_tb_grouped_gemm(&self, op: &Fv510TbGroupedGemm<'_>) -> Result<()> {
+        if op.total_pairs == 0 || op.out_features == 0 || op.num_experts == 0 {
+            return Ok(());
+        }
+        if !op.in_padded.is_multiple_of(576) || !op.x_offset.is_multiple_of(4) {
+            return Err(Error::Invalid(format!(
+                "fv510_tb_grouped_gemm invalid in_padded={} x_offset={}",
+                op.in_padded, op.x_offset
+            )));
+        }
+        self.fill(op.counts_scratch.buffer, (op.num_experts * 4) as u64, 0);
+        let pair_blocks = op.total_pairs.div_ceil(256) as u32;
+        let count_push = crate::fp8::push(&[op.total_pairs, op.indices_offset])?;
+        self.context.kernels.fv510_group_count.dispatch(
+            self,
+            &[op.indices.buffer, op.counts_scratch.buffer],
+            &count_push,
+            [pair_blocks, 1, 1],
+        );
+        let prefix_push = crate::fp8::push(&[op.num_experts])?;
+        self.context.kernels.fv510_group_prefix.dispatch(
+            self,
+            &[op.counts_scratch.buffer, op.offsets_scratch.buffer],
+            &prefix_push,
+            [1, 1, 1],
+        );
+        self.context.kernels.fv510_group_scatter.dispatch(
+            self,
+            &[
+                op.indices.buffer,
+                op.counts_scratch.buffer,
+                op.sorted_pairs_scratch.buffer,
+            ],
+            &count_push,
+            [pair_blocks, 1, 1],
+        );
+
+        let (bias_buf, bias_offset, has_bias) = match op.bias {
+            Some((b, off)) => (b.buffer, off, true),
+            None => (op.alphas.buffer, 0, false),
+        };
+        let flags = usize::from(op.x_has_topk) | (usize::from(has_bias) << 1);
+        let push = crate::fp8::push(&[
+            op.out_features,
+            op.in_padded,
+            op.topk,
+            flags,
+            op.x_offset / 4,
+            op.tiles_byte_offset,
+            op.rates_byte_offset,
+            op.offsets_offset,
+            op.alphas_offset,
+            op.lut_word_offset,
+            bias_offset,
+            op.out_offset,
+        ])?;
+        let bindings = [
+            op.x_rot.buffer,
+            op.offsets_scratch.buffer,
+            op.sorted_pairs_scratch.buffer,
+            op.tiles.buffer,
+            op.rates.buffer,
+            op.expert_offsets.buffer,
+            op.alphas.buffer,
+            op.lut.buffer,
+            bias_buf,
+            op.out.buffer,
+        ];
+        self.profile_shape(
+            || {
+                format!(
+                    "pairs={} e={} {}x{} topk={}",
+                    op.total_pairs, op.num_experts, op.out_features, op.in_padded, op.topk
+                )
+            },
+            op.total_pairs * op.out_features * op.in_padded,
+        );
+        self.profile_bytes(
+            op.num_experts * op.out_features * (op.in_padded / 576) * 108
+                + op.total_pairs * (op.in_padded + op.out_features) * 4,
+        );
+        if op.total_pairs >= op.num_experts * 4
+            && let Some(coop) = self.context.coop.as_ref()
+        {
+            let gx = op.out_features.div_ceil(64) as u32;
+            coop.fv510_tb_grouped_cm.dispatch(
+                self,
+                &bindings,
+                &push,
+                [gx, op.num_experts as u32, 1],
+            );
+        } else {
+            let gx = op.out_features.div_ceil(4) as u32;
+            self.context.kernels.fv510_tb_grouped_gemm.dispatch(
+                self,
+                &bindings,
+                &push,
+                [gx, op.num_experts as u32, 1],
+            );
+        }
         Ok(())
     }
 
@@ -303,6 +480,10 @@ impl Recorder<'_> {
             op.out_offset,
         ])?;
         let gx = op.rows.div_ceil(4) as u32;
+        self.profile_shape(|| format!("{}x{} r={}", op.rows, op.in_padded, op.rate), 0);
+        self.profile_bytes(
+            op.rows * (op.in_padded / 576) * (18 * op.rate) + op.rows * op.in_padded * 4,
+        );
         self.context.kernels.fv510_tb_dequant.dispatch(
             self,
             &[
@@ -321,10 +502,13 @@ impl Recorder<'_> {
         if op.num_rows == 0 || op.rows == 0 {
             return Ok(());
         }
-        if !(3..=5).contains(&op.bits) || !op.group_size.is_multiple_of(32) {
+        if !(3..=5).contains(&op.bits)
+            || !op.group_size.is_multiple_of(32)
+            || !op.x_offset.is_multiple_of(4)
+        {
             return Err(Error::Invalid(format!(
-                "neutrino_nf_gemv invalid bits={} group_size={}",
-                op.bits, op.group_size
+                "neutrino_nf_gemv invalid bits={} group_size={} x_offset={}",
+                op.bits, op.group_size, op.x_offset
             )));
         }
         let push = crate::fp8::push(&[
@@ -335,13 +519,27 @@ impl Recorder<'_> {
             op.stride,
             op.group_size,
             op.bits,
-            op.x_offset,
+            op.x_offset / 4,
             op.data_offset,
             op.table_offset,
             op.out_offset,
         ])?;
         let gx = op.rows.div_ceil(32) as u32;
-        self.context.kernels.neutrino_nf_gemv.dispatch(
+        self.profile_shape(
+            || format!("m={} {}x{} b={}", op.num_rows, op.rows, op.cols, op.bits),
+            op.num_rows * op.rows * op.cols,
+        );
+        self.profile_bytes(
+            op.rows.div_ceil(32) * op.groups * op.stride * 4
+                + op.num_rows * (op.cols + op.rows) * 4,
+        );
+        let pipeline = match op.bits {
+            3 => &self.context.kernels.neutrino_nf_gemv_3,
+            4 => &self.context.kernels.neutrino_nf_gemv_4,
+            5 => &self.context.kernels.neutrino_nf_gemv_5,
+            _ => unreachable!(),
+        };
+        pipeline.dispatch(
             self,
             &[
                 op.x_rot.buffer,
@@ -378,6 +576,10 @@ impl Recorder<'_> {
         ])?;
         let blocks_32 = op.rows.div_ceil(32);
         let gx = blocks_32.div_ceil(4) as u32;
+        self.profile_shape(|| format!("{}x{} b={}", op.rows, op.cols, op.bits), 0);
+        self.profile_bytes(
+            op.rows.div_ceil(32) * op.groups * op.stride * 4 + op.rows * op.cols * 4,
+        );
         self.context.kernels.neutrino_nf_dequant.dispatch(
             self,
             &[op.nf_data.buffer, op.nf_table.buffer, op.out.buffer],
@@ -408,6 +610,8 @@ impl Recorder<'_> {
         ])?;
         let groups = total.div_ceil(256);
         let gx = crate::ops::grid_x(groups);
+        self.profile_shape(|| format!("m={} vocab={}", op.num_rows, op.vocab), 0);
+        self.profile_bytes(total * 8 + op.vocab * 4);
         self.context.kernels.neutrino_head_gather.dispatch(
             self,
             &[

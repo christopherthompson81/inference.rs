@@ -33,7 +33,7 @@ pub use dequant::{AfqDequant, BnbDequant, BnbKind, HqqDequant};
 pub use fp8::{FP8_COLS, FP8_MATVEC_MAX_ROWS, Fp8Dequant, Fp8MatVec, Fp8Weight};
 pub use fv510::{
     FV510_ROTATE_MAX_PADDED, Fv510Rotate, Fv510TbDequant, Fv510TbGatherGemv, Fv510TbGemv,
-    NeutrinoHeadGather, NeutrinoNfDequant, NeutrinoNfGemv,
+    Fv510TbGroupedGemm, NeutrinoHeadGather, NeutrinoNfDequant, NeutrinoNfGemv,
 };
 pub use gsplat::{
     GSPLAT_PACKED_STRIDE, GSPLAT_TILE_SORT_SHARED_MAX, GsplatProjectBwd, GsplatProjectFwd,
