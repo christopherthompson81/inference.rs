@@ -28,6 +28,8 @@ pub mod cutile;
 pub mod distributed;
 mod dummy;
 mod f8q8;
+pub mod fv510;
+pub use fv510::Fv510Layer;
 #[cfg(feature = "cuda")]
 /// Opens this crate's CUDA kernel library now, so a missing one fails at model load rather than at a launch.
 pub fn ensure_kernels_loaded() -> std::result::Result<(), String> {
@@ -1218,6 +1220,7 @@ pub enum IsqType {
     AFQ2,
     F8Q8,
     MXFP4,
+    FV510,
 }
 
 /// Target bit width for automatic ISQ quantization.
@@ -1367,12 +1370,13 @@ pub fn parse_isq_value(s: &str, device: Option<&Device>) -> std::result::Result<
         "afq2" => IsqType::AFQ2,
         "f8q8" => IsqType::F8Q8,
         "mxfp4" => IsqType::MXFP4,
+        "fv510" => IsqType::FV510,
         // "hqq3" => IsqType::HQQ3,
         // "hqq2" => IsqType::HQQ2,
         // "hqq1" => IsqType::HQQ1,
         _ => {
             return Err(format!(
-                "ISQ type {s} unknown, choose one of `2`, `3`, `4`, `5`, `6`, `8`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`, `Q2K`, `Q3K`, `Q4K`, `Q5K`, `Q6K`, `Q8K`, `HQQ8`, `HQQ4`, `FP8`, `AFQ8`, `AFQ6`, `AFQ4`, `AFQ3`, `AFQ2`, `F8Q8`, `MXFP4`."
+                "ISQ type {s} unknown, choose one of `2`, `3`, `4`, `5`, `6`, `8`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q8_1`, `Q2K`, `Q3K`, `Q4K`, `Q5K`, `Q6K`, `Q8K`, `HQQ8`, `HQQ4`, `FP8`, `AFQ8`, `AFQ6`, `AFQ4`, `AFQ3`, `AFQ2`, `F8Q8`, `MXFP4`, `FV510`."
             ));
         }
     };
@@ -1402,11 +1406,12 @@ pub fn parse_isq_value(s: &str, device: Option<&Device>) -> std::result::Result<
                 | IsqType::AFQ6
                 | IsqType::AFQ8
                 | IsqType::F8Q8
-                | IsqType::MXFP4 // | IsqType::HQQ3
+                | IsqType::MXFP4
+                | IsqType::FV510 // | IsqType::HQQ3
                                  // | IsqType::HQQ2
                                  // | IsqType::HQQ1
         ) {
-            return Err("ISQ type on CUDA must be one of `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2K`, `Q3K`, `Q4K`, `Q5K`, `Q6K`, `HQQ8`, `HQQ4`, `FP8`, `AFQ8`, `AFQ6`, `AFQ4`, `AFQ3`, `AFQ2`, `F8Q8`, `MXFP4`".to_string());
+            return Err("ISQ type on CUDA must be one of `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2K`, `Q3K`, `Q4K`, `Q5K`, `Q6K`, `HQQ8`, `HQQ4`, `FP8`, `AFQ8`, `AFQ6`, `AFQ4`, `AFQ3`, `AFQ2`, `F8Q8`, `MXFP4`, `FV510`".to_string());
         }
     }
     Ok(tp)
@@ -1437,6 +1442,7 @@ impl std::fmt::Display for IsqType {
             Self::AFQ2 => write!(f, "afq2"),
             Self::F8Q8 => write!(f, "f8q8"),
             Self::MXFP4 => write!(f, "mxfp4"),
+            Self::FV510 => write!(f, "fv510"),
         }
     }
 }
@@ -1526,6 +1532,11 @@ impl IsqType {
                 mxfp4::MXFP4_BLOCK_SIZE * mxfp4::N_BITS / u8::BITS as usize
                     + DType::U8.size_in_bytes(),
             ),
+            Self::FV510 => block_pack_factor(
+                fv510::TILE,
+                dtype,
+                fv510::tile_bytes(fv510::DEFAULT_RATE) + DType::F16.size_in_bytes(),
+            ),
         }
     }
 
@@ -1570,6 +1581,7 @@ impl IsqType {
                 | Self::AFQ8
                 | Self::F8Q8
                 | Self::MXFP4
+                | Self::FV510
         )
     }
 
@@ -1577,7 +1589,7 @@ impl IsqType {
         GgmlDType::try_from(self).is_ok()
             || matches!(
                 self,
-                Self::AFQ2 | Self::AFQ3 | Self::AFQ4 | Self::AFQ6 | Self::AFQ8
+                Self::AFQ2 | Self::AFQ3 | Self::AFQ4 | Self::AFQ6 | Self::AFQ8 | Self::FV510
             )
     }
 
@@ -1595,7 +1607,7 @@ impl IsqType {
                 // Use 1 because our HQQ quantizes on the GPU
                 Some(1.try_into().unwrap())
             }
-            IsqType::F8E4M3 | IsqType::F8Q8 => None,
+            IsqType::F8E4M3 | IsqType::F8Q8 | IsqType::FV510 => None,
             IsqType::Q2K
             | IsqType::Q3K
             | IsqType::Q4K
@@ -1668,10 +1680,11 @@ pub enum QuantizedSerdeType {
     Afq = 4,
     F8Q8 = 5,
     Mxfp4 = 6,
+    Fv510 = 7,
 }
 
 impl QuantizedSerdeType {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Gguf,
         Self::Unquant,
         Self::Hqq,
@@ -1679,6 +1692,7 @@ impl QuantizedSerdeType {
         Self::Afq,
         Self::F8Q8,
         Self::Mxfp4,
+        Self::Fv510,
     ];
 
     pub fn stored_label(self, quant_group: &str) -> String {
@@ -1708,6 +1722,7 @@ impl QuantizedSerdeType {
             }
             Self::F8Q8 => "f8q8".to_string(),
             Self::Mxfp4 => "mxfp4".to_string(),
+            Self::Fv510 => "fv510".to_string(),
         }
     }
 
@@ -1723,6 +1738,7 @@ impl QuantizedSerdeType {
             Self::Afq => AfqLayer::inspect_uqff_header(layer),
             Self::F8Q8 => F8Q8Linear::inspect_uqff_header(layer),
             Self::Mxfp4 => MXFP4Layer::inspect_uqff_header(layer),
+            Self::Fv510 => Fv510Layer::inspect_uqff_header(layer),
         }
     }
 
@@ -1739,6 +1755,7 @@ impl QuantizedSerdeType {
             Self::Afq => AfqLayer::stored_label_from_uqff_tensors(tensors, prefix),
             Self::F8Q8 => F8Q8Linear::stored_label_from_uqff_tensors(tensors, prefix),
             Self::Mxfp4 => MXFP4Layer::stored_label_from_uqff_tensors(tensors, prefix),
+            Self::Fv510 => Fv510Layer::stored_label_from_uqff_tensors(tensors, prefix),
         }
     }
 }
@@ -1754,6 +1771,7 @@ impl TryFrom<usize> for QuantizedSerdeType {
             4 => Ok(Self::Afq),
             5 => Ok(Self::F8Q8),
             6 => Ok(Self::Mxfp4),
+            7 => Ok(Self::Fv510),
             other => inference_tensor::bail!("QuantizedSerdeType {other} is invalid."),
         }
     }

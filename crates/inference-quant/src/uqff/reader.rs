@@ -292,6 +292,27 @@ impl UqffReader {
                     })?;
                 (logical_elements, &["weight", "weight.scales"])
             }
+            QuantizedSerdeType::Fv510 => {
+                let logical_elements = self
+                    .load_u32_vec(&format!("{prefix}.weight.shape"))?
+                    .into_iter()
+                    .try_fold(1usize, |elements, dim| elements.checked_mul(dim))
+                    .ok_or_else(|| {
+                        inference_tensor::Error::Msg("UQFF FV510 logical element overflow".into())
+                    })?;
+                (
+                    logical_elements,
+                    &[
+                        "weight",
+                        "weight.rates",
+                        "weight.offsets",
+                        "weight.alpha",
+                        "weight.rot_sign",
+                        "weight.rot_q",
+                        "weight.lut",
+                    ],
+                )
+            }
         };
         let packed_bytes = weight_suffixes.iter().try_fold(0usize, |bytes, suffix| {
             bytes
@@ -355,6 +376,9 @@ impl UqffReader {
             QuantizedSerdeType::Mxfp4 => {
                 MXFP4Layer::deserialize_uqff(self, key, device, shard).map(Some)
             }
+            QuantizedSerdeType::Fv510 => {
+                crate::Fv510Layer::deserialize_uqff(self, key, device, shard).map(Some)
+            }
         }
     }
 
@@ -372,6 +396,9 @@ impl UqffReader {
             QuantizedSerdeType::Fp8 => Ok(1),
             QuantizedSerdeType::Hqq => {
                 inference_tensor::bail!("HQQ UQFF artifacts do not support sharded loading.")
+            }
+            QuantizedSerdeType::Fv510 => {
+                inference_tensor::bail!("FV510 UQFF artifacts do not support sharded loading.")
             }
             QuantizedSerdeType::Unquant => Ok(1),
         }

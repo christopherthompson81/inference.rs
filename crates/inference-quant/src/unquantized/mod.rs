@@ -655,6 +655,17 @@ impl QuantMethod for UnquantLinear {
                 let b = self.b.as_ref().map(|b| b.to_device(&device)).transpose()?;
                 crate::MXFP4Layer::quantize(&w, b, &device)
             }
+            Some(IsqType::FV510) => {
+                let _acquired_quantize_guard = guard.acquire(&device);
+                if imatrix_weight.is_some() {
+                    inference_tensor::bail!("FV510 does not support imatrix.");
+                }
+
+                n_quantized.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let w = self.w.to_device(&device)?;
+                let b = self.b.as_ref().map(|b| b.to_device(&device)).transpose()?;
+                crate::Fv510Layer::quantize(&w, b, &device)
+            }
             Some(IsqType::F8Q8) => {
                 let _acquired_quantize_guard = guard.acquire(&device);
                 if imatrix_weight.is_some() {

@@ -379,15 +379,15 @@ fn default_candidates(profile: TuneProfile, backend: TuneBackend) -> Vec<IsqType
 /// Map ISQ type to quality tier, by the KL divergence measured on a small model: at most 0.002, 0.03, 0.15 and above
 fn quality_tier(isq: Option<IsqType>) -> QualityTier {
     use IsqType::{
-        AFQ2, AFQ3, AFQ4, AFQ6, AFQ8, F8E4M3, F8Q8, HQQ4, HQQ8, MXFP4, Q2K, Q3K, Q4_0, Q4_1, Q4K,
-        Q5_0, Q5_1, Q5K, Q6K, Q8_0, Q8_1, Q8K,
+        AFQ2, AFQ3, AFQ4, AFQ6, AFQ8, F8E4M3, F8Q8, FV510, HQQ4, HQQ8, MXFP4, Q2K, Q3K, Q4_0, Q4_1,
+        Q4K, Q5_0, Q5_1, Q5K, Q6K, Q8_0, Q8_1, Q8K,
     };
     match isq {
         None => QualityTier::Baseline,
         Some(Q8_0 | Q8_1 | Q8K | AFQ8 | HQQ8) => QualityTier::NearLossless,
         Some(F8E4M3 | F8Q8 | Q6K | AFQ6 | Q5K | Q5_1 | Q5_0) => QualityTier::Good,
         Some(Q4K | Q4_1 | Q4_0 | AFQ4 | HQQ4) => QualityTier::Acceptable,
-        Some(Q3K | AFQ3 | MXFP4 | Q2K | AFQ2) => QualityTier::Degraded,
+        Some(Q3K | AFQ3 | MXFP4 | Q2K | AFQ2 | FV510) => QualityTier::Degraded,
     }
 }
 
