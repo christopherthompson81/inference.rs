@@ -1213,3 +1213,134 @@ extern "C" void softcap_bf16_to_f32(const __nv_bfloat16 *input, float *output,
                                                                cap);
   CUDA_CHECK(cudaGetLastError());
 }
+
+// Fused per-row BF16 -> FP8 E4M3 quantization with optional 16-row zero-padding for cuBLASLt.
+__device__ __forceinline__ float fp8_block_max(float value, float *scratch) {
+  for (int offset = 16; offset > 0; offset /= 2)
+    value = fmaxf(value, __shfl_xor_sync(0xffffffff, value, offset));
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  if (lane == 0)
+    scratch[warp] = value;
+  __syncthreads();
+  value = lane < (blockDim.x / 32) ? scratch[lane] : 0.f;
+  for (int offset = 16; offset > 0; offset /= 2)
+    value = fmaxf(value, __shfl_xor_sync(0xffffffff, value, offset));
+  __syncthreads();
+  return value;
+}
+
+__global__ void fp8_quant_bf16_rowwise_pad16_kernel(
+    const __nv_bfloat16 *__restrict__ x, uint8_t *__restrict__ out_q,
+    float *__restrict__ out_scale, int rows, int cols) {
+  __shared__ float scratch[32];
+  const int row = blockIdx.x;
+  const int64_t base = static_cast<int64_t>(row) * cols;
+  uint8_t *qr = out_q + base;
+
+  if (row >= rows) {
+    // Zero-fill padding rows for 16-row cuBLASLt alignment.
+    if ((cols & 3) == 0) {
+      uint32_t *q4 = reinterpret_cast<uint32_t *>(qr);
+      const int c4 = cols >> 2;
+      for (int i = threadIdx.x; i < c4; i += blockDim.x)
+        q4[i] = 0u;
+    } else {
+      for (int i = threadIdx.x; i < cols; i += blockDim.x)
+        qr[i] = 0u;
+    }
+    return;
+  }
+
+  const __nv_bfloat16 *xr = x + base;
+  float amax = 0.f;
+  if ((cols & 1) == 0) {
+    const __nv_bfloat162 *x2 = reinterpret_cast<const __nv_bfloat162 *>(xr);
+    const int c2 = cols >> 1;
+    for (int i = threadIdx.x; i < c2; i += blockDim.x) {
+      const float2 f = __bfloat1622float2(x2[i]);
+      amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+  } else {
+    for (int i = threadIdx.x; i < cols; i += blockDim.x)
+      amax = fmaxf(amax, fabsf(__bfloat162float(xr[i])));
+  }
+
+  amax = fp8_block_max(amax, scratch);
+  const float scale = fmaxf(amax / 448.0f, 1e-12f);
+  const float inv_scale = 1.0f / scale;
+  if (threadIdx.x == 0)
+    out_scale[row] = scale;
+
+  if ((cols & 1) == 0) {
+    const __nv_bfloat162 *x2 = reinterpret_cast<const __nv_bfloat162 *>(xr);
+    uint16_t *q2 = reinterpret_cast<uint16_t *>(qr);
+    const int c2 = cols >> 1;
+    for (int i = threadIdx.x; i < c2; i += blockDim.x) {
+      const float2 f = __bfloat1622float2(x2[i]);
+      const __nv_fp8x2_storage_t p = __nv_cvt_float2_to_fp8x2(
+          make_float2(f.x * inv_scale, f.y * inv_scale), __NV_SATFINITE,
+          __NV_E4M3);
+      q2[i] = static_cast<uint16_t>(p);
+    }
+  } else {
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+      const float v = __bfloat162float(xr[i]) * inv_scale;
+      qr[i] = static_cast<uint8_t>(
+          __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
+    }
+  }
+}
+
+// Fused FP8 epilogue: slices first `rows` rows of BF16 `in`, multiplies by per-row `row_scale`,
+// adds optional BF16 `bias`, and writes contiguous `[rows, cols]` BF16 `out`.
+__global__ void fp8_epilogue_scale_bias_bf16_kernel(
+    const __nv_bfloat16 *__restrict__ in, const float *__restrict__ row_scale,
+    const __nv_bfloat16 *__restrict__ bias, __nv_bfloat16 *__restrict__ out,
+    int64_t total_pairs, int cols_pairs) {
+  const __nv_bfloat162 *in2 = reinterpret_cast<const __nv_bfloat162 *>(in);
+  const __nv_bfloat162 *b2 = reinterpret_cast<const __nv_bfloat162 *>(bias);
+  __nv_bfloat162 *out2 = reinterpret_cast<__nv_bfloat162 *>(out);
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total_pairs; idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const int64_t row = idx / cols_pairs;
+    const int col_pair = static_cast<int>(idx % cols_pairs);
+    const float s = row_scale[row];
+    float2 v = __bfloat1622float2(in2[idx]);
+    v.x *= s;
+    v.y *= s;
+    if (b2 != nullptr) {
+      const float2 bv = __bfloat1622float2(b2[col_pair]);
+      v.x += bv.x;
+      v.y += bv.y;
+    }
+    out2[idx] = __float22bfloat162_rn(v);
+  }
+}
+
+extern "C" void fp8_quant_bf16_rowwise_pad16(const void *x, void *out_q,
+                                             void *out_scale, int rows,
+                                             int padded_rows, int cols,
+                                             cudaStream_t stream) {
+  fp8_quant_bf16_rowwise_pad16_kernel<<<padded_rows, 256, 0, stream>>>(
+      static_cast<const __nv_bfloat16 *>(x), static_cast<uint8_t *>(out_q),
+      static_cast<float *>(out_scale), rows, cols);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+extern "C" void fp8_epilogue_scale_bias_bf16(const void *in,
+                                             const void *row_scale,
+                                             const void *bias, void *out,
+                                             int rows, int cols,
+                                             cudaStream_t stream) {
+  const int64_t total_pairs = static_cast<int64_t>(rows) * (cols >> 1);
+  int64_t blocks = (total_pairs + 255) / 256;
+  if (blocks > 8192)
+    blocks = 8192;
+  fp8_epilogue_scale_bias_bf16_kernel<<<static_cast<int>(blocks), 256, 0,
+                                        stream>>>(
+      static_cast<const __nv_bfloat16 *>(in),
+      static_cast<const float *>(row_scale),
+      static_cast<const __nv_bfloat16 *>(bias),
+      static_cast<__nv_bfloat16 *>(out), total_pairs, cols >> 1);
+  CUDA_CHECK(cudaGetLastError());
+}
