@@ -28,5 +28,10 @@ inference generate-video [OPTIONS] --prompt <PROMPT> --out <OUT>
 | `--int8` | `false` | Prefer the official ComfyUI INT8-convrot checkpoints |
 | `--isq <ISQ>` |  | Optional on-the-fly ISQ quantization type (e.g. Q4K, Q8_0) |
 | `--ltx2 <LTX2>` |  | Local folder holding Lightricks/LTX-2.5 weights; fetched from Hugging Face when unset |
+| `--magi2 <MAGI2>` |  | Local folder holding MAGI-2 (BF16 or AtomicChat W3A8) sharded weights |
+| `--turbo-vae <TURBO_VAE>` |  | Local folder holding sand-ai/MAGI-2-TurboVAED video decoder weights (for --magi2) |
+| `--audio-vae <AUDIO_VAE>` |  | Local path to EAR_VAE audio decoder .safetensors weights (for --magi2) |
+| `--text-embeds <TEXT_EMBEDS>` |  | Local path to precomputed Qwen3.5-27B prompt embeddings .safetensors (for --magi2) |
+| `--resident` | `false` | Keep full MAGI-2 transformer resident in VRAM/RAM instead of streaming layers/experts |
 | `--cpu` | `false` | Run on CPU instead of CUDA |
 
