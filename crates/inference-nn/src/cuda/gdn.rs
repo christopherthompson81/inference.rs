@@ -649,6 +649,7 @@ where
         }
         let mut view = slice.slice_mut(layout.start_offset()..);
         let (pointer, guard) = view.device_ptr_mut(self.stream);
+        bind_cuda_stream(self.stream)?;
         let callback = self
             .callback
             .borrow_mut()
@@ -658,6 +659,14 @@ where
         drop(guard);
         result
     }
+}
+
+#[cfg(feature = "cuda")]
+fn bind_cuda_stream(
+    stream: &inference_tensor::cuda_backend::cudarc::driver::CudaStream,
+) -> Result<()> {
+    use inference_tensor::cuda_backend::WrapErr;
+    stream.context().bind_to_thread().w()
 }
 
 #[cfg(feature = "cuda")]
@@ -2991,7 +3000,9 @@ pub fn speculative_state_commit_cuda(commit: GdnSpeculativeStateCommit<'_>) -> R
         let keep_rows_ptr = typed_ptr!(keep_rows, u32, "keep_rows") as *const u32;
         let slot_indices_ptr = typed_ptr!(slot_indices, u32, "slot_indices") as *const u32;
         let dev = mixed_qkv.device().as_cuda_device()?;
-        let stream = dev.cuda_stream().cu_stream() as i64;
+        let cuda_stream = dev.cuda_stream();
+        bind_cuda_stream(&cuda_stream)?;
+        let stream = cuda_stream.cu_stream() as i64;
 
         unsafe {
             crate::cuda::ffi::gdn_speculative_state_commit(
@@ -4756,6 +4767,7 @@ pub fn speculative_transition_commit_batched_cuda(
         let pointer_table_ptr = tensor_ptr!(pointer_table, i64, "pointer_table") as *const u64;
         let keep_rows_ptr = tensor_ptr!(keep_rows, u32, "keep_rows") as *const u32;
         let active_slots_ptr = tensor_ptr!(active_slots, u32, "active_slots") as *const u32;
+        bind_cuda_stream(&cuda_stream)?;
         let stream = cuda_stream.cu_stream() as i64;
         unsafe {
             crate::cuda::ffi::gdn_speculative_transition_commit_batched(
@@ -5030,6 +5042,7 @@ pub fn speculative_transition_stage_batched_cuda(
             &cuda_stream,
             "destination_slots",
         )?;
+        bind_cuda_stream(&cuda_stream)?;
         let phase_timer = crate::cuda::phase_timer::CudaPhaseTimer::start(&cuda_stream)?;
         unsafe {
             crate::cuda::ffi::gdn_speculative_transition_stage_batched(
@@ -5205,6 +5218,7 @@ pub fn pending_transition_publish_batched_cuda(
         &cuda_stream,
         "destination_slots",
     )?;
+    bind_cuda_stream(&cuda_stream)?;
     unsafe {
         crate::cuda::ffi::gdn_pending_transition_publish_batched(
             pointer_table_ptr as *const u64,
@@ -5336,6 +5350,7 @@ pub fn pending_transition_reorder_batched_cuda(
     let (slots_storage, slots_layout) = slots.storage_and_layout();
     let (slots_ptr, slots_guard) =
         cuda_read_ptr_with_guard::<u32>(&slots_storage, slots_layout, &cuda_stream, "slots")?;
+    bind_cuda_stream(&cuda_stream)?;
     unsafe {
         crate::cuda::ffi::gdn_pending_transition_reorder_batched(
             table_ptr as *const u64,
@@ -5614,6 +5629,7 @@ pub fn pending_transition_apply_batched_cuda(apply: GdnPendingTransitionApply<'_
             &cuda_stream,
             "active_slots",
         )?;
+        bind_cuda_stream(&cuda_stream)?;
         let phase_timer = crate::cuda::phase_timer::CudaPhaseTimer::start(&cuda_stream)?;
         unsafe {
             crate::cuda::ffi::gdn_pending_transition_apply_batched(

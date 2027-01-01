@@ -567,6 +567,9 @@ pub fn moe_dispatch_build(
     topk: usize,
     dev: &CudaDevice,
 ) -> Result<(CudaSlice<u32>, CudaSlice<u32>, CudaSlice<u32>)> {
+    use inference_tensor::cuda_backend::WrapErr;
+    dev.cuda_stream().context().bind_to_thread().w()?;
+
     let expert_bounds = unsafe { dev.alloc::<u32>(num_experts + 1) }?;
     let sorted_token_ids = unsafe { dev.alloc::<u32>(total_assignments) }?;
     let sorted_source_ids = unsafe { dev.alloc::<u32>(total_assignments) }?;
@@ -1404,6 +1407,9 @@ pub unsafe fn indexed_moe_fused_decode(
     act_type: i32,
     dev: &CudaDevice,
 ) -> Result<Tensor> {
+    use inference_tensor::cuda_backend::WrapErr;
+    dev.cuda_stream().context().bind_to_thread().w()?;
+
     let gate_up_dtype = gate_qt.dtype();
     assert!(up_qt.dtype() == gate_up_dtype);
     let down_dtype = down_qt.dtype();

@@ -859,7 +859,7 @@ impl BackendDevice for CudaDevice {
             "libcuda",
         )?;
         let context = cudarc::driver::CudaContext::new(ordinal).w()?;
-        let stream = context.per_thread_stream();
+        let stream = context.new_stream().w()?;
         Self::from_context_and_stream(context, stream)
     }
 

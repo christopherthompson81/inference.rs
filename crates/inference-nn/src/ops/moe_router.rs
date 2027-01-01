@@ -617,6 +617,10 @@ pub fn cuda_moe_router_topk(
 
     let dev = logits_storage.device();
     let stream = dev.cuda_stream();
+    {
+        use inference_tensor::cuda_backend::WrapErr;
+        stream.context().bind_to_thread().w()?;
+    }
     let stream_raw = stream.cu_stream() as i64;
 
     let mut weights_dst = unsafe { dev.alloc::<f32>(out_elem_count) }?;

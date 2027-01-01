@@ -4,10 +4,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub use config::MiniCpmOConfig;
+pub use config::{MiniCpmO5Config, MiniCpmOConfig, is_minicpmo_v5};
 use inference_quant::ShardedVarBuilder;
 use inference_tensor::{DType, Device, Result, Tensor};
 use resampler::Resampler;
+pub use v5::MiniCpmO5Model;
 
 use crate::attention::AttentionMask;
 use crate::{
@@ -33,6 +34,8 @@ use crate::vision::siglip;
 pub mod config;
 pub mod inputs_processor;
 pub mod resampler;
+pub mod v5;
+pub mod v5_processor;
 
 pub struct MiniCpmOModel {
     cfg: MiniCpmOConfig,
