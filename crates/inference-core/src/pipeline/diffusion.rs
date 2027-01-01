@@ -183,9 +183,8 @@ impl Loader for DiffusionLoader {
                 let (vbs, shapes): (Vec<_>, Vec<_>) = paths
                     .filenames
                     .iter()
-                    .zip(self.inner.force_cpu_vb())
-                    .map(|(group, force_cpu)| {
-                        let dev = if force_cpu { &Device::Cpu } else { device };
+                    .zip(self.inner.vb_devices(device, &available_devices))
+                    .map(|(group, dev)| {
                         if let [path] = group.as_slice()
                             && path
                                 .extension()
@@ -195,14 +194,14 @@ impl Loader for DiffusionLoader {
                                 path,
                                 self.inner.gguf_native_name(),
                                 dtype,
-                                dev,
+                                &dev,
                             )
                             .map(|(vb, shapes)| (vb, Some(shapes)));
                         }
                         from_mmaped_safetensors(
                             group.clone(),
                             Some(dtype),
-                            dev,
+                            &dev,
                             vec![None],
                             silent,
                             None,

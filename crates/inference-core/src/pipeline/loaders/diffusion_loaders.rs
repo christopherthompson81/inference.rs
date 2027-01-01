@@ -109,6 +109,24 @@ pub trait DiffusionModelLoader: Send + Sync {
         Ok(None)
     }
     fn force_cpu_vb(&self) -> Vec<bool>;
+    /// Target device for each weight group. Defaults to `Device::Cpu` where `force_cpu_vb()` is true,
+    /// otherwise `primary`.
+    fn vb_devices(
+        &self,
+        primary: &inference_tensor::Device,
+        _available_devices: &[inference_tensor::Device],
+    ) -> Vec<inference_tensor::Device> {
+        self.force_cpu_vb()
+            .into_iter()
+            .map(|force_cpu| {
+                if force_cpu {
+                    inference_tensor::Device::Cpu
+                } else {
+                    primary.clone()
+                }
+            })
+            .collect()
+    }
     /// The model's name for each tensor of a GGUF weight group, `None` to skip it.
     fn gguf_native_name(&self) -> fn(&str) -> Option<String>;
     fn load(&self, inputs: DiffusionLoad) -> Result<Box<dyn DiffusionModel + Send + Sync>>;
@@ -758,8 +776,28 @@ impl DiffusionModelLoader for Ideogram46Loader {
     }
 
     fn force_cpu_vb(&self) -> Vec<bool> {
-        // Keep the Qwen3-VL-8B text encoder on CPU so the DiT + FLUX.2 VAE fit in ~10 GB VRAM.
+        // Keep the Qwen3-VL-8B text encoder on CPU on single-GPU setups so DiT + FLUX.2 VAE fit in ~10 GB VRAM.
         vec![false, false, true]
+    }
+
+    fn vb_devices(
+        &self,
+        primary: &inference_tensor::Device,
+        available_devices: &[inference_tensor::Device],
+    ) -> Vec<inference_tensor::Device> {
+        let te_dev = if !primary.is_cpu()
+            && let Some(secondary) = available_devices.iter().find(|d| !d.same_device(primary))
+        {
+            tracing::info!(
+                "Ideogram 4.6: placing Qwen3-VL text encoder on secondary device ({:?}) and DiT + VAE on primary ({:?})",
+                secondary.location(),
+                primary.location()
+            );
+            secondary.clone()
+        } else {
+            inference_tensor::Device::Cpu
+        };
+        vec![primary.clone(), primary.clone(), te_dev]
     }
 
     fn gguf_native_name(&self) -> fn(&str) -> Option<String> {

@@ -497,20 +497,29 @@ impl Ideogram46TextEncoder {
             positions.push(pos);
         }
 
+        // If weights are already resident on a GPU (e.g. secondary GPU in a multi-GPU setup),
+        // run entirely on `self.device` and copy only the small final features to `compute_device`.
+        // If weights are on CPU, stream one layer (~230 MB) at a time onto `compute_device`.
+        let exec_device = if !self.device.is_cpu() {
+            &self.device
+        } else {
+            compute_device
+        };
+
         // Embed tokens on `self.device` (avoids transferring the 622 MB vocab table) then move
-        // the tiny [B, L, H] activation tensor to `compute_device`.
+        // the tiny [B, L, H] activation tensor to `exec_device`.
         let ids_t = Tensor::from_vec(flat_ids, (b, l), &self.device)?;
-        let mut h = self
-            .embed_tokens
-            .forward(&ids_t)?
-            .to_device(compute_device)?;
+        let mut h = self.embed_tokens.forward(&ids_t)?;
+        if !h.device().same_device(exec_device) {
+            h = h.to_device(exec_device)?;
+        }
 
         let (cos, sin) = compute_1d_rope(
             &positions,
             self.config.head_dim,
             self.config.rope_theta,
             self.dtype,
-            compute_device,
+            exec_device,
         )?;
 
         // Build causal (+ left-padding) additive attention mask
@@ -531,14 +540,14 @@ impl Ideogram46TextEncoder {
             }
         }
         let attn_mask_t =
-            Tensor::from_vec(attn_bias, (b, 1, l, l), compute_device)?.to_dtype(self.dtype)?;
+            Tensor::from_vec(attn_bias, (b, 1, l, l), exec_device)?.to_dtype(self.dtype)?;
         let attn_mask = AttentionMask::Custom(attn_mask_t);
 
-        let stream_layers = !self.device.same_device(compute_device);
+        let stream_layers = !self.device.same_device(exec_device);
         let mut selected = Vec::with_capacity(self.tap_layers.len());
         for (idx, layer) in self.layers.iter().enumerate() {
             h = if stream_layers {
-                let gpu_layer = layer.to_device(compute_device)?;
+                let gpu_layer = layer.to_device(exec_device)?;
                 gpu_layer.forward(&h, &cos, &sin, &attn_mask)?
             } else {
                 layer.forward(&h, &cos, &sin, &attn_mask)?
@@ -555,7 +564,12 @@ impl Ideogram46TextEncoder {
             .contiguous()?
             .reshape((b, l, self.config.hidden_size * n_tap))?
             .to_dtype(DType::F32)?;
-        let pad_mask = Tensor::from_vec(mask_vals, (b, l, 1), compute_device)?;
-        stacked.broadcast_mul(&pad_mask)
+        let pad_mask = Tensor::from_vec(mask_vals, (b, l, 1), exec_device)?;
+        let out = stacked.broadcast_mul(&pad_mask)?;
+        if out.device().same_device(compute_device) {
+            Ok(out)
+        } else {
+            out.to_device(compute_device)
+        }
     }
 }
