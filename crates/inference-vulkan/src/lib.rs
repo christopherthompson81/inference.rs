@@ -6,6 +6,7 @@
 mod context;
 mod dequant;
 mod fp8;
+mod fv510;
 mod gsplat;
 mod kernels;
 mod map;
@@ -30,6 +31,10 @@ mod shaders {
 pub use context::{Context, MatrixCores, NO_CM2_ENV, NO_INT8_CM_ENV, Recorder};
 pub use dequant::{AfqDequant, BnbDequant, BnbKind, HqqDequant};
 pub use fp8::{FP8_COLS, FP8_MATVEC_MAX_ROWS, Fp8Dequant, Fp8MatVec, Fp8Weight};
+pub use fv510::{
+    FV510_ROTATE_MAX_PADDED, Fv510Rotate, Fv510TbDequant, Fv510TbGatherGemv, Fv510TbGemv,
+    Fv510TbGroupedGemm, NeutrinoHeadGather, NeutrinoNfDequant, NeutrinoNfGemv,
+};
 pub use gsplat::{
     GSPLAT_PACKED_STRIDE, GSPLAT_TILE_SORT_SHARED_MAX, GsplatProjectBwd, GsplatProjectFwd,
     GsplatRasterBwd, GsplatRasterFwd,

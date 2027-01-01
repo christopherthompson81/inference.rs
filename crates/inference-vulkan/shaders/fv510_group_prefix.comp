@@ -1,0 +1,23 @@
+#version 450
+// Pass 2 of GPU expert grouping: exclusive prefix sum of counts[0..num_experts] -> offsets[0..num_experts+1],
+// resetting counts[e] = offsets[e] as write cursors for scatter.
+
+layout(local_size_x = 1) in;
+
+layout(std430, binding = 0) buffer Counts { uint counts[]; };
+layout(std430, binding = 1) writeonly buffer Offsets { uint offsets[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint num_experts;
+} pc;
+
+void main() {
+    uint running = 0u;
+    for (uint e = 0u; e < pc.num_experts; ++e) {
+        uint c = counts[e];
+        offsets[e] = running;
+        counts[e] = running;
+        running += c;
+    }
+    offsets[pc.num_experts] = running;
+}

@@ -1,0 +1,164 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Portable GPU-grouped FV510 TB MoE prefill (BM=8 register tiling, coalesced tile staging).
+// Grid: ((out_features + 3) / 4, num_experts, 1), local_size_x = 128 (4 rows per workgroup).
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer XRot4 { vec4 x_rot4[]; };
+layout(std430, binding = 1) readonly buffer Offsets { uint offsets[]; };
+layout(std430, binding = 2) readonly buffer SortedPairs { uint sorted_pairs[]; };
+layout(std430, binding = 3) readonly buffer Tiles { uint tiles_u32[]; };
+layout(std430, binding = 4) readonly buffer Rates { uint rates_u32[]; };
+layout(std430, binding = 5) readonly buffer ExpertOffsets { uint expert_offsets[]; };
+layout(std430, binding = 6) readonly buffer Alphas { float alphas[]; };
+layout(std430, binding = 7) readonly buffer Lut { uint lut_u32[]; };
+layout(std430, binding = 8) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 9) writeonly buffer Out { float out_buf[]; };
+
+#include "fv510_common.glsl"
+
+layout(push_constant) uniform PushConstants {
+    uint out_features;
+    uint in_padded;
+    uint topk;
+    uint flags; // bit 0: x_has_topk, bit 1: has_bias
+    uint x_vec4_base;
+    uint tiles_byte_base;
+    uint rates_byte_base;
+    uint offsets_base;
+    uint alphas_base;
+    uint lut_word_base;
+    uint bias_base;
+    uint out_base;
+} pc;
+
+shared uint s_lut[1024];
+shared uint s_tile[4][37];
+shared float s_red[4][32];
+
+uint read_tile_u8(uint warp_id, uint byte_in_tile, uint align_off) {
+    uint b = byte_in_tile + align_off;
+    return (s_tile[warp_id][b >> 2] >> ((b & 3u) << 3)) & 0xFFu;
+}
+
+uint step_state_smem(uint warp_id, uint align_off, uint rate, uint nb, uint nbits, uint step) {
+    uint off = step * rate + rate + nbits - 16u;
+    if (off >= nbits) off -= nbits;
+    uint b = off >> 3;
+    uint sh = off & 7u;
+    uint b1 = b + 1u;
+    if (b1 >= nb) b1 -= nb;
+    uint b2 = b1 + 1u;
+    if (b2 >= nb) b2 -= nb;
+    uint word = (read_tile_u8(warp_id, b, align_off) << 16)
+              | (read_tile_u8(warp_id, b1, align_off) << 8)
+              | read_tile_u8(warp_id, b2, align_off);
+    return (word >> (8u - sh)) & 0xFFFFu;
+}
+
+void main() {
+    uint expert = gl_WorkGroupID.y;
+    uint start = offsets[expert];
+    uint end = offsets[expert + 1u];
+    if (start >= end) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < 1024u; i += 128u) {
+        s_lut[i] = lut_u32[pc.lut_word_base + i];
+    }
+    barrier();
+
+    uint warp_id = tid >> 5;
+    uint lane = tid & 31u;
+    uint r = gl_WorkGroupID.x * 4u + warp_id;
+
+    uint rate_byte = pc.rates_byte_base + expert;
+    uint rate = (rates_u32[rate_byte >> 2] >> ((rate_byte & 3u) << 3)) & 0xFFu;
+    uint tiles_per_row = pc.in_padded / FV510_TILE;
+    uint nb = 18u * rate;
+    uint nbits = nb * 8u;
+    uint base_off = pc.tiles_byte_base + expert_offsets[pc.offsets_base + expert];
+    uint row_tile_base = base_off + r * tiles_per_row * nb;
+    uint in_vec4 = pc.in_padded >> 2;
+
+    for (uint c0 = start; c0 < end; c0 += 8u) {
+        uint cnt = min(8u, end - c0);
+        uint p_ids[8];
+        uint x_bases[8];
+        for (uint bm = 0u; bm < 8u; ++bm) {
+            if (bm < cnt) {
+                uint p = sorted_pairs[c0 + bm];
+                p_ids[bm] = p;
+                uint x_idx = ((pc.flags & 1u) != 0u) ? p : (p / pc.topk);
+                x_bases[bm] = pc.x_vec4_base + x_idx * in_vec4;
+            } else {
+                p_ids[bm] = 0u;
+                x_bases[bm] = pc.x_vec4_base;
+            }
+        }
+
+        float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+        for (uint ti = 0u; ti < tiles_per_row; ++ti) {
+            uint tile_byte_off = row_tile_base + ti * nb;
+            uint align_off = tile_byte_off & 3u;
+            uint word_base = tile_byte_off >> 2;
+            uint n_words = (nb + align_off + 3u) >> 2;
+            if (r < pc.out_features) {
+                for (uint wi = lane; wi < n_words; wi += 32u) {
+                    s_tile[warp_id][wi] = tiles_u32[word_base + wi];
+                }
+            }
+            barrier();
+
+            if (r < pc.out_features) {
+                uint ti_vec4 = ti * FV510_STEPS;
+                for (uint step = lane; step < FV510_STEPS; step += 32u) {
+                    uint st = step_state_smem(warp_id, align_off, rate, nb, nbits, step);
+                    uint sc = fv510_scramble_state(st);
+                    vec4 w = fv510_decode_step(s_lut[sc & 0x3FFu], sc);
+                    uint col_v4 = ti_vec4 + step;
+                    for (uint bm = 0u; bm < cnt; ++bm) {
+                        acc[bm] += dot(w, x_rot4[x_bases[bm] + col_v4]);
+                    }
+                }
+            }
+            barrier();
+        }
+
+        float scale = (r < pc.out_features)
+            ? (alphas[pc.alphas_base + expert * pc.out_features + r] * FV510_INV_CB_SCALE)
+            : 0.0;
+        float bval = ((pc.flags & 2u) != 0u && r < pc.out_features)
+            ? bias[pc.bias_base + expert * pc.out_features + r]
+            : 0.0;
+
+        for (uint bm = 0u; bm < cnt; ++bm) {
+            float total;
+            if (gl_SubgroupSize == 32u) {
+                total = subgroupAdd(acc[bm]);
+            } else {
+                s_red[warp_id][lane] = acc[bm];
+                barrier();
+                if (lane < 16u) s_red[warp_id][lane] += s_red[warp_id][lane + 16u];
+                barrier();
+                if (lane < 8u) s_red[warp_id][lane] += s_red[warp_id][lane + 8u];
+                barrier();
+                if (lane < 4u) s_red[warp_id][lane] += s_red[warp_id][lane + 4u];
+                barrier();
+                if (lane < 2u) s_red[warp_id][lane] += s_red[warp_id][lane + 2u];
+                barrier();
+                total = s_red[warp_id][0] + s_red[warp_id][1];
+                barrier();
+            }
+            if (lane == 0u && r < pc.out_features) {
+                out_buf[pc.out_base + p_ids[bm] * pc.out_features + r] = total * scale + bval;
+            }
+        }
+    }
+}

@@ -1,0 +1,129 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// FV510 TB trellis GEMV: x_rot [num_rows, in_padded] x W_tb [rows, tiles] -> out [num_rows, rows].
+// 8 warps/workgroup (8 rows), coalesced tile staging into shared memory (no workgroup barriers
+// inside tile loop when subgroupSize == 32), vec4 x loads, and subgroupAdd reduction.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer XRot4 { vec4 x_rot4[]; };
+layout(std430, binding = 1) readonly buffer Tiles { uint tiles_u32[]; };
+layout(std430, binding = 2) readonly buffer Alphas { float alphas[]; };
+layout(std430, binding = 3) readonly buffer Lut { uint lut_u32[]; };
+layout(std430, binding = 4) writeonly buffer Out { float out_buf[]; };
+
+#include "fv510_common.glsl"
+
+layout(push_constant) uniform PushConstants {
+    uint num_rows;
+    uint rows;
+    uint in_padded;
+    uint rate;
+    uint x_vec4_base;
+    uint tiles_byte_base;
+    uint alphas_base;
+    uint lut_word_base;
+    uint out_base;
+} pc;
+
+shared uint s_lut[1024];
+shared uint s_tile[8][37];
+shared float s_red[8][32];
+
+uint read_tile_u8(uint warp_id, uint byte_in_tile, uint align_off) {
+    uint b = byte_in_tile + align_off;
+    return (s_tile[warp_id][b >> 2] >> ((b & 3u) << 3)) & 0xFFu;
+}
+
+uint step_state_smem(uint warp_id, uint align_off, uint rate, uint nb, uint nbits, uint step) {
+    uint off = step * rate + rate + nbits - 16u;
+    if (off >= nbits) off -= nbits;
+    uint b = off >> 3;
+    uint sh = off & 7u;
+    uint b1 = b + 1u;
+    if (b1 >= nb) b1 -= nb;
+    uint b2 = b1 + 1u;
+    if (b2 >= nb) b2 -= nb;
+    uint word = (read_tile_u8(warp_id, b, align_off) << 16)
+              | (read_tile_u8(warp_id, b1, align_off) << 8)
+              | read_tile_u8(warp_id, b2, align_off);
+    return (word >> (8u - sh)) & 0xFFFFu;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < 1024u; i += 256u) {
+        s_lut[i] = lut_u32[pc.lut_word_base + i];
+    }
+    barrier();
+
+    uint warp_id = tid >> 5;
+    uint lane = tid & 31u;
+    uint r = gl_WorkGroupID.x * 8u + warp_id;
+    uint m = gl_WorkGroupID.y;
+    if (m >= pc.num_rows) {
+        return;
+    }
+
+    uint tiles_per_row = pc.in_padded / FV510_TILE;
+    uint nb = 18u * pc.rate;
+    uint nbits = nb * 8u;
+    uint row_tile_base = pc.tiles_byte_base + r * tiles_per_row * nb;
+    uint xm_v4_base = pc.x_vec4_base + m * (pc.in_padded >> 2);
+
+    float acc = 0.0;
+    for (uint ti = 0u; ti < tiles_per_row; ++ti) {
+        uint tile_byte_off = row_tile_base + ti * nb;
+        uint align_off = tile_byte_off & 3u;
+        uint word_base = tile_byte_off >> 2;
+        uint n_words = (nb + align_off + 3u) >> 2;
+        if (r < pc.rows) {
+            for (uint wi = lane; wi < n_words; wi += 32u) {
+                s_tile[warp_id][wi] = tiles_u32[word_base + wi];
+            }
+        }
+        if (gl_SubgroupSize == 32u) {
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        } else {
+            barrier();
+        }
+
+        if (r < pc.rows) {
+            uint x_tile_v4 = xm_v4_base + ti * FV510_STEPS;
+            for (uint step = lane; step < FV510_STEPS; step += 32u) {
+                uint st = step_state_smem(warp_id, align_off, pc.rate, nb, nbits, step);
+                uint sc = fv510_scramble_state(st);
+                vec4 w = fv510_decode_step(s_lut[sc & 0x3FFu], sc);
+                acc += dot(w, x_rot4[x_tile_v4 + step]);
+            }
+        }
+        if (gl_SubgroupSize == 32u) {
+            subgroupBarrier();
+        } else {
+            barrier();
+        }
+    }
+
+    float total;
+    if (gl_SubgroupSize == 32u) {
+        total = subgroupAdd(acc);
+    } else {
+        s_red[warp_id][lane] = acc;
+        barrier();
+        if (lane < 16u) s_red[warp_id][lane] += s_red[warp_id][lane + 16u];
+        barrier();
+        if (lane < 8u) s_red[warp_id][lane] += s_red[warp_id][lane + 8u];
+        barrier();
+        if (lane < 4u) s_red[warp_id][lane] += s_red[warp_id][lane + 4u];
+        barrier();
+        if (lane < 2u) s_red[warp_id][lane] += s_red[warp_id][lane + 2u];
+        barrier();
+        total = s_red[warp_id][0] + s_red[warp_id][1];
+    }
+    if (lane == 0u && r < pc.rows) {
+        out_buf[pc.out_base + m * pc.rows + r] = total * (alphas[pc.alphas_base + r] * FV510_INV_CB_SCALE);
+    }
+}

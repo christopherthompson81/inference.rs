@@ -1,0 +1,118 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Coalesced split-group Neutrino-2 3/4/5-bit NF GEMV with compile-time BITS
+// specialization (zero register spills), 8 warps/block splitting groups, and vec4 x loads.
+
+layout(constant_id = 0) const uint BITS = 4u;
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer XRot4 { vec4 x_rot4[]; };
+layout(std430, binding = 1) readonly buffer NfData { uint nf_data[]; };
+layout(std430, binding = 2) readonly buffer NfTable { int nf_table[]; };
+layout(std430, binding = 3) writeonly buffer Out { float out_buf[]; };
+
+const uint NF_FACTORS_OFF = 64u + 256u + 1024u;
+const uint NF_TABLE_LEN = NF_FACTORS_OFF + 3u;
+
+layout(push_constant) uniform PushConstants {
+    uint num_rows;
+    uint rows;
+    uint cols;
+    uint groups;
+    uint stride;
+    uint group_size;
+    uint bits;
+    uint x_vec4_base;
+    uint data_base;
+    uint table_base;
+    uint out_base;
+} pc;
+
+shared int s_table[NF_TABLE_LEN];
+shared float s_partial[8][32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < NF_TABLE_LEN; i += 256u) {
+        s_table[i] = nf_table[pc.table_base + i];
+    }
+    barrier();
+
+    uint warp_id = tid >> 5;
+    uint r = tid & 31u;
+    uint b = gl_WorkGroupID.x;
+    uint row = (b << 5) + r;
+    uint m = gl_WorkGroupID.y;
+    if (m >= pc.num_rows) {
+        return;
+    }
+
+    const uint pair_off = (BITS == 3u) ? 0u : ((BITS == 4u) ? 64u : 320u);
+    float inv_f = intBitsToFloat(s_table[NF_FACTORS_OFF + (BITS - 3u)]);
+    const uint mask = (1u << (2u * BITS)) - 1u;
+    uint chunks_per_group = pc.group_size >> 5;
+    uint xm_v4_base = pc.x_vec4_base + m * (pc.cols >> 2);
+
+    float acc = 0.0;
+    if (row < pc.rows) {
+        for (uint g = warp_id; g < pc.groups; g += 8u) {
+            uint base = pc.data_base + (b * pc.groups + g) * pc.stride;
+            uint sc_word = nf_data[base + (r >> 1)];
+            vec2 sc_pair = unpackHalf2x16(sc_word);
+            float scale = (((r & 1u) != 0u) ? sc_pair.y : sc_pair.x) * inv_f;
+            float g_acc = 0.0;
+
+            for (uint c = 0u; c < chunks_per_group; ++c) {
+                uint w[5];
+                uint c_base = base + 16u + c * BITS * 32u;
+                [[unroll]] for (uint k = 0u; k < BITS; ++k) {
+                    w[k] = nf_data[c_base + k * 32u + r];
+                }
+                uint col_v4_base = xm_v4_base + ((g * pc.group_size) >> 2) + (c << 3);
+                [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                    vec4 xv = x_rot4[col_v4_base + q];
+
+                    uint p0 = q * 2u;
+                    uint bp0 = p0 * 2u * BITS;
+                    uint wi0 = bp0 >> 5;
+                    uint sh0 = bp0 & 31u;
+                    uint code0 = w[wi0] >> sh0;
+                    if (sh0 + 2u * BITS > 32u) {
+                        code0 |= w[wi0 + 1u] << (32u - sh0);
+                    }
+                    code0 &= mask;
+                    int pair0 = s_table[pair_off + code0];
+
+                    uint p1 = p0 + 1u;
+                    uint bp1 = p1 * 2u * BITS;
+                    uint wi1 = bp1 >> 5;
+                    uint sh1 = bp1 & 31u;
+                    uint code1 = w[wi1] >> sh1;
+                    if (sh1 + 2u * BITS > 32u) {
+                        code1 |= w[wi1 + 1u] << (32u - sh1);
+                    }
+                    code1 &= mask;
+                    int pair1 = s_table[pair_off + code1];
+
+                    vec4 wv = vec4(
+                        float(bitfieldExtract(pair0, 0, 8)),
+                        float(bitfieldExtract(pair0, 8, 8)),
+                        float(bitfieldExtract(pair1, 0, 8)),
+                        float(bitfieldExtract(pair1, 8, 8))
+                    );
+                    g_acc += dot(wv, xv);
+                }
+            }
+            acc += g_acc * scale;
+        }
+    }
+
+    s_partial[warp_id][r] = acc;
+    barrier();
+
+    if (warp_id == 0u && row < pc.rows) {
+        float sum = s_partial[0][r] + s_partial[1][r] + s_partial[2][r] + s_partial[3][r]
+                  + s_partial[4][r] + s_partial[5][r] + s_partial[6][r] + s_partial[7][r];
+        out_buf[pc.out_base + m * pc.rows + row] = sum;
+    }
+}
