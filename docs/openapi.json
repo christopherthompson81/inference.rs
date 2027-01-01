@@ -7284,7 +7284,9 @@
           "flux",
           "flux-offloaded",
           "hidream-o1",
-          "hidream-o1-dev"
+          "hidream-o1-dev",
+          "ideogram-4.6",
+          "ideogram-4.6-int8"
         ]
       },
       "EmbeddingCapabilities": {
