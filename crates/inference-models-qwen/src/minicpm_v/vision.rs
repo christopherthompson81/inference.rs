@@ -107,14 +107,31 @@ pub struct MiniCpmVTower {
     projector: BlockMlp,
     device: Device,
     dtype: DType,
+    tower_prefix: Vec<&'static str>,
+    projector_prefix: Vec<&'static str>,
 }
 
 impl MiniCpmVTower {
     /// `vb` is at the checkpoint's `model`.
     pub fn new(cfg: &MiniCpmVConfig, vb: &ShardedVarBuilder) -> Result<Self> {
+        Self::new_with_prefixes(
+            cfg,
+            &vb.pp("vision_tower"),
+            &vb.pp("merger").pp("mlp").pp(0),
+            vec!["model", "vision_tower"],
+            vec!["model", "merger", "mlp", "0"],
+        )
+    }
+
+    pub fn new_with_prefixes(
+        cfg: &MiniCpmVConfig,
+        tower: &ShardedVarBuilder,
+        projector: &ShardedVarBuilder,
+        tower_prefix: Vec<&'static str>,
+        projector_prefix: Vec<&'static str>,
+    ) -> Result<Self> {
         let vision: &SiglipVisionConfig = &cfg.vision_config;
         let (hidden, patch) = (vision.hidden_size, vision.patch_size);
-        let tower = vb.pp("vision_tower");
         let embeddings = tower.pp("embeddings");
         let side = vision.image_size / patch;
         let stride = Conv2dConfig {
@@ -146,10 +163,12 @@ impl MiniCpmVTower {
             projector: BlockMlp::new(
                 [merged, merged, cfg.text_config.hidden_size],
                 PROJECTOR_NORM_EPS,
-                &vb.pp("merger").pp("mlp").pp(0),
+                projector,
             )?,
-            device: vb.device().clone(),
-            dtype: vb.dtype(),
+            device: tower.device().clone(),
+            dtype: tower.dtype(),
+            tower_prefix,
+            projector_prefix,
         })
     }
 
@@ -194,8 +213,10 @@ impl ImageTower for MiniCpmVTower {
 
     fn residual_tensors(&self) -> Vec<(String, Tensor)> {
         let uvb = UnVarBuilder::new();
-        let model = uvb.pp("model");
-        let tower = model.pp("vision_tower");
+        let mut tower = uvb.pp(self.tower_prefix[0]);
+        for p in &self.tower_prefix[1..] {
+            tower = tower.pp(*p);
+        }
         let embeddings = tower.pp("embeddings");
         embeddings.pp("patch_embedding").add(&self.patch);
         embeddings
@@ -210,8 +231,11 @@ impl ImageTower for MiniCpmVTower {
             merger.mlp.add_residual(&uvb);
         }
         tower.pp("post_layernorm").add(&self.norm);
-        self.projector
-            .add_residual(&model.pp("merger").pp("mlp").pp(0));
+        let mut proj = uvb.pp(self.projector_prefix[0]);
+        for p in &self.projector_prefix[1..] {
+            proj = proj.pp(*p);
+        }
+        self.projector.add_residual(&proj);
         uvb.to_safetensors()
     }
 }
