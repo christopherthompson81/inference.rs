@@ -244,9 +244,16 @@ impl QuantMethod for FP8Linear {
                 };
 
                 let a = self.lin.weight().unsqueeze(0)?;
+                // cuBLASLt FP8 on sm_120 requires 16-byte aligned M (total_rows); pad and slice back.
+                let pad_rows = (16 - (total_rows % 16)) % 16;
+                let b_aligned = if pad_rows > 0 {
+                    b.pad_with_zeros(1, 0, pad_rows)?
+                } else {
+                    b
+                };
                 let mut out = handle.batch_matmul_f8(
                     &a,
-                    &b,
+                    &b_aligned,
                     &self.dequant_w_scale,
                     &matmul_x_scale,
                     &self.quant_scale,
@@ -256,6 +263,9 @@ impl QuantMethod for FP8Linear {
                     None,
                     None,
                 )?;
+                if pad_rows > 0 {
+                    out = out.narrow(1, 0, total_rows)?;
+                }
                 if let Some(row_scale) = row_scale {
                     out = out.broadcast_mul(&row_scale.to_dtype(out.dtype())?)?;
                 }

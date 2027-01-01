@@ -4,17 +4,14 @@
 
 use inference_tensor::nn::Activation as CandleActivation;
 use inference_tensor::{Device, DeviceLocation, Result, Tensor};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, Once};
+use std::sync::{LazyLock, Mutex};
 
-/// Controller for the CUBLASLT handle and inhibition flag.
+/// Controller for per-device CUBLASLT handles and the global inhibition flag.
 pub struct CublasLtController {
-    handle: Mutex<Option<&'static CublasLtWrapper>>,
+    handles: Mutex<HashMap<DeviceLocation, &'static CublasLtWrapper>>,
     inhibit: AtomicBool,
-    /// The device location where cuBLASLt was initialized. This is important
-    /// because cuBLASLt handles are device-specific and using them with tensors
-    /// on different devices will cause CUBLAS errors.
-    device_location: Mutex<Option<DeviceLocation>>,
 }
 
 impl CublasLtController {
@@ -23,46 +20,30 @@ impl CublasLtController {
         self.inhibit.store(value, Ordering::SeqCst);
     }
 
-    /// Get the handle if not inhibited.
-    ///
-    /// Note: We check inhibit BEFORE reading handle_opt to avoid TOCTOU race.
-    /// If inhibit is checked after reading handle_opt, another thread could
-    /// call set_inhibit(true) between reading handle_opt and checking inhibit,
-    /// causing us to return a handle that should have been inhibited.
+    /// Get any initialized handle if not inhibited.
     pub fn get(&self) -> Option<&'static CublasLtWrapper> {
-        // Check inhibit first to prevent TOCTOU race condition
         if self.inhibit.load(Ordering::SeqCst) {
             return None;
         }
-        let handle_opt = self.handle.lock().unwrap();
-        *handle_opt
+        let handles = self.handles.lock().unwrap();
+        handles.values().next().copied()
     }
 
-    /// Get the handle only if the given device matches the device where cuBLASLt
-    /// was initialized. This is important for multi-GPU setups where using a
-    /// cuBLASLt handle with tensors on a different device causes CUBLAS errors.
+    /// Get the handle initialized for `device`'s location, so multi-GPU setups use the matching
+    /// CUDA context on every device.
     pub fn get_for_device(&self, device: &Device) -> Option<&'static CublasLtWrapper> {
-        // Check inhibit first to prevent TOCTOU race condition
         if self.inhibit.load(Ordering::SeqCst) {
             return None;
         }
-        // Check if the device matches the initialized device
-        let device_loc = self.device_location.lock().unwrap();
-        if let Some(init_loc) = *device_loc
-            && device.location() != init_loc
-        {
-            return None;
-        }
-        let handle_opt = self.handle.lock().unwrap();
-        *handle_opt
+        let handles = self.handles.lock().unwrap();
+        handles.get(&device.location()).copied()
     }
 }
 
 pub static CUBLASLT_CONTROLLER: LazyLock<CublasLtController> =
     LazyLock::new(|| CublasLtController {
-        handle: Mutex::new(None),
+        handles: Mutex::new(HashMap::new()),
         inhibit: AtomicBool::new(false),
-        device_location: Mutex::new(None),
     });
 
 #[cfg(feature = "cuda")]
@@ -82,28 +63,19 @@ pub fn maybe_init_cublas_lt_wrapper(device: Device) {
         return;
     }
 
-    static INIT: Once = Once::new();
-
-    INIT.call_once(|| {
-        #[cfg(feature = "cuda")]
-        {
-            let wrapper = Box::new(CublasLtWrapper {
-                cublaslt: CublasLt::new(&device).unwrap(),
-            });
+    #[cfg(feature = "cuda")]
+    {
+        let loc = device.location();
+        let mut handles = CUBLASLT_CONTROLLER.handles.lock().unwrap();
+        if handles.contains_key(&loc) {
+            return;
+        }
+        if let Ok(cublaslt) = CublasLt::new(&device) {
+            let wrapper = Box::new(CublasLtWrapper { cublaslt });
             let wrapper_ptr = Box::leak(wrapper) as &'static CublasLtWrapper;
-
-            let mut handle_lock = CUBLASLT_CONTROLLER.handle.lock().unwrap();
-            *handle_lock = Some(wrapper_ptr);
-            let mut device_loc = CUBLASLT_CONTROLLER.device_location.lock().unwrap();
-            *device_loc = Some(device.location());
+            handles.insert(loc, wrapper_ptr);
         }
-
-        #[cfg(not(feature = "cuda"))]
-        {
-            let mut handle_lock = CUBLASLT_CONTROLLER.handle.lock().unwrap();
-            *handle_lock = None;
-        }
-    });
+    }
 }
 
 #[derive(Debug, Clone)]

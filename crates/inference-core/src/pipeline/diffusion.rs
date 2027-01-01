@@ -140,8 +140,8 @@ impl Loader for DiffusionLoader {
             anyhow::bail!("Device mapping is not supported for diffusion models.")
         }
 
-        if in_situ_quant.is_some() {
-            anyhow::bail!("ISQ is not supported for Diffusion models.");
+        if in_situ_quant.is_some() && !self.inner.supports_isq() {
+            anyhow::bail!("ISQ is not supported for this Diffusion model.");
         }
 
         if paged_attn_config.is_some() {
@@ -173,6 +173,9 @@ impl Loader for DiffusionLoader {
             device_map::get_all_similar_devices(device)?
         };
         crate::pipeline::loading::ensure_cuda_kernels(&available_devices)?;
+        for dev in &available_devices {
+            inference_quant::cublaslt::maybe_init_cublas_lt_wrapper(dev.clone());
+        }
 
         let mapper =
             DeviceMapSetting::dummy().into_mapper(usize::MAX, device, None, &available_devices)?;
@@ -183,7 +186,10 @@ impl Loader for DiffusionLoader {
                 let (vbs, shapes): (Vec<_>, Vec<_>) = paths
                     .filenames
                     .iter()
-                    .zip(self.inner.vb_devices(device, &available_devices))
+                    .zip(
+                        self.inner
+                            .vb_devices(device, &available_devices, in_situ_quant),
+                    )
                     .map(|(group, dev)| {
                         if let [path] = group.as_slice()
                             && path
@@ -222,12 +228,13 @@ impl Loader for DiffusionLoader {
                     metadata: crate::pipeline::NormalLoadingMetadata {
                         paged_kv: None,
                         mapper,
-                        loading_isq: false,
+                        loading_isq: in_situ_quant.is_some(),
                         real_device: device.clone(),
                         multi_progress: Arc::new(new_multi_progress()),
                         matformer_slicing_config: None,
                         rope_pairing: None,
                     },
+                    in_situ_quant,
                     silent,
                 })?
             }
