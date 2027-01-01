@@ -765,6 +765,26 @@ pub enum Command {
         #[arg(long)]
         ltx2: Option<PathBuf>,
 
+        /// Local folder holding MAGI-2 (BF16 or AtomicChat W3A8) sharded weights
+        #[arg(long)]
+        magi2: Option<PathBuf>,
+
+        /// Local folder holding sand-ai/MAGI-2-TurboVAED video decoder weights (for --magi2)
+        #[arg(long)]
+        turbo_vae: Option<PathBuf>,
+
+        /// Local path to EAR_VAE audio decoder .safetensors weights (for --magi2)
+        #[arg(long)]
+        audio_vae: Option<PathBuf>,
+
+        /// Local path to precomputed Qwen3.5-27B prompt embeddings .safetensors (for --magi2)
+        #[arg(long)]
+        text_embeds: Option<PathBuf>,
+
+        /// Keep full MAGI-2 transformer resident in VRAM/RAM instead of streaming layers/experts
+        #[arg(long)]
+        resident: bool,
+
         /// Run on CPU instead of CUDA
         #[arg(long)]
         cpu: bool,
