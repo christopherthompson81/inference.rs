@@ -207,7 +207,7 @@ fn regular_hadamard(group_size: usize, dtype: DType, device: &Device) -> Result<
 }
 
 /// Applies ComfyUI ConvRot group-wise regular Hadamard rotation along the last dimension of a 2D tensor.
-fn apply_convrot_2d(x: &Tensor, group_size: usize) -> Result<Tensor> {
+pub(crate) fn apply_convrot_2d(x: &Tensor, group_size: usize) -> Result<Tensor> {
     let (rows, cols) = x.dims2()?;
     if !cols.is_multiple_of(group_size) {
         return Ok(x.clone());
@@ -219,7 +219,7 @@ fn apply_convrot_2d(x: &Tensor, group_size: usize) -> Result<Tensor> {
         .reshape((rows, cols))
 }
 
-fn parse_convrot_groupsize(vb: &ShardedVarBuilder) -> Option<usize> {
+pub(crate) fn parse_convrot_groupsize(vb: &ShardedVarBuilder) -> Option<usize> {
     if !vb.contains_tensor("comfy_quant") {
         return None;
     }

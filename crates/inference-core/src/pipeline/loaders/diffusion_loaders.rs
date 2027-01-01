@@ -20,7 +20,7 @@ use inference_models_diffusion::flux::{
         FluxStepper, FluxStepperConfig, FluxStepperLoad, LocalTextEncoders, RepoFileFetcher,
     },
 };
-use inference_models_diffusion::{gguf, hidream};
+use inference_models_diffusion::{gguf, hidream, ideogram46};
 
 use crate::pipeline::{EmbeddingModulePaths, hf, paths::AdapterPaths};
 
@@ -40,6 +40,18 @@ const HIDREAM_CONFIG_REVISION: &str = "main";
 const DEFAULT_REVISION: &str = "main";
 // a hub cache snapshot sits under `models--<org>--<name>/snapshots/<sha>`
 const HUB_CACHE_PREFIX: &str = "models--";
+
+const IDEOGRAM46_COMFY_DIT_BF16: &str = "diffusion_models/ideogram_4.6_bf16.safetensors";
+const IDEOGRAM46_COMFY_DIT_INT8: &str = "diffusion_models/ideogram_4.6_int8_convrot.safetensors";
+const IDEOGRAM46_COMFY_TE_BF16: &str = "text_encoders/qwen3vl_8b_bf16.safetensors";
+const IDEOGRAM46_COMFY_TE_INT8: &str = "text_encoders/qwen3vl_8b_int8_convrot.safetensors";
+const IDEOGRAM46_COMFY_VAE: &str = "vae/flux2-vae.safetensors";
+const IDEOGRAM46_DIFFUSERS_TRANSFORMER_CONFIG: &str = "transformer/config.json";
+const IDEOGRAM46_DIFFUSERS_VAE_CONFIG: &str = "vae/config.json";
+const IDEOGRAM46_DIFFUSERS_TE_CONFIG: &str = "text_encoder/config.json";
+const IDEOGRAM46_DIFFUSERS_TOKENIZER: &str = "tokenizer/tokenizer.json";
+const IDEOGRAM46_COMFY_TOKENIZER_REPO: &str = "Qwen/Qwen3-VL-8B-Instruct";
+const IDEOGRAM46_COMFY_TOKENIZER_FILE: &str = "tokenizer.json";
 
 #[derive(inference_json::FromJson)]
 struct ArchitecturesOnly {
@@ -175,6 +187,12 @@ pub enum DiffusionLoaderType {
     /// HiDream-O1-Image-Dev, the distilled variant with its fixed schedule.
     #[serde(rename = "hidream-o1-dev")]
     HiDreamO1Dev,
+    /// Ideogram 4.6 (Diffusers or ComfyUI BF16 checkpoints).
+    #[serde(rename = "ideogram-4.6")]
+    Ideogram46,
+    /// Ideogram 4.6 ComfyUI INT8-convrot checkpoint.
+    #[serde(rename = "ideogram-4.6-int8")]
+    Ideogram46Int8,
 }
 
 impl FromStr for DiffusionLoaderType {
@@ -185,8 +203,10 @@ impl FromStr for DiffusionLoaderType {
             "flux-offloaded" => Ok(Self::FluxOffloaded),
             "hidream-o1" => Ok(Self::HiDreamO1),
             "hidream-o1-dev" => Ok(Self::HiDreamO1Dev),
+            "ideogram-4.6" => Ok(Self::Ideogram46),
+            "ideogram-4.6-int8" => Ok(Self::Ideogram46Int8),
             a => Err(format!(
-                "Unknown architecture `{a}`. Possible architectures: `flux`, `flux-offloaded`, `hidream-o1`, `hidream-o1-dev`."
+                "Unknown architecture `{a}`. Possible architectures: `flux`, `flux-offloaded`, `hidream-o1`, `hidream-o1-dev`, `ideogram-4.6`, `ideogram-4.6-int8`."
             )),
         }
     }
@@ -248,7 +268,44 @@ impl DiffusionLoaderType {
         if Self::matches_flux(files) {
             return Some(Self::Flux);
         }
+        if let Some(tp) = Self::matches_ideogram46_comfy(files) {
+            return Some(tp);
+        }
+        if Self::matches_ideogram46_diffusers(files) {
+            return Some(Self::Ideogram46);
+        }
         None
+    }
+
+    fn matches_ideogram46_comfy(files: &[String]) -> Option<Self> {
+        let has_bf16 = files.iter().any(|f| f == IDEOGRAM46_COMFY_DIT_BF16);
+        let has_int8 = files.iter().any(|f| f == IDEOGRAM46_COMFY_DIT_INT8);
+        if has_bf16 {
+            Some(Self::Ideogram46)
+        } else if has_int8 {
+            Some(Self::Ideogram46Int8)
+        } else {
+            None
+        }
+    }
+
+    fn matches_ideogram46_diffusers(files: &[String]) -> bool {
+        let has_index = files.iter().any(|f| f == "model_index.json");
+        let has_transformer = files
+            .iter()
+            .any(|f| f == IDEOGRAM46_DIFFUSERS_TRANSFORMER_CONFIG);
+        let has_vae = files.iter().any(|f| f == IDEOGRAM46_DIFFUSERS_VAE_CONFIG);
+        let has_te = files.iter().any(|f| f == IDEOGRAM46_DIFFUSERS_TE_CONFIG);
+        let has_tok = files.iter().any(|f| f == IDEOGRAM46_DIFFUSERS_TOKENIZER);
+        let has_second_te = files.iter().any(|f| f.starts_with("text_encoder_2/"));
+        let has_scheduler = files.iter().any(|f| f.starts_with("scheduler/"));
+        has_index
+            && has_transformer
+            && has_vae
+            && has_te
+            && has_tok
+            && !has_second_te
+            && !has_scheduler
     }
 
     fn matches_flux(files: &[String]) -> bool {
@@ -532,6 +589,233 @@ impl DiffusionModelLoader for HiDreamO1Loader {
     }
 }
 
+/// Loader for Ideogram 4.6 (both Hugging Face Diffusers and ComfyUI BF16 / INT8-convrot layouts).
+pub struct Ideogram46Loader {
+    pub int8: bool,
+}
+
+impl Ideogram46Loader {
+    fn is_comfy_dir(dir: &Path) -> bool {
+        dir.join(IDEOGRAM46_COMFY_DIT_BF16).is_file()
+            || dir.join(IDEOGRAM46_COMFY_DIT_INT8).is_file()
+    }
+
+    fn is_diffusers_dir(dir: &Path) -> bool {
+        dir.join(IDEOGRAM46_DIFFUSERS_TRANSFORMER_CONFIG).is_file()
+            && dir.join(IDEOGRAM46_DIFFUSERS_VAE_CONFIG).is_file()
+            && dir.join(IDEOGRAM46_DIFFUSERS_TE_CONFIG).is_file()
+    }
+
+    fn sorted_safetensors_in(dir: &Path) -> Result<Vec<PathBuf>> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "safetensors"))
+            .collect();
+        files.sort();
+        if files.is_empty() {
+            anyhow::bail!("No `.safetensors` files found in `{}`", dir.display());
+        }
+        Ok(files)
+    }
+
+    fn comfy_tokenizer_path(local_dir: Option<&Path>) -> Result<PathBuf> {
+        if let Some(dir) = local_dir {
+            for candidate in [
+                dir.join(IDEOGRAM46_DIFFUSERS_TOKENIZER),
+                dir.join(IDEOGRAM46_COMFY_TOKENIZER_FILE),
+            ] {
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        let fetcher = hub_file_fetcher()?;
+        fetcher(
+            IDEOGRAM46_COMFY_TOKENIZER_REPO,
+            DEFAULT_REVISION,
+            IDEOGRAM46_COMFY_TOKENIZER_FILE,
+        )
+        .map_err(anyhow::Error::from)
+    }
+
+    fn comfy_files(&self) -> (&'static str, &'static str, &'static str) {
+        if self.int8 {
+            (
+                IDEOGRAM46_COMFY_DIT_INT8,
+                IDEOGRAM46_COMFY_VAE,
+                IDEOGRAM46_COMFY_TE_INT8,
+            )
+        } else {
+            (
+                IDEOGRAM46_COMFY_DIT_BF16,
+                IDEOGRAM46_COMFY_VAE,
+                IDEOGRAM46_COMFY_TE_BF16,
+            )
+        }
+    }
+}
+
+impl DiffusionModelLoader for Ideogram46Loader {
+    fn get_model_paths(
+        &self,
+        api: &ApiRepo,
+        model_id: &Path,
+        revision: &str,
+    ) -> Result<Vec<Vec<PathBuf>>> {
+        let listing = crate::pipeline::hf::list_repo_files(api, model_id, true, revision)?;
+        if DiffusionLoaderType::matches_ideogram46_comfy(&listing).is_some() {
+            let (dit, vae, te) = self.comfy_files();
+            return Ok(vec![
+                vec![crate::pipeline::hf::get_file(api, model_id, dit, revision)?],
+                vec![crate::pipeline::hf::get_file(api, model_id, vae, revision)?],
+                vec![crate::pipeline::hf::get_file(api, model_id, te, revision)?],
+            ]);
+        }
+
+        let collect_group = |prefix: &str| -> Result<Vec<PathBuf>> {
+            let mut names: Vec<&String> = listing
+                .iter()
+                .filter(|f| f.starts_with(prefix) && f.ends_with(".safetensors"))
+                .collect();
+            names.sort();
+            if names.is_empty() {
+                anyhow::bail!(
+                    "Expected `.safetensors` files under `{prefix}` in `{}`",
+                    model_id.display()
+                );
+            }
+            names
+                .into_iter()
+                .map(|f| crate::pipeline::hf::get_file(api, model_id, f, revision))
+                .collect()
+        };
+
+        Ok(vec![
+            collect_group("transformer/")?,
+            collect_group("vae/")?,
+            collect_group("text_encoder/")?,
+        ])
+    }
+
+    fn get_config_filenames(
+        &self,
+        api: &ApiRepo,
+        model_id: &Path,
+        revision: &str,
+    ) -> Result<Vec<PathBuf>> {
+        let listing = crate::pipeline::hf::list_repo_files(api, model_id, true, revision)?;
+        if DiffusionLoaderType::matches_ideogram46_comfy(&listing).is_some() {
+            return Ok(vec![Self::comfy_tokenizer_path(None)?]);
+        }
+        [
+            IDEOGRAM46_DIFFUSERS_TRANSFORMER_CONFIG,
+            IDEOGRAM46_DIFFUSERS_VAE_CONFIG,
+            IDEOGRAM46_DIFFUSERS_TE_CONFIG,
+            IDEOGRAM46_DIFFUSERS_TOKENIZER,
+        ]
+        .iter()
+        .map(|name| crate::pipeline::hf::get_file(api, model_id, name, revision))
+        .collect()
+    }
+
+    fn local_paths(&self, model_id: &Path) -> Result<Option<DiffusionModelPathsInner>> {
+        if !model_id.is_dir() {
+            return Ok(None);
+        }
+        if Self::is_comfy_dir(model_id) {
+            let (dit, vae, te) = self.comfy_files();
+            let dit_path = model_id.join(dit);
+            let vae_path = model_id.join(vae);
+            let te_path = model_id.join(te);
+            for p in [&dit_path, &vae_path, &te_path] {
+                if !p.is_file() {
+                    anyhow::bail!("Missing Ideogram 4.6 ComfyUI file `{}`", p.display());
+                }
+            }
+            return Ok(Some(DiffusionModelPathsInner {
+                filenames: vec![vec![dit_path], vec![vae_path], vec![te_path]],
+                config_filenames: vec![Self::comfy_tokenizer_path(Some(model_id))?],
+                text_encoders: LocalTextEncoders::default(),
+            }));
+        }
+        if Self::is_diffusers_dir(model_id) {
+            return Ok(Some(DiffusionModelPathsInner {
+                filenames: vec![
+                    Self::sorted_safetensors_in(&model_id.join("transformer"))?,
+                    Self::sorted_safetensors_in(&model_id.join("vae"))?,
+                    Self::sorted_safetensors_in(&model_id.join("text_encoder"))?,
+                ],
+                config_filenames: vec![
+                    model_id.join(IDEOGRAM46_DIFFUSERS_TRANSFORMER_CONFIG),
+                    model_id.join(IDEOGRAM46_DIFFUSERS_VAE_CONFIG),
+                    model_id.join(IDEOGRAM46_DIFFUSERS_TE_CONFIG),
+                    model_id.join(IDEOGRAM46_DIFFUSERS_TOKENIZER),
+                ],
+                text_encoders: LocalTextEncoders::default(),
+            }));
+        }
+        Ok(None)
+    }
+
+    fn force_cpu_vb(&self) -> Vec<bool> {
+        vec![false, false, false]
+    }
+
+    fn gguf_native_name(&self) -> fn(&str) -> Option<String> {
+        |_| None
+    }
+
+    fn load(&self, inputs: DiffusionLoad) -> Result<Box<dyn DiffusionModel + Send + Sync>> {
+        let DiffusionLoad {
+            configs, mut vbs, ..
+        } = inputs;
+        if vbs.len() != 3 {
+            anyhow::bail!(
+                "Ideogram 4.6 expects 3 weight groups (transformer, vae, text_encoder), got {}",
+                vbs.len()
+            );
+        }
+        let (transformer_cfg, vae_cfg, te_cfg, tokenizer_json) = match configs.as_slice() {
+            [tokenizer] => (
+                ideogram46::TransformerConfig::default(),
+                ideogram46::Flux2VaeConfig::default(),
+                ideogram46::TextEncoderConfig::default(),
+                tokenizer.as_str(),
+            ),
+            [transformer_cfg, vae_cfg, te_cfg, tokenizer] => (
+                ideogram46::TransformerConfig::from_json(transformer_cfg)?,
+                ideogram46::Flux2VaeConfig::from_json(vae_cfg)?,
+                ideogram46::TextEncoderConfig::from_qwen3vl_json(te_cfg)?,
+                tokenizer.as_str(),
+            ),
+            other => {
+                anyhow::bail!(
+                    "Ideogram 4.6 expects 1 (ComfyUI) or 4 (Diffusers) config files, got {}",
+                    other.len()
+                );
+            }
+        };
+
+        let tokenizer =
+            tokenizers::Tokenizer::from_str(tokenizer_json).map_err(anyhow::Error::msg)?;
+        let vb_transformer = vbs.remove(0);
+        let vb_vae = vbs.remove(0);
+        let vb_te = vbs.remove(0);
+
+        let transformer =
+            ideogram46::Ideogram46Transformer::load(transformer_cfg, None, vb_transformer)?;
+        let vae = ideogram46::Flux2Vae::load(vae_cfg, vb_vae)?;
+        let text_encoder = ideogram46::Ideogram46TextEncoder::load(te_cfg, None, vb_te)?;
+
+        Ok(Box::new(ideogram46::Ideogram46Pipeline::new(
+            transformer,
+            vae,
+            text_encoder,
+            tokenizer,
+        )))
+    }
+}
+
 fn ggml_type(name: &str) -> Result<inference_tensor::quantized::GgmlDType> {
     Ok(inference_tensor::quantized::GgmlDType::from_name(name)?)
 }
@@ -695,6 +979,59 @@ mod tests {
         );
         assert_eq!(
             DiffusionLoaderType::auto_detect_from_weight_index(chat, "org/Chat-Model"),
+            None
+        );
+    }
+
+    #[test]
+    fn ideogram46_repo_listings_are_detected() {
+        let comfy_both = [
+            "diffusion_models/ideogram_4.6_bf16.safetensors",
+            "diffusion_models/ideogram_4.6_int8_convrot.safetensors",
+            "text_encoders/qwen3vl_8b_bf16.safetensors",
+            "vae/flux2-vae.safetensors",
+        ]
+        .map(String::from);
+        assert_eq!(
+            DiffusionLoaderType::auto_detect_from_files(&comfy_both),
+            Some(DiffusionLoaderType::Ideogram46)
+        );
+
+        let comfy_int8_only = [
+            "diffusion_models/ideogram_4.6_int8_convrot.safetensors",
+            "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+            "vae/flux2-vae.safetensors",
+        ]
+        .map(String::from);
+        assert_eq!(
+            DiffusionLoaderType::auto_detect_from_files(&comfy_int8_only),
+            Some(DiffusionLoaderType::Ideogram46Int8)
+        );
+
+        let diffusers = [
+            "model_index.json",
+            "transformer/config.json",
+            "vae/config.json",
+            "text_encoder/config.json",
+            "tokenizer/tokenizer.json",
+        ]
+        .map(String::from);
+        assert_eq!(
+            DiffusionLoaderType::auto_detect_from_files(&diffusers),
+            Some(DiffusionLoaderType::Ideogram46)
+        );
+
+        let with_second_te = [
+            "model_index.json",
+            "transformer/config.json",
+            "vae/config.json",
+            "text_encoder/config.json",
+            "text_encoder_2/config.json",
+            "tokenizer/tokenizer.json",
+        ]
+        .map(String::from);
+        assert_eq!(
+            DiffusionLoaderType::auto_detect_from_files(&with_second_te),
             None
         );
     }

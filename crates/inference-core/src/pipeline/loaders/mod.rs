@@ -59,7 +59,7 @@ pub(crate) use embedding_loaders::{MODULES, gives_token_vectors, reranks};
 
 pub use diffusion_loaders::{
     DiffusionLoad, DiffusionLoaderType, DiffusionModel, DiffusionModelLoader, DiffusionModelPaths,
-    DiffusionModelPathsInner, FluxLoader, HiDreamO1Loader, write_hidream_gguf,
+    DiffusionModelPathsInner, FluxLoader, HiDreamO1Loader, Ideogram46Loader, write_hidream_gguf,
 };
 
 use crate::{DeviceMapSetting, PagedAttentionConfig, TryIntoDType};

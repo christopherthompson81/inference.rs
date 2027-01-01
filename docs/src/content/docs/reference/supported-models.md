@@ -265,6 +265,8 @@ The `Architecture` column is the `config.json` `architectures` value. Per-family
 | `FluxOffloaded` | FLUX.1 (offloaded) | <details><summary><code>black-forest-labs/FLUX.1-schnell</code></summary><code>inference run -m black-forest-labs/FLUX.1-schnell</code></details> |
 | `HiDreamO1` | HiDream-O1-Image | <details><summary><code>HiDream-ai/HiDream-O1-Image</code></summary><code>inference run -m HiDream-ai/HiDream-O1-Image</code></details> |
 | `HiDreamO1Dev` | HiDream-O1-Image-Dev | <details><summary><code>HiDream-ai/HiDream-O1-Image-Dev</code></summary><code>inference run -m HiDream-ai/HiDream-O1-Image-Dev</code></details> |
+| `Ideogram46` | Ideogram 4.6 | <details><summary><code>ideogram-ai/Ideogram-4.6-dev</code>, <code>ideogram-ai/Ideogram-4.6-dev-Comfy</code></summary><code>inference run -m ideogram-ai/Ideogram-4.6-dev</code><br><code>inference run -m ideogram-ai/Ideogram-4.6-dev-Comfy</code></details> |
+| `Ideogram46Int8` | Ideogram 4.6 (INT8-convrot) | <details><summary><code>ideogram-ai/Ideogram-4.6-dev-Comfy</code></summary><code>inference run -m ideogram-ai/Ideogram-4.6-dev-Comfy</code></details> |
 
 ## Speech
 
