@@ -73,13 +73,7 @@ pub fn fetch_models(
         } else {
             None
         };
-        let tokenizer = match pick_existing(&dir, &[TOKENIZER_FILE, "tokenizer.json"]) {
-            Some(p) => p,
-            None => {
-                crate::image_to_3d::fetch_files(LTX2_TOKENIZER_REPO, &[TOKENIZER_FILE], progress)?
-                    .join(TOKENIZER_FILE)
-            }
-        };
+        let tokenizer = pick_existing(&dir, &[TOKENIZER_FILE, "tokenizer.json"]);
         return Ok(Ltx2ModelPaths {
             transformer,
             text_encoder,
@@ -98,13 +92,10 @@ pub fn fetch_models(
         files.push(SPATIAL_UPSAMPLER);
     }
     let root = crate::image_to_3d::fetch_files(LTX2_REPO, &files, progress)?;
-    let tokenizer =
-        crate::image_to_3d::fetch_files(LTX2_TOKENIZER_REPO, &[TOKENIZER_FILE], progress)?
-            .join(TOKENIZER_FILE);
     Ok(Ltx2ModelPaths {
         transformer: root.join(tx_rel),
         text_encoder: root.join(te_rel),
-        tokenizer,
+        tokenizer: None,
         video_vae: root.join(VIDEO_VAE_CONV),
         audio_vae: generate_audio.then(|| root.join(AUDIO_VAE)),
         spatial_upsampler: two_stage.then(|| root.join(SPATIAL_UPSAMPLER)),

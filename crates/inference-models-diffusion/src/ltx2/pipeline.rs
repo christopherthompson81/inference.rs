@@ -18,7 +18,7 @@ use crate::ltx2::rope::{
     SpatioTemporalScaleFactors, audio_time_coords, patchify_audio, patchify_video,
     unpatchify_audio, unpatchify_video, video_pixel_coords,
 };
-use crate::ltx2::text_encoder::Ltx2TextEncoder;
+use crate::ltx2::text_encoder::{Ltx2Connectors, Ltx2TextEncoder, load_embedded_tokenizer};
 use crate::ltx2::transformer::{Ltx2ModalityInput, Ltx2Transformer, euler_ancestral_step};
 use crate::ltx2::upsampler::LatentUpsampler;
 use crate::ltx2::video_vae::ConvVideoDecoder;
@@ -44,12 +44,12 @@ const AUDIO_SAMPLE_RATE_LATENT: usize = 16_000;
 const AUDIO_HOP_LENGTH: usize = 160;
 const AUDIO_DOWNSAMPLE_FACTOR: usize = 4;
 
-/// Paths to the modular LTX-2.5 `.safetensors` files and tokenizer.
+/// Paths to the modular LTX-2.5 `.safetensors` files and optional external tokenizer.
 #[derive(Clone, Debug)]
 pub struct Ltx2ModelPaths {
     pub transformer: PathBuf,
     pub text_encoder: PathBuf,
-    pub tokenizer: PathBuf,
+    pub tokenizer: Option<PathBuf>,
     pub video_vae: PathBuf,
     pub audio_vae: Option<PathBuf>,
     pub spatial_upsampler: Option<PathBuf>,
@@ -149,8 +149,16 @@ fn encode_prompt_stage(
     isq: Option<IsqType>,
     device: &Device,
 ) -> Result<(Tensor, Option<Tensor>)> {
-    let tokenizer = tokenizers::Tokenizer::from_file(&paths.tokenizer)
-        .map_err(|e| anyhow::anyhow!("loading tokenizer {}: {e}", paths.tokenizer.display()))?;
+    let tokenizer = match load_embedded_tokenizer(&paths.text_encoder)? {
+        Some(t) => t,
+        None => {
+            let tok_path = paths.tokenizer.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("no embedded tokenizer_json and no external tokenizer path given")
+            })?;
+            tokenizers::Tokenizer::from_file(tok_path)
+                .map_err(|e| anyhow::anyhow!("loading tokenizer {}: {e}", tok_path.display()))?
+        }
+    };
     let enc = tokenizer
         .encode(prompt, true)
         .map_err(|e| anyhow::anyhow!("tokenizing prompt: {e}"))?;
@@ -172,13 +180,22 @@ fn encode_prompt_stage(
         isq,
         device,
     )?;
+    let has_inline_connectors = text_encoder.video_connector.is_some();
     let out = text_encoder.encode_tokens(&input_ids, &attn_mask)?;
-    // Move conditioning to CPU while text_encoder drops so GPU memory is freed before DiT loads.
-    let v_ctx = out.video_context.to_device(&Device::Cpu)?;
-    let a_ctx = out
-        .audio_context
-        .map(|t| t.to_device(&Device::Cpu))
-        .transpose()?;
+    drop(text_encoder);
+
+    // In LTX-2.5 the 1D connectors live in the transformer checkpoint.
+    let (v_ctx, a_ctx) = if has_inline_connectors {
+        (out.video_context, out.audio_context)
+    } else {
+        let connectors =
+            Ltx2Connectors::load_safetensors(&paths.transformer, transformer_meta, dtype, device)?;
+        let c_out =
+            connectors.forward(&out.video_context, out.audio_context.as_ref(), &attn_mask)?;
+        (c_out.video_context, c_out.audio_context)
+    };
+    let v_ctx = v_ctx.to_device(&Device::Cpu)?;
+    let a_ctx = a_ctx.map(|t| t.to_device(&Device::Cpu)).transpose()?;
     Ok((v_ctx, a_ctx))
 }
 

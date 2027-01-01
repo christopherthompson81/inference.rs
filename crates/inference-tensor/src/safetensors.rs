@@ -280,6 +280,10 @@ impl Tensor {
 fn convert(view: &st::TensorView<'_>, device: &Device) -> Result<Tensor> {
     match view.dtype() {
         st::Dtype::U8 => convert_::<u8>(view, device),
+        st::Dtype::I8 => {
+            let conv = |x: i8| Ok(f32::from(x));
+            convert_with_cast_::<i8, f32, _>(view, device, conv)
+        }
         st::Dtype::U16 => {
             let conv = |x| Ok(u32::from(x));
             convert_with_cast_::<u16, u32, _>(view, device, conv)

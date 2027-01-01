@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use inference_quant::{
     IsqType, QuantMethod, QuantMethodConfig, ShardedSafeTensors, ShardedVarBuilder, UnquantLinear,
@@ -49,6 +49,41 @@ pub fn read_safetensors_metadata(path: &Path) -> Result<HashMap<String, String>>
     Ok(out)
 }
 
+/// Reads raw bytes of a single tensor (such as embedded `tokenizer_json`) from a `.safetensors` file.
+pub fn read_safetensors_tensor_bytes(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let mut file = File::open(path).map_err(inference_tensor::Error::wrap)?;
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)
+        .map_err(inference_tensor::Error::wrap)?;
+    let header_len = u64::from_le_bytes(len_buf) as usize;
+    if header_len > 64 * 1024 * 1024 {
+        inference_tensor::bail!("safetensors header too large: {header_len}");
+    }
+    let mut header_bytes = vec![0u8; header_len];
+    file.read_exact(&mut header_bytes)
+        .map_err(inference_tensor::Error::wrap)?;
+    let header: Value =
+        serde_json::from_slice(&header_bytes).map_err(inference_tensor::Error::wrap)?;
+    let Some(entry) = header.get(name) else {
+        return Ok(None);
+    };
+    let Some(offsets) = entry.get("data_offsets").and_then(|v| v.as_array()) else {
+        return Ok(None);
+    };
+    let start = offsets.first().and_then(|v| v.as_u64()).unwrap_or(0);
+    let end = offsets.get(1).and_then(|v| v.as_u64()).unwrap_or(0);
+    if end < start {
+        return Ok(None);
+    }
+    let n = (end - start) as usize;
+    file.seek(SeekFrom::Start(8 + header_len as u64 + start))
+        .map_err(inference_tensor::Error::wrap)?;
+    let mut out = vec![0u8; n];
+    file.read_exact(&mut out)
+        .map_err(inference_tensor::Error::wrap)?;
+    Ok(Some(out))
+}
+
 /// Opens a single `.safetensors` file as a `ShardedVarBuilder`.
 pub fn open_safetensors(path: &Path, dtype: DType, device: &Device) -> Result<ShardedVarBuilder> {
     unsafe {
@@ -62,10 +97,10 @@ pub fn open_safetensors(path: &Path, dtype: DType, device: &Device) -> Result<Sh
     }
 }
 
-/// Parses the embedded `"config"` JSON object from safetensors metadata, if present.
+/// Parses the embedded `"config"` (or `"gemma_config"`) JSON object from safetensors metadata.
 pub fn read_safetensors_config(path: &Path) -> Result<Value> {
     let meta = read_safetensors_metadata(path)?;
-    match meta.get("config") {
+    match meta.get("config").or_else(|| meta.get("gemma_config")) {
         Some(raw) => serde_json::from_str(raw).map_err(inference_tensor::Error::wrap),
         None => Ok(Value::Object(Default::default())),
     }
@@ -105,22 +140,107 @@ impl RmsNormWeight {
     }
 }
 
-/// Linear layer supporting dense BF16/F16/F32, INT8 scaled (`weight` + `weight_scale`), and ISQ.
+/// Linear layer supporting dense BF16/F16/F32, ComfyUI INT8 (with optional ConvRot Hadamard), and ISQ.
 #[derive(Clone, Debug)]
 pub enum LtxLinear {
     Dense(Linear),
-    /// Per-tensor or per-row INT8 weight with float scale (ComfyUI int8-convrot checkpoints).
+    /// Per-tensor or per-row INT8 weight stored as raw two's-complement U8 in VRAM (1 byte/weight).
     Int8Scaled {
-        weight_i8: Tensor,
+        weight_u8: Tensor,
         scale: Tensor,
         bias: Option<Tensor>,
         act_dtype: DType,
+        convrot_group: Option<usize>,
     },
     /// On-the-fly ISQ quantized linear via `inference_quant`.
     Isq {
         method: Arc<dyn QuantMethod>,
         act_dtype: DType,
     },
+}
+
+type HadamardCache = Mutex<HashMap<(usize, DType, String), Tensor>>;
+
+/// Builds and caches a normalized regular Hadamard matrix of size `group_size` (power of 4, e.g. 256).
+fn regular_hadamard(group_size: usize, dtype: DType, device: &Device) -> Result<Tensor> {
+    static CACHE: OnceLock<HadamardCache> = OnceLock::new();
+    let key = (group_size, dtype, format!("{device:?}"));
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(t) = guard.get(&key)
+    {
+        return Ok(t.clone());
+    }
+    let h4 = [
+        [1.0f32, 1.0, 1.0, -1.0],
+        [1.0, 1.0, -1.0, 1.0],
+        [1.0, -1.0, 1.0, 1.0],
+        [-1.0, 1.0, 1.0, 1.0],
+    ];
+    let mut mat = vec![1.0f32];
+    let mut cur = 1usize;
+    while cur < group_size {
+        let next = cur * 4;
+        let mut out = vec![0.0f32; next * next];
+        for r in 0..cur {
+            for c in 0..cur {
+                let v = mat[r * cur + c];
+                for (dr, row4) in h4.iter().enumerate() {
+                    for (dc, &hval) in row4.iter().enumerate() {
+                        out[(r * 4 + dr) * next + (c * 4 + dc)] = v * hval;
+                    }
+                }
+            }
+        }
+        mat = out;
+        cur = next;
+    }
+    let inv_sqrt = 1.0 / (group_size as f32).sqrt();
+    for v in &mut mat {
+        *v *= inv_sqrt;
+    }
+    let tensor = Tensor::from_vec(mat, (group_size, group_size), device)?.to_dtype(dtype)?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, tensor.clone());
+    }
+    Ok(tensor)
+}
+
+/// Applies ComfyUI ConvRot group-wise regular Hadamard rotation along the last dimension of a 2D tensor.
+fn apply_convrot_2d(x: &Tensor, group_size: usize) -> Result<Tensor> {
+    let (rows, cols) = x.dims2()?;
+    if !cols.is_multiple_of(group_size) {
+        return Ok(x.clone());
+    }
+    let n_groups = cols / group_size;
+    let h = regular_hadamard(group_size, x.dtype(), x.device())?;
+    x.reshape((rows * n_groups, group_size))?
+        .matmul(&h)?
+        .reshape((rows, cols))
+}
+
+fn parse_convrot_groupsize(vb: &ShardedVarBuilder) -> Option<usize> {
+    if !vb.contains_tensor("comfy_quant") {
+        return None;
+    }
+    // Try common metadata byte lengths (ComfyUI JSON is ~50-120 bytes).
+    let raw = vb
+        .get_unchecked_dtype("comfy_quant", DType::U8)
+        .ok()?
+        .to_device(&Device::Cpu)
+        .ok()?
+        .to_vec1::<u8>()
+        .ok()?;
+    let val: Value = serde_json::from_slice(&raw).ok()?;
+    if val.get("convrot").and_then(|v| v.as_bool()) == Some(true) {
+        let gs = val
+            .get("convrot_groupsize")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(256) as usize;
+        Some(gs)
+    } else {
+        None
+    }
 }
 
 impl LtxLinear {
@@ -140,11 +260,11 @@ impl LtxLinear {
 
         // Detect ComfyUI int8-convrot checkpoints by presence of `weight_scale`.
         if vb.contains_tensor("weight_scale") {
-            let weight_raw = vb.get_with_hints_dtype(
+            let weight_u8 = vb.get_with_hints_dtype(
                 (out_dim, in_dim),
                 "weight",
                 Default::default(),
-                DType::F32,
+                DType::U8,
             )?;
             let scale = if let Ok(s) = vb.get_with_hints_dtype(
                 (out_dim, 1),
@@ -160,12 +280,18 @@ impl LtxLinear {
             } else {
                 vb.get_with_hints_dtype((), "weight_scale", Default::default(), DType::F32)?
             };
-            let weight = weight_raw.broadcast_mul(&scale)?.to_dtype(act_dtype)?;
+            let convrot_group = parse_convrot_groupsize(&vb);
             if let Some(isq_ty) = isq
                 && in_dim >= 32
                 && out_dim >= 32
                 && in_dim.is_multiple_of(32)
             {
+                let wf = u8_twos_complement_to_f32(&weight_u8)?;
+                let mut weight = wf.broadcast_mul(&scale)?.to_dtype(act_dtype)?;
+                if let Some(gs) = convrot_group {
+                    // H is symmetric & orthogonal: W_rot @ H = W @ H^T @ H = W.
+                    weight = apply_convrot_2d(&weight, gs)?;
+                }
                 let linear = Linear::new(weight, bias_t);
                 let unquant: Arc<dyn QuantMethod> =
                     Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(linear))?);
@@ -181,7 +307,13 @@ impl LtxLinear {
                     act_dtype,
                 });
             }
-            return Ok(Self::Dense(Linear::new(weight, bias_t)));
+            return Ok(Self::Int8Scaled {
+                weight_u8,
+                scale,
+                bias: bias_t,
+                act_dtype,
+                convrot_group,
+            });
         }
 
         let weight = vb.get((out_dim, in_dim), "weight")?;
@@ -221,14 +353,14 @@ impl LtxLinear {
                 l.forward(&x)
             }
             Self::Int8Scaled {
-                weight_i8,
+                weight_u8,
                 scale,
                 bias,
                 act_dtype,
+                convrot_group,
             } => {
                 // Dequantize per-layer on demand so peak VRAM stays at 1 byte/weight.
-                let w = weight_i8
-                    .to_dtype(DType::F32)?
+                let w = u8_twos_complement_to_f32(weight_u8)?
                     .broadcast_mul(scale)?
                     .to_dtype(*act_dtype)?;
                 let x = if xs.dtype() == *act_dtype {
@@ -238,15 +370,22 @@ impl LtxLinear {
                 };
                 let dims = x.dims();
                 let out = if dims.len() == 2 {
-                    x.matmul(&w.t()?)?
+                    let x_rot = match convrot_group {
+                        Some(gs) => apply_convrot_2d(&x, *gs)?,
+                        None => x,
+                    };
+                    x_rot.matmul(&w.t()?)?
                 } else {
                     let last = dims[dims.len() - 1];
                     let lead: usize = dims[..dims.len() - 1].iter().product();
                     let mut out_dims = dims[..dims.len() - 1].to_vec();
                     out_dims.push(w.dim(0)?);
-                    x.reshape((lead, last))?
-                        .matmul(&w.t()?)?
-                        .reshape(out_dims)?
+                    let x2 = x.reshape((lead, last))?;
+                    let x_rot = match convrot_group {
+                        Some(gs) => apply_convrot_2d(&x2, *gs)?,
+                        None => x2,
+                    };
+                    x_rot.matmul(&w.t()?)?.reshape(out_dims)?
                 };
                 match bias {
                     Some(b) => out.broadcast_add(&b.to_dtype(out.dtype())?),
@@ -267,10 +406,17 @@ impl LtxLinear {
     pub fn out_features(&self) -> Result<usize> {
         match self {
             Self::Dense(l) => l.weight().dim(0),
-            Self::Int8Scaled { weight_i8, .. } => weight_i8.dim(0),
+            Self::Int8Scaled { weight_u8, .. } => weight_u8.dim(0),
             Self::Isq { .. } => Ok(0),
         }
     }
+}
+
+/// Converts raw two's-complement `i8` bytes stored in a `DType::U8` tensor to signed `f32`.
+fn u8_twos_complement_to_f32(u: &Tensor) -> Result<Tensor> {
+    let wf = u.to_dtype(DType::F32)?;
+    let neg = wf.ge(128.0)?.to_dtype(DType::F32)?;
+    wf - (neg * 256.0)?
 }
 
 /// Applies 3D convolution by decomposing over the temporal kernel dimension using 2D convs.

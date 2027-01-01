@@ -255,6 +255,28 @@ export function submitRefineMesh(
   return submit("refine_mesh", options, mesh ? [mesh, image] : [image]);
 }
 
+export interface VideoOptions {
+  prompt: string;
+  width: number | null;
+  height: number | null;
+  num_frames: number | null;
+  fps: number | null;
+  seed: number | null;
+  two_stage: boolean | null;
+  generate_audio: boolean | null;
+  int8: boolean | null;
+  isq: string | null;
+  placement: Placement | null;
+}
+
+/** Lightricks LTX-2.5 synchronized audio-video generation (text-to-video, or image-to-video with one image). */
+export function submitVideo(
+  options: VideoOptions,
+  image: File | null = null,
+): Promise<JobRecord> {
+  return submit("video", options, image ? [image] : []);
+}
+
 /** JoVox's 64^3 voxel structure of the object in one image, meshed by TRELLIS.2 unless `mesh` is false. */
 export function submitVoxels(
   image: File,
