@@ -1,0 +1,76 @@
+#version 450
+// FV510 input rotation: zero-pad [in_features -> in_padded], sign-flip, in-place FWHT
+// over q_size blocks of had_size, normalize by 1/sqrt(had_size), and multiply by Q.
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Src { float src[]; };
+layout(std430, binding = 1) readonly buffer Signs { float signs[]; };
+layout(std430, binding = 2) readonly buffer QMat { float q_mat[]; };
+layout(std430, binding = 3) writeonly buffer Dst { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint num_rows;
+    uint in_features;
+    uint had_size;
+    uint q_size;
+    uint src_base;
+    uint signs_base;
+    uint q_base;
+    uint dst_base;
+} pc;
+
+shared float s_buf[8192];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.num_rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint n = pc.had_size * pc.q_size;
+    uint src_off = pc.src_base + row * pc.in_features;
+    uint dst_off = pc.dst_base + row * n;
+
+    for (uint i = tid; i < n; i += 256u) {
+        float v = (i < pc.in_features) ? src[src_off + i] : 0.0;
+        s_buf[i] = v * signs[pc.signs_base + i];
+    }
+    barrier();
+
+    uint half_had = pc.had_size >> 1;
+    uint half_total = half_had * pc.q_size;
+    for (uint h = 1u; h < pc.had_size; h <<= 1) {
+        for (uint p = tid; p < half_total; p += 256u) {
+            uint blk = p / half_had;
+            uint rem = p - blk * half_had;
+            uint group = rem / h;
+            uint off = rem - group * h;
+            uint idx0 = blk * pc.had_size + (group * h << 1) + off;
+            uint idx1 = idx0 + h;
+            float a = s_buf[idx0];
+            float b = s_buf[idx1];
+            s_buf[idx0] = a + b;
+            s_buf[idx1] = a - b;
+        }
+        barrier();
+    }
+
+    float inv_sqrt_h = inversesqrt(float(pc.had_size));
+    if (pc.q_size == 1u) {
+        for (uint i = tid; i < n; i += 256u) {
+            dst[dst_off + i] = s_buf[i] * inv_sqrt_h;
+        }
+    } else {
+        for (uint i = tid; i < n; i += 256u) {
+            uint q_idx = i / pc.had_size;
+            uint h_idx = i - q_idx * pc.had_size;
+            float acc = 0.0;
+            uint q_row = pc.q_base + q_idx * pc.q_size;
+            for (uint k = 0u; k < pc.q_size; ++k) {
+                acc += q_mat[q_row + k] * s_buf[k * pc.had_size + h_idx];
+            }
+            dst[dst_off + i] = acc * inv_sqrt_h;
+        }
+    }
+}

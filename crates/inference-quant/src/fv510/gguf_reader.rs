@@ -229,7 +229,6 @@ fn load_tb_experts_layer(
 struct NfTable {
     pairs: Vec<i32>,
     inv_factors: [f32; 3],
-    #[cfg(feature = "cuda")]
     raw_u32: Vec<u32>,
 }
 
@@ -247,12 +246,10 @@ impl NfTable {
             f32::from_bits(raw[NF_FACTORS_OFF + 1] as u32),
             f32::from_bits(raw[NF_FACTORS_OFF + 2] as u32),
         ];
-        #[cfg(feature = "cuda")]
         let raw_u32: Vec<u32> = raw.iter().map(|&v| v as u32).collect();
         Ok(Self {
             pairs: raw[..NF_FACTORS_OFF].to_vec(),
             inv_factors,
-            #[cfg(feature = "cuda")]
             raw_u32,
         })
     }
@@ -383,9 +380,8 @@ impl NfMatrix {
     }
 }
 
-#[cfg(feature = "cuda")]
 #[derive(Debug)]
-struct NeutrinoNfCudaBuffers {
+struct NeutrinoNfGpuBuffers {
     nf_data: Tensor,
     nf_table: Tensor,
     rot_sign: Tensor,
@@ -405,8 +401,7 @@ struct NeutrinoNfLayer {
     corr_a: Option<(Vec<f32>, usize)>, // ([rows, rank], rank)
     corr_b: Option<Vec<f32>>,          // [rank, cols]
     device: Device,
-    #[cfg(feature = "cuda")]
-    cuda: Option<NeutrinoNfCudaBuffers>,
+    gpu: Option<NeutrinoNfGpuBuffers>,
 }
 
 impl NeutrinoNfLayer {
@@ -439,8 +434,7 @@ impl NeutrinoNfLayer {
                 (None, None)
             };
 
-        #[cfg(feature = "cuda")]
-        let cuda = if device.is_cuda() {
+        let gpu = if (cfg!(feature = "cuda") && device.is_cuda()) || device.is_vulkan() {
             let (corr_a_t, corr_b_t) = match (&corr_a, &corr_b) {
                 (Some((ca, rank)), Some(cb)) => {
                     let a_t = Tensor::from_slice(ca, (nf.rows, *rank), device)?
@@ -453,7 +447,7 @@ impl NeutrinoNfLayer {
                 }
                 _ => (None, None),
             };
-            Some(NeutrinoNfCudaBuffers {
+            Some(NeutrinoNfGpuBuffers {
                 nf_data: Tensor::from_slice(&nf.data, (nf.data.len(),), device)?,
                 nf_table: Tensor::from_slice(&nf.table.raw_u32, (nf.table.raw_u32.len(),), device)?,
                 rot_sign: Tensor::from_slice(&rot_sign, (rot_sign.len(),), device)?,
@@ -474,8 +468,7 @@ impl NeutrinoNfLayer {
             corr_a,
             corr_b,
             device: device.clone(),
-            #[cfg(feature = "cuda")]
-            cuda,
+            gpu,
         })
     }
 }
@@ -529,7 +522,8 @@ impl QuantMethod for NeutrinoNfLayer {
         out_dims.push(rows);
 
         #[cfg(feature = "cuda")]
-        if let Some(ref gpu) = self.cuda
+        if let Some(ref gpu) = self.gpu
+            && in_device.is_cuda()
             && in_device.same_device(&self.device)
         {
             let x_f32 = a.to_dtype(DType::F32)?.reshape((num_rows, cols))?;
@@ -559,6 +553,57 @@ impl QuantMethod for NeutrinoNfLayer {
                 y = (y + corr)?;
             }
             return y.reshape(out_dims)?.to_dtype(in_dtype);
+        }
+
+        if let Some(ref gpu) = self.gpu
+            && in_device.is_vulkan()
+            && in_device.same_device(&self.device)
+        {
+            let x_f32 = a.to_dtype(DType::F32)?.reshape((num_rows, cols))?;
+            if let Some(x_rot) = inference_tensor::vulkan::fv510_rotate_f32(
+                &x_f32,
+                &gpu.rot_sign,
+                &gpu.rot_q,
+                num_rows,
+                cols,
+                self.had_size,
+                self.q_size,
+            )? {
+                let y_opt = if num_rows >= 16 && rows <= 16_384 {
+                    inference_tensor::vulkan::neutrino_nf_dequant_f32(
+                        &gpu.nf_data,
+                        &gpu.nf_table,
+                        rows,
+                        cols,
+                        self.nf.groups,
+                        self.nf.stride,
+                        self.nf.group_size,
+                        self.nf.bits,
+                    )?
+                    .map(|w| x_rot.matmul(&w.t()?))
+                    .transpose()?
+                } else {
+                    inference_tensor::vulkan::neutrino_nf_gemv_f32(
+                        &x_rot,
+                        &gpu.nf_data,
+                        &gpu.nf_table,
+                        num_rows,
+                        rows,
+                        cols,
+                        self.nf.groups,
+                        self.nf.stride,
+                        self.nf.group_size,
+                        self.nf.bits,
+                    )?
+                };
+                if let Some(mut y) = y_opt {
+                    if let (Some(a_t), Some(b_t)) = (&gpu.corr_a_t, &gpu.corr_b_t) {
+                        let corr = x_f32.matmul(b_t)?.matmul(a_t)?;
+                        y = (y + corr)?;
+                    }
+                    return y.reshape(out_dims)?.to_dtype(in_dtype);
+                }
+            }
         }
 
         let x_f32: Vec<f32> = a
@@ -658,9 +703,8 @@ impl QuantizedSerde for NeutrinoNfLayer {
     }
 }
 
-#[cfg(feature = "cuda")]
 #[derive(Debug)]
-struct NeutrinoHeadCudaBuffers {
+struct NeutrinoHeadGpuBuffers {
     q4_data: Tensor,
     q3_data: Tensor,
     nf_table: Tensor,
@@ -691,8 +735,7 @@ struct NeutrinoHeadLayer {
     q_size: usize,
     cols: usize,
     device: Device,
-    #[cfg(feature = "cuda")]
-    cuda: Option<NeutrinoHeadCudaBuffers>,
+    gpu: Option<NeutrinoHeadGpuBuffers>,
 }
 
 impl NeutrinoHeadLayer {
@@ -731,11 +774,10 @@ impl NeutrinoHeadLayer {
             .map(|v| v as usize)
             .collect();
 
-        #[cfg(feature = "cuda")]
-        let cuda = if device.is_cuda() {
+        let gpu = if (cfg!(feature = "cuda") && device.is_cuda()) || device.is_vulkan() {
             let tail_alphas: Vec<f32> = tail_scale.iter().map(|&s| s * CODEBOOK_SCALE).collect();
             let nf_pos_u32_vec: Vec<u32> = nf_pos.iter().map(|&p| p as u32).collect();
-            Some(NeutrinoHeadCudaBuffers {
+            Some(NeutrinoHeadGpuBuffers {
                 q4_data: Tensor::from_slice(&nf_q4.data, (nf_q4.data.len(),), device)?,
                 q3_data: Tensor::from_slice(&nf_q3.data, (nf_q3.data.len(),), device)?,
                 nf_table: Tensor::from_slice(
@@ -773,8 +815,7 @@ impl NeutrinoHeadLayer {
             q_size,
             cols,
             device: device.clone(),
-            #[cfg(feature = "cuda")]
-            cuda,
+            gpu,
         })
     }
 }
@@ -867,7 +908,8 @@ impl QuantMethod for NeutrinoHeadLayer {
         out_dims.push(vocab);
 
         #[cfg(feature = "cuda")]
-        if let Some(ref gpu) = self.cuda
+        if let Some(ref gpu) = self.gpu
+            && in_device.is_cuda()
             && in_device.same_device(&self.device)
         {
             let x_f32 = a.to_dtype(DType::F32)?.reshape((num_rows, cols))?;
@@ -929,6 +971,70 @@ impl QuantMethod for NeutrinoHeadLayer {
                 self.n_rest,
             )?;
             return out.reshape(out_dims)?.to_dtype(in_dtype);
+        }
+
+        if let Some(ref gpu) = self.gpu
+            && in_device.is_vulkan()
+            && in_device.same_device(&self.device)
+        {
+            let x_f32 = a.to_dtype(DType::F32)?.reshape((num_rows, cols))?;
+            if let Some(x_rot) = inference_tensor::vulkan::fv510_rotate_f32(
+                &x_f32,
+                &gpu.rot_sign,
+                &gpu.rot_q,
+                num_rows,
+                cols,
+                self.had_size,
+                self.q_size,
+            )? && let Some(y4) = inference_tensor::vulkan::neutrino_nf_gemv_f32(
+                &x_rot,
+                &gpu.q4_data,
+                &gpu.nf_table,
+                num_rows,
+                self.nf_q4.rows,
+                cols,
+                self.nf_q4.groups,
+                self.nf_q4.stride,
+                self.nf_q4.group_size,
+                self.nf_q4.bits,
+            )? && let Some(y3) = inference_tensor::vulkan::neutrino_nf_gemv_f32(
+                &x_rot,
+                &gpu.q3_data,
+                &gpu.nf_table,
+                num_rows,
+                self.nf_q3.rows,
+                cols,
+                self.nf_q3.groups,
+                self.nf_q3.stride,
+                self.nf_q3.group_size,
+                self.nf_q3.bits,
+            )? && let Some(y_tail) = inference_tensor::vulkan::fv510_tb_gemv_f32(
+                &x_rot,
+                &gpu.tail_tiles,
+                &gpu.tail_alpha_f32,
+                &gpu.tail_lut,
+                num_rows,
+                self.tail_scale.len(),
+                cols,
+                self.tail_rate,
+            )? {
+                let y_rest = x_f32.matmul(&gpu.rest_t)?;
+                if let Some(out) = inference_tensor::vulkan::neutrino_head_gather_f32(
+                    &y4,
+                    &y3,
+                    &y_tail,
+                    &y_rest,
+                    &gpu.nf_pos_u32,
+                    num_rows,
+                    vocab,
+                    self.nf_q4.rows,
+                    self.nf_q3.rows,
+                    self.tail_scale.len(),
+                    self.n_rest,
+                )? {
+                    return out.reshape(out_dims)?.to_dtype(in_dtype);
+                }
+            }
         }
 
         let x_f32: Vec<f32> = a
@@ -1710,6 +1816,82 @@ mod tests {
                 .into_iter()
                 .fold(0.0f32, f32::max);
             assert!(dh < 1e-3, "CUDA vs CPU tiered lm_head diff={dh}");
+        }
+
+        // Verify Vulkan kernel parity against CPU for TB experts, NF attention, and tiered head
+        if let Ok(vk) = Device::new_vulkan(0) {
+            let x_gpu = x.to_device(&vk)?;
+            let gate_gpu = source
+                .load_linear(
+                    "model.layers.0.mlp.experts.gate_proj",
+                    &vk,
+                    Shard::default(),
+                )?
+                .expect("gate_gpu");
+            let gate_cpu = source
+                .load_linear(
+                    "model.layers.0.mlp.experts.gate_proj",
+                    &Device::Cpu,
+                    Shard::default(),
+                )?
+                .expect("gate_cpu");
+            let ids_cpu = Tensor::from_vec(vec![0u32, 1, 1, 0], (2, 2), &Device::Cpu)?;
+            let yg_cpu = gate_cpu.gather_forward_raw(&x.reshape((2, 1, cols))?, &ids_cpu)?;
+            let yg_gpu = gate_gpu
+                .gather_forward_raw(&x_gpu.reshape((2, 1, cols))?, &ids_cpu.to_device(&vk)?)?
+                .to_device(&Device::Cpu)?;
+            let dg = (&yg_cpu - &yg_gpu)?
+                .abs()?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(dg < 1e-3, "Vulkan vs CPU TB gate_proj diff={dg}");
+
+            let attn_gpu = source
+                .load_linear("model.layers.0.self_attn.q_proj", &vk, Shard::default())?
+                .expect("attn_gpu");
+            let y_attn_gpu = attn_gpu.forward_raw(&x_gpu)?.to_device(&Device::Cpu)?;
+            let da = (&y_attn - &y_attn_gpu)?
+                .abs()?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(da < 1e-3, "Vulkan vs CPU NF attn_q diff={da}");
+
+            // Also test prefill dequant+matmul path (M = 20 >= 16)
+            let x_pre = Tensor::from_vec(
+                (0..20 * cols)
+                    .map(|i| ((i % 23) as f32 - 11.0) * 0.05)
+                    .collect(),
+                (20, cols),
+                &Device::Cpu,
+            )?;
+            let y_attn_pre_cpu = attn.forward_raw(&x_pre)?;
+            let y_attn_pre_vk = attn_gpu
+                .forward_raw(&x_pre.to_device(&vk)?)?
+                .to_device(&Device::Cpu)?;
+            let dap = (&y_attn_pre_cpu - &y_attn_pre_vk)?
+                .abs()?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            // Prefill matmul uses Vulkan cooperative-matrix / tiled paths (~0.1% rel diff).
+            assert!(dap < 5e-3, "Vulkan vs CPU NF attn_q prefill diff={dap}");
+
+            let head_gpu = source
+                .load_linear("lm_head", &vk, Shard::default())?
+                .expect("head_gpu");
+            let y_head_gpu = head_gpu.forward_raw(&x_gpu)?.to_device(&Device::Cpu)?;
+            let dh = (&y_head - &y_head_gpu)?
+                .abs()?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(dh < 1e-3, "Vulkan vs CPU tiered lm_head diff={dh}");
         }
         Ok(())
     }

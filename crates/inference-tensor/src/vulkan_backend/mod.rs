@@ -2954,6 +2954,398 @@ pub(crate) fn bnb_dequantize(
     Ok(Some(tensor_of(out, shape.clone())))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fv510_rotate_f32(
+    src: &Tensor,
+    signs: &Tensor,
+    q_mat: &Tensor,
+    num_rows: usize,
+    in_features: usize,
+    had_size: usize,
+    q_size: usize,
+) -> Result<Option<Tensor>> {
+    let in_padded = had_size * q_size;
+    if in_padded > inference_vulkan::FV510_ROTATE_MAX_PADDED || !src.device().is_vulkan() {
+        return Ok(None);
+    }
+    let src = src.to_dtype(DType::F32)?.contiguous()?;
+    let (sb, sgb, qb) = (
+        bound(&src, DType::F32)?,
+        bound(signs, DType::F32)?,
+        bound(q_mat, DType::F32)?,
+    );
+    let device = src.device().as_vulkan_device()?.clone();
+    let count = num_rows * in_padded;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(count * 4))?),
+        device: device.clone(),
+        count,
+        dtype: DType::F32,
+    };
+    device
+        .context
+        .record(|r| {
+            r.fv510_rotate(&inference_vulkan::Fv510Rotate {
+                src: &sb.0,
+                src_offset: sb.1,
+                signs: &sgb.0,
+                signs_offset: sgb.1,
+                q_mat: &qb.0,
+                q_offset: qb.1,
+                dst: &out.buffer,
+                dst_offset: 0,
+                num_rows,
+                in_features,
+                had_size,
+                q_size,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, vec![num_rows, in_padded])))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fv510_tb_gemv_f32(
+    x_rot: &Tensor,
+    tiles: &Tensor,
+    alphas: &Tensor,
+    lut: &Tensor,
+    num_rows: usize,
+    rows: usize,
+    in_padded: usize,
+    rate: u8,
+) -> Result<Option<Tensor>> {
+    if !x_rot.device().is_vulkan() {
+        return Ok(None);
+    }
+    let (xb, tb, ab, lb) = (
+        bound(x_rot, DType::F32)?,
+        bound(tiles, DType::U8)?,
+        bound(alphas, DType::F32)?,
+        bound(lut, DType::U8)?,
+    );
+    if !lb.1.is_multiple_of(4) {
+        return Ok(None);
+    }
+    let device = x_rot.device().as_vulkan_device()?.clone();
+    let count = num_rows * rows;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(count * 4))?),
+        device: device.clone(),
+        count,
+        dtype: DType::F32,
+    };
+    device
+        .context
+        .record(|r| {
+            r.fv510_tb_gemv(&inference_vulkan::Fv510TbGemv {
+                x_rot: &xb.0,
+                x_offset: xb.1,
+                tiles: &tb.0,
+                tiles_byte_offset: tb.1,
+                alphas: &ab.0,
+                alphas_offset: ab.1,
+                lut: &lb.0,
+                lut_word_offset: lb.1 / 4,
+                out: &out.buffer,
+                out_offset: 0,
+                num_rows,
+                rows,
+                in_padded,
+                rate: usize::from(rate),
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, vec![num_rows, rows])))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fv510_tb_dequant_f32(
+    tiles: &Tensor,
+    alphas: &Tensor,
+    lut: &Tensor,
+    rows: usize,
+    in_padded: usize,
+    rate: u8,
+) -> Result<Option<Tensor>> {
+    if !tiles.device().is_vulkan() {
+        return Ok(None);
+    }
+    let (tb, ab, lb) = (
+        bound(tiles, DType::U8)?,
+        bound(alphas, DType::F32)?,
+        bound(lut, DType::U8)?,
+    );
+    if !lb.1.is_multiple_of(4) {
+        return Ok(None);
+    }
+    let device = tiles.device().as_vulkan_device()?.clone();
+    let count = rows * in_padded;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(count * 4))?),
+        device: device.clone(),
+        count,
+        dtype: DType::F32,
+    };
+    device
+        .context
+        .record(|r| {
+            r.fv510_tb_dequant(&inference_vulkan::Fv510TbDequant {
+                tiles: &tb.0,
+                tiles_byte_offset: tb.1,
+                alphas: &ab.0,
+                alphas_offset: ab.1,
+                lut: &lb.0,
+                lut_word_offset: lb.1 / 4,
+                out: &out.buffer,
+                out_offset: 0,
+                rows,
+                in_padded,
+                rate: usize::from(rate),
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, vec![rows, in_padded])))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fv510_tb_gather_gemv_f32(
+    x_rot: &Tensor,
+    indices: &Tensor,
+    tiles: &Tensor,
+    rates: &Tensor,
+    expert_offsets: &Tensor,
+    alphas: &Tensor,
+    lut: &Tensor,
+    bias: Option<&Tensor>,
+    total_pairs: usize,
+    out_features: usize,
+    in_padded: usize,
+    topk: usize,
+    x_has_topk: bool,
+) -> Result<Option<Tensor>> {
+    if !x_rot.device().is_vulkan() {
+        return Ok(None);
+    }
+    let indices = indices.to_dtype(DType::U32)?.contiguous()?;
+    let bias_f32 = bias
+        .map(|b| b.to_dtype(DType::F32)?.contiguous())
+        .transpose()?;
+    let (xb, ib, tb, rb, ob, ab, lb) = (
+        bound(x_rot, DType::F32)?,
+        bound(&indices, DType::U32)?,
+        bound(tiles, DType::U8)?,
+        bound(rates, DType::U8)?,
+        bound(expert_offsets, DType::U32)?,
+        bound(alphas, DType::F32)?,
+        bound(lut, DType::U8)?,
+    );
+    if !lb.1.is_multiple_of(4) {
+        return Ok(None);
+    }
+    let bb = bias_f32
+        .as_ref()
+        .map(|b| bound(b, DType::F32))
+        .transpose()?;
+    let device = x_rot.device().as_vulkan_device()?.clone();
+    let count = total_pairs * out_features;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(count * 4))?),
+        device: device.clone(),
+        count,
+        dtype: DType::F32,
+    };
+    device
+        .context
+        .record(|r| {
+            r.fv510_tb_gather_gemv(&inference_vulkan::Fv510TbGatherGemv {
+                x_rot: &xb.0,
+                x_offset: xb.1,
+                indices: &ib.0,
+                indices_offset: ib.1,
+                tiles: &tb.0,
+                tiles_byte_offset: tb.1,
+                rates: &rb.0,
+                rates_byte_offset: rb.1,
+                expert_offsets: &ob.0,
+                offsets_offset: ob.1,
+                alphas: &ab.0,
+                alphas_offset: ab.1,
+                lut: &lb.0,
+                lut_word_offset: lb.1 / 4,
+                bias: bb.as_ref().map(|(buf, off)| (buf, *off)),
+                out: &out.buffer,
+                out_offset: 0,
+                total_pairs,
+                out_features,
+                in_padded,
+                topk,
+                x_has_topk,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, vec![total_pairs, out_features])))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn neutrino_nf_gemv_f32(
+    x_rot: &Tensor,
+    nf_data: &Tensor,
+    nf_table: &Tensor,
+    num_rows: usize,
+    rows: usize,
+    cols: usize,
+    groups: usize,
+    stride: usize,
+    group_size: usize,
+    bits: usize,
+) -> Result<Option<Tensor>> {
+    if !x_rot.device().is_vulkan() {
+        return Ok(None);
+    }
+    let (xb, db, tb) = (
+        bound(x_rot, DType::F32)?,
+        bound(nf_data, DType::U32)?,
+        bound(nf_table, DType::U32)?,
+    );
+    let device = x_rot.device().as_vulkan_device()?.clone();
+    let count = num_rows * rows;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(count * 4))?),
+        device: device.clone(),
+        count,
+        dtype: DType::F32,
+    };
+    device
+        .context
+        .record(|r| {
+            r.neutrino_nf_gemv(&inference_vulkan::NeutrinoNfGemv {
+                x_rot: &xb.0,
+                x_offset: xb.1,
+                nf_data: &db.0,
+                data_offset: db.1,
+                nf_table: &tb.0,
+                table_offset: tb.1,
+                out: &out.buffer,
+                out_offset: 0,
+                num_rows,
+                rows,
+                cols,
+                groups,
+                stride,
+                group_size,
+                bits,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, vec![num_rows, rows])))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn neutrino_nf_dequant_f32(
+    nf_data: &Tensor,
+    nf_table: &Tensor,
+    rows: usize,
+    cols: usize,
+    groups: usize,
+    stride: usize,
+    group_size: usize,
+    bits: usize,
+) -> Result<Option<Tensor>> {
+    if !nf_data.device().is_vulkan() {
+        return Ok(None);
+    }
+    let (db, tb) = (bound(nf_data, DType::U32)?, bound(nf_table, DType::U32)?);
+    let device = nf_data.device().as_vulkan_device()?.clone();
+    let count = rows * cols;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(count * 4))?),
+        device: device.clone(),
+        count,
+        dtype: DType::F32,
+    };
+    device
+        .context
+        .record(|r| {
+            r.neutrino_nf_dequant(&inference_vulkan::NeutrinoNfDequant {
+                nf_data: &db.0,
+                data_offset: db.1,
+                nf_table: &tb.0,
+                table_offset: tb.1,
+                out: &out.buffer,
+                out_offset: 0,
+                rows,
+                cols,
+                groups,
+                stride,
+                group_size,
+                bits,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, vec![rows, cols])))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn neutrino_head_gather_f32(
+    y4: &Tensor,
+    y3: &Tensor,
+    y_tail: &Tensor,
+    y_rest: &Tensor,
+    nf_pos: &Tensor,
+    num_rows: usize,
+    vocab: usize,
+    n4: usize,
+    n3: usize,
+    n_tail: usize,
+    n_rest: usize,
+) -> Result<Option<Tensor>> {
+    if !y4.device().is_vulkan() {
+        return Ok(None);
+    }
+    let (b4, b3, bt, br, bp) = (
+        bound(y4, DType::F32)?,
+        bound(y3, DType::F32)?,
+        bound(y_tail, DType::F32)?,
+        bound(y_rest, DType::F32)?,
+        bound(nf_pos, DType::U32)?,
+    );
+    let device = y4.device().as_vulkan_device()?.clone();
+    let count = num_rows * vocab;
+    let out = VulkanStorage {
+        buffer: Arc::new(device.buffer(word_bytes(count * 4))?),
+        device: device.clone(),
+        count,
+        dtype: DType::F32,
+    };
+    device
+        .context
+        .record(|r| {
+            r.neutrino_head_gather(&inference_vulkan::NeutrinoHeadGather {
+                y4: &b4.0,
+                y4_offset: b4.1,
+                y3: &b3.0,
+                y3_offset: b3.1,
+                y_tail: &bt.0,
+                y_tail_offset: bt.1,
+                y_rest: &br.0,
+                y_rest_offset: br.1,
+                nf_pos: &bp.0,
+                pos_offset: bp.1,
+                out: &out.buffer,
+                out_offset: 0,
+                num_rows,
+                vocab,
+                n4,
+                n3,
+                n_tail,
+                n_rest,
+            })
+        })
+        .map_err(vk_err)?;
+    Ok(Some(tensor_of(out, vec![num_rows, vocab])))
+}
+
 pub(crate) fn pack_nibbles(codes: &Tensor) -> Result<Option<Tensor>> {
     let (rows, cols) = codes.dims2()?;
     let count = rows / 2 * cols;

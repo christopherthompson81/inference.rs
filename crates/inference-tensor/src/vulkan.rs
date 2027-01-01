@@ -2425,3 +2425,207 @@ pub fn gsplat_densify_stats(
         Err(crate::Error::NotCompiledWithVulkanSupport)
     }
 }
+
+/// FV510 / Neutrino-2 input rotation on Vulkan (`[num_rows, in_features]` -> `[num_rows, had_size * q_size]`).
+#[allow(clippy::too_many_arguments)]
+pub fn fv510_rotate_f32(
+    src: &Tensor,
+    signs: &Tensor,
+    q_mat: &Tensor,
+    num_rows: usize,
+    in_features: usize,
+    had_size: usize,
+    q_size: usize,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::fv510_rotate_f32(
+        src,
+        signs,
+        q_mat,
+        num_rows,
+        in_features,
+        had_size,
+        q_size,
+    );
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (src, signs, q_mat, num_rows, in_features, had_size, q_size);
+        Ok(None)
+    }
+}
+
+/// FV510 TB trellis GEMV on Vulkan (`[num_rows, in_padded]` -> `[num_rows, rows]` in F32).
+#[allow(clippy::too_many_arguments)]
+pub fn fv510_tb_gemv_f32(
+    x_rot: &Tensor,
+    tiles: &Tensor,
+    alphas: &Tensor,
+    lut: &Tensor,
+    num_rows: usize,
+    rows: usize,
+    in_padded: usize,
+    rate: u8,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::fv510_tb_gemv_f32(
+        x_rot, tiles, alphas, lut, num_rows, rows, in_padded, rate,
+    );
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (x_rot, tiles, alphas, lut, num_rows, rows, in_padded, rate);
+        Ok(None)
+    }
+}
+
+/// FV510 TB -> F32 weight dequantization on Vulkan (`[rows, in_padded]`).
+#[allow(clippy::too_many_arguments)]
+pub fn fv510_tb_dequant_f32(
+    tiles: &Tensor,
+    alphas: &Tensor,
+    lut: &Tensor,
+    rows: usize,
+    in_padded: usize,
+    rate: u8,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::fv510_tb_dequant_f32(tiles, alphas, lut, rows, in_padded, rate);
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (tiles, alphas, lut, rows, in_padded, rate);
+        Ok(None)
+    }
+}
+
+/// FV510 TB 3D MoE gather GEMV on Vulkan (`[total_pairs, out_features]` in F32).
+#[allow(clippy::too_many_arguments)]
+pub fn fv510_tb_gather_gemv_f32(
+    x_rot: &Tensor,
+    indices: &Tensor,
+    tiles: &Tensor,
+    rates: &Tensor,
+    expert_offsets: &Tensor,
+    alphas: &Tensor,
+    lut: &Tensor,
+    bias: Option<&Tensor>,
+    total_pairs: usize,
+    out_features: usize,
+    in_padded: usize,
+    topk: usize,
+    x_has_topk: bool,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::fv510_tb_gather_gemv_f32(
+        x_rot,
+        indices,
+        tiles,
+        rates,
+        expert_offsets,
+        alphas,
+        lut,
+        bias,
+        total_pairs,
+        out_features,
+        in_padded,
+        topk,
+        x_has_topk,
+    );
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (
+            x_rot,
+            indices,
+            tiles,
+            rates,
+            expert_offsets,
+            alphas,
+            lut,
+            bias,
+            total_pairs,
+            out_features,
+            in_padded,
+            topk,
+            x_has_topk,
+        );
+        Ok(None)
+    }
+}
+
+/// Neutrino-2 3/4/5-bit NF GEMV on Vulkan (`[num_rows, rows]` in F32).
+#[allow(clippy::too_many_arguments)]
+pub fn neutrino_nf_gemv_f32(
+    x_rot: &Tensor,
+    nf_data: &Tensor,
+    nf_table: &Tensor,
+    num_rows: usize,
+    rows: usize,
+    cols: usize,
+    groups: usize,
+    stride: usize,
+    group_size: usize,
+    bits: usize,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::neutrino_nf_gemv_f32(
+        x_rot, nf_data, nf_table, num_rows, rows, cols, groups, stride, group_size, bits,
+    );
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (
+            x_rot, nf_data, nf_table, num_rows, rows, cols, groups, stride, group_size, bits,
+        );
+        Ok(None)
+    }
+}
+
+/// Neutrino-2 3/4/5-bit NF -> F32 weight dequantization on Vulkan (`[rows, cols]`).
+#[allow(clippy::too_many_arguments)]
+pub fn neutrino_nf_dequant_f32(
+    nf_data: &Tensor,
+    nf_table: &Tensor,
+    rows: usize,
+    cols: usize,
+    groups: usize,
+    stride: usize,
+    group_size: usize,
+    bits: usize,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::neutrino_nf_dequant_f32(
+        nf_data, nf_table, rows, cols, groups, stride, group_size, bits,
+    );
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (
+            nf_data, nf_table, rows, cols, groups, stride, group_size, bits,
+        );
+        Ok(None)
+    }
+}
+
+/// Neutrino-2 tiered LM head gather on Vulkan (`[num_rows, vocab]` in F32).
+#[allow(clippy::too_many_arguments)]
+pub fn neutrino_head_gather_f32(
+    y4: &Tensor,
+    y3: &Tensor,
+    y_tail: &Tensor,
+    y_rest: &Tensor,
+    nf_pos: &Tensor,
+    num_rows: usize,
+    vocab: usize,
+    n4: usize,
+    n3: usize,
+    n_tail: usize,
+    n_rest: usize,
+) -> Result<Option<Tensor>> {
+    #[cfg(feature = "vulkan")]
+    return crate::vulkan_backend::neutrino_head_gather_f32(
+        y4, y3, y_tail, y_rest, nf_pos, num_rows, vocab, n4, n3, n_tail, n_rest,
+    );
+    #[cfg(not(feature = "vulkan"))]
+    {
+        let _ = (
+            y4, y3, y_tail, y_rest, nf_pos, num_rows, vocab, n4, n3, n_tail, n_rest,
+        );
+        Ok(None)
+    }
+}

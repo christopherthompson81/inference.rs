@@ -1,0 +1,48 @@
+#version 450
+// Neutrino-2 tiered LM head gather: [y4 | y3 | y_tail | y_rest] -> out [num_rows, vocab].
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Y4 { float y4[]; };
+layout(std430, binding = 1) readonly buffer Y3 { float y3[]; };
+layout(std430, binding = 2) readonly buffer YTail { float y_tail[]; };
+layout(std430, binding = 3) readonly buffer YRest { float y_rest[]; };
+layout(std430, binding = 4) readonly buffer NfPos { uint nf_pos[]; };
+layout(std430, binding = 5) writeonly buffer Out { float out_buf[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint num_rows;
+    uint vocab;
+    uint n4;
+    uint n3;
+    uint n_tail;
+    uint n_rest;
+    uint y4_base;
+    uint y3_base;
+    uint y_tail_base;
+    uint y_rest_base;
+    uint pos_base;
+    uint out_base;
+} pc;
+
+void main() {
+    uint idx = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+    uint total = pc.num_rows * pc.vocab;
+    if (idx >= total) {
+        return;
+    }
+    uint m = idx / pc.vocab;
+    uint v = idx - m * pc.vocab;
+    uint p = nf_pos[pc.pos_base + v];
+    float val;
+    if (p < pc.n4) {
+        val = y4[pc.y4_base + m * pc.n4 + p];
+    } else if (p < pc.n4 + pc.n3) {
+        val = y3[pc.y3_base + m * pc.n3 + (p - pc.n4)];
+    } else if (p < pc.n4 + pc.n3 + pc.n_tail) {
+        val = y_tail[pc.y_tail_base + m * pc.n_tail + (p - pc.n4 - pc.n3)];
+    } else {
+        val = y_rest[pc.y_rest_base + m * pc.n_rest + (p - pc.n4 - pc.n3 - pc.n_tail)];
+    }
+    out_buf[pc.out_base + idx] = val;
+}

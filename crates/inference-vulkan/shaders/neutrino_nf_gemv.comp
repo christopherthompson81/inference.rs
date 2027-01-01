@@ -1,0 +1,96 @@
+#version 450
+// Coalesced split-group Neutrino-2 3/4/5-bit NF GEMV:
+// 1 workgroup = 32 rows (4 warps split `groups` and reduce in smem), gl_WorkGroupID.y = m.
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer XRot { float x_rot[]; };
+layout(std430, binding = 1) readonly buffer NfData { uint nf_data[]; };
+layout(std430, binding = 2) readonly buffer NfTable { int nf_table[]; };
+layout(std430, binding = 3) writeonly buffer Out { float out_buf[]; };
+
+const uint NF_FACTORS_OFF = 64u + 256u + 1024u;
+const uint NF_TABLE_LEN = NF_FACTORS_OFF + 3u;
+
+layout(push_constant) uniform PushConstants {
+    uint num_rows;
+    uint rows;
+    uint cols;
+    uint groups;
+    uint stride;
+    uint group_size;
+    uint bits;
+    uint x_base;
+    uint data_base;
+    uint table_base;
+    uint out_base;
+} pc;
+
+shared int s_table[NF_TABLE_LEN];
+shared float s_partial[4][32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < NF_TABLE_LEN; i += 128u) {
+        s_table[i] = nf_table[pc.table_base + i];
+    }
+    barrier();
+
+    uint warp_id = tid >> 5;
+    uint r = tid & 31u;
+    uint b = gl_WorkGroupID.x;
+    uint row = (b << 5) + r;
+    uint m = gl_WorkGroupID.y;
+    if (m >= pc.num_rows) {
+        return;
+    }
+
+    uint pair_off = (pc.bits == 3u) ? 0u : ((pc.bits == 4u) ? 64u : 320u);
+    float inv_f = intBitsToFloat(s_table[NF_FACTORS_OFF + (pc.bits - 3u)]);
+    uint mask = (1u << (2u * pc.bits)) - 1u;
+    uint chunks_per_group = pc.group_size >> 5;
+    uint xm_base = pc.x_base + m * pc.cols;
+
+    float acc = 0.0;
+    if (row < pc.rows) {
+        for (uint g = warp_id; g < pc.groups; g += 4u) {
+            uint base = pc.data_base + (b * pc.groups + g) * pc.stride;
+            uint sc_word = nf_data[base + (r >> 1)];
+            vec2 sc_pair = unpackHalf2x16(sc_word);
+            float scale = (((r & 1u) != 0u) ? sc_pair.y : sc_pair.x) * inv_f;
+            float g_acc = 0.0;
+
+            for (uint c = 0u; c < chunks_per_group; ++c) {
+                uint w[5];
+                uint c_base = base + 16u + c * pc.bits * 32u;
+                for (uint k = 0u; k < pc.bits; ++k) {
+                    w[k] = nf_data[c_base + k * 32u + r];
+                }
+                uint col_base = xm_base + g * pc.group_size + (c << 5);
+                for (uint p = 0u; p < 16u; ++p) {
+                    uint bit_pos = p * 2u * pc.bits;
+                    uint wi = bit_pos >> 5;
+                    uint sh = bit_pos & 31u;
+                    uint code = w[wi] >> sh;
+                    if (sh + 2u * pc.bits > 32u) {
+                        code |= w[wi + 1u] << (32u - sh);
+                    }
+                    code &= mask;
+                    int pair = s_table[pair_off + code];
+                    float v0 = float(bitfieldExtract(pair, 0, 8));
+                    float v1 = float(bitfieldExtract(pair, 8, 8));
+                    g_acc += v0 * x_rot[col_base + 2u * p] + v1 * x_rot[col_base + 2u * p + 1u];
+                }
+            }
+            acc += g_acc * scale;
+        }
+    }
+
+    s_partial[warp_id][r] = acc;
+    barrier();
+
+    if (warp_id == 0u && row < pc.rows) {
+        float sum = s_partial[0][r] + s_partial[1][r] + s_partial[2][r] + s_partial[3][r];
+        out_buf[pc.out_base + m * pc.rows + row] = sum;
+    }
+}

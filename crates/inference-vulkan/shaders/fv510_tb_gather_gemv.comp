@@ -1,0 +1,101 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// FV510 TB 3D MoE gather GEMV: x_rot [num_x, in_padded] + indices [total_pairs] -> out [total_pairs, out_features].
+// 1 workgroup = 4 output rows (4 x 32 lanes), gl_WorkGroupID.y = pair_idx.
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer XRot { float x_rot[]; };
+layout(std430, binding = 1) readonly buffer Indices { uint indices[]; };
+layout(std430, binding = 2) readonly buffer Tiles { uint tiles_u32[]; };
+layout(std430, binding = 3) readonly buffer Rates { uint rates_u32[]; };
+layout(std430, binding = 4) readonly buffer ExpertOffsets { uint expert_offsets[]; };
+layout(std430, binding = 5) readonly buffer Alphas { float alphas[]; };
+layout(std430, binding = 6) readonly buffer Lut { uint lut_u32[]; };
+layout(std430, binding = 7) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 8) writeonly buffer Out { float out_buf[]; };
+
+#include "fv510_common.glsl"
+
+layout(push_constant) uniform PushConstants {
+    uint total_pairs;
+    uint out_features;
+    uint in_padded;
+    uint topk;
+    uint flags; // bit 0: x_has_topk, bit 1: has_bias
+    uint x_base;
+    uint indices_base;
+    uint tiles_byte_base;
+    uint rates_byte_base;
+    uint offsets_base;
+    uint alphas_base;
+    uint lut_word_base;
+    uint bias_base;
+    uint out_base;
+} pc;
+
+shared uint s_lut[1024];
+shared float s_red[4][32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < 1024u; i += 128u) {
+        s_lut[i] = lut_u32[pc.lut_word_base + i];
+    }
+    barrier();
+
+    uint warp_id = tid >> 5;
+    uint lane = tid & 31u;
+    uint r = gl_WorkGroupID.x * 4u + warp_id;
+    uint pair_idx = gl_WorkGroupID.y;
+    if (pair_idx >= pc.total_pairs) {
+        return;
+    }
+
+    uint expert = indices[pc.indices_base + pair_idx];
+    float acc = 0.0;
+    if (r < pc.out_features) {
+        uint x_idx = ((pc.flags & 1u) != 0u) ? pair_idx : (pair_idx / pc.topk);
+        uint rate_byte = pc.rates_byte_base + expert;
+        uint rate = (rates_u32[rate_byte >> 2] >> ((rate_byte & 3u) << 3)) & 0xFFu;
+        uint tiles_per_row = pc.in_padded / FV510_TILE;
+        uint nb = 18u * rate;
+        uint nbits = nb * 8u;
+        uint base_off = pc.tiles_byte_base + expert_offsets[pc.offsets_base + expert];
+        uint row_tile_base = base_off + r * tiles_per_row * nb;
+        uint xm_base = pc.x_base + x_idx * pc.in_padded;
+
+        for (uint ti = 0u; ti < tiles_per_row; ++ti) {
+            uint tile_off = row_tile_base + ti * nb;
+            uint x_tile = xm_base + ti * FV510_TILE;
+            for (uint step = lane; step < FV510_STEPS; step += 32u) {
+                uint st = fv510_tile_step_state(tile_off, rate, nb, nbits, step);
+                uint sc = fv510_scramble_state(st);
+                vec4 w = fv510_decode_step(s_lut[sc & 0x3FFu], sc);
+                uint x_off = x_tile + (step << 2);
+                vec4 xv = vec4(x_rot[x_off], x_rot[x_off + 1u], x_rot[x_off + 2u], x_rot[x_off + 3u]);
+                acc += dot(w, xv);
+            }
+        }
+    }
+
+    s_red[warp_id][lane] = acc;
+    barrier();
+    if (lane < 16u) s_red[warp_id][lane] += s_red[warp_id][lane + 16u];
+    barrier();
+    if (lane < 8u) s_red[warp_id][lane] += s_red[warp_id][lane + 8u];
+    barrier();
+    if (lane < 4u) s_red[warp_id][lane] += s_red[warp_id][lane + 4u];
+    barrier();
+    if (lane < 2u) s_red[warp_id][lane] += s_red[warp_id][lane + 2u];
+    barrier();
+    if (lane == 0u && r < pc.out_features) {
+        uint e_row = expert * pc.out_features + r;
+        float val = (s_red[warp_id][0] + s_red[warp_id][1]) * (alphas[pc.alphas_base + e_row] * FV510_INV_CB_SCALE);
+        if ((pc.flags & 2u) != 0u) {
+            val += bias[pc.bias_base + e_row];
+        }
+        out_buf[pc.out_base + pair_idx * pc.out_features + r] = val;
+    }
+}

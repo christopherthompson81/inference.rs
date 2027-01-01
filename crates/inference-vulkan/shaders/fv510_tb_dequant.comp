@@ -1,0 +1,63 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// FV510 TB -> F32 weight dequantization: output W_rot [rows, in_padded] (row-major)
+// for prefill GEMM on Vulkan.
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer Tiles { uint tiles_u32[]; };
+layout(std430, binding = 1) readonly buffer Alphas { float alphas[]; };
+layout(std430, binding = 2) readonly buffer Lut { uint lut_u32[]; };
+layout(std430, binding = 3) writeonly buffer OutW { float out_w[]; };
+
+#include "fv510_common.glsl"
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint in_padded;
+    uint rate;
+    uint tiles_byte_base;
+    uint alphas_base;
+    uint lut_word_base;
+    uint out_base;
+} pc;
+
+shared uint s_lut[1024];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < 1024u; i += 128u) {
+        s_lut[i] = lut_u32[pc.lut_word_base + i];
+    }
+    barrier();
+
+    uint warp_id = tid >> 5;
+    uint lane = tid & 31u;
+    uint r = gl_WorkGroupID.x * 4u + warp_id;
+    if (r >= pc.rows) {
+        return;
+    }
+
+    uint tiles_per_row = pc.in_padded / FV510_TILE;
+    uint nb = 18u * pc.rate;
+    uint nbits = nb * 8u;
+    uint row_tile_base = pc.tiles_byte_base + r * tiles_per_row * nb;
+    float scale = alphas[pc.alphas_base + r] * FV510_INV_CB_SCALE;
+    uint dst_row = pc.out_base + r * pc.in_padded;
+
+    for (uint ti = 0u; ti < tiles_per_row; ++ti) {
+        uint tile_off = row_tile_base + ti * nb;
+        uint dst_tile = dst_row + ti * FV510_TILE;
+        for (uint step = lane; step < FV510_STEPS; step += 32u) {
+            uint st = fv510_tile_step_state(tile_off, pc.rate, nb, nbits, step);
+            uint sc = fv510_scramble_state(st);
+            vec4 w = fv510_decode_step(s_lut[sc & 0x3FFu], sc) * scale;
+            uint dp = dst_tile + (step << 2);
+            out_w[dp] = w.x;
+            out_w[dp + 1u] = w.y;
+            out_w[dp + 2u] = w.z;
+            out_w[dp + 3u] = w.w;
+        }
+    }
+}
