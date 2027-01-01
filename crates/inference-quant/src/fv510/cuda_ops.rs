@@ -93,6 +93,30 @@ inference_tensor::kernel_library! {
             stream: *mut c_void,
         );
 
+        fn neutrino_nf_dequant_bf16(
+            nf_data: *const u32,
+            nf_table: *const i32,
+            out_w: *mut half::bf16,
+            rows: i32,
+            cols: i32,
+            groups: i32,
+            stride: i32,
+            group_size: i32,
+            bits: i32,
+            stream: *mut c_void,
+        );
+
+        fn fv510_tb_dequant_bf16(
+            tiles: *const u8,
+            alphas: *const f32,
+            lut_i8: *const i8,
+            out_w: *mut half::bf16,
+            rows: i32,
+            in_padded: i32,
+            rate: i32,
+            stream: *mut c_void,
+        );
+
         fn neutrino_head_gather_f32(
             y4: *const f32,
             y3: *const f32,
@@ -180,6 +204,45 @@ pub fn cuda_tb_gemv_f32(
     in_padded: usize,
     rate: u8,
 ) -> Result<Tensor> {
+    // For prefill (M >= 16) on moderate-sized matrices, dequantize W_rot -> BF16 and use cuBLAS Tensor Cores.
+    if num_rows >= 16 && rows <= 16_384 {
+        let dev = cuda_dev(x_rot.device())?;
+        let w_bf16 = unsafe { Tensor::empty((rows, in_padded), DType::BF16, x_rot.device())? };
+        {
+            let (t_st, t_l) = tiles.storage_and_layout();
+            let (a_st, a_l) = alphas_f32.storage_and_layout();
+            let (l_st, l_l) = lut_u8.storage_and_layout();
+            let (w_st, w_l) = w_bf16.storage_and_layout();
+            let (
+                Storage::Cuda(t_cs),
+                Storage::Cuda(a_cs),
+                Storage::Cuda(l_cs),
+                Storage::Cuda(w_cs),
+            ) = (&*t_st, &*a_st, &*l_st, &*w_st)
+            else {
+                inference_tensor::bail!("fv510_tb_dequant_bf16 expects CUDA tensors");
+            };
+            let (t_ptr, _tg) = slice_ptr(t_cs.as_cuda_slice::<u8>()?, t_l.start_offset());
+            let (a_ptr, _ag) = slice_ptr(a_cs.as_cuda_slice::<f32>()?, a_l.start_offset());
+            let (l_ptr, _lg) = slice_ptr(l_cs.as_cuda_slice::<u8>()?, l_l.start_offset());
+            let (w_ptr, _wg) = slice_ptr(w_cs.as_cuda_slice::<half::bf16>()?, w_l.start_offset());
+            unsafe {
+                fv510_tb_dequant_bf16(
+                    t_ptr as *const u8,
+                    a_ptr as *const f32,
+                    l_ptr as *const i8,
+                    w_ptr as *mut half::bf16,
+                    rows as i32,
+                    in_padded as i32,
+                    i32::from(rate),
+                    dev.cuda_stream().cu_stream() as *mut c_void,
+                );
+            }
+        }
+        let x_bf16 = x_rot.to_dtype(DType::BF16)?;
+        return x_bf16.matmul(&w_bf16.t()?)?.to_dtype(DType::F32);
+    }
+
     let dev = cuda_dev(x_rot.device())?;
     let out = alloc_f32_cuda(x_rot.device(), vec![num_rows, rows])?;
 
@@ -377,6 +440,41 @@ pub fn cuda_nf_gemv_f32(
     group_size: usize,
     bits: usize,
 ) -> Result<Tensor> {
+    // For prefill (M >= 16) on attention/dense projections, dequantize W_rot -> BF16 and run cuBLAS Tensor Core GEMM.
+    if num_rows >= 16 && rows <= 16_384 {
+        let dev = cuda_dev(x_rot.device())?;
+        let w_bf16 = unsafe { Tensor::empty((rows, cols), DType::BF16, x_rot.device())? };
+        {
+            let (d_st, d_l) = nf_data_u32.storage_and_layout();
+            let (t_st, t_l) = nf_table_u32.storage_and_layout();
+            let (w_st, w_l) = w_bf16.storage_and_layout();
+            let (Storage::Cuda(d_cs), Storage::Cuda(t_cs), Storage::Cuda(w_cs)) =
+                (&*d_st, &*t_st, &*w_st)
+            else {
+                inference_tensor::bail!("neutrino_nf_dequant_bf16 expects CUDA tensors");
+            };
+            let (d_ptr, _dg) = slice_ptr(d_cs.as_cuda_slice::<u32>()?, d_l.start_offset());
+            let (t_ptr, _tg) = slice_ptr(t_cs.as_cuda_slice::<u32>()?, t_l.start_offset());
+            let (w_ptr, _wg) = slice_ptr(w_cs.as_cuda_slice::<half::bf16>()?, w_l.start_offset());
+            unsafe {
+                neutrino_nf_dequant_bf16(
+                    d_ptr as *const u32,
+                    t_ptr as *const i32,
+                    w_ptr as *mut half::bf16,
+                    rows as i32,
+                    cols as i32,
+                    groups as i32,
+                    stride as i32,
+                    group_size as i32,
+                    bits as i32,
+                    dev.cuda_stream().cu_stream() as *mut c_void,
+                );
+            }
+        }
+        let x_bf16 = x_rot.to_dtype(DType::BF16)?;
+        return x_bf16.matmul(&w_bf16.t()?)?.to_dtype(DType::F32);
+    }
+
     let dev = cuda_dev(x_rot.device())?;
     let out = alloc_f32_cuda(x_rot.device(), vec![num_rows, rows])?;
 

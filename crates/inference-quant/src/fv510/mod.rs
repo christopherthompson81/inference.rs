@@ -1327,8 +1327,10 @@ mod tests {
             .to_vec1::<f32>()?
             .into_iter()
             .fold(0.0f32, f32::max);
+        // Grouped MoE prefill uses FP16 WMMA Tensor Cores (F32 accumulation),
+        // so max abs diff on 576-dim dot products (std ~24) is ~0.015 (~0.06% rel).
         assert!(
-            diff_p < 1e-4,
+            diff_p < 5e-2,
             "CUDA vs CPU grouped MoE prefill diff={diff_p}"
         );
         Ok(())
