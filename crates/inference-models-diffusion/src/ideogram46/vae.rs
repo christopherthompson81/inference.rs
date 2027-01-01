@@ -655,9 +655,7 @@ impl Flux2Vae {
         let out_h = lh * sf;
         let out_w = lw * sf;
         let stride = TILE_LATENT - OVERLAP_LATENT;
-
-        let mut acc = vec![0.0f32; b * self.config.out_channels * out_h * out_w];
-        let mut wsum = vec![0.0f32; out_h * out_w];
+        let c_out = self.config.out_channels;
 
         let mut ys = Vec::new();
         let mut y = 0usize;
@@ -680,6 +678,9 @@ impl Flux2Vae {
             x += stride;
         }
 
+        let mut acc = Tensor::zeros((b, c_out, out_h, out_w), DType::F32, &self.device)?;
+        let mut wsum = Tensor::zeros((1, 1, out_h, out_w), DType::F32, &self.device)?;
+
         let overlap_px = OVERLAP_LATENT * sf;
         for (yi, &y0) in ys.iter().enumerate() {
             let th = TILE_LATENT.min(lh - y0);
@@ -687,75 +688,63 @@ impl Flux2Vae {
             let pth = th * sf;
             let has_top = yi > 0;
             let has_bot = yi + 1 < ys.len();
+            let wy_vec: Vec<f32> = (0..pth)
+                .map(|dy| {
+                    let mut w = 1.0f32;
+                    if has_top && dy < overlap_px {
+                        w = w.min((dy + 1) as f32 / (overlap_px + 1) as f32);
+                    }
+                    if has_bot && dy >= pth.saturating_sub(overlap_px) {
+                        w = w.min((pth - dy) as f32 / (overlap_px + 1) as f32);
+                    }
+                    w
+                })
+                .collect();
+            let wy_t = Tensor::from_vec(wy_vec, (1, 1, pth, 1), &self.device)?;
+
             for (xi, &x0) in xs.iter().enumerate() {
                 let tw = TILE_LATENT.min(lw - x0);
                 let px0 = x0 * sf;
                 let ptw = tw * sf;
                 let has_left = xi > 0;
                 let has_right = xi + 1 < xs.len();
-
-                let tile = z.narrow(2, y0, th)?.narrow(3, x0, tw)?.contiguous()?;
-                let dec = self
-                    .decoder
-                    .forward(&tile)?
-                    .to_dtype(DType::F32)?
-                    .to_device(&Device::Cpu)?
-                    .flatten_all()?
-                    .to_vec1::<f32>()?;
-
-                let c_out = self.config.out_channels;
-                for dy in 0..pth {
-                    let wy = {
+                let wx_vec: Vec<f32> = (0..ptw)
+                    .map(|dx| {
                         let mut w = 1.0f32;
-                        if has_top && dy < overlap_px {
-                            w = w.min((dy + 1) as f32 / (overlap_px + 1) as f32);
+                        if has_left && dx < overlap_px {
+                            w = w.min((dx + 1) as f32 / (overlap_px + 1) as f32);
                         }
-                        if has_bot && dy >= pth.saturating_sub(overlap_px) {
-                            w = w.min((pth - dy) as f32 / (overlap_px + 1) as f32);
+                        if has_right && dx >= ptw.saturating_sub(overlap_px) {
+                            w = w.min((ptw - dx) as f32 / (overlap_px + 1) as f32);
                         }
                         w
-                    };
-                    let gy = py0 + dy;
-                    for dx in 0..ptw {
-                        let wx = {
-                            let mut w = 1.0f32;
-                            if has_left && dx < overlap_px {
-                                w = w.min((dx + 1) as f32 / (overlap_px + 1) as f32);
-                            }
-                            if has_right && dx >= ptw.saturating_sub(overlap_px) {
-                                w = w.min((ptw - dx) as f32 / (overlap_px + 1) as f32);
-                            }
-                            w
-                        };
-                        let w_px = wy * wx;
-                        let gx = px0 + dx;
-                        wsum[gy * out_w + gx] += w_px;
-                        for bi in 0..b {
-                            for ci in 0..c_out {
-                                let src = ((bi * c_out + ci) * pth + dy) * ptw + dx;
-                                let dst = ((bi * c_out + ci) * out_h + gy) * out_w + gx;
-                                acc[dst] += dec[src] * w_px;
-                            }
-                        }
-                    }
-                }
+                    })
+                    .collect();
+                let wx_t = Tensor::from_vec(wx_vec, (1, 1, 1, ptw), &self.device)?;
+                let w_tile = wy_t.broadcast_mul(&wx_t)?;
+
+                let tile = z.narrow(2, y0, th)?.narrow(3, x0, tw)?.contiguous()?;
+                let dec = self.decoder.forward(&tile)?.to_dtype(DType::F32)?;
+                let weighted = dec.broadcast_mul(&w_tile)?;
+
+                let pad_top = py0;
+                let pad_bot = out_h - py0 - pth;
+                let pad_left = px0;
+                let pad_right = out_w - px0 - ptw;
+
+                let weighted_full = weighted
+                    .pad_with_zeros(2, pad_top, pad_bot)?
+                    .pad_with_zeros(3, pad_left, pad_right)?;
+                let w_full = w_tile
+                    .pad_with_zeros(2, pad_top, pad_bot)?
+                    .pad_with_zeros(3, pad_left, pad_right)?;
+
+                acc = (acc + weighted_full)?;
+                wsum = (wsum + w_full)?;
             }
         }
 
-        let c_out = self.config.out_channels;
-        for bi in 0..b {
-            for ci in 0..c_out {
-                let base = (bi * c_out + ci) * out_h * out_w;
-                for idx in 0..(out_h * out_w) {
-                    let w = wsum[idx];
-                    if w > 0.0 {
-                        acc[base + idx] /= w;
-                    }
-                }
-            }
-        }
-
-        Tensor::from_vec(acc, (b, c_out, out_h, out_w), &self.device)
+        acc.broadcast_div(&wsum)
     }
 
     /// Encodes a preprocessed reference image `[1, 3, H, W]` in `[-1, 1]` into BN-normalized

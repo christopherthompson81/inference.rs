@@ -341,6 +341,46 @@ impl LtxLinear {
         Ok(Self::Dense(Linear::new(weight, bias_t)))
     }
 
+    /// Moves a dense or INT8-scaled linear layer onto `dev` (used for layer-streamed GPU inference).
+    pub(crate) fn to_device(&self, dev: &Device) -> Result<Self> {
+        match self {
+            Self::Dense(l) => {
+                if l.weight().device().same_device(dev) {
+                    return Ok(self.clone());
+                }
+                let w = l.weight().to_device(dev)?;
+                let b = match l.bias() {
+                    Some(b) => Some(b.to_device(dev)?),
+                    None => None,
+                };
+                Ok(Self::Dense(Linear::new(w, b)))
+            }
+            Self::Int8Scaled {
+                weight_u8,
+                scale,
+                bias,
+                act_dtype,
+                convrot_group,
+            } => {
+                if weight_u8.device().same_device(dev) {
+                    return Ok(self.clone());
+                }
+                let b = match bias {
+                    Some(b) => Some(b.to_device(dev)?),
+                    None => None,
+                };
+                Ok(Self::Int8Scaled {
+                    weight_u8: weight_u8.to_device(dev)?,
+                    scale: scale.to_device(dev)?,
+                    bias: b,
+                    act_dtype: *act_dtype,
+                    convrot_group: *convrot_group,
+                })
+            }
+            Self::Isq { .. } => Ok(self.clone()),
+        }
+    }
+
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
             Self::Dense(l) => {
@@ -359,33 +399,67 @@ impl LtxLinear {
                 act_dtype,
                 convrot_group,
             } => {
-                // Dequantize per-layer on demand so peak VRAM stays at 1 byte/weight.
-                let w = u8_twos_complement_to_f32(weight_u8)?
-                    .broadcast_mul(scale)?
-                    .to_dtype(*act_dtype)?;
                 let x = if xs.dtype() == *act_dtype {
                     xs.clone()
                 } else {
                     xs.to_dtype(*act_dtype)?
                 };
                 let dims = x.dims();
-                let out = if dims.len() == 2 {
-                    let x_rot = match convrot_group {
-                        Some(gs) => apply_convrot_2d(&x, *gs)?,
-                        None => x,
-                    };
-                    x_rot.matmul(&w.t()?)?
+                let (out_dim, _in_dim) = weight_u8.dims2()?;
+                let (x2, out_dims) = if dims.len() == 2 {
+                    (x, None)
                 } else {
                     let last = dims[dims.len() - 1];
                     let lead: usize = dims[..dims.len() - 1].iter().product();
-                    let mut out_dims = dims[..dims.len() - 1].to_vec();
-                    out_dims.push(w.dim(0)?);
-                    let x2 = x.reshape((lead, last))?;
-                    let x_rot = match convrot_group {
-                        Some(gs) => apply_convrot_2d(&x2, *gs)?,
-                        None => x2,
+                    let mut od = dims[..dims.len() - 1].to_vec();
+                    od.push(out_dim);
+                    (x.reshape((lead, last))?, Some(od))
+                };
+                let x_rot = match convrot_group {
+                    Some(gs) => apply_convrot_2d(&x2, *gs)?,
+                    None => x2,
+                };
+
+                // Fast path on CUDA: native W8A8 INT8 Tensor Core GEMM (cuBLASLt IMMA)
+                // with per-row dynamic activation quantization and fused BF16 epilogue.
+                #[cfg(feature = "cuda")]
+                if weight_u8.device().is_cuda()
+                    && *act_dtype == DType::BF16
+                    && _in_dim.is_multiple_of(4)
+                    && out_dim.is_multiple_of(4)
+                {
+                    let (x_q, x_scale) =
+                        inference_nn::cuda::dit::quant_bf16_to_int8_rowwise(&x_rot)?;
+                    let y_i32 = inference_quant::cublaslt::int8_matmul_i32(&x_q, weight_u8)?;
+                    let out2 = inference_nn::cuda::dit::dequant_i32_to_bf16(
+                        &y_i32,
+                        &x_scale,
+                        scale,
+                        bias.as_ref(),
+                    )?;
+                    return match out_dims {
+                        Some(od) => out2.reshape(od),
+                        None => Ok(out2),
                     };
-                    x_rot.matmul(&w.t()?)?.reshape(out_dims)?
+                }
+
+                // Fallback: dequantize per-layer on demand so peak VRAM stays at 1 byte/weight.
+                #[cfg(feature = "cuda")]
+                let w = if weight_u8.device().is_cuda() && *act_dtype == DType::BF16 {
+                    inference_nn::cuda::dit::dequant_int8_bf16(weight_u8, scale)?
+                } else {
+                    u8_twos_complement_to_f32(weight_u8)?
+                        .broadcast_mul(scale)?
+                        .to_dtype(*act_dtype)?
+                };
+                #[cfg(not(feature = "cuda"))]
+                let w = u8_twos_complement_to_f32(weight_u8)?
+                    .broadcast_mul(scale)?
+                    .to_dtype(*act_dtype)?;
+                let out2 = x_rot.matmul(&w.t()?)?;
+                let out = match out_dims {
+                    Some(od) => out2.reshape(od)?,
+                    None => out2,
                 };
                 match bias {
                     Some(b) => out.broadcast_add(&b.to_dtype(out.dtype())?),

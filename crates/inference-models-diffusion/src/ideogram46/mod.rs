@@ -326,10 +326,9 @@ impl Ideogram46Pipeline {
             padded_ids.push(row);
         }
 
-        let text_features = self
-            .text_encoder
-            .encode(&padded_ids, &text_lengths)?
-            .to_device(&self.device)?;
+        let text_features =
+            self.text_encoder
+                .encode_on(&padded_ids, &text_lengths, &self.device)?;
 
         // Build position_ids, segment_ids, indicator for [pad][text][ref][image]
         let mut image_pos = Vec::with_capacity(num_image_tokens);
@@ -513,11 +512,26 @@ impl DiffusionModel for Ideogram46Pipeline {
         let mut noise = SeededNoise::new(params.seed.unwrap_or(0));
         let mut latents = noise.normal((batch_size, num_image_tokens, latent_dim), &self.device)?;
 
-        let cond_z_pad = Tensor::zeros(
-            (batch_size, cond.cond_len, latent_dim),
-            DType::F32,
-            &self.device,
+        let prepared_cond = self.transformer.prepare_conditioning(
+            &cond.llm_features,
+            cond.reference_latents.as_ref(),
+            &cond.indicator,
+            cond.cond_len,
         )?;
+        let prepared_neg = match &neg_bundle {
+            Some((neg, ncos, nsin, nmask)) => Some((
+                self.transformer.prepare_conditioning(
+                    &neg.llm_features,
+                    None,
+                    &neg.indicator,
+                    neg.cond_len,
+                )?,
+                ncos,
+                nsin,
+                nmask,
+            )),
+            None => None,
+        };
 
         for step_idx in 0..steps {
             let sigma = sigmas[step_idx];
@@ -527,42 +541,23 @@ impl DiffusionModel for Ideogram46Pipeline {
                 Tensor::from_vec(vec![t_model; batch_size], (batch_size,), &self.device)?
                     .to_dtype(self.transformer.dtype())?;
 
-            let packed =
-                Tensor::cat(&[&cond_z_pad, &latents], 1)?.to_dtype(self.transformer.dtype())?;
-            let model_out = self.transformer.forward(
-                &packed,
-                &t_tensor,
-                &cond.llm_features,
-                cond.reference_latents.as_ref(),
-                &cos,
-                &sin,
-                &attn_mask,
-                &cond.indicator,
-            )?;
-            let mut v = model_out
-                .narrow(1, cond.cond_len, num_image_tokens)?
+            let latents_in = latents.to_dtype(self.transformer.dtype())?;
+            let mut v = self
+                .transformer
+                .forward_prepared(
+                    &latents_in,
+                    &t_tensor,
+                    &prepared_cond,
+                    &cos,
+                    &sin,
+                    &attn_mask,
+                )?
                 .to_dtype(DType::F32)?;
 
-            if let Some((ref neg, ref ncos, ref nsin, ref nmask)) = neg_bundle {
-                let neg_pad = Tensor::zeros(
-                    (batch_size, neg.cond_len, latent_dim),
-                    DType::F32,
-                    &self.device,
-                )?;
-                let neg_packed =
-                    Tensor::cat(&[&neg_pad, &latents], 1)?.to_dtype(self.transformer.dtype())?;
-                let neg_out = self.transformer.forward(
-                    &neg_packed,
-                    &t_tensor,
-                    &neg.llm_features,
-                    None,
-                    ncos,
-                    nsin,
-                    nmask,
-                    &neg.indicator,
-                )?;
-                let v_neg = neg_out
-                    .narrow(1, neg.cond_len, num_image_tokens)?
+            if let Some((ref prep_neg, ncos, nsin, nmask)) = prepared_neg {
+                let v_neg = self
+                    .transformer
+                    .forward_prepared(&latents_in, &t_tensor, prep_neg, ncos, nsin, nmask)?
                     .to_dtype(DType::F32)?;
                 v = (&v_neg + ((&v - &v_neg)? * guidance_scale)?)?;
             }
