@@ -3,7 +3,7 @@
 //! Loads both Hugging Face Diffusers (`to_q`/`to_k`/`to_v`/`to_out.0`) and ComfyUI
 //! (`qkv`/`o`, BF16 or `comfy_quant` INT8-convrot) checkpoints.
 
-use inference_nn::attention::{AttentionMask, Sdpa, SdpaParams};
+use inference_nn::attention::{AttentionMask, FlashParams, Sdpa, SdpaParams};
 use inference_nn::layers::RmsNorm;
 use inference_quant::{IsqType, ShardedVarBuilder};
 use inference_tensor::{D, DType, Device, Module, Result, Tensor};
@@ -332,7 +332,8 @@ impl Ideogram46Attention {
         let q = apply_mrope(&q, cos, sin)?;
         let k = apply_mrope(&k, cos, sin)?;
 
-        let out = Sdpa.run_attention(&q, &k, &v, attn_mask, None, &self.sdpa_params)?;
+        let flash = FlashParams::empty(false);
+        let out = Sdpa.run_attention(&q, &k, &v, attn_mask, Some(&flash), &self.sdpa_params)?;
         let out =
             out.transpose(1, 2)?
                 .contiguous()?

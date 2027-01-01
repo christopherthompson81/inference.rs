@@ -1334,7 +1334,7 @@ pub enum ModelType {
         #[command(flatten)]
         model: ModelSourceOptions,
 
-        /// Diffusion architecture: flux, flux-offloaded, hidream-o1 or hidream-o1-dev
+        /// Diffusion architecture: flux, flux-offloaded, hidream-o1, hidream-o1-dev, ideogram-4.6 or ideogram-4.6-int8
         #[arg(long, value_parser = parse_diffusion_arch, default_value = "flux")]
         diffusion_arch: inference_api::engine::DiffusionLoaderType,
 

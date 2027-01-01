@@ -758,7 +758,8 @@ impl DiffusionModelLoader for Ideogram46Loader {
     }
 
     fn force_cpu_vb(&self) -> Vec<bool> {
-        vec![false, false, false]
+        // Keep the Qwen3-VL-8B text encoder on CPU so the DiT + FLUX.2 VAE fit in ~10 GB VRAM.
+        vec![false, false, true]
     }
 
     fn gguf_native_name(&self) -> fn(&str) -> Option<String> {

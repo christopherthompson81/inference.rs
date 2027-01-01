@@ -572,19 +572,33 @@ impl Flux2Vae {
         };
 
         let packed_dim = config.latent_channels * 4;
-        let bn_mean = vb.pp("bn").get_with_hints_dtype(
+        let bn_mean_raw = vb.pp("bn").get_with_hints_dtype(
             packed_dim,
             "running_mean",
             Default::default(),
             DType::F32,
         )?;
-        let bn_var = vb.pp("bn").get_with_hints_dtype(
+        let bn_var_raw = vb.pp("bn").get_with_hints_dtype(
             packed_dim,
             "running_var",
             Default::default(),
             DType::F32,
         )?;
-        let bn_std = (bn_var + config.batch_norm_eps)?.sqrt()?;
+        let bn_std_raw = (bn_var_raw + config.batch_norm_eps)?.sqrt()?;
+        // ComfyUI `flux2-vae.safetensors` stores `bn` in `(ae_ch, 2, 2)` order, whereas
+        // Diffusers `Ideogram-4.6-dev` stores `bn` in `(2, 2, ae_ch)` packed token order.
+        let (bn_mean, bn_std) = if is_diffusers {
+            (bn_mean_raw, bn_std_raw)
+        } else {
+            let ae = config.latent_channels;
+            let perm = |t: Tensor| -> Result<Tensor> {
+                t.reshape((ae, 2, 2))?
+                    .permute((1, 2, 0))?
+                    .contiguous()?
+                    .reshape((packed_dim,))
+            };
+            (perm(bn_mean_raw)?, perm(bn_std_raw)?)
+        };
 
         Ok(Self {
             config,
@@ -623,7 +637,125 @@ impl Flux2Vae {
             Some(c) => Convolution.forward_2d(c, &z)?,
             None => z,
         };
-        self.decoder.forward(&z)?.to_dtype(DType::F32)
+        self.decode_tiled(&z)
+    }
+
+    /// Decodes `[B, ae_ch, latent_h, latent_w]` to `[B, 3, H, W]` (F32).
+    /// Automatically tiles along spatial axes when `latent_h > 64 || latent_w > 64` (> 512px)
+    /// so peak Conv2d Im2Col VRAM stays under ~0.7 GB even at 1024x1024+.
+    fn decode_tiled(&self, z: &Tensor) -> Result<Tensor> {
+        const TILE_LATENT: usize = 64;
+        const OVERLAP_LATENT: usize = 8;
+        let (b, _, lh, lw) = z.dims4()?;
+        if lh <= TILE_LATENT && lw <= TILE_LATENT {
+            return self.decoder.forward(z)?.to_dtype(DType::F32);
+        }
+
+        let sf = self.config.scale_factor();
+        let out_h = lh * sf;
+        let out_w = lw * sf;
+        let stride = TILE_LATENT - OVERLAP_LATENT;
+
+        let mut acc = vec![0.0f32; b * self.config.out_channels * out_h * out_w];
+        let mut wsum = vec![0.0f32; out_h * out_w];
+
+        let mut ys = Vec::new();
+        let mut y = 0usize;
+        while y < lh {
+            let y0 = y.min(lh.saturating_sub(TILE_LATENT));
+            ys.push(y0);
+            if y0 + TILE_LATENT >= lh {
+                break;
+            }
+            y += stride;
+        }
+        let mut xs = Vec::new();
+        let mut x = 0usize;
+        while x < lw {
+            let x0 = x.min(lw.saturating_sub(TILE_LATENT));
+            xs.push(x0);
+            if x0 + TILE_LATENT >= lw {
+                break;
+            }
+            x += stride;
+        }
+
+        let overlap_px = OVERLAP_LATENT * sf;
+        for (yi, &y0) in ys.iter().enumerate() {
+            let th = TILE_LATENT.min(lh - y0);
+            let py0 = y0 * sf;
+            let pth = th * sf;
+            let has_top = yi > 0;
+            let has_bot = yi + 1 < ys.len();
+            for (xi, &x0) in xs.iter().enumerate() {
+                let tw = TILE_LATENT.min(lw - x0);
+                let px0 = x0 * sf;
+                let ptw = tw * sf;
+                let has_left = xi > 0;
+                let has_right = xi + 1 < xs.len();
+
+                let tile = z.narrow(2, y0, th)?.narrow(3, x0, tw)?.contiguous()?;
+                let dec = self
+                    .decoder
+                    .forward(&tile)?
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+
+                let c_out = self.config.out_channels;
+                for dy in 0..pth {
+                    let wy = {
+                        let mut w = 1.0f32;
+                        if has_top && dy < overlap_px {
+                            w = w.min((dy + 1) as f32 / (overlap_px + 1) as f32);
+                        }
+                        if has_bot && dy >= pth.saturating_sub(overlap_px) {
+                            w = w.min((pth - dy) as f32 / (overlap_px + 1) as f32);
+                        }
+                        w
+                    };
+                    let gy = py0 + dy;
+                    for dx in 0..ptw {
+                        let wx = {
+                            let mut w = 1.0f32;
+                            if has_left && dx < overlap_px {
+                                w = w.min((dx + 1) as f32 / (overlap_px + 1) as f32);
+                            }
+                            if has_right && dx >= ptw.saturating_sub(overlap_px) {
+                                w = w.min((ptw - dx) as f32 / (overlap_px + 1) as f32);
+                            }
+                            w
+                        };
+                        let w_px = wy * wx;
+                        let gx = px0 + dx;
+                        wsum[gy * out_w + gx] += w_px;
+                        for bi in 0..b {
+                            for ci in 0..c_out {
+                                let src = ((bi * c_out + ci) * pth + dy) * ptw + dx;
+                                let dst = ((bi * c_out + ci) * out_h + gy) * out_w + gx;
+                                acc[dst] += dec[src] * w_px;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let c_out = self.config.out_channels;
+        for bi in 0..b {
+            for ci in 0..c_out {
+                let base = (bi * c_out + ci) * out_h * out_w;
+                for idx in 0..(out_h * out_w) {
+                    let w = wsum[idx];
+                    if w > 0.0 {
+                        acc[base + idx] /= w;
+                    }
+                }
+            }
+        }
+
+        Tensor::from_vec(acc, (b, c_out, out_h, out_w), &self.device)
     }
 
     /// Encodes a preprocessed reference image `[1, 3, H, W]` in `[-1, 1]` into BN-normalized

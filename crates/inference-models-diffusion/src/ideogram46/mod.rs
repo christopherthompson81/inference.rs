@@ -326,7 +326,10 @@ impl Ideogram46Pipeline {
             padded_ids.push(row);
         }
 
-        let text_features = self.text_encoder.encode(&padded_ids, &text_lengths)?;
+        let text_features = self
+            .text_encoder
+            .encode(&padded_ids, &text_lengths)?
+            .to_device(&self.device)?;
 
         // Build position_ids, segment_ids, indicator for [pad][text][ref][image]
         let mut image_pos = Vec::with_capacity(num_image_tokens);
