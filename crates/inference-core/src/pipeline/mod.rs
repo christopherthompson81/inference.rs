@@ -114,9 +114,10 @@ pub use loaders::{
     DeviceMappedModelLoader, DiffusionLoaderType, DiffusionModel, DiffusionModelLoader,
     EmbeddingLoaderType, EmbeddingModel, EmbeddingModelLoader, EmbeddingModelPaths,
     EmbeddingModule, EmbeddingModulePaths, EmbeddingModuleType, FluxLoader, HiDreamO1Loader,
-    LoadOptions, Loader, LocalModelPaths, ModelKind, ModelPaths, MultimodalLoaderType,
-    MultimodalModel, MultimodalModelLoader, NormalLoaderType, NormalLoadingMetadata, NormalModel,
-    NormalModelLoader, QuantizationKind, TokenSource, write_hidream_gguf,
+    Ideogram46Loader, LoadOptions, Loader, LocalModelPaths, ModelKind, ModelPaths,
+    MultimodalLoaderType, MultimodalModel, MultimodalModelLoader, NormalLoaderType,
+    NormalLoadingMetadata, NormalModel, NormalModelLoader, QuantizationKind, TokenSource,
+    write_hidream_gguf,
 };
 #[cfg(feature = "models-llama")]
 pub use loaders::{

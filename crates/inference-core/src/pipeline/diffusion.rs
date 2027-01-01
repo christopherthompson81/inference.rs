@@ -3,8 +3,8 @@ use super::loaders::{DiffusionLoad, DiffusionModelPaths, DiffusionModelPathsInne
 use super::{
     AnyMoePipelineMixin, Cache, CacheManagerMixin, DiffusionLoaderType, DiffusionModel,
     DiffusionModelLoader, EitherCache, FluxLoader, ForwardInputsResult, GeneralMetadata,
-    HiDreamO1Loader, IsqPipelineMixin, Loader, MetadataMixin, ModelCategory, ModelKind, ModelPaths,
-    PreProcessingMixin, Processor, TokenSource,
+    HiDreamO1Loader, Ideogram46Loader, IsqPipelineMixin, Loader, MetadataMixin, ModelCategory,
+    ModelKind, ModelPaths, PreProcessingMixin, Processor, TokenSource,
 };
 use crate::device_map::{self, DeviceMapper};
 use crate::distributed::{self, WorkerTransferData, use_ring};
@@ -73,6 +73,8 @@ impl DiffusionLoaderBuilder {
             DiffusionLoaderType::HiDreamO1Dev => Box::new(HiDreamO1Loader {
                 variant: hidream::Variant::Dev,
             }),
+            DiffusionLoaderType::Ideogram46 => Box::new(Ideogram46Loader { int8: false }),
+            DiffusionLoaderType::Ideogram46Int8 => Box::new(Ideogram46Loader { int8: true }),
         };
         Box::new(DiffusionLoader {
             inner: loader,

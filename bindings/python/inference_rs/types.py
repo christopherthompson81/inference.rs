@@ -91,6 +91,8 @@ class DiffusionLoaderType(str, Enum):
     FLUX_OFFLOADED = "flux-offloaded"
     HIDREAM_O1 = "hidream-o1"
     HIDREAM_O1_DEV = "hidream-o1-dev"
+    IDEOGRAM_4_6 = "ideogram-4.6"
+    IDEOGRAM_4_6_INT8 = "ideogram-4.6-int8"
 
 
 class EmbeddingEncodingFormat(str, Enum):

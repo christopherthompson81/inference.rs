@@ -119,6 +119,8 @@ Members and the names they are sent as; each member is a `str` enum whose `.valu
 | `DiffusionLoaderType.FLUX_OFFLOADED` | `'flux-offloaded'` |
 | `DiffusionLoaderType.HIDREAM_O1` | `'hidream-o1'` |
 | `DiffusionLoaderType.HIDREAM_O1_DEV` | `'hidream-o1-dev'` |
+| `DiffusionLoaderType.IDEOGRAM_4_6` | `'ideogram-4.6'` |
+| `DiffusionLoaderType.IDEOGRAM_4_6_INT8` | `'ideogram-4.6-int8'` |
 
 
 ## `EmbeddingLoaderType`

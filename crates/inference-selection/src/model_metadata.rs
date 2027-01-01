@@ -1521,6 +1521,19 @@ impl SupportedArch for DiffusionLoaderType {
                 modalities: &[Text, Vision],
                 examples: &[ex!("HiDream-ai/HiDream-O1-Image-Dev")],
             },
+            Self::Ideogram46 => ArchMetadata {
+                families: &["Ideogram 4.6"],
+                modalities: &[Text, Vision],
+                examples: &[
+                    ex!("ideogram-ai/Ideogram-4.6-dev"),
+                    ex!("ideogram-ai/Ideogram-4.6-dev-Comfy"),
+                ],
+            },
+            Self::Ideogram46Int8 => ArchMetadata {
+                families: &["Ideogram 4.6 (INT8-convrot)"],
+                modalities: &[Text, Vision],
+                examples: &[ex!("ideogram-ai/Ideogram-4.6-dev-Comfy")],
+            },
         }
     }
 }
