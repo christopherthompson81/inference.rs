@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use inference_models_diffusion::ltx2::pipeline::Ltx2Progress;
+use inference_models_diffusion::magi2::pipeline::Magi2Progress;
 use inference_quant::IsqType;
 use inference_recon::progress::Progress;
 use inference_tensor::Device;
@@ -11,6 +12,9 @@ use inference_tensor::Device;
 pub use inference_models_diffusion::ltx2::pipeline::{
     DEFAULT_ANCESTRAL_ETA, DISTILLED_SIGMAS, Ltx2GenerateOptions, Ltx2ModelPaths, Ltx2RunReport,
     STAGE_2_DISTILLED_SIGMAS,
+};
+pub use inference_models_diffusion::magi2::pipeline::{
+    Magi2GenerateOptions, Magi2ModelPaths, Magi2RunReport,
 };
 pub use inference_recon::progress::NoProgress;
 
@@ -133,6 +137,81 @@ impl Ltx2Progress for ProgressBridge<'_> {
     fn is_cancelled(&self) -> bool {
         self.0.cancelled()
     }
+}
+
+impl Magi2Progress for ProgressBridge<'_> {
+    fn stage(&self, name: &str, total: usize) {
+        self.0.stage(name, total);
+    }
+
+    fn advance(&self, done: usize) {
+        self.0.advance(done);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.cancelled()
+    }
+}
+
+/// Resolves local MAGI-2 component paths under `magi2_dir`.
+pub fn resolve_magi2_models(
+    magi2_dir: PathBuf,
+    turbo_vae_dir: Option<PathBuf>,
+    audio_vae_weights: Option<PathBuf>,
+    audio_latent_stats: Option<PathBuf>,
+    text_embeds: Option<PathBuf>,
+) -> Magi2ModelPaths {
+    let audio_latent_stats = audio_latent_stats.or_else(|| {
+        let candidate = magi2_dir.join("audio_latent_stats.safetensors");
+        candidate.is_file().then_some(candidate)
+    });
+    let turbo_vae_dir = turbo_vae_dir.or_else(|| {
+        let sub = magi2_dir.join("turbo_vaed");
+        if sub.is_dir() {
+            return Some(sub);
+        }
+        magi2_dir
+            .parent()
+            .map(|p| p.join("MAGI-2-TurboVAED"))
+            .filter(|p| p.is_dir())
+    });
+    Magi2ModelPaths {
+        transformer_dir: magi2_dir,
+        turbo_vae_dir,
+        audio_vae_weights,
+        audio_latent_stats,
+        text_embeds,
+    }
+}
+
+/// Generates an audio-video clip with MAGI-2 on `device`.
+pub fn generate_magi2_video_on(
+    paths: &Magi2ModelPaths,
+    out_dir: &Path,
+    options: &Magi2GenerateOptions,
+    progress: &dyn Progress,
+    device: &Device,
+) -> anyhow::Result<Magi2RunReport> {
+    let bridge = ProgressBridge(progress);
+    inference_models_diffusion::magi2::pipeline::generate_video(
+        paths, out_dir, options, device, &bridge,
+    )
+}
+
+/// Generates an audio-video clip with MAGI-2 on CUDA 0 (or CPU when `cpu` is true).
+pub fn generate_magi2_video(
+    paths: &Magi2ModelPaths,
+    out_dir: &Path,
+    options: &Magi2GenerateOptions,
+    progress: &dyn Progress,
+    cpu: bool,
+) -> anyhow::Result<Magi2RunReport> {
+    let device = if cpu {
+        Device::Cpu
+    } else {
+        Device::cuda_if_available(0)?
+    };
+    generate_magi2_video_on(paths, out_dir, options, progress, &device)
 }
 
 /// Generates an audio-video clip with LTX-2.5 on `device`.

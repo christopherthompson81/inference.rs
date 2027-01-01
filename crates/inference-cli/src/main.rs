@@ -490,37 +490,81 @@ async fn main() -> Result<()> {
             int8,
             isq,
             ltx2,
+            magi2,
+            turbo_vae,
+            audio_vae,
+            text_embeds,
+            resident,
             cpu,
         } => {
-            use inference_jobs::video::{
-                Ltx2GenerateOptions, NoProgress, fetch_models, generate_video, parse_isq,
-            };
-            let two_stage = !single_stage;
-            let generate_audio = !no_audio;
-            let paths = fetch_models(ltx2, int8, two_stage, generate_audio, &NoProgress)?;
-            let options = Ltx2GenerateOptions {
-                prompt,
-                width,
-                height,
-                num_frames: frames,
-                fps,
-                seed,
-                isq: parse_isq(isq.as_deref())?,
-                two_stage,
-                generate_audio,
-                init_image: image,
-                ..Default::default()
-            };
-            let report = generate_video(&paths, &out, &options, &NoProgress, cpu)?;
-            println!(
-                "{}x{}, {} frames @ {:.1} fps, seed {} -> {}",
-                report.width,
-                report.height,
-                report.num_frames,
-                report.fps,
-                report.seed,
-                report.video_path.display()
-            );
+            if let Some(magi2_dir) = magi2 {
+                use inference_jobs::video::{
+                    Magi2GenerateOptions, NoProgress, generate_magi2_video, resolve_magi2_models,
+                };
+                let paths =
+                    resolve_magi2_models(magi2_dir, turbo_vae, audio_vae, None, text_embeds);
+                let seconds = (frames as f64 / fps as f64).max(0.2);
+                let options = Magi2GenerateOptions {
+                    prompt,
+                    width: Some(width),
+                    height: Some(height),
+                    seconds,
+                    fps: fps as f64,
+                    seed,
+                    streaming: !resident,
+                    generate_audio: !no_audio,
+                    ..Default::default()
+                };
+                let report = generate_magi2_video(&paths, &out, &options, &NoProgress, cpu)?;
+                println!(
+                    "MAGI-2 ({}) {}x{}, {} frames @ {:.1} fps, seed {} -> {}",
+                    if report.streaming {
+                        "streaming"
+                    } else {
+                        "resident"
+                    },
+                    report.width,
+                    report.height,
+                    report.num_frames,
+                    report.fps,
+                    report.seed,
+                    report
+                        .video_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| out.display().to_string())
+                );
+            } else {
+                use inference_jobs::video::{
+                    Ltx2GenerateOptions, NoProgress, fetch_models, generate_video, parse_isq,
+                };
+                let two_stage = !single_stage;
+                let generate_audio = !no_audio;
+                let paths = fetch_models(ltx2, int8, two_stage, generate_audio, &NoProgress)?;
+                let options = Ltx2GenerateOptions {
+                    prompt,
+                    width,
+                    height,
+                    num_frames: frames,
+                    fps,
+                    seed,
+                    isq: parse_isq(isq.as_deref())?,
+                    two_stage,
+                    generate_audio,
+                    init_image: image,
+                    ..Default::default()
+                };
+                let report = generate_video(&paths, &out, &options, &NoProgress, cpu)?;
+                println!(
+                    "{}x{}, {} frames @ {:.1} fps, seed {} -> {}",
+                    report.width,
+                    report.height,
+                    report.num_frames,
+                    report.fps,
+                    report.seed,
+                    report.video_path.display()
+                );
+            }
         }
 
         Command::ImageToSplat {
