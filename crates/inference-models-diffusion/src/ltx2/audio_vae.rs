@@ -8,6 +8,7 @@ use inference_tensor::{DType, Device, Result, Tensor};
 use serde_json::Value;
 
 use crate::ltx2::rope::{patchify_audio, unpatchify_audio};
+use crate::ltx2::video_vae::pixel_norm;
 use crate::ltx2::{group_norm_nd, read_safetensors_config};
 
 const LATENT_DOWNSAMPLE_FACTOR: usize = 4;
@@ -96,18 +97,49 @@ impl CausalConv2d {
     }
 }
 
+enum AudioNorm2d {
+    Pixel,
+    Group { weight: Tensor, bias: Tensor },
+}
+
+impl AudioNorm2d {
+    fn load(channels: usize, is_pixel: bool, vb: ShardedVarBuilder) -> Result<Self> {
+        if is_pixel || !vb.contains_tensor("weight") {
+            Ok(Self::Pixel)
+        } else {
+            Ok(Self::Group {
+                weight: vb.get(channels, "weight")?,
+                bias: vb.get(channels, "bias")?,
+            })
+        }
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Pixel => pixel_norm(x, NORM_EPS),
+            Self::Group { weight, bias } => {
+                group_norm_nd(x, NORM_GROUPS.min(weight.dim(0)?), weight, bias, NORM_EPS)
+            }
+        }
+    }
+}
+
 struct AudioResBlock2d {
-    norm1_w: Tensor,
-    norm1_b: Tensor,
+    norm1: AudioNorm2d,
     conv1: CausalConv2d,
-    norm2_w: Tensor,
-    norm2_b: Tensor,
+    norm2: AudioNorm2d,
     conv2: CausalConv2d,
     shortcut: Option<CausalConv2d>,
 }
 
 impl AudioResBlock2d {
-    fn load(in_c: usize, out_c: usize, axis: CausalityAxis, vb: ShardedVarBuilder) -> Result<Self> {
+    fn load(
+        in_c: usize,
+        out_c: usize,
+        is_pixel: bool,
+        axis: CausalityAxis,
+        vb: ShardedVarBuilder,
+    ) -> Result<Self> {
         let shortcut = if in_c != out_c {
             let svb = if vb.contains_tensor("nin_shortcut.weight")
                 || vb.contains_tensor("nin_shortcut.conv.weight")
@@ -127,33 +159,19 @@ impl AudioResBlock2d {
             None
         };
         Ok(Self {
-            norm1_w: vb.pp("norm1").get(in_c, "weight")?,
-            norm1_b: vb.pp("norm1").get(in_c, "bias")?,
+            norm1: AudioNorm2d::load(in_c, is_pixel, vb.pp("norm1"))?,
             conv1: CausalConv2d::load(in_c, out_c, 3, axis, vb.pp("conv1"))?,
-            norm2_w: vb.pp("norm2").get(out_c, "weight")?,
-            norm2_b: vb.pp("norm2").get(out_c, "bias")?,
+            norm2: AudioNorm2d::load(out_c, is_pixel, vb.pp("norm2"))?,
             conv2: CausalConv2d::load(out_c, out_c, 3, axis, vb.pp("conv2"))?,
             shortcut,
         })
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let mut h = group_norm_nd(
-            x,
-            NORM_GROUPS.min(self.norm1_w.dim(0)?),
-            &self.norm1_w,
-            &self.norm1_b,
-            NORM_EPS,
-        )?;
+        let mut h = self.norm1.forward(x)?;
         h = ops::silu(&h)?;
         h = self.conv1.forward(&h)?;
-        h = group_norm_nd(
-            &h,
-            NORM_GROUPS.min(self.norm2_w.dim(0)?),
-            &self.norm2_w,
-            &self.norm2_b,
-            NORM_EPS,
-        )?;
+        h = self.norm2.forward(&h)?;
         h = ops::silu(&h)?;
         h = self.conv2.forward(&h)?;
         let res = match &self.shortcut {
@@ -211,6 +229,7 @@ pub struct AudioVaeConfig {
     pub z_channels: usize,
     pub causality_axis: CausalityAxis,
     pub mel_bins: usize,
+    pub is_pixel_norm: bool,
 }
 
 impl Default for AudioVaeConfig {
@@ -223,6 +242,7 @@ impl Default for AudioVaeConfig {
             z_channels: 8,
             causality_axis: CausalityAxis::Height,
             mel_bins: 64,
+            is_pixel_norm: false,
         }
     }
 }
@@ -256,6 +276,7 @@ impl AudioVaeConfig {
         if let Some(s) = dd.get("causality_axis").and_then(|v| v.as_str()) {
             cfg.causality_axis = CausalityAxis::from_str_name(s);
         }
+        cfg.is_pixel_norm = dd.get("norm_type").and_then(|v| v.as_str()) == Some("pixel");
         cfg
     }
 }
@@ -269,8 +290,7 @@ pub struct AudioVaeDecoder {
     mid_block_1: AudioResBlock2d,
     mid_block_2: AudioResBlock2d,
     up_stages: Vec<AudioUpStage>,
-    norm_out_w: Tensor,
-    norm_out_b: Tensor,
+    norm_out: AudioNorm2d,
     conv_out: CausalConv2d,
 }
 
@@ -308,12 +328,14 @@ impl AudioVaeDecoder {
         let mid_block_1 = AudioResBlock2d::load(
             block_in,
             block_in,
+            cfg.is_pixel_norm,
             cfg.causality_axis,
             dvb.pp("mid").pp("block_1"),
         )?;
         let mid_block_2 = AudioResBlock2d::load(
             block_in,
             block_in,
+            cfg.is_pixel_norm,
             cfg.causality_axis,
             dvb.pp("mid").pp("block_2"),
         )?;
@@ -328,6 +350,7 @@ impl AudioVaeDecoder {
                 blocks.push(AudioResBlock2d::load(
                     block_in,
                     block_out,
+                    cfg.is_pixel_norm,
                     cfg.causality_axis,
                     svb.pp("block").pp(i),
                 )?);
@@ -345,8 +368,7 @@ impl AudioVaeDecoder {
             up_stages.push(AudioUpStage { blocks, upsample });
         }
 
-        let norm_out_w = dvb.pp("norm_out").get(block_in, "weight")?;
-        let norm_out_b = dvb.pp("norm_out").get(block_in, "bias")?;
+        let norm_out = AudioNorm2d::load(block_in, cfg.is_pixel_norm, dvb.pp("norm_out"))?;
         let conv_out = CausalConv2d::load(
             block_in,
             cfg.out_ch,
@@ -363,8 +385,7 @@ impl AudioVaeDecoder {
             mid_block_1,
             mid_block_2,
             up_stages,
-            norm_out_w,
-            norm_out_b,
+            norm_out,
             conv_out,
         })
     }
@@ -398,13 +419,7 @@ impl AudioVaeDecoder {
                 h = up.forward(&h)?;
             }
         }
-        h = group_norm_nd(
-            &h,
-            NORM_GROUPS.min(self.norm_out_w.dim(0)?),
-            &self.norm_out_w,
-            &self.norm_out_b,
-            NORM_EPS,
-        )?;
+        h = self.norm_out.forward(&h)?;
         h = ops::silu(&h)?;
         h = self.conv_out.forward(&h)?;
 
@@ -597,12 +612,14 @@ impl VocoderResBlock {
                 true,
                 vb.pp("convs2").pp(i),
             )?);
-            acts.push(SnakeAct::load(channels, is_beta, vb.pp("acts").pp(i * 2))?);
-            acts.push(SnakeAct::load(
-                channels,
-                is_beta,
-                vb.pp("acts").pp(i * 2 + 1),
-            )?);
+            let (act1_vb, act2_vb) =
+                if vb.contains_tensor("acts1.0.act.alpha") || vb.contains_tensor("acts1.0.alpha") {
+                    (vb.pp("acts1").pp(i), vb.pp("acts2").pp(i))
+                } else {
+                    (vb.pp("acts").pp(i * 2), vb.pp("acts").pp(i * 2 + 1))
+                };
+            acts.push(SnakeAct::load(channels, is_beta, act1_vb)?);
+            acts.push(SnakeAct::load(channels, is_beta, act2_vb)?);
         }
         Ok(Self {
             convs1,
@@ -676,8 +693,14 @@ impl VocoderConfig {
         cfg.upsample_kernel_sizes = get_vec("upsample_kernel_sizes", cfg.upsample_kernel_sizes);
         cfg.resblock_kernel_sizes = get_vec("resblock_kernel_sizes", cfg.resblock_kernel_sizes);
         cfg.is_snake_beta = v.get("activation").and_then(|x| x.as_str()) == Some("snakebeta");
-        cfg.output_sampling_rate =
-            get_u("output_sampling_rate", cfg.output_sampling_rate as usize) as u32;
+        let bwe_in_sr = top
+            .get("bwe")
+            .and_then(|b| b.get("input_sampling_rate"))
+            .and_then(|x| x.as_u64())
+            .map(|u| u as u32);
+        cfg.output_sampling_rate = bwe_in_sr.unwrap_or_else(|| {
+            get_u("output_sampling_rate", cfg.output_sampling_rate as usize) as u32
+        });
         cfg
     }
 }

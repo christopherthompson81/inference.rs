@@ -1051,9 +1051,7 @@ impl Ltx2Transformer {
             let (ss_flat, _) = css.forward(&ts_scaled, h_dtype)?;
             let ss = ss_flat.reshape((b, t_mod, AV_CA_SCALE_SHIFT_COEFF, inner_dim))?;
             let gate_ts = Tensor::full(
-                input.sigma
-                    * self.config.timestep_scale_multiplier
-                    * self.config.av_ca_timestep_scale_multiplier,
+                input.sigma * self.config.av_ca_timestep_scale_multiplier,
                 (b,),
                 x.device(),
             )?;
