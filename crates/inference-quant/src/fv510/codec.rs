@@ -9,7 +9,7 @@ use super::rotation::{
 pub const MIN_RATE: u8 = 4;
 pub const MAX_RATE: u8 = 8;
 pub const DEFAULT_RATE: u8 = 6;
-pub const DEFAULT_BEAM_WIDTH: usize = 32;
+pub const DEFAULT_BEAM_WIDTH: usize = 8;
 
 #[inline]
 pub fn tile_bytes(rate: u8) -> usize {
@@ -120,6 +120,22 @@ fn sq_err_4(a: [f32; 4], b: &[f32]) -> f32 {
     d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3
 }
 
+struct BeamScratch {
+    beam: Vec<BeamNode>,
+    back: Vec<BackPtr>,
+    candidates: Vec<(f32, u16, u16, u8)>,
+}
+
+impl BeamScratch {
+    fn new(beam_width: usize, n_sym: usize) -> Self {
+        Self {
+            beam: Vec::with_capacity(beam_width),
+            back: vec![BackPtr::default(); STEPS * beam_width],
+            candidates: Vec::with_capacity(beam_width * n_sym),
+        }
+    }
+}
+
 fn run_beam_pass(
     target: &[f32; TILE],
     rate: u8,
@@ -127,18 +143,20 @@ fn run_beam_pass(
     beam_width: usize,
     init_state: u16,
     constrain_tail: bool,
+    scratch: &mut BeamScratch,
 ) -> ([u8; STEPS], u16) {
     let k = usize::from(rate);
     let n_sym = 1usize << k;
     let sym_mask = (n_sym - 1) as u16;
-    let mut beam = Vec::with_capacity(beam_width);
+    let beam = &mut scratch.beam;
+    let back = &mut scratch.back;
+    let candidates = &mut scratch.candidates;
+
+    beam.clear();
     beam.push(BeamNode {
         cost: 0.0,
         state: init_state,
     });
-
-    let mut back = vec![vec![BackPtr::default(); beam_width]; STEPS];
-    let mut candidates: Vec<(f32, u16, u16, u8)> = Vec::with_capacity(beam_width * n_sym);
 
     for t in 0..STEPS {
         candidates.clear();
@@ -179,11 +197,17 @@ fn run_beam_pass(
             }
         }
 
+        let keep = (beam_width * 2).min(candidates.len());
+        if keep < candidates.len() {
+            candidates.select_nth_unstable_by(keep, |a, b| a.0.total_cmp(&b.0));
+            candidates.truncate(keep);
+        }
         candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
         // keep best unique states up to beam_width
         beam.clear();
-        for &(cost, state, parent, sym) in &candidates {
+        let row_base = t * beam_width;
+        for &(cost, state, parent, sym) in candidates.iter() {
             if beam.len() >= beam_width {
                 break;
             }
@@ -192,7 +216,7 @@ fn run_beam_pass(
             }
             let slot = beam.len();
             beam.push(BeamNode { cost, state });
-            back[t][slot] = BackPtr { parent, sym };
+            back[row_base + slot] = BackPtr { parent, sym };
         }
     }
 
@@ -201,11 +225,34 @@ fn run_beam_pass(
     let mut symbols = [0u8; STEPS];
     let mut cur = best_end;
     for t in (0..STEPS).rev() {
-        let bp = back[t][cur];
+        let bp = back[t * beam_width + cur];
         symbols[t] = bp.sym;
         cur = usize::from(bp.parent);
     }
     (symbols, end_state)
+}
+
+fn encode_tile_viterbi_with_scratch(
+    target: &[f32; TILE],
+    rate: u8,
+    expanded_lut: &[[f32; STEP_WEIGHTS]],
+    beam_width: usize,
+    out_bytes: &mut [u8],
+    scratch: &mut BeamScratch,
+) {
+    let (_pass1_syms, tail_state) =
+        run_beam_pass(target, rate, expanded_lut, beam_width, 0, false, scratch);
+    let (syms, end_state) = run_beam_pass(
+        target,
+        rate,
+        expanded_lut,
+        beam_width,
+        tail_state,
+        true,
+        scratch,
+    );
+    debug_assert_eq!(end_state, tail_state);
+    pack_tile_symbols(&syms, rate, out_bytes);
 }
 
 /// Two-pass exact tail-biting beam-Viterbi trellis encoder for one 576-weight normalized tile.
@@ -216,10 +263,15 @@ pub fn encode_tile_viterbi(
     beam_width: usize,
     out_bytes: &mut [u8],
 ) {
-    let (_pass1_syms, tail_state) = run_beam_pass(target, rate, expanded_lut, beam_width, 0, false);
-    let (syms, end_state) = run_beam_pass(target, rate, expanded_lut, beam_width, tail_state, true);
-    debug_assert_eq!(end_state, tail_state);
-    pack_tile_symbols(&syms, rate, out_bytes);
+    let mut scratch = BeamScratch::new(beam_width, 1usize << usize::from(rate));
+    encode_tile_viterbi_with_scratch(
+        target,
+        rate,
+        expanded_lut,
+        beam_width,
+        out_bytes,
+        &mut scratch,
+    );
 }
 
 pub struct EncodedMatrix {
@@ -280,6 +332,7 @@ fn encode_single_2d_slice(rows_f32: &[f32], rate: u8, ctx: &EncodeCtx<'_>) -> (V
             let inv_rms = 1.0 / rms;
             let mut norm_tile = [0.0f32; TILE];
             let mut decoded_tile = [0.0f32; TILE];
+            let mut scratch = BeamScratch::new(ctx.beam_width, 1usize << usize::from(rate));
             let mut dot_wq = 0.0f64;
             let mut dot_qq = 0.0f64;
 
@@ -289,12 +342,13 @@ fn encode_single_2d_slice(rows_f32: &[f32], rate: u8, ctx: &EncodeCtx<'_>) -> (V
                     norm_tile[i] = w_slice[i] * inv_rms;
                 }
                 let out_slice = &mut row_tile_buf[ti * tbytes..(ti + 1) * tbytes];
-                encode_tile_viterbi(
+                encode_tile_viterbi_with_scratch(
                     &norm_tile,
                     rate,
                     ctx.expanded_lut,
                     ctx.beam_width,
                     out_slice,
+                    &mut scratch,
                 );
                 decode_tile(out_slice, rate, ctx.expanded_lut, 1.0, &mut decoded_tile);
                 for i in 0..TILE {

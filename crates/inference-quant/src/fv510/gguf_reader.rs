@@ -969,7 +969,7 @@ impl QuantizedWeightSource for NeutrinoGgufWeightSource {
         shard: Shard,
     ) -> Result<Option<Arc<dyn QuantMethod>>> {
         if let Some(target) = self.resolve_neutrino_key(key) {
-            if shard != Shard::default() {
+            if !matches!(shard, Shard::Simple { world_size: 1, .. }) {
                 inference_tensor::bail!(
                     "Neutrino packed GGUF layer `{key}` does not support tensor-parallel sharding"
                 );
@@ -1017,7 +1017,7 @@ impl QuantizedWeightSource for NeutrinoGgufWeightSource {
     }
 
     fn pack_factor(&self, dtype: DType) -> Result<crate::PackFactor> {
-        self.inner.pack_factor(dtype)
+        Ok(IsqType::FV510.pack_factor(dtype))
     }
 
     fn pack_factor_for(&self, key: &str, dtype: DType) -> Result<Option<crate::PackFactor>> {

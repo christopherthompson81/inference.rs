@@ -415,7 +415,7 @@ impl Fv510Layer {
         device: &Device,
         shard: Shard,
     ) -> Result<Self> {
-        if shard != Shard::default() {
+        if !matches!(shard, Shard::Simple { world_size: 1, .. }) {
             inference_tensor::bail!("FV510 UQFF artifacts do not support sharded loading yet.");
         }
         let dims = reader.load_u32_vec(&format!("{prefix}.weight.shape"))?;
@@ -627,10 +627,28 @@ impl QuantMethod for Fv510Layer {
 
         let x_dims = x.dims();
         let indices_dims = indices.dims();
-        let (num_tokens, topk, x_has_topk) = match x_dims.len() {
-            2 => (x_dims[0], indices_dims[1], false),
-            3 => (x_dims[0], x_dims[1], true),
-            rank => inference_tensor::bail!("FV510 gather_forward expects 2D or 3D x, got {rank}"),
+        if indices_dims.len() < 2 {
+            inference_tensor::bail!(
+                "FV510 gather_forward expects indices rank >= 2, got {indices_dims:?}"
+            );
+        }
+        let topk = *indices_dims.last().unwrap();
+        let num_tokens: usize = indices_dims[..indices_dims.len() - 1].iter().product();
+        let x_in_dim = *x_dims.last().unwrap();
+        if x_in_dim != in_features {
+            inference_tensor::bail!(
+                "FV510 gather_forward input dim mismatch: got {x_in_dim}, expected {in_features}"
+            );
+        }
+        let num_x_vecs: usize = x_dims[..x_dims.len() - 1].iter().product();
+        let x_has_topk = if num_x_vecs == num_tokens * topk {
+            true
+        } else if num_x_vecs == num_tokens {
+            false
+        } else {
+            inference_tensor::bail!(
+                "FV510 gather_forward incompatible x={x_dims:?} and indices={indices_dims:?}"
+            );
         };
 
         let x_f32: Vec<f32> = x
@@ -656,11 +674,6 @@ impl QuantMethod for Fv510Layer {
             .transpose()?;
 
         // rotate unique input vectors
-        let num_x_vecs = if x_has_topk {
-            num_tokens * topk
-        } else {
-            num_tokens
-        };
         let mut x_rot_all = vec![0.0f32; num_x_vecs * self.in_padded];
         x_rot_all
             .par_chunks_exact_mut(self.in_padded)
@@ -720,7 +733,12 @@ impl QuantMethod for Fv510Layer {
                 }
             });
 
-        Tensor::from_vec(output, (num_tokens, topk, out_features), &in_device)?.to_dtype(in_dtype)
+        let out_shape: Vec<usize> = if x_dims.len() == 5 && indices_dims.len() == 3 {
+            vec![indices_dims[0], indices_dims[1], topk, 1, out_features]
+        } else {
+            vec![num_tokens, topk, out_features]
+        };
+        Tensor::from_vec(output, out_shape, &in_device)?.to_dtype(in_dtype)
     }
 
     fn quantized_act_type(&self) -> Option<DType> {
@@ -1108,6 +1126,29 @@ mod tests {
             .into_iter()
             .fold(0.0f32, f32::max);
         assert!(diff < 1e-4, "CUDA vs CPU 2D diff={diff}");
+        Ok(())
+    }
+
+    #[test]
+    fn fv510_gather_forward_moe_shapes() -> Result<()> {
+        let w3 = Tensor::from_vec(pseudo_gaussian(4 * 16 * 64, 71), (4, 16, 64), &Device::Cpu)?;
+        let layer3 = Fv510Layer::quantize(&w3, None, &Device::Cpu)?;
+        let x_cuda_shape = Tensor::from_vec(pseudo_gaussian(2 * 64, 72), (2, 1, 64), &Device::Cpu)?;
+        let ids_2d = Tensor::from_vec(vec![0u32, 3, 1, 2], (2, 2), &Device::Cpu)?;
+        let y_cuda_shape = layer3.gather_forward_raw(&x_cuda_shape, &ids_2d)?;
+        assert_eq!(y_cuda_shape.dims(), &[2, 2, 16]);
+
+        let x_cpu_shape = x_cuda_shape.reshape((1, 2, 1, 1, 64))?;
+        let ids_3d = ids_2d.reshape((1, 2, 2))?;
+        let y_cpu_shape = layer3.gather_forward_raw(&x_cpu_shape, &ids_3d)?;
+        assert_eq!(y_cpu_shape.dims(), &[1, 2, 2, 1, 16]);
+        let diff = (&y_cuda_shape - &y_cpu_shape.reshape((2, 2, 16))?)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        assert!(diff < 1e-6, "broadcast gather shape diff={diff}");
         Ok(())
     }
 }
