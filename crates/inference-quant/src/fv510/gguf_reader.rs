@@ -229,6 +229,8 @@ fn load_tb_experts_layer(
 struct NfTable {
     pairs: Vec<i32>,
     inv_factors: [f32; 3],
+    #[cfg(feature = "cuda")]
+    raw_u32: Vec<u32>,
 }
 
 impl NfTable {
@@ -245,9 +247,13 @@ impl NfTable {
             f32::from_bits(raw[NF_FACTORS_OFF + 1] as u32),
             f32::from_bits(raw[NF_FACTORS_OFF + 2] as u32),
         ];
+        #[cfg(feature = "cuda")]
+        let raw_u32: Vec<u32> = raw.iter().map(|&v| v as u32).collect();
         Ok(Self {
             pairs: raw[..NF_FACTORS_OFF].to_vec(),
             inv_factors,
+            #[cfg(feature = "cuda")]
+            raw_u32,
         })
     }
 
@@ -377,6 +383,17 @@ impl NfMatrix {
     }
 }
 
+#[cfg(feature = "cuda")]
+#[derive(Debug)]
+struct NeutrinoNfCudaBuffers {
+    nf_data: Tensor,
+    nf_table: Tensor,
+    rot_sign: Tensor,
+    rot_q: Tensor,
+    corr_a_t: Option<Tensor>, // [rank, rows] F32
+    corr_b_t: Option<Tensor>, // [cols, rank] F32
+}
+
 /// Rotated 3/4/5-bit normal-float linear projection with optional EoRA low-rank correction (`corr_a @ corr_b`).
 #[derive(Debug)]
 struct NeutrinoNfLayer {
@@ -388,6 +405,8 @@ struct NeutrinoNfLayer {
     corr_a: Option<(Vec<f32>, usize)>, // ([rows, rank], rank)
     corr_b: Option<Vec<f32>>,          // [rank, cols]
     device: Device,
+    #[cfg(feature = "cuda")]
+    cuda: Option<NeutrinoNfCudaBuffers>,
 }
 
 impl NeutrinoNfLayer {
@@ -420,6 +439,32 @@ impl NeutrinoNfLayer {
                 (None, None)
             };
 
+        #[cfg(feature = "cuda")]
+        let cuda = if device.is_cuda() {
+            let (corr_a_t, corr_b_t) = match (&corr_a, &corr_b) {
+                (Some((ca, rank)), Some(cb)) => {
+                    let a_t = Tensor::from_slice(ca, (nf.rows, *rank), device)?
+                        .t()?
+                        .contiguous()?;
+                    let b_t = Tensor::from_slice(cb, (*rank, cols), device)?
+                        .t()?
+                        .contiguous()?;
+                    (Some(a_t), Some(b_t))
+                }
+                _ => (None, None),
+            };
+            Some(NeutrinoNfCudaBuffers {
+                nf_data: Tensor::from_slice(&nf.data, (nf.data.len(),), device)?,
+                nf_table: Tensor::from_slice(&nf.table.raw_u32, (nf.table.raw_u32.len(),), device)?,
+                rot_sign: Tensor::from_slice(&rot_sign, (rot_sign.len(),), device)?,
+                rot_q: Tensor::from_slice(&rot_q, (rot_q.len(),), device)?,
+                corr_a_t,
+                corr_b_t,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             nf,
             rot_sign,
@@ -429,6 +474,8 @@ impl NeutrinoNfLayer {
             corr_a,
             corr_b,
             device: device.clone(),
+            #[cfg(feature = "cuda")]
+            cuda,
         })
     }
 }
@@ -478,6 +525,42 @@ impl QuantMethod for NeutrinoNfLayer {
         let cols = self.nf.cols;
         let rows = self.nf.rows;
         let num_rows: usize = a_dims[..a_dims.len() - 1].iter().product();
+        let mut out_dims = a_dims[..a_dims.len() - 1].to_vec();
+        out_dims.push(rows);
+
+        #[cfg(feature = "cuda")]
+        if let Some(ref gpu) = self.cuda
+            && in_device.same_device(&self.device)
+        {
+            let x_f32 = a.to_dtype(DType::F32)?.reshape((num_rows, cols))?;
+            let x_rot = super::cuda_ops::cuda_rotate_f32(
+                &x_f32,
+                &gpu.rot_sign,
+                &gpu.rot_q,
+                num_rows,
+                cols,
+                self.had_size,
+                self.q_size,
+            )?;
+            let mut y = super::cuda_ops::cuda_nf_gemv_f32(
+                &x_rot,
+                &gpu.nf_data,
+                &gpu.nf_table,
+                num_rows,
+                rows,
+                cols,
+                self.nf.groups,
+                self.nf.stride,
+                self.nf.group_size,
+                self.nf.bits,
+            )?;
+            if let (Some(a_t), Some(b_t)) = (&gpu.corr_a_t, &gpu.corr_b_t) {
+                let corr = x_f32.matmul(b_t)?.matmul(a_t)?;
+                y = (y + corr)?;
+            }
+            return y.reshape(out_dims)?.to_dtype(in_dtype);
+        }
+
         let x_f32: Vec<f32> = a
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
@@ -524,8 +607,6 @@ impl QuantMethod for NeutrinoNfLayer {
             }
         }
 
-        let mut out_dims = a_dims[..a_dims.len() - 1].to_vec();
-        out_dims.push(rows);
         Tensor::from_vec(y, out_dims, &in_device)?.to_dtype(in_dtype)
     }
 
@@ -577,6 +658,21 @@ impl QuantizedSerde for NeutrinoNfLayer {
     }
 }
 
+#[cfg(feature = "cuda")]
+#[derive(Debug)]
+struct NeutrinoHeadCudaBuffers {
+    q4_data: Tensor,
+    q3_data: Tensor,
+    nf_table: Tensor,
+    tail_tiles: Tensor,
+    tail_alpha_f32: Tensor,
+    tail_lut: Tensor,
+    rest_t: Tensor, // [cols, n_rest] F32
+    nf_pos_u32: Tensor,
+    rot_sign: Tensor,
+    rot_q: Tensor,
+}
+
 /// Tiered Neutrino-2 output head (`output.nf_q4`, `output.nf_q3`, `output.nf_tail`, `output.rest`, `output.nf_pos`).
 #[derive(Debug)]
 struct NeutrinoHeadLayer {
@@ -595,6 +691,8 @@ struct NeutrinoHeadLayer {
     q_size: usize,
     cols: usize,
     device: Device,
+    #[cfg(feature = "cuda")]
+    cuda: Option<NeutrinoHeadCudaBuffers>,
 }
 
 impl NeutrinoHeadLayer {
@@ -633,6 +731,32 @@ impl NeutrinoHeadLayer {
             .map(|v| v as usize)
             .collect();
 
+        #[cfg(feature = "cuda")]
+        let cuda = if device.is_cuda() {
+            let tail_alphas: Vec<f32> = tail_scale.iter().map(|&s| s * CODEBOOK_SCALE).collect();
+            let nf_pos_u32_vec: Vec<u32> = nf_pos.iter().map(|&p| p as u32).collect();
+            Some(NeutrinoHeadCudaBuffers {
+                q4_data: Tensor::from_slice(&nf_q4.data, (nf_q4.data.len(),), device)?,
+                q3_data: Tensor::from_slice(&nf_q3.data, (nf_q3.data.len(),), device)?,
+                nf_table: Tensor::from_slice(
+                    &nf_q4.table.raw_u32,
+                    (nf_q4.table.raw_u32.len(),),
+                    device,
+                )?,
+                tail_tiles: Tensor::from_slice(&tail_tiles, (tail_tiles.len(),), device)?,
+                tail_alpha_f32: Tensor::from_vec(tail_alphas, (n_tail,), device)?,
+                tail_lut: Tensor::from_slice(&tail_cb_u8, (tail_cb_u8.len(),), device)?,
+                rest_t: Tensor::from_slice(&rest, (n_rest, cols), device)?
+                    .t()?
+                    .contiguous()?,
+                nf_pos_u32: Tensor::from_vec(nf_pos_u32_vec, (nf_pos.len(),), device)?,
+                rot_sign: Tensor::from_slice(&rot_sign, (rot_sign.len(),), device)?,
+                rot_q: Tensor::from_slice(&rot_q, (rot_q.len(),), device)?,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             nf_q4,
             nf_q3,
@@ -649,6 +773,8 @@ impl NeutrinoHeadLayer {
             q_size,
             cols,
             device: device.clone(),
+            #[cfg(feature = "cuda")]
+            cuda,
         })
     }
 }
@@ -737,6 +863,74 @@ impl QuantMethod for NeutrinoHeadLayer {
         let cols = self.cols;
         let vocab = self.nf_pos.len();
         let num_rows: usize = a_dims[..a_dims.len() - 1].iter().product();
+        let mut out_dims = a_dims[..a_dims.len() - 1].to_vec();
+        out_dims.push(vocab);
+
+        #[cfg(feature = "cuda")]
+        if let Some(ref gpu) = self.cuda
+            && in_device.same_device(&self.device)
+        {
+            let x_f32 = a.to_dtype(DType::F32)?.reshape((num_rows, cols))?;
+            let x_rot = super::cuda_ops::cuda_rotate_f32(
+                &x_f32,
+                &gpu.rot_sign,
+                &gpu.rot_q,
+                num_rows,
+                cols,
+                self.had_size,
+                self.q_size,
+            )?;
+            let y4 = super::cuda_ops::cuda_nf_gemv_f32(
+                &x_rot,
+                &gpu.q4_data,
+                &gpu.nf_table,
+                num_rows,
+                self.nf_q4.rows,
+                cols,
+                self.nf_q4.groups,
+                self.nf_q4.stride,
+                self.nf_q4.group_size,
+                self.nf_q4.bits,
+            )?;
+            let y3 = super::cuda_ops::cuda_nf_gemv_f32(
+                &x_rot,
+                &gpu.q3_data,
+                &gpu.nf_table,
+                num_rows,
+                self.nf_q3.rows,
+                cols,
+                self.nf_q3.groups,
+                self.nf_q3.stride,
+                self.nf_q3.group_size,
+                self.nf_q3.bits,
+            )?;
+            let y_tail = super::cuda_ops::cuda_tb_gemv_f32(
+                &x_rot,
+                &gpu.tail_tiles,
+                &gpu.tail_alpha_f32,
+                &gpu.tail_lut,
+                num_rows,
+                self.tail_scale.len(),
+                cols,
+                self.tail_rate,
+            )?;
+            let y_rest = x_f32.matmul(&gpu.rest_t)?;
+            let out = super::cuda_ops::cuda_head_gather_f32(
+                &y4,
+                &y3,
+                &y_tail,
+                &y_rest,
+                &gpu.nf_pos_u32,
+                num_rows,
+                vocab,
+                self.nf_q4.rows,
+                self.nf_q3.rows,
+                self.tail_scale.len(),
+                self.n_rest,
+            )?;
+            return out.reshape(out_dims)?.to_dtype(in_dtype);
+        }
+
         let x_f32: Vec<f32> = a
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
@@ -820,8 +1014,6 @@ impl QuantMethod for NeutrinoHeadLayer {
             }
         }
 
-        let mut out_dims = a_dims[..a_dims.len() - 1].to_vec();
-        out_dims.push(vocab);
         Tensor::from_vec(out, out_dims, &in_device)?.to_dtype(in_dtype)
     }
 
@@ -969,7 +1161,7 @@ impl QuantizedWeightSource for NeutrinoGgufWeightSource {
         shard: Shard,
     ) -> Result<Option<Arc<dyn QuantMethod>>> {
         if let Some(target) = self.resolve_neutrino_key(key) {
-            if shard != Shard::default() {
+            if !matches!(shard, Shard::Simple { world_size: 1, .. }) {
                 inference_tensor::bail!(
                     "Neutrino packed GGUF layer `{key}` does not support tensor-parallel sharding"
                 );
@@ -1017,7 +1209,7 @@ impl QuantizedWeightSource for NeutrinoGgufWeightSource {
     }
 
     fn pack_factor(&self, dtype: DType) -> Result<crate::PackFactor> {
-        self.inner.pack_factor(dtype)
+        Ok(IsqType::FV510.pack_factor(dtype))
     }
 
     fn pack_factor_for(&self, key: &str, dtype: DType) -> Result<Option<crate::PackFactor>> {
@@ -1463,6 +1655,62 @@ mod tests {
             .into_iter()
             .fold(0.0f32, f32::max);
         assert!(d_head < 1e-3, "lm_head diff={d_head}");
+
+        // Verify CUDA kernel parity against CPU for TB experts, NF attention, and tiered head
+        #[cfg(feature = "cuda")]
+        if let Ok(cuda) = Device::new_cuda(0) {
+            let x_gpu = x.to_device(&cuda)?;
+            let gate_gpu = source
+                .load_linear(
+                    "model.layers.0.mlp.experts.gate_proj",
+                    &cuda,
+                    Shard::default(),
+                )?
+                .expect("gate_gpu");
+            let gate_cpu = source
+                .load_linear(
+                    "model.layers.0.mlp.experts.gate_proj",
+                    &Device::Cpu,
+                    Shard::default(),
+                )?
+                .expect("gate_cpu");
+            let ids_cpu = Tensor::from_vec(vec![0u32, 1, 1, 0], (2, 2), &Device::Cpu)?;
+            let yg_cpu = gate_cpu.gather_forward_raw(&x.reshape((2, 1, cols))?, &ids_cpu)?;
+            let yg_gpu = gate_gpu
+                .gather_forward_raw(&x_gpu.reshape((2, 1, cols))?, &ids_cpu.to_device(&cuda)?)?
+                .to_device(&Device::Cpu)?;
+            let dg = (&yg_cpu - &yg_gpu)?
+                .abs()?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(dg < 1e-3, "CUDA vs CPU TB gate_proj diff={dg}");
+
+            let attn_gpu = source
+                .load_linear("model.layers.0.self_attn.q_proj", &cuda, Shard::default())?
+                .expect("attn_gpu");
+            let y_attn_gpu = attn_gpu.forward_raw(&x_gpu)?.to_device(&Device::Cpu)?;
+            let da = (&y_attn - &y_attn_gpu)?
+                .abs()?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(da < 1e-3, "CUDA vs CPU NF attn_q diff={da}");
+
+            let head_gpu = source
+                .load_linear("lm_head", &cuda, Shard::default())?
+                .expect("head_gpu");
+            let y_head_gpu = head_gpu.forward_raw(&x_gpu)?.to_device(&Device::Cpu)?;
+            let dh = (&y_head - &y_head_gpu)?
+                .abs()?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(dh < 1e-3, "CUDA vs CPU tiered lm_head diff={dh}");
+        }
         Ok(())
     }
 }

@@ -3,6 +3,8 @@
 
 pub mod codebook;
 pub mod codec;
+#[cfg(feature = "cuda")]
+pub(crate) mod cuda_ops;
 pub mod gguf_reader;
 pub mod rotation;
 
@@ -46,6 +48,53 @@ pub const UQFF_WEIGHT_SUFFIXES: &[&str] = &[
     "weight.shape",
 ];
 
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone)]
+struct Fv510CudaBuffers {
+    tiles: Tensor,
+    rates: Tensor,
+    expert_offsets: Tensor,
+    alpha_f32: Tensor,
+    lut: Tensor,
+    rot_sign: Tensor,
+    rot_q: Tensor,
+}
+
+#[cfg(feature = "cuda")]
+impl Fv510CudaBuffers {
+    #[allow(clippy::too_many_arguments)]
+    fn upload(
+        tiles: &Tensor,
+        rates: &[u8],
+        expert_offsets: &[u32],
+        alpha_host: &[f32],
+        lut: &Tensor,
+        rot_sign: &Tensor,
+        rot_q: &Tensor,
+        device: &Device,
+    ) -> Result<Option<Self>> {
+        if !device.is_cuda() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            tiles: tiles.to_device(device)?.contiguous()?,
+            rates: Tensor::from_slice(rates, (rates.len(),), device)?,
+            expert_offsets: Tensor::from_slice(expert_offsets, (expert_offsets.len(),), device)?,
+            alpha_f32: Tensor::from_slice(alpha_host, (alpha_host.len(),), device)?,
+            lut: lut.flatten_all()?.to_device(device)?.contiguous()?,
+            rot_sign: rot_sign
+                .to_dtype(DType::F32)?
+                .to_device(device)?
+                .contiguous()?,
+            rot_q: rot_q
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_device(device)?
+                .contiguous()?,
+        }))
+    }
+}
+
 #[derive(Debug)]
 pub struct Fv510Layer {
     tiles: Tensor,
@@ -66,6 +115,8 @@ pub struct Fv510Layer {
     rot_sign_host: Arc<Vec<f32>>,
     rot_q_host: Arc<Vec<f32>>,
     expanded_lut: Arc<Vec<[f32; STEP_WEIGHTS]>>,
+    #[cfg(feature = "cuda")]
+    cuda: Option<Fv510CudaBuffers>,
 }
 
 impl Fv510Layer {
@@ -196,6 +247,18 @@ impl Fv510Layer {
             Tensor::from_slice(&rot_q_host, (encoded.q_size, encoded.q_size), &Device::Cpu)?;
         let lut = Tensor::from_vec(lut_u8, (LUT_ENTRIES, STEP_WEIGHTS), &Device::Cpu)?;
         let bias = bias.map(|b| b.to_device(device)).transpose()?;
+        let alpha_host = Arc::new(alpha_host);
+        #[cfg(feature = "cuda")]
+        let cuda = Fv510CudaBuffers::upload(
+            &tiles,
+            &encoded.rates,
+            &encoded.expert_offsets,
+            &alpha_host,
+            &lut,
+            &rot_sign,
+            &rot_q,
+            device,
+        )?;
 
         Ok(Self {
             tiles,
@@ -212,10 +275,12 @@ impl Fv510Layer {
             bias,
             device: device.clone(),
             tiles_host,
-            alpha_host: Arc::new(alpha_host),
+            alpha_host,
             rot_sign_host,
             rot_q_host,
             expanded_lut,
+            #[cfg(feature = "cuda")]
+            cuda,
         })
     }
 
@@ -236,6 +301,17 @@ impl Fv510Layer {
             .as_ref()
             .map(|b| b.to_device(device))
             .transpose()?;
+        #[cfg(feature = "cuda")]
+        let cuda = Fv510CudaBuffers::upload(
+            &self.tiles,
+            &self.rates,
+            &self.expert_offsets,
+            &self.alpha_host,
+            &self.lut,
+            &self.rot_sign,
+            &self.rot_q,
+            device,
+        )?;
         Ok(Arc::new(Self {
             tiles: self.tiles.clone(),
             rates: self.rates.clone(),
@@ -255,6 +331,8 @@ impl Fv510Layer {
             rot_sign_host: self.rot_sign_host.clone(),
             rot_q_host: self.rot_q_host.clone(),
             expanded_lut: self.expanded_lut.clone(),
+            #[cfg(feature = "cuda")]
+            cuda,
         }))
     }
 
@@ -415,7 +493,7 @@ impl Fv510Layer {
         device: &Device,
         shard: Shard,
     ) -> Result<Self> {
-        if shard != Shard::default() {
+        if !matches!(shard, Shard::Simple { world_size: 1, .. }) {
             inference_tensor::bail!("FV510 UQFF artifacts do not support sharded loading yet.");
         }
         let dims = reader.load_u32_vec(&format!("{prefix}.weight.shape"))?;
@@ -478,6 +556,17 @@ impl Fv510Layer {
         let lut_u8 = lut.flatten_all()?.to_vec1::<u8>()?;
         let lut_i8 = codebook::lut_from_u8_slice(&lut_u8)?;
         let expanded_lut = Arc::new(expand_lut(&lut_i8));
+        #[cfg(feature = "cuda")]
+        let cuda = Fv510CudaBuffers::upload(
+            &tiles,
+            &rates,
+            &expert_offsets,
+            &alpha_host,
+            &lut,
+            &rot_sign,
+            &rot_q,
+            device,
+        )?;
 
         Ok(Self {
             tiles,
@@ -498,6 +587,8 @@ impl Fv510Layer {
             rot_sign_host,
             rot_q_host,
             expanded_lut,
+            #[cfg(feature = "cuda")]
+            cuda,
         })
     }
 }
@@ -600,14 +691,48 @@ impl QuantMethod for Fv510Layer {
             );
         }
         let num_rows: usize = a_dims[..a_dims.len() - 1].iter().product();
+        let mut out_dims = a_dims[..a_dims.len() - 1].to_vec();
+        out_dims.push(out_features);
+
+        #[cfg(feature = "cuda")]
+        if let Some(ref gpu) = self.cuda
+            && in_device.same_device(&self.device)
+        {
+            let x_f32 = a.to_dtype(DType::F32)?.reshape((num_rows, in_features))?;
+            let x_rot = cuda_ops::cuda_rotate_f32(
+                &x_f32,
+                &gpu.rot_sign,
+                &gpu.rot_q,
+                num_rows,
+                in_features,
+                self.had_size,
+                self.q_size,
+            )?;
+            let mut y = cuda_ops::cuda_tb_gemv_f32(
+                &x_rot,
+                &gpu.tiles,
+                &gpu.alpha_f32,
+                &gpu.lut,
+                num_rows,
+                out_features,
+                self.in_padded,
+                self.rates[0],
+            )?
+            .reshape(out_dims)?
+            .to_dtype(in_dtype)?;
+            if let Some(bias) = &self.bias {
+                let bias = bias.to_dtype(in_dtype)?;
+                y = y.broadcast_add(&bias)?;
+            }
+            return Ok(y);
+        }
+
         let x_f32: Vec<f32> = a
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1()?;
         let y_f32 = self.matmul_2d_host(&x_f32, num_rows);
-        let mut out_dims = a_dims[..a_dims.len() - 1].to_vec();
-        out_dims.push(out_features);
         let mut y = Tensor::from_vec(y_f32, out_dims, &in_device)?.to_dtype(in_dtype)?;
         if let Some(bias) = &self.bias {
             let bias = bias.to_device(&in_device)?.to_dtype(in_dtype)?;
@@ -627,11 +752,71 @@ impl QuantMethod for Fv510Layer {
 
         let x_dims = x.dims();
         let indices_dims = indices.dims();
-        let (num_tokens, topk, x_has_topk) = match x_dims.len() {
-            2 => (x_dims[0], indices_dims[1], false),
-            3 => (x_dims[0], x_dims[1], true),
-            rank => inference_tensor::bail!("FV510 gather_forward expects 2D or 3D x, got {rank}"),
+        if indices_dims.len() < 2 {
+            inference_tensor::bail!(
+                "FV510 gather_forward expects indices rank >= 2, got {indices_dims:?}"
+            );
+        }
+        let topk = *indices_dims.last().unwrap();
+        let num_tokens: usize = indices_dims[..indices_dims.len() - 1].iter().product();
+        let x_in_dim = *x_dims.last().unwrap();
+        if x_in_dim != in_features {
+            inference_tensor::bail!(
+                "FV510 gather_forward input dim mismatch: got {x_in_dim}, expected {in_features}"
+            );
+        }
+        let num_x_vecs: usize = x_dims[..x_dims.len() - 1].iter().product();
+        let x_has_topk = if num_x_vecs == num_tokens * topk {
+            true
+        } else if num_x_vecs == num_tokens {
+            false
+        } else {
+            inference_tensor::bail!(
+                "FV510 gather_forward incompatible x={x_dims:?} and indices={indices_dims:?}"
+            );
         };
+        let out_shape: Vec<usize> = if x_dims.len() == 5 && indices_dims.len() == 3 {
+            vec![indices_dims[0], indices_dims[1], topk, 1, out_features]
+        } else {
+            vec![num_tokens, topk, out_features]
+        };
+
+        #[cfg(feature = "cuda")]
+        if let Some(ref gpu) = self.cuda
+            && in_device.same_device(&self.device)
+        {
+            let x_f32 = x.to_dtype(DType::F32)?.reshape((num_x_vecs, in_features))?;
+            let x_rot = cuda_ops::cuda_rotate_f32(
+                &x_f32,
+                &gpu.rot_sign,
+                &gpu.rot_q,
+                num_x_vecs,
+                in_features,
+                self.had_size,
+                self.q_size,
+            )?;
+            let total_pairs = num_tokens * topk;
+            let idx_flat = indices.reshape((total_pairs,))?;
+            let y = cuda_ops::cuda_tb_gather_gemv_f32(
+                &x_rot,
+                &idx_flat,
+                &gpu.tiles,
+                &gpu.rates,
+                &gpu.expert_offsets,
+                &gpu.alpha_f32,
+                &gpu.lut,
+                self.bias.as_ref(),
+                total_pairs,
+                num_experts,
+                out_features,
+                self.in_padded,
+                topk,
+                x_has_topk,
+            )?
+            .reshape(out_shape)?
+            .to_dtype(in_dtype)?;
+            return Ok(y);
+        }
 
         let x_f32: Vec<f32> = x
             .to_device(&Device::Cpu)?
@@ -656,11 +841,6 @@ impl QuantMethod for Fv510Layer {
             .transpose()?;
 
         // rotate unique input vectors
-        let num_x_vecs = if x_has_topk {
-            num_tokens * topk
-        } else {
-            num_tokens
-        };
         let mut x_rot_all = vec![0.0f32; num_x_vecs * self.in_padded];
         x_rot_all
             .par_chunks_exact_mut(self.in_padded)
@@ -720,7 +900,7 @@ impl QuantMethod for Fv510Layer {
                 }
             });
 
-        Tensor::from_vec(output, (num_tokens, topk, out_features), &in_device)?.to_dtype(in_dtype)
+        Tensor::from_vec(output, out_shape, &in_device)?.to_dtype(in_dtype)
     }
 
     fn quantized_act_type(&self) -> Option<DType> {
@@ -1108,6 +1288,74 @@ mod tests {
             .into_iter()
             .fold(0.0f32, f32::max);
         assert!(diff < 1e-4, "CUDA vs CPU 2D diff={diff}");
+
+        // 3D mixed-rate MoE gather_forward_raw on CUDA vs CPU (both [T, 1, H] and [T, K, H])
+        let w3 = Tensor::from_vec(
+            pseudo_gaussian(3 * 16 * 576, 53),
+            (3, 16, 576),
+            &Device::Cpu,
+        )?;
+        let e_cpu = Fv510Layer::quantize_3d(&w3, None, &[4, 5, 7], 9, 8, &Device::Cpu)?;
+        let e_gpu = Fv510Layer::quantize_3d(&w3, None, &[4, 5, 7], 9, 8, &cuda)?;
+        let x3_bcast_cpu =
+            Tensor::from_vec(pseudo_gaussian(2 * 576, 54), (2, 1, 576), &Device::Cpu)?;
+        let ids_cpu = Tensor::from_vec(vec![0u32, 2, 1, 0], (2, 2), &Device::Cpu)?;
+        let yg_cpu = e_cpu.gather_forward_raw(&x3_bcast_cpu, &ids_cpu)?;
+        let yg_gpu = e_gpu
+            .gather_forward_raw(&x3_bcast_cpu.to_device(&cuda)?, &ids_cpu.to_device(&cuda)?)?
+            .to_device(&Device::Cpu)?;
+        let diff_g = (&yg_cpu - &yg_gpu)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        assert!(diff_g < 1e-4, "CUDA vs CPU 3D gather diff={diff_g}");
+
+        // Grouped MoE prefill path (total_pairs = 40 >= 32)
+        let x_pre_cpu =
+            Tensor::from_vec(pseudo_gaussian(20 * 576, 55), (20, 1, 576), &Device::Cpu)?;
+        let ids_pre: Vec<u32> = (0..40).map(|i| (i * 7 + 1) as u32 % 3).collect();
+        let ids_pre_cpu = Tensor::from_vec(ids_pre, (20, 2), &Device::Cpu)?;
+        let yp_cpu = e_cpu.gather_forward_raw(&x_pre_cpu, &ids_pre_cpu)?;
+        let yp_gpu = e_gpu
+            .gather_forward_raw(&x_pre_cpu.to_device(&cuda)?, &ids_pre_cpu.to_device(&cuda)?)?
+            .to_device(&Device::Cpu)?;
+        let diff_p = (&yp_cpu - &yp_gpu)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        // Grouped MoE prefill uses FP16 WMMA Tensor Cores (F32 accumulation),
+        // so max abs diff on 576-dim dot products (std ~24) is ~0.015 (~0.06% rel).
+        assert!(
+            diff_p < 5e-2,
+            "CUDA vs CPU grouped MoE prefill diff={diff_p}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fv510_gather_forward_moe_shapes() -> Result<()> {
+        let w3 = Tensor::from_vec(pseudo_gaussian(4 * 16 * 64, 71), (4, 16, 64), &Device::Cpu)?;
+        let layer3 = Fv510Layer::quantize(&w3, None, &Device::Cpu)?;
+        let x_cuda_shape = Tensor::from_vec(pseudo_gaussian(2 * 64, 72), (2, 1, 64), &Device::Cpu)?;
+        let ids_2d = Tensor::from_vec(vec![0u32, 3, 1, 2], (2, 2), &Device::Cpu)?;
+        let y_cuda_shape = layer3.gather_forward_raw(&x_cuda_shape, &ids_2d)?;
+        assert_eq!(y_cuda_shape.dims(), &[2, 2, 16]);
+
+        let x_cpu_shape = x_cuda_shape.reshape((1, 2, 1, 1, 64))?;
+        let ids_3d = ids_2d.reshape((1, 2, 2))?;
+        let y_cpu_shape = layer3.gather_forward_raw(&x_cpu_shape, &ids_3d)?;
+        assert_eq!(y_cpu_shape.dims(), &[1, 2, 2, 1, 16]);
+        let diff = (&y_cuda_shape - &y_cpu_shape.reshape((2, 2, 16))?)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        assert!(diff < 1e-6, "broadcast gather shape diff={diff}");
         Ok(())
     }
 }
