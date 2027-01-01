@@ -61,7 +61,14 @@ fn launch(
                     .wrapping_add(layout.start_offset())
                     .cast::<c_void>()
             }
-            _ => inference_tensor::bail!("{name} takes bf16, f32, and u8 tensors"),
+            CudaStorageSlice::I32(v) => {
+                let (p, g) = v.device_ptr(&stream);
+                guards.push(g);
+                (p as *const i32)
+                    .wrapping_add(layout.start_offset())
+                    .cast::<c_void>()
+            }
+            _ => inference_tensor::bail!("{name} takes bf16, f32, u8, and i32 tensors"),
         };
         ptrs.push(ptr);
     }
@@ -248,6 +255,110 @@ pub fn dequant_int8_bf16(weight_u8: &Tensor, scale: &Tensor) -> Result<Tensor> {
             super::ffi::dit_dequant_int8_bf16(p[0], p[1], out, ri, ci, per_row_scale, stream)
         },
         "dit dequant int8 bf16",
+    )
+}
+
+/// Per-row dynamic symmetric quantization of `[rows, cols]` BF16 activations into signed INT8
+/// (`DType::U8`, `[rows, cols]`) and per-row F32 scales (`[rows]`).
+pub fn quant_bf16_to_int8_rowwise(x: &Tensor) -> Result<(Tensor, Tensor)> {
+    if x.dtype() != DType::BF16 {
+        inference_tensor::bail!(
+            "quant_bf16_to_int8_rowwise expects BF16 input, got {:?}",
+            x.dtype()
+        );
+    }
+    let (rows, cols) = x.dims2()?;
+    let x = x.contiguous()?;
+    let (storage, layout) = x.storage_and_layout();
+    let Storage::Cuda(s) = &*storage else {
+        inference_tensor::bail!("quant_bf16_to_int8_rowwise takes a CUDA tensor");
+    };
+    let device = s.device.clone();
+    let stream = device.cuda_stream();
+    let CudaStorageSlice::BF16(v) = &s.slice else {
+        inference_tensor::bail!("quant_bf16_to_int8_rowwise expects BF16 storage");
+    };
+    let (x_ptr, _xg) = v.device_ptr(&stream);
+    let x_ptr = (x_ptr as *const half::bf16)
+        .wrapping_add(layout.start_offset())
+        .cast::<c_void>();
+
+    let mut q_buf = unsafe { device.alloc::<u8>(rows * cols)? };
+    let mut s_buf = unsafe { device.alloc::<f32>(rows)? };
+    let (ri, ci) = (i32_of(rows)?, i32_of(cols)?);
+    let err = {
+        let (q_ptr, _qg) = q_buf.device_ptr_mut(&stream);
+        let (s_ptr, _sg) = s_buf.device_ptr_mut(&stream);
+        unsafe {
+            super::ffi::dit_quant_bf16_to_int8_rowwise(
+                x_ptr,
+                q_ptr as *mut c_void,
+                s_ptr as *mut c_void,
+                ri,
+                ci,
+                stream.cu_stream() as i64,
+            )
+        }
+    };
+    if err != 0 {
+        inference_tensor::bail!("dit quant bf16->int8 failed with CUDA error {err}");
+    }
+    let q_t = Tensor::from((
+        Storage::Cuda(CudaStorage {
+            slice: CudaStorageSlice::U8(q_buf),
+            device: device.clone(),
+        }),
+        Shape::from_dims(&[rows, cols]),
+    ));
+    let s_t = Tensor::from((
+        Storage::Cuda(CudaStorage {
+            slice: CudaStorageSlice::F32(s_buf),
+            device,
+        }),
+        Shape::from_dims(&[rows]),
+    ));
+    Ok((q_t, s_t))
+}
+
+/// Fused W8A8 epilogue: `bf16(float(y_i32[m, n]) * x_scale[m] * w_scale[n or 0] + bias[n])`.
+pub fn dequant_i32_to_bf16(
+    y_i32: &Tensor,
+    x_scale: &Tensor,
+    w_scale: &Tensor,
+    bias: Option<&Tensor>,
+) -> Result<Tensor> {
+    if y_i32.dtype() != DType::I32 {
+        inference_tensor::bail!("dequant_i32_to_bf16 expects I32, got {:?}", y_i32.dtype());
+    }
+    let (rows, cols) = y_i32.dims2()?;
+    let y_i32 = y_i32.contiguous()?;
+    let x_scale = x_scale.contiguous()?;
+    let w_scale = w_scale.contiguous()?;
+    let bias_c = bias
+        .map(|b| b.to_dtype(DType::BF16)?.contiguous())
+        .transpose()?;
+    let per_row_w = match w_scale.elem_count() {
+        1 => 0i32,
+        n if n == cols => 1i32,
+        n => inference_tensor::bail!(
+            "dequant_i32_to_bf16 w_scale elem_count {n} must be 1 or cols ({cols})"
+        ),
+    };
+    let (ri, ci) = (i32_of(rows)?, i32_of(cols)?);
+    launch(
+        &[
+            Some(&y_i32),
+            Some(&x_scale),
+            Some(&w_scale),
+            bias_c.as_ref(),
+        ],
+        Shape::from_dims(&[rows, cols]),
+        |p, out, stream| unsafe {
+            super::ffi::dit_dequant_i32_to_bf16(
+                p[0], p[1], p[2], p[3], out, ri, ci, per_row_w, stream,
+            )
+        },
+        "dit dequant i32 bf16",
     )
 }
 

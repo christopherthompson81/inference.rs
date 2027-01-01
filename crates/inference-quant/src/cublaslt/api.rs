@@ -580,3 +580,177 @@ pub fn fused_batch_matmul(
         a.apply_op2(b, op)
     }
 }
+
+/// Native INT8 Tensor Core GEMM (`CUDA_R_8I × CUDA_R_8I -> CUDA_R_32I`) via cuBLASLt.
+///
+/// Computes row-major `x_q [M, K] @ w_q [N, K]^T -> y_i32 [M, N]` where both inputs are stored
+/// as raw two's-complement signed `int8_t` bytes inside `DType::U8` CUDA tensors.
+/// Requires `K % 4 == 0` and `N % 4 == 0`.
+pub fn int8_matmul_i32(x_q: &Tensor, w_q: &Tensor) -> Result<Tensor> {
+    use inference_tensor::cuda::cudarc::cublaslt::{result, sys};
+    use inference_tensor::cuda::cudarc::driver::DevicePtrMut;
+    use inference_tensor::cuda_backend::{CudaStorage, CudaStorageSlice};
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::sync::{LazyLock, Mutex};
+
+    static HANDLES: LazyLock<Mutex<HashMap<inference_tensor::DeviceLocation, Arc<CudaBlasLT>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    if x_q.dtype() != DType::U8 || w_q.dtype() != DType::U8 {
+        inference_tensor::bail!(
+            "int8_matmul_i32 expects U8 (raw i8) inputs, got {:?} and {:?}",
+            x_q.dtype(),
+            w_q.dtype()
+        );
+    }
+    let (m, k) = x_q.dims2()?;
+    let (n, wk) = w_q.dims2()?;
+    if k != wk {
+        inference_tensor::bail!("int8_matmul_i32 k mismatch: {k} vs {wk}");
+    }
+    if !k.is_multiple_of(4) || !n.is_multiple_of(4) {
+        inference_tensor::bail!("int8_matmul_i32 requires K ({k}) and N ({n}) divisible by 4");
+    }
+
+    let x_q = x_q.contiguous()?;
+    let w_q = w_q.contiguous()?;
+    let (xs, xl) = x_q.storage_and_layout();
+    let (ws, wl) = w_q.storage_and_layout();
+    let (Storage::Cuda(xc), Storage::Cuda(wc)) = (&*xs, &*ws) else {
+        inference_tensor::bail!("int8_matmul_i32 requires CUDA tensors");
+    };
+    let dev = xc.device();
+    let loc = x_q.device().location();
+    let blas = {
+        let mut map = HANDLES.lock().unwrap();
+        if let Some(h) = map.get(&loc) {
+            h.clone()
+        } else {
+            let h = Arc::new(
+                CudaBlasLT::new(dev)
+                    .map_err(|e| inference_tensor::Error::Msg(format!("cublasLt init: {e:?}")))?,
+            );
+            map.insert(loc, h.clone());
+            h
+        }
+    };
+
+    let stream = dev.cuda_stream();
+    let x_slice = xc.as_cuda_slice::<u8>()?.slice(xl.start_offset()..);
+    let w_slice = wc.as_cuda_slice::<u8>()?.slice(wl.start_offset()..);
+    let mut out_buf = unsafe { dev.alloc::<i32>(m * n)? };
+
+    let (x_ptr, _xg) = x_slice.device_ptr(&stream);
+    let (w_ptr, _wg) = w_slice.device_ptr(&stream);
+    let (out_ptr, _og) = out_buf.device_ptr_mut(&stream);
+    let (ws_ptr, _wsg) = blas.workspace().buffer.device_ptr(&stream);
+    let ws_size = blas.workspace().size;
+
+    // Row-major y[M, N] = x[M, K] @ w[N, K]^T
+    // <-> Col-major y^T[N, M] = (w^T[K, N])^T @ x^T[K, M]
+    unsafe {
+        let desc = result::create_matmul_desc(
+            sys::cublasComputeType_t::CUBLAS_COMPUTE_32I,
+            sys::cudaDataType_t::CUDA_R_32I,
+        )
+        .map_err(|e| inference_tensor::Error::Msg(format!("cublasLt desc: {e:?}")))?;
+        let op_t: i32 = 1;
+        let op_n: i32 = 0;
+        result::set_matmul_desc_attribute(
+            desc,
+            sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+            (&op_t as *const i32) as *const c_void,
+            std::mem::size_of::<i32>(),
+        )
+        .map_err(|e| inference_tensor::Error::Msg(format!("cublasLt transa: {e:?}")))?;
+        result::set_matmul_desc_attribute(
+            desc,
+            sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSB,
+            (&op_n as *const i32) as *const c_void,
+            std::mem::size_of::<i32>(),
+        )
+        .map_err(|e| inference_tensor::Error::Msg(format!("cublasLt transb: {e:?}")))?;
+
+        let layout_a = result::create_matrix_layout(
+            sys::cudaDataType_t::CUDA_R_8I,
+            k as u64,
+            n as u64,
+            k as i64,
+        )
+        .map_err(|e| inference_tensor::Error::Msg(format!("cublasLt layout_a: {e:?}")))?;
+        let layout_b = result::create_matrix_layout(
+            sys::cudaDataType_t::CUDA_R_8I,
+            k as u64,
+            m as u64,
+            k as i64,
+        )
+        .map_err(|e| inference_tensor::Error::Msg(format!("cublasLt layout_b: {e:?}")))?;
+        let layout_c = result::create_matrix_layout(
+            sys::cudaDataType_t::CUDA_R_32I,
+            n as u64,
+            m as u64,
+            n as i64,
+        )
+        .map_err(|e| inference_tensor::Error::Msg(format!("cublasLt layout_c: {e:?}")))?;
+
+        let pref = result::create_matmul_pref()
+            .map_err(|e| inference_tensor::Error::Msg(format!("cublasLt pref: {e:?}")))?;
+        result::set_matmul_pref_attribute(
+            pref,
+            sys::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+            (&ws_size as *const usize) as *const c_void,
+            std::mem::size_of::<usize>(),
+        )
+        .map_err(|e| inference_tensor::Error::Msg(format!("cublasLt pref ws: {e:?}")))?;
+
+        let heur = result::get_matmul_algo_heuristic(
+            *blas.handle(),
+            desc,
+            layout_a,
+            layout_b,
+            layout_c,
+            layout_c,
+            pref,
+        )
+        .map_err(|e| inference_tensor::Error::Msg(format!("cublasLt heuristic: {e:?}")))?;
+
+        let alpha: i32 = 1;
+        let beta: i32 = 0;
+        let status = result::matmul(
+            *blas.handle(),
+            desc,
+            (&alpha as *const i32) as *const c_void,
+            (&beta as *const i32) as *const c_void,
+            w_ptr as *const c_void,
+            layout_a,
+            x_ptr as *const c_void,
+            layout_b,
+            out_ptr as *const c_void,
+            layout_c,
+            out_ptr as *mut c_void,
+            layout_c,
+            &heur.algo,
+            ws_ptr as *mut c_void,
+            ws_size,
+            stream.cu_stream() as sys::cudaStream_t,
+        );
+
+        let _ = result::destroy_matmul_pref(pref);
+        let _ = result::destroy_matrix_layout(layout_a);
+        let _ = result::destroy_matrix_layout(layout_b);
+        let _ = result::destroy_matrix_layout(layout_c);
+        let _ = result::destroy_matmul_desc(desc);
+
+        status.map_err(|e| inference_tensor::Error::Msg(format!("cublasLt i8 matmul: {e:?}")))?;
+    }
+    drop(_og);
+
+    Ok(Tensor::from((
+        Storage::Cuda(CudaStorage {
+            slice: CudaStorageSlice::I32(out_buf),
+            device: dev.clone(),
+        }),
+        Shape::from_dims(&[m, n]),
+    )))
+}

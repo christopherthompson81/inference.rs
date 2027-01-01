@@ -74,7 +74,7 @@ mod matmul;
 mod tests;
 
 #[cfg(feature = "cuda")]
-pub use api::{CublasLt, fused_batch_matmul, fused_batch_matmul_f8};
+pub use api::{CublasLt, fused_batch_matmul, fused_batch_matmul_f8, int8_matmul_i32};
 
 pub fn maybe_init_cublas_lt_wrapper(device: Device) {
     #[cfg(feature = "cuda")]

@@ -800,6 +800,25 @@ inference_tensor::kernel_library! {
             per_row_scale: i32,
             stream: i64,
         ) -> i32;
+        pub fn dit_quant_bf16_to_int8_rowwise(
+            x: *const c_void,
+            out_q: *mut c_void,
+            out_scale: *mut c_void,
+            rows: i32,
+            cols: i32,
+            stream: i64,
+        ) -> i32;
+        pub fn dit_dequant_i32_to_bf16(
+            y_i32: *const c_void,
+            x_scale: *const c_void,
+            w_scale: *const c_void,
+            bias: *const c_void,
+            out: *mut c_void,
+            rows: i32,
+            cols: i32,
+            per_row_w_scale: i32,
+            stream: i64,
+        ) -> i32;
         pub fn adain_act_f32(
             xs: *const c_void,
             h: *const c_void,

@@ -176,3 +176,78 @@ extern "C" int dit_dequant_int8_bf16(const void *w, const void *scale, void *out
   }
   return static_cast<int>(cudaGetLastError());
 }
+
+__device__ __forceinline__ float dit_block_max(float value, float *scratch) {
+  for (int offset = kDitWarp / 2; offset > 0; offset /= 2)
+    value = fmaxf(value, __shfl_xor_sync(0xffffffff, value, offset));
+  const int warp = threadIdx.x / kDitWarp, lane = threadIdx.x % kDitWarp;
+  if (lane == 0)
+    scratch[warp] = value;
+  __syncthreads();
+  value = lane < blockDim.x / kDitWarp ? scratch[lane] : 0.f;
+  for (int offset = kDitWarp / 2; offset > 0; offset /= 2)
+    value = fmaxf(value, __shfl_xor_sync(0xffffffff, value, offset));
+  __syncthreads();
+  return value;
+}
+
+// One block per row: quantizes BF16 [rows, cols] -> signed int8 [rows, cols] + per-row f32 scale [rows].
+__global__ void dit_quant_bf16_to_int8_rowwise_kernel(const __nv_bfloat16 *__restrict__ x,
+                                                      int8_t *__restrict__ out_q,
+                                                      float *__restrict__ out_scale, int cols) {
+  __shared__ float scratch[kDitWarp];
+  const int row = blockIdx.x;
+  const int64_t base = static_cast<int64_t>(row) * cols;
+  const __nv_bfloat16 *xr = x + base;
+  float amax = 0.f;
+  for (int i = threadIdx.x; i < cols; i += blockDim.x)
+    amax = fmaxf(amax, fabsf(__bfloat162float(xr[i])));
+  amax = dit_block_max(amax, scratch);
+  const float scale = fmaxf(amax / 127.f, 1e-12f);
+  const float inv_scale = 1.f / scale;
+  if (threadIdx.x == 0)
+    out_scale[row] = scale;
+  int8_t *qr = out_q + base;
+  for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+    const float v = rintf(__bfloat162float(xr[i]) * inv_scale);
+    const int qi = max(-127, min(127, static_cast<int>(v)));
+    qr[i] = static_cast<int8_t>(qi);
+  }
+}
+
+// Fused W8A8 epilogue: bf16(float(y_i32[m, n]) * x_scale[m] * w_scale[per_row ? n : 0] + bias[n]).
+__global__ void dit_dequant_i32_to_bf16_kernel(const int32_t *__restrict__ y_i32,
+                                               const float *__restrict__ x_scale,
+                                               const float *__restrict__ w_scale,
+                                               const __nv_bfloat16 *__restrict__ bias,
+                                               __nv_bfloat16 *__restrict__ out, int64_t total, int cols,
+                                               int per_row_w_scale) {
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+       idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const int64_t row = idx / cols;
+    const int col = static_cast<int>(idx % cols);
+    const float ws = per_row_w_scale ? w_scale[col] : w_scale[0];
+    float v = static_cast<float>(y_i32[idx]) * (x_scale[row] * ws);
+    if (bias != nullptr)
+      v += __bfloat162float(bias[col]);
+    out[idx] = __float2bfloat16(v);
+  }
+}
+
+extern "C" int dit_quant_bf16_to_int8_rowwise(const void *x, void *out_q, void *out_scale, int rows, int cols,
+                                              int64_t stream) {
+  dit_quant_bf16_to_int8_rowwise_kernel<<<rows, kDitThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const __nv_bfloat16 *>(x), static_cast<int8_t *>(out_q), static_cast<float *>(out_scale), cols);
+  return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int dit_dequant_i32_to_bf16(const void *y_i32, const void *x_scale, const void *w_scale, const void *bias,
+                                       void *out, int rows, int cols, int per_row_w_scale, int64_t stream) {
+  constexpr int64_t kMaxBlocks = 8192;
+  const int64_t total = static_cast<int64_t>(rows) * cols;
+  const int64_t blocks = std::min<int64_t>((total + kDitThreads - 1) / kDitThreads, kMaxBlocks);
+  dit_dequant_i32_to_bf16_kernel<<<static_cast<int>(blocks), kDitThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const int32_t *>(y_i32), static_cast<const float *>(x_scale), static_cast<const float *>(w_scale),
+      static_cast<const __nv_bfloat16 *>(bias), static_cast<__nv_bfloat16 *>(out), total, cols, per_row_w_scale);
+  return static_cast<int>(cudaGetLastError());
+}
