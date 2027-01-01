@@ -12,6 +12,7 @@
   import SpeechView from "./lib/views/SpeechView.svelte";
   import MusicView from "./lib/views/MusicView.svelte";
   import ImagesView from "./lib/views/ImagesView.svelte";
+  import VideoView from "./lib/views/VideoView.svelte";
   import DocumentsView from "./lib/views/DocumentsView.svelte";
   import DecisionsView from "./lib/views/DecisionsView.svelte";
   import SearchView from "./lib/views/SearchView.svelte";
@@ -33,6 +34,7 @@
     { id: "speech", label: "Text to speech" },
     { id: "music", label: "Music" },
     { id: "images", label: "Images" },
+    { id: "video", label: "Video" },
     { id: "documents", label: "Documents" },
     { id: "decisions", label: "Decisions" },
     { id: "search", label: "Search" },
@@ -206,6 +208,8 @@
         <MusicView />
       {:else if tab === "images"}
         <ImagesView />
+      {:else if tab === "video"}
+        <VideoView />
       {:else if tab === "documents"}
         <DocumentsView />
       {:else if tab === "decisions"}

@@ -723,11 +723,160 @@ impl Embeddings1DConnector {
     }
 }
 
-/// Bundled LTX-2.5 text encoder + feature extractor + video/audio 1D connectors.
+/// Loads an embedded `tokenizer_json` U8 tensor from a bundled LTX-2.5 text encoder safetensors.
+pub fn load_embedded_tokenizer(path: &Path) -> Result<Option<tokenizers::Tokenizer>> {
+    let Some(bytes) = crate::ltx2::read_safetensors_tensor_bytes(path, "tokenizer_json")? else {
+        return Ok(None);
+    };
+    let tok = tokenizers::Tokenizer::from_bytes(&bytes)
+        .map_err(|e| inference_tensor::Error::Msg(format!("embedded tokenizer_json: {e}")))?;
+    Ok(Some(tok))
+}
+
+fn connector_configs_from_meta(transformer_meta: &Value) -> (ConnectorConfig, ConnectorConfig) {
+    let t = transformer_meta
+        .get("transformer")
+        .unwrap_or(transformer_meta);
+    let get_u = |k: &str, d: usize| t.get(k).and_then(|v| v.as_u64()).map_or(d, |x| x as usize);
+    let get_b = |k: &str, d: bool| t.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+    let rope_type = t
+        .get("rope_type")
+        .and_then(|v| v.as_str())
+        .map_or(LtxRopeType::Split, LtxRopeType::from_str_name);
+    let double_rope = t.get("frequencies_precision").and_then(|v| v.as_str()) == Some("float64");
+    let pe_max_pos: Vec<usize> = t
+        .get("connector_positional_embedding_max_pos")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_u64().map(|u| u as usize))
+                .collect()
+        })
+        .filter(|v: &Vec<usize>| !v.is_empty())
+        .unwrap_or_else(|| vec![1]);
+    let v_conn_cfg = ConnectorConfig {
+        num_attention_heads: get_u("connector_num_attention_heads", 32),
+        attention_head_dim: get_u("connector_attention_head_dim", 128),
+        num_layers: get_u("connector_num_layers", 8),
+        positional_embedding_theta: 10000.0,
+        positional_embedding_max_pos: pe_max_pos.clone(),
+        num_learnable_registers: Some(128),
+        rope_type,
+        double_precision_rope: double_rope,
+        apply_gated_attention: get_b("connector_apply_gated_attention", false),
+        ff_bias: get_b("connector_ff_bias", true),
+    };
+    let a_conn_cfg = ConnectorConfig {
+        num_attention_heads: get_u(
+            "audio_connector_num_attention_heads",
+            v_conn_cfg.num_attention_heads,
+        ),
+        attention_head_dim: get_u(
+            "audio_connector_attention_head_dim",
+            v_conn_cfg.attention_head_dim,
+        ),
+        num_layers: get_u("audio_connector_num_layers", v_conn_cfg.num_layers),
+        positional_embedding_theta: 10000.0,
+        positional_embedding_max_pos: pe_max_pos,
+        num_learnable_registers: Some(128),
+        rope_type,
+        double_precision_rope: double_rope,
+        apply_gated_attention: get_b("connector_apply_gated_attention", false),
+        ff_bias: get_b("connector_ff_bias", true),
+    };
+    (v_conn_cfg, a_conn_cfg)
+}
+
+/// Separate 1D video/audio connectors (in LTX-2.5 these live inside the transformer safetensors).
+pub struct Ltx2Connectors {
+    pub video_connector: Embeddings1DConnector,
+    pub audio_connector: Option<Embeddings1DConnector>,
+}
+
+impl Ltx2Connectors {
+    pub fn load_safetensors(
+        path: &Path,
+        transformer_meta: &Value,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Self> {
+        let vb = crate::ltx2::open_safetensors(path, dtype, device)?;
+        Self::load(transformer_meta, vb)
+    }
+
+    pub fn load(transformer_meta: &Value, vb: ShardedVarBuilder) -> Result<Self> {
+        let (v_conn_cfg, a_conn_cfg) = connector_configs_from_meta(transformer_meta);
+        let v_conn_vb = if vb.contains_tensor(
+            "model.diffusion_model.video_embeddings_connector.transformer_1d_blocks.0.attn1.to_q.weight",
+        ) {
+            vb.pp("model")
+                .pp("diffusion_model")
+                .pp("video_embeddings_connector")
+        } else if vb.contains_tensor(
+            "video_embeddings_connector.transformer_1d_blocks.0.attn1.to_q.weight",
+        ) {
+            vb.pp("video_embeddings_connector")
+        } else {
+            vb.pp("video_connector")
+        };
+        let video_connector = Embeddings1DConnector::load(&v_conn_cfg, v_conn_vb)?;
+
+        let audio_connector = if vb.contains_tensor(
+            "model.diffusion_model.audio_embeddings_connector.transformer_1d_blocks.0.attn1.to_q.weight",
+        ) {
+            Some(Embeddings1DConnector::load(
+                &a_conn_cfg,
+                vb.pp("model")
+                    .pp("diffusion_model")
+                    .pp("audio_embeddings_connector"),
+            )?)
+        } else if vb.contains_tensor(
+            "audio_embeddings_connector.transformer_1d_blocks.0.attn1.to_q.weight",
+        ) {
+            Some(Embeddings1DConnector::load(
+                &a_conn_cfg,
+                vb.pp("audio_embeddings_connector"),
+            )?)
+        } else if vb.contains_tensor("audio_connector.transformer_1d_blocks.0.attn1.to_q.weight") {
+            Some(Embeddings1DConnector::load(
+                &a_conn_cfg,
+                vb.pp("audio_connector"),
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            video_connector,
+            audio_connector,
+        })
+    }
+
+    pub fn forward(
+        &self,
+        video_features: &Tensor,
+        audio_features: Option<&Tensor>,
+        attention_mask: &Tensor,
+    ) -> Result<Ltx2TextEncoding> {
+        let (video_context, out_mask) = self
+            .video_connector
+            .forward(video_features, attention_mask)?;
+        let audio_context = match (&self.audio_connector, audio_features) {
+            (Some(ac), Some(af)) => Some(ac.forward(af, attention_mask)?.0),
+            _ => None,
+        };
+        Ok(Ltx2TextEncoding {
+            video_context,
+            audio_context,
+            attention_mask: out_mask,
+        })
+    }
+}
+
+/// Bundled LTX-2.5 text encoder + feature extractor + optional video/audio 1D connectors.
 pub struct Ltx2TextEncoder {
     pub gemma: Ltx2GemmaEncoder,
     pub feature_extractor: FeatureExtractor,
-    pub video_connector: Embeddings1DConnector,
+    pub video_connector: Option<Embeddings1DConnector>,
     pub audio_connector: Option<Embeddings1DConnector>,
     pub max_length: usize,
 }
@@ -740,7 +889,7 @@ pub struct Ltx2TextEncoding {
 }
 
 impl Ltx2TextEncoder {
-    /// Loads the bundled LTX-2.5 Gemma 4 + connector safetensors file.
+    /// Loads the bundled LTX-2.5 Gemma 4 + projection safetensors file.
     pub fn load_safetensors(
         path: &Path,
         transformer_meta: &Value,
@@ -761,58 +910,7 @@ impl Ltx2TextEncoder {
         vb: ShardedVarBuilder,
     ) -> Result<Self> {
         let gemma = Ltx2GemmaEncoder::load(gemma_cfg, isq, vb.clone())?;
-        let t = transformer_meta
-            .get("transformer")
-            .unwrap_or(transformer_meta);
-        let get_u = |k: &str, d: usize| t.get(k).and_then(|v| v.as_u64()).map_or(d, |x| x as usize);
-        let get_b = |k: &str, d: bool| t.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
-        let rope_type = t
-            .get("rope_type")
-            .and_then(|v| v.as_str())
-            .map_or(LtxRopeType::Split, LtxRopeType::from_str_name);
-        let double_rope =
-            t.get("frequencies_precision").and_then(|v| v.as_str()) == Some("float64");
-        let pe_max_pos: Vec<usize> = t
-            .get("connector_positional_embedding_max_pos")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_u64().map(|u| u as usize))
-                    .collect()
-            })
-            .filter(|v: &Vec<usize>| !v.is_empty())
-            .unwrap_or_else(|| vec![1]);
-
-        let v_conn_cfg = ConnectorConfig {
-            num_attention_heads: get_u("connector_num_attention_heads", 30),
-            attention_head_dim: get_u("connector_attention_head_dim", 128),
-            num_layers: get_u("connector_num_layers", 2),
-            positional_embedding_theta: 10000.0,
-            positional_embedding_max_pos: pe_max_pos.clone(),
-            num_learnable_registers: Some(128),
-            rope_type,
-            double_precision_rope: double_rope,
-            apply_gated_attention: get_b("connector_apply_gated_attention", false),
-            ff_bias: get_b("connector_ff_bias", true),
-        };
-        let a_conn_cfg = ConnectorConfig {
-            num_attention_heads: get_u(
-                "audio_connector_num_attention_heads",
-                v_conn_cfg.num_attention_heads,
-            ),
-            attention_head_dim: get_u(
-                "audio_connector_attention_head_dim",
-                v_conn_cfg.attention_head_dim,
-            ),
-            num_layers: get_u("audio_connector_num_layers", v_conn_cfg.num_layers),
-            positional_embedding_theta: 10000.0,
-            positional_embedding_max_pos: pe_max_pos,
-            num_learnable_registers: Some(128),
-            rope_type,
-            double_precision_rope: double_rope,
-            apply_gated_attention: get_b("connector_apply_gated_attention", false),
-            ff_bias: get_b("connector_ff_bias", true),
-        };
+        let (v_conn_cfg, a_conn_cfg) = connector_configs_from_meta(transformer_meta);
 
         let flat_dim = gemma_cfg.hidden_size * (gemma_cfg.num_hidden_layers + 1);
         let fe_vb = if vb.contains_tensor("text_embedding_projection.video_aggregate_embed.weight")
@@ -869,26 +967,17 @@ impl Ltx2TextEncoder {
             }
         };
 
-        let v_conn_vb = if vb.contains_tensor("model.diffusion_model.video_embeddings_connector.transformer_1d_blocks.0.attn1.to_q.weight") {
-            vb.pp("model").pp("diffusion_model").pp("video_embeddings_connector")
-        } else if vb.contains_tensor("video_embeddings_connector.transformer_1d_blocks.0.attn1.to_q.weight") {
-            vb.pp("video_embeddings_connector")
-        } else {
-            vb.pp("video_connector")
-        };
-        let video_connector = Embeddings1DConnector::load(&v_conn_cfg, v_conn_vb)?;
+        let has_local_connectors = vb.contains_tensor(
+            "model.diffusion_model.video_embeddings_connector.transformer_1d_blocks.0.attn1.to_q.weight",
+        ) || vb.contains_tensor(
+            "video_embeddings_connector.transformer_1d_blocks.0.attn1.to_q.weight",
+        ) || vb.contains_tensor("video_connector.transformer_1d_blocks.0.attn1.to_q.weight");
 
-        let audio_connector = if vb.contains_tensor("model.diffusion_model.audio_embeddings_connector.transformer_1d_blocks.0.attn1.to_q.weight") {
-            Some(Embeddings1DConnector::load(
-                &a_conn_cfg,
-                vb.pp("model").pp("diffusion_model").pp("audio_embeddings_connector"),
-            )?)
-        } else if vb.contains_tensor("audio_embeddings_connector.transformer_1d_blocks.0.attn1.to_q.weight") {
-            Some(Embeddings1DConnector::load(&a_conn_cfg, vb.pp("audio_embeddings_connector"))?)
-        } else if vb.contains_tensor("audio_connector.transformer_1d_blocks.0.attn1.to_q.weight") {
-            Some(Embeddings1DConnector::load(&a_conn_cfg, vb.pp("audio_connector"))?)
+        let (video_connector, audio_connector) = if has_local_connectors {
+            let c = Ltx2Connectors::load(transformer_meta, vb)?;
+            (Some(c.video_connector), c.audio_connector)
         } else {
-            None
+            (None, None)
         };
 
         Ok(Self {
@@ -910,7 +999,14 @@ impl Ltx2TextEncoder {
             .gemma
             .forward_hidden_states(input_ids, attention_mask)?;
         let (v_feat, a_feat) = self.feature_extractor.forward(&hidden, attention_mask)?;
-        let (video_context, out_mask) = self.video_connector.forward(&v_feat, attention_mask)?;
+        let Some(vc) = &self.video_connector else {
+            return Ok(Ltx2TextEncoding {
+                video_context: v_feat,
+                audio_context: a_feat,
+                attention_mask: attention_mask.to_dtype(DType::F32)?,
+            });
+        };
+        let (video_context, out_mask) = vc.forward(&v_feat, attention_mask)?;
         let audio_context = match (&self.audio_connector, a_feat) {
             (Some(ac), Some(af)) => Some(ac.forward(&af, attention_mask)?.0),
             _ => None,

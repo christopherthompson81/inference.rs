@@ -169,7 +169,7 @@
 
   async function refresh() {
     try {
-      jobs = await listJobs();
+      jobs = (await listJobs()).filter((job) => job.kind !== "video");
       // a job whose stream dropped catches up from the list
       if (selected && !isFinished(selected.status) && !unfollow) {
         const fresh = jobs.find((job) => job.id === selected?.id);

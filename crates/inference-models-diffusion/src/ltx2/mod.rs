@@ -49,6 +49,41 @@ pub fn read_safetensors_metadata(path: &Path) -> Result<HashMap<String, String>>
     Ok(out)
 }
 
+/// Reads raw bytes of a single tensor (such as embedded `tokenizer_json`) from a `.safetensors` file.
+pub fn read_safetensors_tensor_bytes(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let mut file = File::open(path).map_err(inference_tensor::Error::wrap)?;
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)
+        .map_err(inference_tensor::Error::wrap)?;
+    let header_len = u64::from_le_bytes(len_buf) as usize;
+    if header_len > 64 * 1024 * 1024 {
+        inference_tensor::bail!("safetensors header too large: {header_len}");
+    }
+    let mut header_bytes = vec![0u8; header_len];
+    file.read_exact(&mut header_bytes)
+        .map_err(inference_tensor::Error::wrap)?;
+    let header: Value =
+        serde_json::from_slice(&header_bytes).map_err(inference_tensor::Error::wrap)?;
+    let Some(entry) = header.get(name) else {
+        return Ok(None);
+    };
+    let Some(offsets) = entry.get("data_offsets").and_then(|v| v.as_array()) else {
+        return Ok(None);
+    };
+    let start = offsets.first().and_then(|v| v.as_u64()).unwrap_or(0);
+    let end = offsets.get(1).and_then(|v| v.as_u64()).unwrap_or(0);
+    if end < start {
+        return Ok(None);
+    }
+    let n = (end - start) as usize;
+    file.seek(SeekFrom::Start(8 + header_len as u64 + start))
+        .map_err(inference_tensor::Error::wrap)?;
+    let mut out = vec![0u8; n];
+    file.read_exact(&mut out)
+        .map_err(inference_tensor::Error::wrap)?;
+    Ok(Some(out))
+}
+
 /// Opens a single `.safetensors` file as a `ShardedVarBuilder`.
 pub fn open_safetensors(path: &Path, dtype: DType, device: &Device) -> Result<ShardedVarBuilder> {
     unsafe {
@@ -62,10 +97,10 @@ pub fn open_safetensors(path: &Path, dtype: DType, device: &Device) -> Result<Sh
     }
 }
 
-/// Parses the embedded `"config"` JSON object from safetensors metadata, if present.
+/// Parses the embedded `"config"` (or `"gemma_config"`) JSON object from safetensors metadata.
 pub fn read_safetensors_config(path: &Path) -> Result<Value> {
     let meta = read_safetensors_metadata(path)?;
-    match meta.get("config") {
+    match meta.get("config").or_else(|| meta.get("gemma_config")) {
         Some(raw) => serde_json::from_str(raw).map_err(inference_tensor::Error::wrap),
         None => Ok(Value::Object(Default::default())),
     }
@@ -109,9 +144,9 @@ impl RmsNormWeight {
 #[derive(Clone, Debug)]
 pub enum LtxLinear {
     Dense(Linear),
-    /// Per-tensor or per-row INT8 weight with float scale (ComfyUI int8-convrot checkpoints).
+    /// Per-tensor or per-row INT8 weight stored shifted (+128) as U8 in VRAM (1 byte/weight).
     Int8Scaled {
-        weight_i8: Tensor,
+        weight_u8: Tensor,
         scale: Tensor,
         bias: Option<Tensor>,
         act_dtype: DType,
@@ -160,12 +195,12 @@ impl LtxLinear {
             } else {
                 vb.get_with_hints_dtype((), "weight_scale", Default::default(), DType::F32)?
             };
-            let weight = weight_raw.broadcast_mul(&scale)?.to_dtype(act_dtype)?;
             if let Some(isq_ty) = isq
                 && in_dim >= 32
                 && out_dim >= 32
                 && in_dim.is_multiple_of(32)
             {
+                let weight = weight_raw.broadcast_mul(&scale)?.to_dtype(act_dtype)?;
                 let linear = Linear::new(weight, bias_t);
                 let unquant: Arc<dyn QuantMethod> =
                     Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(linear))?);
@@ -181,7 +216,14 @@ impl LtxLinear {
                     act_dtype,
                 });
             }
-            return Ok(Self::Dense(Linear::new(weight, bias_t)));
+            // Shift signed [-128, 127] to U8 [0, 255] so VRAM stays at 1 byte/weight.
+            let weight_u8 = (weight_raw + 128.0)?.to_dtype(DType::U8)?;
+            return Ok(Self::Int8Scaled {
+                weight_u8,
+                scale,
+                bias: bias_t,
+                act_dtype,
+            });
         }
 
         let weight = vb.get((out_dim, in_dim), "weight")?;
@@ -221,14 +263,13 @@ impl LtxLinear {
                 l.forward(&x)
             }
             Self::Int8Scaled {
-                weight_i8,
+                weight_u8,
                 scale,
                 bias,
                 act_dtype,
             } => {
                 // Dequantize per-layer on demand so peak VRAM stays at 1 byte/weight.
-                let w = weight_i8
-                    .to_dtype(DType::F32)?
+                let w = (weight_u8.to_dtype(DType::F32)? - 128.0)?
                     .broadcast_mul(scale)?
                     .to_dtype(*act_dtype)?;
                 let x = if xs.dtype() == *act_dtype {
@@ -267,7 +308,7 @@ impl LtxLinear {
     pub fn out_features(&self) -> Result<usize> {
         match self {
             Self::Dense(l) => l.weight().dim(0),
-            Self::Int8Scaled { weight_i8, .. } => weight_i8.dim(0),
+            Self::Int8Scaled { weight_u8, .. } => weight_u8.dim(0),
             Self::Isq { .. } => Ok(0),
         }
     }
