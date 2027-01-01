@@ -37,9 +37,11 @@ unsafe impl Sync for CudaBlasLT {}
 impl CudaBlasLT {
     /// Creates a new cublasLt handle.
     pub fn new(dev: &inference_tensor::CudaDevice) -> Result<Self, CublasError> {
+        // Allocate workspace first so `dev`'s CUDA context is bound to the current thread
+        // before `cublasLtCreate` (critical on multi-GPU hosts).
+        let workspace = Workspace::new(dev).unwrap();
         let stream = dev.cuda_stream();
         let handle = result::create_handle()?;
-        let workspace = Workspace::new(dev).unwrap();
 
         Ok(Self {
             handle,

@@ -109,12 +109,17 @@ pub trait DiffusionModelLoader: Send + Sync {
         Ok(None)
     }
     fn force_cpu_vb(&self) -> Vec<bool>;
+    /// Whether this diffusion loader supports in-situ quantization (`--quant` / `--isq`).
+    fn supports_isq(&self) -> bool {
+        false
+    }
     /// Target device for each weight group. Defaults to `Device::Cpu` where `force_cpu_vb()` is true,
     /// otherwise `primary`.
     fn vb_devices(
         &self,
         primary: &inference_tensor::Device,
         _available_devices: &[inference_tensor::Device],
+        _in_situ_quant: Option<inference_quant::IsqType>,
     ) -> Vec<inference_tensor::Device> {
         self.force_cpu_vb()
             .into_iter()
@@ -139,6 +144,7 @@ pub struct DiffusionLoad {
     pub shapes: Vec<Option<HashMap<String, Vec<usize>>>>,
     pub text_encoders: LocalTextEncoders,
     pub metadata: NormalLoadingMetadata,
+    pub in_situ_quant: Option<inference_quant::IsqType>,
     pub silent: bool,
 }
 
@@ -452,6 +458,7 @@ impl DiffusionModelLoader for FluxLoader {
             text_encoders,
             metadata: normal_loading_metadata,
             silent,
+            ..
         } = inputs;
         let vae_vb = vbs.remove(1);
         let flux_vb = vbs.remove(0);
@@ -744,7 +751,15 @@ impl DiffusionModelLoader for Ideogram46Loader {
             let (dit, vae, te) = self.comfy_files();
             let dit_path = model_id.join(dit);
             let vae_path = model_id.join(vae);
-            let te_path = model_id.join(te);
+            let mut te_path = model_id.join(te);
+            // Allow pairing a local BF16 DiT (e.g. for FP8/MXFP4 ISQ) with an existing INT8-convrot
+            // text encoder without requiring the 17.5 GB BF16 text encoder download.
+            if !self.int8 && !te_path.is_file() {
+                let int8_te = model_id.join(IDEOGRAM46_COMFY_TE_INT8);
+                if int8_te.is_file() {
+                    te_path = int8_te;
+                }
+            }
             for p in [&dit_path, &vae_path, &te_path] {
                 if !p.is_file() {
                     anyhow::bail!("Missing Ideogram 4.6 ComfyUI file `{}`", p.display());
@@ -780,24 +795,67 @@ impl DiffusionModelLoader for Ideogram46Loader {
         vec![false, false, true]
     }
 
+    fn supports_isq(&self) -> bool {
+        true
+    }
+
     fn vb_devices(
         &self,
         primary: &inference_tensor::Device,
         available_devices: &[inference_tensor::Device],
+        in_situ_quant: Option<inference_quant::IsqType>,
     ) -> Vec<inference_tensor::Device> {
-        let te_dev = if !primary.is_cpu()
-            && let Some(secondary) = available_devices.iter().find(|d| !d.same_device(primary))
-        {
-            tracing::info!(
-                "Ideogram 4.6: placing Qwen3-VL text encoder on secondary device ({:?}) and DiT + VAE on primary ({:?})",
-                secondary.location(),
-                primary.location()
-            );
-            secondary.clone()
+        if primary.is_cpu() {
+            return vec![
+                inference_tensor::Device::Cpu,
+                inference_tensor::Device::Cpu,
+                inference_tensor::Device::Cpu,
+            ];
+        }
+        // On 2+ GPU setups, place FP8 / MXFP4 DiT on the highest compute-capability GPU
+        // (e.g. sm_120 Blackwell over sm_86 Ampere) and Qwen3-VL on the other GPU.
+        // For INT8-convrot / BF16, keep DiT on `primary` (e.g. sm_86 full-rate IMMA) and TE on secondary.
+        let prefers_fp8_fp4_gpu = matches!(
+            in_situ_quant,
+            Some(inference_quant::IsqType::F8E4M3 | inference_quant::IsqType::MXFP4)
+        );
+        #[cfg(feature = "cuda")]
+        let (dit_dev, te_dev) = if available_devices.len() >= 2 && prefers_fp8_fp4_gpu {
+            let mut ranked: Vec<(usize, &inference_tensor::Device)> = available_devices
+                .iter()
+                .map(|d| {
+                    let cc = match d {
+                        inference_tensor::Device::Cuda(c) => c.compute_cap(),
+                        _ => 0,
+                    };
+                    (cc, d)
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.0.cmp(&a.0));
+            (ranked[0].1.clone(), ranked[1].1.clone())
+        } else if let Some(secondary) = available_devices.iter().find(|d| !d.same_device(primary)) {
+            (primary.clone(), secondary.clone())
         } else {
-            inference_tensor::Device::Cpu
+            (primary.clone(), inference_tensor::Device::Cpu)
         };
-        vec![primary.clone(), primary.clone(), te_dev]
+        #[cfg(not(feature = "cuda"))]
+        let (dit_dev, te_dev) = {
+            let _ = prefers_fp8_fp4_gpu;
+            if let Some(secondary) = available_devices.iter().find(|d| !d.same_device(primary)) {
+                (primary.clone(), secondary.clone())
+            } else {
+                (primary.clone(), inference_tensor::Device::Cpu)
+            }
+        };
+
+        if !te_dev.is_cpu() {
+            tracing::info!(
+                "Ideogram 4.6: placing DiT + VAE on ({:?}) and Qwen3-VL text encoder on ({:?})",
+                dit_dev.location(),
+                te_dev.location()
+            );
+        }
+        vec![dit_dev.clone(), dit_dev, te_dev]
     }
 
     fn gguf_native_name(&self) -> fn(&str) -> Option<String> {
@@ -806,7 +864,10 @@ impl DiffusionModelLoader for Ideogram46Loader {
 
     fn load(&self, inputs: DiffusionLoad) -> Result<Box<dyn DiffusionModel + Send + Sync>> {
         let DiffusionLoad {
-            configs, mut vbs, ..
+            configs,
+            mut vbs,
+            in_situ_quant,
+            ..
         } = inputs;
         if vbs.len() != 3 {
             anyhow::bail!(
@@ -841,8 +902,11 @@ impl DiffusionModelLoader for Ideogram46Loader {
         let vb_vae = vbs.remove(0);
         let vb_te = vbs.remove(0);
 
-        let transformer =
-            ideogram46::Ideogram46Transformer::load(transformer_cfg, None, vb_transformer)?;
+        let transformer = ideogram46::Ideogram46Transformer::load(
+            transformer_cfg,
+            in_situ_quant,
+            vb_transformer,
+        )?;
         let vae = ideogram46::Flux2Vae::load(vae_cfg, vb_vae)?;
         let text_encoder = ideogram46::Ideogram46TextEncoder::load(te_cfg, None, vb_te)?;
 
