@@ -3,6 +3,7 @@
 
 pub mod codebook;
 pub mod codec;
+pub mod gguf_reader;
 pub mod rotation;
 
 use std::sync::Arc;
@@ -25,6 +26,7 @@ pub use codec::{
     encode_matrix_2d, encode_tile_viterbi, pack_tile_symbols, tile_bytes, tile_step_state,
     validate_rate,
 };
+pub use gguf_reader::{NeutrinoGgufWeightSource, is_neutrino_packed_gguf};
 pub use rotation::{
     STEPS, TILE, choose_rotation_dims, generate_rotation, hadamard_inplace, pad_in_features,
     rotate_row, unrotate_row,
@@ -165,7 +167,7 @@ impl Fv510Layer {
         )
     }
 
-    fn from_encoded(
+    pub(crate) fn from_encoded(
         encoded: codec::EncodedMatrix,
         lut_u8: Vec<u8>,
         shape: Shape,
