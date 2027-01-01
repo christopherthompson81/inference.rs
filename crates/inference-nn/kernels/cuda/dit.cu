@@ -124,3 +124,55 @@ extern "C" int dit_rms_norm_rope_bf16(const void *xs, const void *weight, const 
       static_cast<const float *>(sin), static_cast<__nv_bfloat16 *>(out), tokens, heads, head_dim, eps);
   return static_cast<int>(cudaGetLastError());
 }
+
+// Vectorized signed-int8 -> bf16 dequantization with per-row or scalar f32 scale.
+// `cols` must be divisible by 4 for the fast vectorized path.
+__global__ void dit_dequant_int8_bf16_vec4_kernel(const int8_t *__restrict__ w, const float *__restrict__ scale,
+                                                  __nv_bfloat16 *__restrict__ out, int64_t n_vec4, int cols_vec4,
+                                                  int per_row_scale) {
+  const char4 *w4 = reinterpret_cast<const char4 *>(w);
+  uint2 *o4 = reinterpret_cast<uint2 *>(out);
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n_vec4;
+       idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const int64_t row = per_row_scale ? (idx / cols_vec4) : 0;
+    const float s = scale[row];
+    const char4 q = w4[idx];
+    const __nv_bfloat162 lo = __floats2bfloat162_rn(static_cast<float>(q.x) * s, static_cast<float>(q.y) * s);
+    const __nv_bfloat162 hi = __floats2bfloat162_rn(static_cast<float>(q.z) * s, static_cast<float>(q.w) * s);
+    uint2 packed;
+    packed.x = *reinterpret_cast<const unsigned int *>(&lo);
+    packed.y = *reinterpret_cast<const unsigned int *>(&hi);
+    o4[idx] = packed;
+  }
+}
+
+__global__ void dit_dequant_int8_bf16_scalar_kernel(const int8_t *__restrict__ w, const float *__restrict__ scale,
+                                                    __nv_bfloat16 *__restrict__ out, int64_t n, int cols,
+                                                    int per_row_scale) {
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n;
+       idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    const int64_t row = per_row_scale ? (idx / cols) : 0;
+    out[idx] = __float2bfloat16(static_cast<float>(w[idx]) * scale[row]);
+  }
+}
+
+extern "C" int dit_dequant_int8_bf16(const void *w, const void *scale, void *out, int rows, int cols,
+                                     int per_row_scale, int64_t stream) {
+  constexpr int64_t kMaxBlocks = 8192;
+  const int64_t n = static_cast<int64_t>(rows) * cols;
+  if (cols % 4 == 0) {
+    const int64_t n4 = n / 4;
+    const int64_t blocks = std::min<int64_t>((n4 + kDitThreads - 1) / kDitThreads, kMaxBlocks);
+    dit_dequant_int8_bf16_vec4_kernel<<<static_cast<int>(blocks), kDitThreads, 0,
+                                        reinterpret_cast<cudaStream_t>(stream)>>>(
+        static_cast<const int8_t *>(w), static_cast<const float *>(scale), static_cast<__nv_bfloat16 *>(out), n4,
+        cols / 4, per_row_scale);
+  } else {
+    const int64_t blocks = std::min<int64_t>((n + kDitThreads - 1) / kDitThreads, kMaxBlocks);
+    dit_dequant_int8_bf16_scalar_kernel<<<static_cast<int>(blocks), kDitThreads, 0,
+                                          reinterpret_cast<cudaStream_t>(stream)>>>(
+        static_cast<const int8_t *>(w), static_cast<const float *>(scale), static_cast<__nv_bfloat16 *>(out), n, cols,
+        per_row_scale);
+  }
+  return static_cast<int>(cudaGetLastError());
+}

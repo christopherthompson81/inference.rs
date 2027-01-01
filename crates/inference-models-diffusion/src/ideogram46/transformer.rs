@@ -574,6 +574,139 @@ impl Ideogram46Transformer {
         &self.device
     }
 
+    /// Pre-projects text conditioning, optional reference latents, and static indicator embeddings
+    /// once before the denoising loop so the 245M-param `llm_cond_proj` does not rerun every step.
+    pub fn prepare_conditioning(
+        &self,
+        encoder_hidden_states: &Tensor,
+        reference_hidden_states: Option<&Tensor>,
+        indicator: &[Vec<i64>],
+        cond_len: usize,
+    ) -> Result<PreparedConditioning> {
+        let batch = encoder_hidden_states.dim(0)?;
+        let text_seq_len = encoder_hidden_states.dim(1)?;
+        let hidden = self.config.hidden_size();
+
+        let mut llm_mask_v = vec![0.0f32; batch * text_seq_len];
+        let mut ref_ind_idx = vec![0u32; batch * cond_len];
+        for (b, row) in indicator.iter().enumerate() {
+            for (l, &ind) in row.iter().take(cond_len).enumerate() {
+                if l < text_seq_len && ind == LLM_TOKEN_INDICATOR {
+                    llm_mask_v[b * text_seq_len + l] = 1.0;
+                }
+                if ind == INPUT_IMAGE_LATENT_INDICATOR {
+                    ref_ind_idx[b * cond_len + l] = 1;
+                }
+            }
+        }
+        let llm_mask = Tensor::from_vec(llm_mask_v, (batch, text_seq_len, 1), &self.device)?
+            .to_dtype(self.dtype)?;
+
+        let enc = self
+            .llm_cond_norm
+            .forward(&encoder_hidden_states.broadcast_mul(&llm_mask)?)?;
+        let mut cond_embed = self.llm_cond_proj.forward(&enc)?.broadcast_mul(&llm_mask)?;
+        if text_seq_len < cond_len {
+            let pad = Tensor::zeros(
+                (batch, cond_len - text_seq_len, hidden),
+                self.dtype,
+                &self.device,
+            )?;
+            cond_embed = Tensor::cat(&[&cond_embed, &pad], 1)?;
+        }
+
+        if let Some(ref_hs) = reference_hidden_states {
+            let ref_seq_len = ref_hs.dim(1)?;
+            let mut ref_mask_v = vec![0.0f32; batch * ref_seq_len];
+            for (b, row) in indicator.iter().enumerate() {
+                for l in 0..ref_seq_len {
+                    if row[l] == INPUT_IMAGE_LATENT_INDICATOR {
+                        ref_mask_v[b * ref_seq_len + l] = 1.0;
+                    }
+                }
+            }
+            let ref_mask = Tensor::from_vec(ref_mask_v, (batch, ref_seq_len, 1), &self.device)?
+                .to_dtype(self.dtype)?;
+            let mut r = self
+                .ref_latent_proj
+                .forward(&ref_hs.broadcast_mul(&ref_mask)?)?
+                .broadcast_mul(&ref_mask)?;
+            if ref_seq_len < cond_len {
+                let pad = Tensor::zeros(
+                    (batch, cond_len - ref_seq_len, hidden),
+                    self.dtype,
+                    &self.device,
+                )?;
+                r = Tensor::cat(&[&r, &pad], 1)?;
+            }
+            cond_embed = (cond_embed + r)?;
+        }
+
+        // Conditioning tokens all have embed_image_indicator[0].
+        let non_img_emb = self
+            .embed_image_indicator
+            .narrow(0, 0, 1)?
+            .reshape((1, 1, hidden))?;
+        cond_embed = cond_embed.broadcast_add(&non_img_emb)?;
+
+        let ref_ind_t = Tensor::from_vec(ref_ind_idx, (batch * cond_len,), &self.device)?;
+        let ref_emb = self
+            .reference_latent_indicator
+            .index_select(&ref_ind_t, 0)?
+            .reshape((batch, cond_len, hidden))?;
+        cond_embed = (cond_embed + ref_emb)?;
+
+        // Output image tokens all have embed_image_indicator[1] + reference_latent_indicator[0].
+        let img_emb = self.embed_image_indicator.narrow(0, 1, 1)?;
+        let non_ref_emb = self.reference_latent_indicator.narrow(0, 0, 1)?;
+        let img_indicator_bias = (img_emb + non_ref_emb)?.reshape((1, 1, hidden))?;
+
+        Ok(PreparedConditioning {
+            cond_embed,
+            img_indicator_bias,
+            cond_len,
+        })
+    }
+
+    /// Runs a single denoising step using pre-projected conditioning, returning only the
+    /// `[B, num_image_tokens, in_channels]` output-image prediction.
+    pub fn forward_prepared(
+        &self,
+        img_latents: &Tensor,
+        timestep: &Tensor,
+        prepared: &PreparedConditioning,
+        cos: &Tensor,
+        sin: &Tensor,
+        attn_mask: &AttentionMask,
+    ) -> Result<Tensor> {
+        let (_, num_img, in_channels) = img_latents.dims3()?;
+        if in_channels != self.config.in_channels {
+            inference_tensor::bail!(
+                "Ideogram46Transformer expected in_channels={}, got {in_channels}",
+                self.config.in_channels
+            );
+        }
+
+        let img_h = self
+            .input_proj
+            .forward(img_latents)?
+            .broadcast_add(&prepared.img_indicator_bias)?;
+        let mut h = Tensor::cat(&[&prepared.cond_embed, &img_h], 1)?;
+
+        let mut t_cond = self.t_embedding.forward(timestep)?;
+        if timestep.rank() == 1 {
+            t_cond = t_cond.unsqueeze(1)?;
+        }
+        let adaln_input = inference_tensor::nn::ops::silu(&self.adaln_proj.forward(&t_cond)?)?;
+
+        for layer in &self.layers {
+            h = layer.forward(&h, cos, sin, attn_mask, &adaln_input)?;
+        }
+
+        let img_out = h.narrow(1, prepared.cond_len, num_img)?;
+        self.final_layer.forward(&img_out, &adaln_input)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
@@ -593,102 +726,32 @@ impl Ideogram46Transformer {
                 self.config.in_channels
             );
         }
-        let text_seq_len = encoder_hidden_states.dim(1)?;
-
-        // Build per-token role masks and indicator indices on CPU, upload once.
-        let mut llm_mask_v = vec![0.0f32; batch * text_seq_len];
-        let mut out_mask_v = vec![0.0f32; batch * seq_len];
-        let mut img_ind_idx = vec![0u32; batch * seq_len];
-        let mut ref_ind_idx = vec![0u32; batch * seq_len];
-        for (b, row) in indicator.iter().enumerate() {
-            for (l, &ind) in row.iter().enumerate() {
-                if l < text_seq_len && ind == LLM_TOKEN_INDICATOR {
-                    llm_mask_v[b * text_seq_len + l] = 1.0;
-                }
-                if ind == OUTPUT_IMAGE_INDICATOR {
-                    out_mask_v[b * seq_len + l] = 1.0;
-                    img_ind_idx[b * seq_len + l] = 1;
-                }
-                if ind == INPUT_IMAGE_LATENT_INDICATOR {
-                    ref_ind_idx[b * seq_len + l] = 1;
-                }
-            }
+        let cond_len = indicator.first().map_or(0, |row| {
+            row.iter()
+                .take_while(|&&v| v != OUTPUT_IMAGE_INDICATOR)
+                .count()
+        });
+        let num_img = seq_len - cond_len;
+        let prepared = self.prepare_conditioning(
+            encoder_hidden_states,
+            reference_hidden_states,
+            indicator,
+            cond_len,
+        )?;
+        let img_latents = hidden_states.narrow(1, cond_len, num_img)?;
+        let img_pred =
+            self.forward_prepared(&img_latents, timestep, &prepared, cos, sin, attn_mask)?;
+        if cond_len == 0 {
+            return Ok(img_pred);
         }
-        let llm_mask = Tensor::from_vec(llm_mask_v, (batch, text_seq_len, 1), &self.device)?
-            .to_dtype(self.dtype)?;
-        let out_mask = Tensor::from_vec(out_mask_v, (batch, seq_len, 1), &self.device)?
-            .to_dtype(self.dtype)?;
-
-        let mut h = self
-            .input_proj
-            .forward(&hidden_states.broadcast_mul(&out_mask)?)?
-            .broadcast_mul(&out_mask)?;
-
-        let mut t_cond = self.t_embedding.forward(timestep)?;
-        if timestep.rank() == 1 {
-            t_cond = t_cond.unsqueeze(1)?;
-        }
-        let adaln_input = inference_tensor::nn::ops::silu(&self.adaln_proj.forward(&t_cond)?)?;
-
-        let enc = self
-            .llm_cond_norm
-            .forward(&encoder_hidden_states.broadcast_mul(&llm_mask)?)?;
-        let mut enc = self.llm_cond_proj.forward(&enc)?.broadcast_mul(&llm_mask)?;
-        if text_seq_len < seq_len {
-            let pad = Tensor::zeros(
-                (batch, seq_len - text_seq_len, self.config.hidden_size()),
-                self.dtype,
-                &self.device,
-            )?;
-            enc = Tensor::cat(&[&enc, &pad], 1)?;
-        }
-        h = (h + enc)?;
-
-        if let Some(ref_hs) = reference_hidden_states {
-            let ref_seq_len = ref_hs.dim(1)?;
-            let mut ref_mask_v = vec![0.0f32; batch * ref_seq_len];
-            for (b, row) in indicator.iter().enumerate() {
-                for l in 0..ref_seq_len {
-                    if row[l] == INPUT_IMAGE_LATENT_INDICATOR {
-                        ref_mask_v[b * ref_seq_len + l] = 1.0;
-                    }
-                }
-            }
-            let ref_mask = Tensor::from_vec(ref_mask_v, (batch, ref_seq_len, 1), &self.device)?
-                .to_dtype(self.dtype)?;
-            let mut r = self
-                .ref_latent_proj
-                .forward(&ref_hs.broadcast_mul(&ref_mask)?)?
-                .broadcast_mul(&ref_mask)?;
-            if ref_seq_len < seq_len {
-                let pad = Tensor::zeros(
-                    (batch, seq_len - ref_seq_len, self.config.hidden_size()),
-                    self.dtype,
-                    &self.device,
-                )?;
-                r = Tensor::cat(&[&r, &pad], 1)?;
-            }
-            h = (h + r)?;
-        }
-
-        let img_ind_t = Tensor::from_vec(img_ind_idx, (batch * seq_len,), &self.device)?;
-        let img_emb = self
-            .embed_image_indicator
-            .index_select(&img_ind_t, 0)?
-            .reshape((batch, seq_len, self.config.hidden_size()))?;
-        h = (h + img_emb)?;
-
-        let ref_ind_t = Tensor::from_vec(ref_ind_idx, (batch * seq_len,), &self.device)?;
-        let ref_emb = self
-            .reference_latent_indicator
-            .index_select(&ref_ind_t, 0)?
-            .reshape((batch, seq_len, self.config.hidden_size()))?;
-        h = (h + ref_emb)?;
-
-        for layer in &self.layers {
-            h = layer.forward(&h, cos, sin, attn_mask, &adaln_input)?;
-        }
-
-        self.final_layer.forward(&h, &adaln_input)
+        let zeros = Tensor::zeros((batch, cond_len, in_channels), self.dtype, &self.device)?;
+        Tensor::cat(&[&zeros, &img_pred], 1)
     }
+}
+
+/// Pre-projected conditioning tokens cached across all denoising steps.
+pub struct PreparedConditioning {
+    cond_embed: Tensor,
+    img_indicator_bias: Tensor,
+    cond_len: usize,
 }

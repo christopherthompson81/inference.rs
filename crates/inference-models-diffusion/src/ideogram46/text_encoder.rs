@@ -261,6 +261,21 @@ impl Qwen3Attention {
         })
     }
 
+    fn to_device(&self, dev: &Device) -> Result<Self> {
+        Ok(Self {
+            q_proj: self.q_proj.to_device(dev)?,
+            k_proj: self.k_proj.to_device(dev)?,
+            v_proj: self.v_proj.to_device(dev)?,
+            o_proj: self.o_proj.to_device(dev)?,
+            q_norm: RmsNorm::from_w(self.q_norm.weight().to_device(dev)?, self.q_norm.eps())?,
+            k_norm: RmsNorm::from_w(self.k_norm.weight().to_device(dev)?, self.k_norm.eps())?,
+            num_heads: self.num_heads,
+            num_kv_heads: self.num_kv_heads,
+            head_dim: self.head_dim,
+            sdpa_params: self.sdpa_params.clone(),
+        })
+    }
+
     fn forward(
         &self,
         x: &Tensor,
@@ -325,6 +340,14 @@ impl Qwen3Mlp {
         })
     }
 
+    fn to_device(&self, dev: &Device) -> Result<Self> {
+        Ok(Self {
+            gate_proj: self.gate_proj.to_device(dev)?,
+            up_proj: self.up_proj.to_device(dev)?,
+            down_proj: self.down_proj.to_device(dev)?,
+        })
+    }
+
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let g = inference_tensor::nn::ops::silu(&self.gate_proj.forward(x)?)?;
         let u = self.up_proj.forward(x)?;
@@ -353,6 +376,21 @@ impl Qwen3Layer {
                 cfg.hidden_size,
                 cfg.rms_norm_eps,
                 vb.pp("post_attention_layernorm"),
+            )?,
+        })
+    }
+
+    fn to_device(&self, dev: &Device) -> Result<Self> {
+        Ok(Self {
+            self_attn: self.self_attn.to_device(dev)?,
+            mlp: self.mlp.to_device(dev)?,
+            input_layernorm: RmsNorm::from_w(
+                self.input_layernorm.weight().to_device(dev)?,
+                self.input_layernorm.eps(),
+            )?,
+            post_attention_layernorm: RmsNorm::from_w(
+                self.post_attention_layernorm.weight().to_device(dev)?,
+                self.post_attention_layernorm.eps(),
             )?,
         })
     }
@@ -428,6 +466,17 @@ impl Ideogram46TextEncoder {
     /// Encodes left-padded token ids `[B, L]` with `lengths` (real token counts per batch item)
     /// and returns F32 features of shape `[B, L, hidden_size * tap_layers.len()]` with padding zeroed.
     pub fn encode(&self, token_ids: &[Vec<u32>], lengths: &[usize]) -> Result<Tensor> {
+        self.encode_on(token_ids, lengths, &self.device)
+    }
+
+    /// Same as [`Self::encode`], but executes transformer layers on `compute_device`, streaming
+    /// one layer (~230 MB) at a time when weights live on CPU so peak extra VRAM stays ~0.3 GB.
+    pub fn encode_on(
+        &self,
+        token_ids: &[Vec<u32>],
+        lengths: &[usize],
+        compute_device: &Device,
+    ) -> Result<Tensor> {
         let b = token_ids.len();
         let l = token_ids.first().map_or(0, Vec::len);
         let mut flat_ids = Vec::with_capacity(b * l);
@@ -448,13 +497,20 @@ impl Ideogram46TextEncoder {
             positions.push(pos);
         }
 
+        // Embed tokens on `self.device` (avoids transferring the 622 MB vocab table) then move
+        // the tiny [B, L, H] activation tensor to `compute_device`.
         let ids_t = Tensor::from_vec(flat_ids, (b, l), &self.device)?;
+        let mut h = self
+            .embed_tokens
+            .forward(&ids_t)?
+            .to_device(compute_device)?;
+
         let (cos, sin) = compute_1d_rope(
             &positions,
             self.config.head_dim,
             self.config.rope_theta,
             self.dtype,
-            &self.device,
+            compute_device,
         )?;
 
         // Build causal (+ left-padding) additive attention mask
@@ -475,13 +531,18 @@ impl Ideogram46TextEncoder {
             }
         }
         let attn_mask_t =
-            Tensor::from_vec(attn_bias, (b, 1, l, l), &self.device)?.to_dtype(self.dtype)?;
+            Tensor::from_vec(attn_bias, (b, 1, l, l), compute_device)?.to_dtype(self.dtype)?;
         let attn_mask = AttentionMask::Custom(attn_mask_t);
 
-        let mut h = self.embed_tokens.forward(&ids_t)?;
+        let stream_layers = !self.device.same_device(compute_device);
         let mut selected = Vec::with_capacity(self.tap_layers.len());
         for (idx, layer) in self.layers.iter().enumerate() {
-            h = layer.forward(&h, &cos, &sin, &attn_mask)?;
+            h = if stream_layers {
+                let gpu_layer = layer.to_device(compute_device)?;
+                gpu_layer.forward(&h, &cos, &sin, &attn_mask)?
+            } else {
+                layer.forward(&h, &cos, &sin, &attn_mask)?
+            };
             if self.tap_layers.contains(&idx) {
                 selected.push(h.clone());
             }
@@ -494,7 +555,7 @@ impl Ideogram46TextEncoder {
             .contiguous()?
             .reshape((b, l, self.config.hidden_size * n_tap))?
             .to_dtype(DType::F32)?;
-        let pad_mask = Tensor::from_vec(mask_vals, (b, l, 1), &self.device)?;
+        let pad_mask = Tensor::from_vec(mask_vals, (b, l, 1), compute_device)?;
         stacked.broadcast_mul(&pad_mask)
     }
 }

@@ -54,7 +54,14 @@ fn launch(
                     .wrapping_add(layout.start_offset())
                     .cast::<c_void>()
             }
-            _ => inference_tensor::bail!("{name} takes bf16 and f32 tensors"),
+            CudaStorageSlice::U8(v) => {
+                let (p, g) = v.device_ptr(&stream);
+                guards.push(g);
+                (p as *const u8)
+                    .wrapping_add(layout.start_offset())
+                    .cast::<c_void>()
+            }
+            _ => inference_tensor::bail!("{name} takes bf16, f32, and u8 tensors"),
         };
         ptrs.push(ptr);
     }
@@ -208,6 +215,42 @@ pub fn rms_norm_rope(
     )
 }
 
+/// Fused dequantization of raw two's-complement signed INT8 weights (`DType::U8`, shape `[rows, cols]`)
+/// multiplied by a per-row `[rows, 1]` / `[rows]` or scalar `[]` / `[1]` F32 scale directly into BF16.
+pub fn dequant_int8_bf16(weight_u8: &Tensor, scale: &Tensor) -> Result<Tensor> {
+    if weight_u8.dtype() != DType::U8 {
+        inference_tensor::bail!(
+            "dequant_int8_bf16 expects U8 weight, got {:?}",
+            weight_u8.dtype()
+        );
+    }
+    if scale.dtype() != DType::F32 {
+        inference_tensor::bail!(
+            "dequant_int8_bf16 expects F32 scale, got {:?}",
+            scale.dtype()
+        );
+    }
+    let (rows, cols) = weight_u8.dims2()?;
+    let weight_u8 = weight_u8.contiguous()?;
+    let scale = scale.contiguous()?;
+    let per_row_scale = match scale.elem_count() {
+        1 => 0i32,
+        n if n == rows => 1i32,
+        n => inference_tensor::bail!(
+            "dequant_int8_bf16 scale elem_count {n} must be 1 or rows ({rows})"
+        ),
+    };
+    let (ri, ci) = (i32_of(rows)?, i32_of(cols)?);
+    launch(
+        &[Some(&weight_u8), Some(&scale)],
+        Shape::from_dims(&[rows, cols]),
+        |p, out, stream| unsafe {
+            super::ffi::dit_dequant_int8_bf16(p[0], p[1], out, ri, ci, per_row_scale, stream)
+        },
+        "dit dequant int8 bf16",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +334,33 @@ mod tests {
                 max_diff(&got, &want)? <= tol,
                 "rms norm heads {tokens}x{cols}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dequant_int8_bf16_matches_f32_reference() -> Result<()> {
+        skip_without_cuda!();
+        let dev = Device::new_cuda(0)?;
+        for (rows, cols) in [(7, 16), (13, 19), (64, 256)] {
+            let raw: Vec<u8> = (0..rows * cols)
+                .map(|i| ((i * 37 + 13) % 256) as u8)
+                .collect();
+            let w_u8 = Tensor::from_vec(raw.clone(), (rows, cols), &dev)?;
+            let ref_f32: Vec<f32> = raw.iter().map(|&b| (b as i8) as f32).collect();
+            let ref_t = Tensor::from_vec(ref_f32, (rows, cols), &dev)?;
+
+            // Per-row scale
+            let s_row = Tensor::randn(0.0f32, 0.05, (rows, 1), &dev)?;
+            let want_row = ref_t.broadcast_mul(&s_row)?.to_dtype(DType::BF16)?;
+            let got_row = dequant_int8_bf16(&w_u8, &s_row)?;
+            assert_eq!(max_diff(&got_row, &want_row)?, 0.0);
+
+            // Scalar scale
+            let s_scalar = Tensor::from_vec(vec![0.0125f32], (), &dev)?;
+            let want_sc = ref_t.broadcast_mul(&s_scalar)?.to_dtype(DType::BF16)?;
+            let got_sc = dequant_int8_bf16(&w_u8, &s_scalar)?;
+            assert_eq!(max_diff(&got_sc, &want_sc)?, 0.0);
         }
         Ok(())
     }

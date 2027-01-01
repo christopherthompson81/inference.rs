@@ -791,6 +791,15 @@ inference_tensor::kernel_library! {
             eps: f32,
             stream: i64,
         ) -> i32;
+        pub fn dit_dequant_int8_bf16(
+            w: *const c_void,
+            scale: *const c_void,
+            out: *mut c_void,
+            rows: i32,
+            cols: i32,
+            per_row_scale: i32,
+            stream: i64,
+        ) -> i32;
         pub fn adain_act_f32(
             xs: *const c_void,
             h: *const c_void,

@@ -341,6 +341,46 @@ impl LtxLinear {
         Ok(Self::Dense(Linear::new(weight, bias_t)))
     }
 
+    /// Moves a dense or INT8-scaled linear layer onto `dev` (used for layer-streamed GPU inference).
+    pub(crate) fn to_device(&self, dev: &Device) -> Result<Self> {
+        match self {
+            Self::Dense(l) => {
+                if l.weight().device().same_device(dev) {
+                    return Ok(self.clone());
+                }
+                let w = l.weight().to_device(dev)?;
+                let b = match l.bias() {
+                    Some(b) => Some(b.to_device(dev)?),
+                    None => None,
+                };
+                Ok(Self::Dense(Linear::new(w, b)))
+            }
+            Self::Int8Scaled {
+                weight_u8,
+                scale,
+                bias,
+                act_dtype,
+                convrot_group,
+            } => {
+                if weight_u8.device().same_device(dev) {
+                    return Ok(self.clone());
+                }
+                let b = match bias {
+                    Some(b) => Some(b.to_device(dev)?),
+                    None => None,
+                };
+                Ok(Self::Int8Scaled {
+                    weight_u8: weight_u8.to_device(dev)?,
+                    scale: scale.to_device(dev)?,
+                    bias: b,
+                    act_dtype: *act_dtype,
+                    convrot_group: *convrot_group,
+                })
+            }
+            Self::Isq { .. } => Ok(self.clone()),
+        }
+    }
+
     pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
             Self::Dense(l) => {
@@ -360,6 +400,15 @@ impl LtxLinear {
                 convrot_group,
             } => {
                 // Dequantize per-layer on demand so peak VRAM stays at 1 byte/weight.
+                #[cfg(feature = "cuda")]
+                let w = if weight_u8.device().is_cuda() && *act_dtype == DType::BF16 {
+                    inference_nn::cuda::dit::dequant_int8_bf16(weight_u8, scale)?
+                } else {
+                    u8_twos_complement_to_f32(weight_u8)?
+                        .broadcast_mul(scale)?
+                        .to_dtype(*act_dtype)?
+                };
+                #[cfg(not(feature = "cuda"))]
                 let w = u8_twos_complement_to_f32(weight_u8)?
                     .broadcast_mul(scale)?
                     .to_dtype(*act_dtype)?;
