@@ -9265,6 +9265,29 @@
               }
             ],
             "description": "Idol's Gaussian splats of the object in one image"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/VideoJob",
+                "description": "Lightricks LTX-2.5 synchronized audio-video generation"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "video"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Lightricks LTX-2.5 synchronized audio-video generation"
           }
         ],
         "description": "What a job does."
@@ -9457,6 +9480,14 @@
               "null"
             ],
             "description": "VGG16 features and the LPIPS heads, for splat training",
+            "default": null
+          },
+          "ltx2": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Lightricks LTX-2.5 folder, for audio-video generation jobs; fetched from its gated repository when unset",
             "default": null
           },
           "models_repo": {
@@ -19126,6 +19157,95 @@
             "items": {
               "$ref": "#/components/schemas/TranscriptionWord"
             }
+          }
+        }
+      },
+      "VideoJob": {
+        "type": "object",
+        "description": "Audio-video generation with Lightricks LTX-2.5 (distilled 2-stage T2V, or I2V with one image input).",
+        "properties": {
+          "fps": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Frame rate in fps (default 24.0)"
+          },
+          "generate_audio": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Generate synchronized stereo audio alongside video (on by default)"
+          },
+          "height": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Output height in pixels (snapped to a multiple of 64 for 2-stage, 32 for 1-stage; default 512)",
+            "minimum": 0
+          },
+          "int8": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Prefer the official ComfyUI INT8-convrot checkpoints (~22 GB DiT + ~15 GB Gemma4)"
+          },
+          "isq": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional ISQ quantization type applied on load (e.g. \"Q4K\", \"Q8_0\")"
+          },
+          "num_frames": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Number of frames (snapped to 8*k + 1; default 121)",
+            "minimum": 0
+          },
+          "placement": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Placement",
+                "description": "How much it may displace to run, in place of the server's setting"
+              }
+            ]
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Text prompt describing the video and synchronized audio"
+          },
+          "seed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "two_stage": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Run 2-stage generation with the x2 spatial latent upsampler (on by default)"
+          },
+          "width": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Output width in pixels (snapped to a multiple of 64 for 2-stage, 32 for 1-stage; default 768)",
+            "minimum": 0
           }
         }
       },

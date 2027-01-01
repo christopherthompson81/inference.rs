@@ -2089,6 +2089,7 @@ class JobsConfig:
     jovox: str | None = None
     lato2: str | None = None
     lpips: str | None = None
+    ltx2: str | None = None
     models_repo: str | None = None
     moge: str | None = None
     placement: Placement | None = Placement.FASTEST
@@ -4285,6 +4286,23 @@ class VerboseTranscriptionResponse:
     task: str
     text: str
     words: list[TranscriptionWord] | None = None
+
+
+@dataclass(kw_only=True)
+class VideoJob:
+    """Audio-video generation with Lightricks LTX-2.5 (distilled 2-stage T2V, or I2V with one image input)."""
+
+    fps: float | None = None
+    generate_audio: bool | None = None
+    height: int | None = None
+    int8: bool | None = None
+    isq: str | None = None
+    num_frames: int | None = None
+    placement: Placement | None = None
+    prompt: str | None = None
+    seed: int | None = None
+    two_stage: bool | None = None
+    width: int | None = None
 
 
 @dataclass(kw_only=True)

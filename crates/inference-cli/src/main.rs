@@ -476,6 +476,53 @@ async fn main() -> Result<()> {
             }
         }
 
+        Command::GenerateVideo {
+            prompt,
+            out,
+            image,
+            width,
+            height,
+            frames,
+            fps,
+            seed,
+            single_stage,
+            no_audio,
+            int8,
+            isq,
+            ltx2,
+            cpu,
+        } => {
+            use inference_jobs::video::{
+                Ltx2GenerateOptions, NoProgress, fetch_models, generate_video, parse_isq,
+            };
+            let two_stage = !single_stage;
+            let generate_audio = !no_audio;
+            let paths = fetch_models(ltx2, int8, two_stage, generate_audio, &NoProgress)?;
+            let options = Ltx2GenerateOptions {
+                prompt,
+                width,
+                height,
+                num_frames: frames,
+                fps,
+                seed,
+                isq: parse_isq(isq.as_deref())?,
+                two_stage,
+                generate_audio,
+                init_image: image,
+                ..Default::default()
+            };
+            let report = generate_video(&paths, &out, &options, &NoProgress, cpu)?;
+            println!(
+                "{}x{}, {} frames @ {:.1} fps, seed {} -> {}",
+                report.width,
+                report.height,
+                report.num_frames,
+                report.fps,
+                report.seed,
+                report.video_path.display()
+            );
+        }
+
         Command::ImageToSplat {
             image,
             out,

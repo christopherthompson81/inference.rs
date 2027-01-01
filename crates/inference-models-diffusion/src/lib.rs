@@ -6,6 +6,7 @@ mod clip;
 pub mod flux;
 pub mod gguf;
 pub mod hidream;
+pub mod ltx2;
 pub mod noise;
 mod qlinear;
 pub mod wan;

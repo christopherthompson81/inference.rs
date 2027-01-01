@@ -1,0 +1,378 @@
+//! Lightricks LTX-2.5 dual-stream audio-video diffusion model.
+
+pub mod audio_vae;
+pub mod pipeline;
+pub mod rope;
+pub mod text_encoder;
+pub mod transformer;
+pub mod upsampler;
+pub mod video_vae;
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::Arc;
+
+use inference_quant::{
+    IsqType, QuantMethod, QuantMethodConfig, ShardedSafeTensors, ShardedVarBuilder, UnquantLinear,
+};
+use inference_tensor::nn::Linear;
+use inference_tensor::{D, DType, Device, Module, Result, Tensor};
+use serde_json::Value;
+
+/// Reads the `__metadata__` JSON map from a `.safetensors` file header without loading tensors.
+pub fn read_safetensors_metadata(path: &Path) -> Result<HashMap<String, String>> {
+    let mut file = File::open(path).map_err(inference_tensor::Error::wrap)?;
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)
+        .map_err(inference_tensor::Error::wrap)?;
+    let header_len = u64::from_le_bytes(len_buf) as usize;
+    if header_len > 64 * 1024 * 1024 {
+        inference_tensor::bail!("safetensors header too large: {header_len}");
+    }
+    let mut header_bytes = vec![0u8; header_len];
+    file.read_exact(&mut header_bytes)
+        .map_err(inference_tensor::Error::wrap)?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(inference_tensor::Error::wrap)?;
+    let header: Value =
+        serde_json::from_slice(&header_bytes).map_err(inference_tensor::Error::wrap)?;
+    let mut out = HashMap::new();
+    if let Some(meta) = header.get("__metadata__").and_then(|v| v.as_object()) {
+        for (k, v) in meta {
+            if let Some(s) = v.as_str() {
+                out.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Opens a single `.safetensors` file as a `ShardedVarBuilder`.
+pub fn open_safetensors(path: &Path, dtype: DType, device: &Device) -> Result<ShardedVarBuilder> {
+    unsafe {
+        ShardedSafeTensors::sharded(
+            &[path.to_path_buf()],
+            dtype,
+            device,
+            None,
+            Arc::new(|_| true),
+        )
+    }
+}
+
+/// Parses the embedded `"config"` JSON object from safetensors metadata, if present.
+pub fn read_safetensors_config(path: &Path) -> Result<Value> {
+    let meta = read_safetensors_metadata(path)?;
+    match meta.get("config") {
+        Some(raw) => serde_json::from_str(raw).map_err(inference_tensor::Error::wrap),
+        None => Ok(Value::Object(Default::default())),
+    }
+}
+
+/// Parameter-free RMS normalization along the last dimension (matches `ltx_core.utils.rms_norm`).
+pub fn rms_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
+    let orig_dtype = x.dtype();
+    let xf = x.to_dtype(DType::F32)?;
+    let mean_sq = xf.sqr()?.mean_keepdim(D::Minus1)?;
+    let inv_rms = (mean_sq + eps)?.sqrt()?.recip()?;
+    xf.broadcast_mul(&inv_rms)?.to_dtype(orig_dtype)
+}
+
+/// Learnable RMS normalization along the last dimension (`torch.nn.RMSNorm`).
+#[derive(Clone, Debug)]
+pub struct RmsNormWeight {
+    weight: Tensor,
+    eps: f64,
+}
+
+impl RmsNormWeight {
+    pub fn load(dim: usize, eps: f64, vb: ShardedVarBuilder) -> Result<Self> {
+        let weight = vb.get(dim, "weight")?;
+        Ok(Self { weight, eps })
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let orig_dtype = x.dtype();
+        let xf = x.to_dtype(DType::F32)?;
+        let mean_sq = xf.sqr()?.mean_keepdim(D::Minus1)?;
+        let inv_rms = (mean_sq + self.eps)?.sqrt()?.recip()?;
+        let w = self.weight.to_dtype(DType::F32)?;
+        xf.broadcast_mul(&inv_rms)?
+            .broadcast_mul(&w)?
+            .to_dtype(orig_dtype)
+    }
+}
+
+/// Linear layer supporting dense BF16/F16/F32, INT8 scaled (`weight` + `weight_scale`), and ISQ.
+#[derive(Clone, Debug)]
+pub enum LtxLinear {
+    Dense(Linear),
+    /// Per-tensor or per-row INT8 weight with float scale (ComfyUI int8-convrot checkpoints).
+    Int8Scaled {
+        weight_i8: Tensor,
+        scale: Tensor,
+        bias: Option<Tensor>,
+        act_dtype: DType,
+    },
+    /// On-the-fly ISQ quantized linear via `inference_quant`.
+    Isq {
+        method: Arc<dyn QuantMethod>,
+        act_dtype: DType,
+    },
+}
+
+impl LtxLinear {
+    pub fn load(
+        in_dim: usize,
+        out_dim: usize,
+        bias: bool,
+        isq: Option<IsqType>,
+        vb: ShardedVarBuilder,
+    ) -> Result<Self> {
+        let act_dtype = vb.dtype();
+        let bias_t = if bias {
+            Some(vb.get(out_dim, "bias")?)
+        } else {
+            None
+        };
+
+        // Detect ComfyUI int8-convrot checkpoints by presence of `weight_scale`.
+        if vb.contains_tensor("weight_scale") {
+            let weight_raw = vb.get_with_hints_dtype(
+                (out_dim, in_dim),
+                "weight",
+                Default::default(),
+                DType::F32,
+            )?;
+            let scale = if let Ok(s) = vb.get_with_hints_dtype(
+                (out_dim, 1),
+                "weight_scale",
+                Default::default(),
+                DType::F32,
+            ) {
+                s
+            } else if let Ok(s) =
+                vb.get_with_hints_dtype((out_dim,), "weight_scale", Default::default(), DType::F32)
+            {
+                s.reshape((out_dim, 1))?
+            } else {
+                vb.get_with_hints_dtype((), "weight_scale", Default::default(), DType::F32)?
+            };
+            let weight = weight_raw.broadcast_mul(&scale)?.to_dtype(act_dtype)?;
+            if let Some(isq_ty) = isq
+                && in_dim >= 32
+                && out_dim >= 32
+                && in_dim.is_multiple_of(32)
+            {
+                let linear = Linear::new(weight, bias_t);
+                let unquant: Arc<dyn QuantMethod> =
+                    Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(linear))?);
+                let quantized = unquant.apply_isq(
+                    Some(isq_ty),
+                    vb.device().clone(),
+                    &std::sync::atomic::AtomicUsize::new(0),
+                    None,
+                    inference_quant::QuantizeOntoGuard::default(),
+                )?;
+                return Ok(Self::Isq {
+                    method: quantized,
+                    act_dtype,
+                });
+            }
+            return Ok(Self::Dense(Linear::new(weight, bias_t)));
+        }
+
+        let weight = vb.get((out_dim, in_dim), "weight")?;
+        if let Some(isq_ty) = isq
+            && in_dim >= 32
+            && out_dim >= 32
+            && in_dim.is_multiple_of(32)
+        {
+            let linear = Linear::new(weight, bias_t);
+            let unquant: Arc<dyn QuantMethod> =
+                Arc::new(UnquantLinear::new(QuantMethodConfig::Unquantized(linear))?);
+            let quantized = unquant.apply_isq(
+                Some(isq_ty),
+                vb.device().clone(),
+                &std::sync::atomic::AtomicUsize::new(0),
+                None,
+                inference_quant::QuantizeOntoGuard::default(),
+            )?;
+            return Ok(Self::Isq {
+                method: quantized,
+                act_dtype,
+            });
+        }
+
+        Ok(Self::Dense(Linear::new(weight, bias_t)))
+    }
+
+    pub fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Dense(l) => {
+                let target = l.weight().dtype();
+                let x = if xs.dtype() == target {
+                    xs.clone()
+                } else {
+                    xs.to_dtype(target)?
+                };
+                l.forward(&x)
+            }
+            Self::Int8Scaled {
+                weight_i8,
+                scale,
+                bias,
+                act_dtype,
+            } => {
+                // Dequantize per-layer on demand so peak VRAM stays at 1 byte/weight.
+                let w = weight_i8
+                    .to_dtype(DType::F32)?
+                    .broadcast_mul(scale)?
+                    .to_dtype(*act_dtype)?;
+                let x = if xs.dtype() == *act_dtype {
+                    xs.clone()
+                } else {
+                    xs.to_dtype(*act_dtype)?
+                };
+                let dims = x.dims();
+                let out = if dims.len() == 2 {
+                    x.matmul(&w.t()?)?
+                } else {
+                    let last = dims[dims.len() - 1];
+                    let lead: usize = dims[..dims.len() - 1].iter().product();
+                    let mut out_dims = dims[..dims.len() - 1].to_vec();
+                    out_dims.push(w.dim(0)?);
+                    x.reshape((lead, last))?
+                        .matmul(&w.t()?)?
+                        .reshape(out_dims)?
+                };
+                match bias {
+                    Some(b) => out.broadcast_add(&b.to_dtype(out.dtype())?),
+                    None => Ok(out),
+                }
+            }
+            Self::Isq { method, act_dtype } => {
+                let x = if xs.dtype() == *act_dtype {
+                    xs.clone()
+                } else {
+                    xs.to_dtype(*act_dtype)?
+                };
+                method.forward(&x)
+            }
+        }
+    }
+
+    pub fn out_features(&self) -> Result<usize> {
+        match self {
+            Self::Dense(l) => l.weight().dim(0),
+            Self::Int8Scaled { weight_i8, .. } => weight_i8.dim(0),
+            Self::Isq { .. } => Ok(0),
+        }
+    }
+}
+
+/// Applies 3D convolution by decomposing over the temporal kernel dimension using 2D convs.
+pub fn conv3d_ncdhw(
+    x: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    stride: (usize, usize, usize),
+    padding: (usize, usize, usize),
+) -> Result<Tensor> {
+    let (b, _c_in, t_in, h_in, w_in) = x.dims5()?;
+    let (c_out, _c_in_w, kt, kh, kw) = weight.dims5()?;
+    let (st, sh, sw) = stride;
+    let (pt, ph, pw) = padding;
+
+    let x_padded = if pt > 0 {
+        x.pad_with_zeros(2, pt, pt)?
+    } else {
+        x.clone()
+    };
+    let t_pad = t_in + 2 * pt;
+    if t_pad < kt {
+        inference_tensor::bail!("conv3d temporal dim {t_pad} < kernel {kt}");
+    }
+    let t_out = (t_pad - kt) / st + 1;
+    let h_out = (h_in + 2 * ph - kh) / sh + 1;
+    let w_out = (w_in + 2 * pw - kw) / sw + 1;
+
+    let w_dtype = weight.dtype();
+    let x_padded = if x_padded.dtype() == w_dtype {
+        x_padded
+    } else {
+        x_padded.to_dtype(w_dtype)?
+    };
+
+    if ph != pw || sh != sw {
+        inference_tensor::bail!("asymmetric spatial conv3d not supported");
+    }
+
+    let mut out_frames = Vec::with_capacity(t_out);
+    for to in 0..t_out {
+        let mut acc: Option<Tensor> = None;
+        for k in 0..kt {
+            let ti = to * st + k;
+            let x_slice = x_padded.narrow(2, ti, 1)?.squeeze(2)?.contiguous()?;
+            let w_slice = weight.narrow(2, k, 1)?.squeeze(2)?.contiguous()?;
+            let y = x_slice.conv2d(&w_slice, ph, sh, 1, 1)?;
+            acc = Some(match acc {
+                None => y,
+                Some(prev) => (prev + y)?,
+            });
+        }
+        let frame = acc.expect("kt >= 1");
+        out_frames.push(frame.unsqueeze(2)?);
+    }
+    let mut out = Tensor::cat(&out_frames, 2)?;
+    debug_assert_eq!(out.dims(), &[b, c_out, t_out, h_out, w_out]);
+    if let Some(b_t) = bias {
+        let b_t = b_t.to_dtype(out.dtype())?.reshape((1, c_out, 1, 1, 1))?;
+        out = out.broadcast_add(&b_t)?;
+    }
+    Ok(out)
+}
+
+/// Group normalization on 5D `(B, C, T, H, W)` or 4D `(B, C, H, W)` tensors in f32.
+pub fn group_norm_nd(
+    x: &Tensor,
+    num_groups: usize,
+    weight: &Tensor,
+    bias: &Tensor,
+    eps: f64,
+) -> Result<Tensor> {
+    let orig_dtype = x.dtype();
+    let dims = x.dims().to_vec();
+    let b = dims[0];
+    let c = dims[1];
+    let spatial: usize = dims[2..].iter().product();
+    let g_size = c / num_groups;
+
+    let xf = x
+        .to_dtype(DType::F32)?
+        .reshape((b, num_groups, g_size * spatial))?;
+    let mean = xf.mean_keepdim(2)?;
+    let centered = xf.broadcast_sub(&mean)?;
+    let var = centered.sqr()?.mean_keepdim(2)?;
+    let inv_std = (var + eps)?.sqrt()?.recip()?;
+    let normed = centered.broadcast_mul(&inv_std)?.reshape((b, c, spatial))?;
+
+    let w = weight.to_dtype(DType::F32)?.reshape((1, c, 1))?;
+    let bi = bias.to_dtype(DType::F32)?.reshape((1, c, 1))?;
+    normed
+        .broadcast_mul(&w)?
+        .broadcast_add(&bi)?
+        .reshape(dims)?
+        .to_dtype(orig_dtype)
+}
+
+/// Selects BF16 on CUDA, F32 on CPU/other devices.
+pub fn preferred_dtype(device: &Device) -> DType {
+    if device.is_cuda() {
+        DType::BF16
+    } else {
+        DType::F32
+    }
+}

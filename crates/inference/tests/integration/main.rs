@@ -93,6 +93,7 @@ mod llama_head_dim_tiny;
 mod llama_tiny;
 mod llava_tiny;
 mod local_attention_tiny;
+mod ltx2_tiny;
 mod mamba_tiny;
 mod masked_diffusion_tiny;
 mod measure_tiny;
