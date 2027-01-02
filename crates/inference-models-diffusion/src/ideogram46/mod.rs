@@ -273,7 +273,7 @@ impl Ideogram46Pipeline {
                         "Ideogram 4.6 reference tokens ({total_ref_tokens}) exceed max {MAX_REFERENCE_TOKENS}"
                     );
                 }
-                latents.push(tok);
+                latents.push(tok.to_device(&self.device)?);
                 grids.push(grid);
             }
             let cat = if latents.len() == 1 {

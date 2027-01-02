@@ -4,10 +4,15 @@
 //! Loads both Diffusers (`vae/diffusion_pytorch_model.safetensors`) and ComfyUI
 //! (`vae/flux2-vae.safetensors`) key layouts.
 
-use inference_nn::layers::{MatMul, conv2d, group_norm};
-use inference_quant::{Convolution, ShardedVarBuilder};
+use inference_nn::layers::{MatMul, conv2d};
+use inference_quant::{Convolution, ShardedVarBuilder, is_out_of_memory};
 use inference_tensor::nn::{Conv2d, Conv2dConfig, GroupNorm};
 use inference_tensor::{D, DType, Device, Module, Result, Tensor};
+
+// scratch a convolution's unfolded input, a norm's F32 copy or an attention matrix may hold; past it they run in parts
+const SCRATCH_BYTES: usize = 512 << 20;
+// the parts a norm's groups split into
+const NORM_PARTS: usize = 8;
 
 #[derive(Debug, Clone, inference_json::FromJson)]
 pub struct Flux2VaeConfig {
@@ -93,14 +98,14 @@ struct AttnBlock {
     k: Conv2d,
     v: Conv2d,
     proj_out: Conv2d,
-    norm: GroupNorm,
+    norm: ImageNorm,
 }
 
 impl AttnBlock {
     fn load(c: usize, groups: usize, is_diffusers: bool, vb: ShardedVarBuilder) -> Result<Self> {
         let (norm, q, k, v, proj_out) = if is_diffusers {
             (
-                group_norm(groups, c, 1e-6, vb.pp("group_norm"))?,
+                ImageNorm::load(groups, c, vb.pp("group_norm"))?,
                 load_conv1x1_or_linear(c, c, vb.pp("to_q"))?,
                 load_conv1x1_or_linear(c, c, vb.pp("to_k"))?,
                 load_conv1x1_or_linear(c, c, vb.pp("to_v"))?,
@@ -108,7 +113,7 @@ impl AttnBlock {
             )
         } else {
             (
-                group_norm(groups, c, 1e-6, vb.pp("norm"))?,
+                ImageNorm::load(groups, c, vb.pp("norm"))?,
                 conv2d(c, c, 1, Default::default(), vb.pp("q"))?,
                 conv2d(c, c, 1, Default::default(), vb.pp("k"))?,
                 conv2d(c, c, 1, Default::default(), vb.pp("v"))?,
@@ -133,19 +138,103 @@ impl AttnBlock {
         let q = q.flatten_from(2)?.t()?.unsqueeze(1)?;
         let k = k.flatten_from(2)?.t()?.unsqueeze(1)?;
         let v = v.flatten_from(2)?.t()?.unsqueeze(1)?;
-        let scale = 1.0 / (c as f64).sqrt();
-        let attn = (MatMul.matmul(&q, &k.t()?)? * scale)?;
-        let attn = inference_tensor::nn::ops::softmax_last_dim(&attn)?;
-        let out = MatMul.matmul(&attn, &v)?;
+        let out = attention(&q, &k, &v, SCRATCH_BYTES)?;
         let out = out.squeeze(1)?.t()?.reshape((b, c, h, w))?;
         Convolution.forward_2d(&self.proj_out, &out)? + xs
     }
 }
 
+// a 3x3, stride 1, padding 1 convolution in row strips: each reads one row past its edges, so the result is the same
+fn conv3x3(conv: &Conv2d, xs: &Tensor, scratch: usize) -> Result<Tensor> {
+    let (b, c, h, w) = xs.dims4()?;
+    let (_, _, kh, kw) = conv.weight().dims4()?;
+    let rows = (scratch / (b * c * kh * kw * w * xs.dtype().size_in_bytes())).max(1);
+    if rows >= h {
+        return Convolution.forward_2d(conv, xs);
+    }
+    let c_out = conv.weight().dim(0)?;
+    let out = Tensor::zeros((b, c_out, h, w), xs.dtype(), xs.device())?;
+    for y in (0..h).step_by(rows) {
+        let len = rows.min(h - y);
+        let above = y.min(1);
+        let below = (h - y - len).min(1);
+        let strip = xs.narrow(2, y - above, above + len + below)?;
+        let strip = Convolution.forward_2d(conv, &strip.contiguous()?)?;
+        out.slice_set(&strip.narrow(2, above, len)?.contiguous()?, 2, y)?;
+    }
+    Ok(out)
+}
+
+// A GroupNorm whose groups can run a few at a time; its statistics always cover the whole image.
+struct ImageNorm {
+    whole: GroupNorm,
+    parts: Vec<GroupNorm>,
+    part_channels: usize,
+}
+
+impl ImageNorm {
+    fn load(groups: usize, c: usize, vb: ShardedVarBuilder) -> Result<Self> {
+        const EPS: f64 = 1e-6;
+        let weight = vb.get(c, "weight")?;
+        let bias = vb.get(c, "bias")?;
+        let part_groups = groups.div_ceil(NORM_PARTS);
+        let part_channels = part_groups * (c / groups);
+        let parts = (0..c)
+            .step_by(part_channels)
+            .map(|at| {
+                let len = part_channels.min(c - at);
+                let (w, b) = (weight.narrow(0, at, len)?, bias.narrow(0, at, len)?);
+                GroupNorm::new(w, b, len, len / (c / groups), EPS)
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            whole: GroupNorm::new(weight, bias, c, groups, EPS)?,
+            parts,
+            part_channels,
+        })
+    }
+
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        self.whole.forward(xs)
+    }
+
+    fn forward_silu(&self, xs: &Tensor, scratch: usize) -> Result<Tensor> {
+        if xs.elem_count() * DType::F32.size_in_bytes() <= scratch {
+            return inference_tensor::nn::ops::silu(&self.whole.forward(xs)?);
+        }
+        let out = Tensor::zeros(xs.shape(), xs.dtype(), xs.device())?;
+        for (i, norm) in self.parts.iter().enumerate() {
+            let at = i * self.part_channels;
+            let len = self.part_channels.min(xs.dim(1)? - at);
+            let part = norm.forward(&xs.narrow(1, at, len)?.contiguous()?)?;
+            out.slice_set(&inference_tensor::nn::ops::silu(&part)?, 1, at)?;
+        }
+        Ok(out)
+    }
+}
+
+// single-head attention over `(b, 1, n, c)`, a run of queries at a time
+fn attention(q: &Tensor, k: &Tensor, v: &Tensor, scratch: usize) -> Result<Tensor> {
+    let (b, _, n, c) = q.dims4()?;
+    let scale = 1.0 / (c as f64).sqrt();
+    let k = k.t()?.contiguous()?;
+    let v = v.contiguous()?;
+    let rows = (scratch / (b * n * q.dtype().size_in_bytes())).clamp(1, n);
+    let parts = (0..n)
+        .step_by(rows)
+        .map(|at| {
+            let q = q.narrow(2, at, rows.min(n - at))?.contiguous()?;
+            let attn = (MatMul.matmul(&q, &k)? * scale)?;
+            MatMul.matmul(&inference_tensor::nn::ops::softmax_last_dim(&attn)?, &v)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Tensor::cat(&parts, 2)
+}
+
 struct ResnetBlock {
-    norm1: GroupNorm,
+    norm1: ImageNorm,
     conv1: Conv2d,
-    norm2: GroupNorm,
+    norm2: ImageNorm,
     conv2: Conv2d,
     shortcut: Option<Conv2d>,
 }
@@ -162,9 +251,9 @@ impl ResnetBlock {
             padding: 1,
             ..Default::default()
         };
-        let norm1 = group_norm(groups, in_c, 1e-6, vb.pp("norm1"))?;
+        let norm1 = ImageNorm::load(groups, in_c, vb.pp("norm1"))?;
         let conv1 = conv2d(in_c, out_c, 3, cfg3, vb.pp("conv1"))?;
-        let norm2 = group_norm(groups, out_c, 1e-6, vb.pp("norm2"))?;
+        let norm2 = ImageNorm::load(groups, out_c, vb.pp("norm2"))?;
         let conv2 = conv2d(out_c, out_c, 3, cfg3, vb.pp("conv2"))?;
         let shortcut = if in_c != out_c {
             let name = if is_diffusers {
@@ -186,10 +275,10 @@ impl ResnetBlock {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let h = inference_tensor::nn::ops::silu(&self.norm1.forward(xs)?)?;
-        let h = Convolution.forward_2d(&self.conv1, &h)?;
-        let h = inference_tensor::nn::ops::silu(&self.norm2.forward(&h)?)?;
-        let h = Convolution.forward_2d(&self.conv2, &h)?;
+        let h = self.norm1.forward_silu(xs, SCRATCH_BYTES)?;
+        let h = conv3x3(&self.conv1, &h, SCRATCH_BYTES)?;
+        let h = self.norm2.forward_silu(&h, SCRATCH_BYTES)?;
+        let h = conv3x3(&self.conv2, &h, SCRATCH_BYTES)?;
         let skip = match &self.shortcut {
             Some(s) => Convolution.forward_2d(s, xs)?,
             None => xs.clone(),
@@ -236,7 +325,7 @@ impl Upsample {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let (_, _, h, w) = xs.dims4()?;
         let xs = xs.upsample_nearest2d(h * 2, w * 2)?;
-        Convolution.forward_2d(&self.conv, &xs)
+        conv3x3(&self.conv, &xs, SCRATCH_BYTES)
     }
 }
 
@@ -246,7 +335,7 @@ struct Encoder {
     mid_block1: ResnetBlock,
     mid_attn: AttnBlock,
     mid_block2: ResnetBlock,
-    norm_out: GroupNorm,
+    norm_out: ImageNorm,
     conv_out: Conv2d,
 }
 
@@ -346,7 +435,7 @@ impl Encoder {
         } else {
             "norm_out"
         };
-        let norm_out = group_norm(cfg.norm_num_groups, block_in, 1e-6, vb.pp(norm_name))?;
+        let norm_out = ImageNorm::load(cfg.norm_num_groups, block_in, vb.pp(norm_name))?;
         let conv_out = conv2d(
             block_in,
             2 * cfg.latent_channels,
@@ -378,8 +467,8 @@ impl Encoder {
         h = self.mid_block1.forward(&h)?;
         h = self.mid_attn.forward(&h)?;
         h = self.mid_block2.forward(&h)?;
-        h = inference_tensor::nn::ops::silu(&self.norm_out.forward(&h)?)?;
-        Convolution.forward_2d(&self.conv_out, &h)
+        h = self.norm_out.forward_silu(&h, SCRATCH_BYTES)?;
+        conv3x3(&self.conv_out, &h, SCRATCH_BYTES)
     }
 }
 
@@ -389,7 +478,7 @@ struct Decoder {
     mid_attn: AttnBlock,
     mid_block2: ResnetBlock,
     up_blocks: Vec<(Vec<ResnetBlock>, Option<Upsample>)>,
-    norm_out: GroupNorm,
+    norm_out: ImageNorm,
     conv_out: Conv2d,
 }
 
@@ -486,7 +575,7 @@ impl Decoder {
         } else {
             "norm_out"
         };
-        let norm_out = group_norm(cfg.norm_num_groups, block_in, 1e-6, vb.pp(norm_name))?;
+        let norm_out = ImageNorm::load(cfg.norm_num_groups, block_in, vb.pp(norm_name))?;
         let conv_out = conv2d(block_in, cfg.out_channels, 3, cfg3, vb.pp("conv_out"))?;
         Ok(Self {
             conv_in,
@@ -512,8 +601,8 @@ impl Decoder {
                 h = us.forward(&h)?;
             }
         }
-        h = inference_tensor::nn::ops::silu(&self.norm_out.forward(&h)?)?;
-        Convolution.forward_2d(&self.conv_out, &h)
+        h = self.norm_out.forward_silu(&h, SCRATCH_BYTES)?;
+        conv3x3(&self.conv_out, &h, SCRATCH_BYTES)
     }
 }
 
@@ -623,7 +712,7 @@ impl Flux2Vae {
         let (b, _, packed_dim) = latents.dims3()?;
         let patch = 2usize;
         let ae_ch = packed_dim / (patch * patch);
-        let z = latents.to_dtype(DType::F32)?;
+        let z = latents.to_device(&self.device)?.to_dtype(DType::F32)?;
         let mean = self.bn_mean.reshape((1, 1, packed_dim))?;
         let std = self.bn_std.reshape((1, 1, packed_dim))?;
         let z = z.broadcast_mul(&std)?.broadcast_add(&mean)?;
@@ -637,12 +726,19 @@ impl Flux2Vae {
             Some(c) => Convolution.forward_2d(c, &z)?,
             None => z,
         };
-        self.decode_tiled(&z)
+        // tiles each normalize by their own statistics, which shifts colors between them
+        match self.decoder.forward(&z) {
+            Err(e) if is_out_of_memory(&e) => {
+                tracing::warn!(
+                    "The image does not fit in memory whole; decoding tiles, whose colors can differ."
+                );
+                self.decode_tiled(&z)
+            }
+            decoded => decoded?.to_dtype(DType::F32),
+        }
     }
 
-    /// Decodes `[B, ae_ch, latent_h, latent_w]` to `[B, 3, H, W]` (F32).
-    /// Automatically tiles along spatial axes when `latent_h > 64 || latent_w > 64` (> 512px)
-    /// so peak Conv2d Im2Col VRAM stays under ~0.7 GB even at 1024x1024+.
+    /// Decodes overlapping 64x64-latent tiles and blends their edges, for images too large to decode whole.
     fn decode_tiled(&self, z: &Tensor) -> Result<Tensor> {
         const TILE_LATENT: usize = 64;
         const OVERLAP_LATENT: usize = 8;
@@ -789,5 +885,59 @@ impl Flux2Vae {
             .contiguous()?
             .reshape((grid_h * grid_w, ref_dim))?;
         Ok((tokens, (grid_h, grid_w)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inference_quant::ShardedSafeTensors;
+    use std::collections::HashMap;
+
+    fn bits(t: &Tensor) -> Vec<f32> {
+        t.flatten_all().unwrap().to_vec1().unwrap()
+    }
+
+    fn close(a: &Tensor, b: &Tensor) {
+        assert_eq!(a.dims(), b.dims());
+        for (x, y) in bits(a).iter().zip(bits(b)) {
+            assert!((x - y).abs() < 1e-5, "{x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn split_operations_match_whole_ones() {
+        let dev = Device::Cpu;
+        let (c, h, w) = (24, 11, 7);
+        let xs = Tensor::randn(0.5f32, 2.0, (1, c, h, w), &dev).unwrap();
+
+        let weight = Tensor::randn(0f32, 1.0, (5, c, 3, 3), &dev).unwrap();
+        let bias = Tensor::randn(0f32, 1.0, 5, &dev).unwrap();
+        let cfg = Conv2dConfig {
+            padding: 1,
+            ..Default::default()
+        };
+        let conv = Conv2d::new(weight, Some(bias), cfg);
+        let whole = conv3x3(&conv, &xs, usize::MAX).unwrap();
+        let row = c * 9 * w * 4;
+        for rows in [1, 2, 4, 10] {
+            close(&conv3x3(&conv, &xs, rows * row).unwrap(), &whole);
+        }
+
+        // 12 groups split 2 at a time
+        let norm_weights = [("weight", 1f32), ("bias", 0.3)]
+            .map(|(n, at)| (n.to_string(), Tensor::randn(at, 0.5, c, &dev).unwrap()));
+        let vb = ShardedSafeTensors::wrap(HashMap::from(norm_weights), DType::F32, dev.clone());
+        let norm = ImageNorm::load(12, c, vb).unwrap();
+        assert_eq!(norm.parts.len(), 6);
+        let whole = norm.forward_silu(&xs, usize::MAX).unwrap();
+        close(&norm.forward_silu(&xs, 0).unwrap(), &whole);
+
+        let qkv = [0; 3].map(|_| Tensor::randn(0f32, 1.0, (1, 1, h * w, c), &dev).unwrap());
+        let whole = attention(&qkv[0], &qkv[1], &qkv[2], usize::MAX).unwrap();
+        for rows in [1, 10] {
+            let split = attention(&qkv[0], &qkv[1], &qkv[2], rows * h * w * 4).unwrap();
+            close(&split, &whole);
+        }
     }
 }

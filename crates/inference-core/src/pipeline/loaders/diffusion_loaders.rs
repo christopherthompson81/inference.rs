@@ -850,12 +850,18 @@ impl DiffusionModelLoader for Ideogram46Loader {
 
         if !te_dev.is_cpu() {
             tracing::info!(
-                "Ideogram 4.6: placing DiT + VAE on ({:?}) and Qwen3-VL text encoder on ({:?})",
+                "Ideogram 4.6: placing DiT on ({:?}), VAE and Qwen3-VL text encoder on ({:?})",
                 dit_dev.location(),
                 te_dev.location()
             );
         }
-        vec![dit_dev.clone(), dit_dev, te_dev]
+        // a large image's whole decode needs more memory than the DiT leaves on a 16 GB card
+        let vae_dev = if te_dev.is_cpu() {
+            dit_dev.clone()
+        } else {
+            te_dev.clone()
+        };
+        vec![dit_dev, vae_dev, te_dev]
     }
 
     fn gguf_native_name(&self) -> fn(&str) -> Option<String> {
