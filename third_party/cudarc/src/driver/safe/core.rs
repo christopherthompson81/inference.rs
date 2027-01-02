@@ -806,6 +806,8 @@ impl CudaStream {
     /// # Safety
     /// Do not destroy this value.
     pub fn cu_stream(&self) -> sys::CUstream {
+        // the per-thread handle names a stream of whichever context is current
+        self.ctx.record_err(self.ctx.bind_to_thread());
         self.cu_stream
     }
 
@@ -1843,29 +1845,40 @@ impl CudaStream {
             let (dst_ptr, _record_dst) = dst.device_ptr_mut(self);
             unsafe { result::memcpy_dtod_async(dst_ptr, src_ptr, num_bytes, self.cu_stream) }
         } else {
-            // NOTE: Although we want the current stream to wait on src to be ready,
-            // we can't use src.device_ptr(self). When `_record_src` is dropped,
-            // we record an event from the src_stream onto dst_stream (i.e., self). This is not
-            // allowed in CUDA, and will return a CUDA_ERROR_INVALID_HANDLE
-            // https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__CTX.html#group__CUDA__CTX_1gf3ee63561a7a371fa9d4dc0e31f94afd
+            // the events cannot be recorded across contexts, so these guards only name each side's own stream
             let (src_ptr, _record_src) = src.device_ptr(src.stream());
             let (dst_ptr, _record_dst) = dst.device_ptr_mut(self);
-            // NOTE: Although we can't record events on streams they weren't created on,
-            // we can *wait* on events from any stream. We can leverage this and wait on
-            // a src event.
-            // OPTIM: Ideally we could wait on the src write_events, but we can artificially
-            // insert an event which guarantees src is available.
-            self.wait(&src.stream().record_event(None)?)?;
-            unsafe {
-                result::memcpy_peer_async(
-                    dst_ctx.cu_ctx,
-                    dst_ptr,
-                    src_ctx.cu_ctx,
-                    src_ptr,
-                    num_bytes,
-                    self.cu_stream,
-                )
-            }
+            // a peer copy on the per-thread stream does not honor waits placed on it, so the copy gets a stream of its
+            // own, after both sides' earlier work and before their later work (a free of `src` included)
+            let src_ready = src.stream().record_event(None)?;
+            let dst_ready = self.record_event(None)?;
+            dst_ctx.bind_to_thread()?;
+            let copy_stream = CudaStream {
+                cu_stream: result::stream::create(result::stream::StreamKind::NonBlocking)?,
+                ctx: dst_ctx.clone(),
+                owned: false,
+            };
+            let copied = (|| {
+                copy_stream.wait(&src_ready)?;
+                copy_stream.wait(&dst_ready)?;
+                unsafe {
+                    result::memcpy_peer_async(
+                        dst_ctx.cu_ctx,
+                        dst_ptr,
+                        src_ctx.cu_ctx,
+                        src_ptr,
+                        num_bytes,
+                        copy_stream.cu_stream,
+                    )
+                }?;
+                let copied = copy_stream.record_event(None)?;
+                self.wait(&copied)?;
+                src.stream().wait(&copied)
+            })();
+            dst_ctx.bind_to_thread()?;
+            // pending work finishes before the stream's resources go
+            unsafe { result::stream::destroy(copy_stream.cu_stream) }?;
+            copied
         }
     }
 

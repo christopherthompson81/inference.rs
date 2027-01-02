@@ -859,7 +859,8 @@ impl BackendDevice for CudaDevice {
             "libcuda",
         )?;
         let context = cudarc::driver::CudaContext::new(ordinal).w()?;
-        let stream = context.new_stream().w()?;
+        // a stream of its own per handle would leave work on two handles to one GPU unordered
+        let stream = context.per_thread_stream();
         Self::from_context_and_stream(context, stream)
     }
 
@@ -1332,6 +1333,69 @@ mod tests {
             process_lifetime_buffers_come_from_their_own_pool
         ]
     );
+
+    #[test]
+    fn a_raw_stream_selects_its_gpu_on_a_thread_that_used_another() -> Result<()> {
+        use cudarc::driver::result::ctx::get_current;
+        let (Ok(Device::Cuda(first)), Ok(Device::Cuda(second))) =
+            (Device::new_cuda(0), Device::new_cuda(1))
+        else {
+            eprintln!("SKIP: needs two CUDA devices");
+            return Ok(());
+        };
+        for dev in [&first, &second, &first] {
+            dev.cuda_stream().cu_stream();
+            assert_eq!(
+                get_current().unwrap(),
+                Some(dev.cuda_stream().context().cu_ctx())
+            );
+        }
+        for dev in [&second, &first] {
+            dev.cublas_handle().handle();
+            assert_eq!(
+                get_current().unwrap(),
+                Some(dev.cuda_stream().context().cu_ctx())
+            );
+        }
+        Ok(())
+    }
+
+    // the source is written just before each copy and freed just after it, so a copy ordered on either GPU alone shows
+    #[test]
+    fn a_copy_between_gpus_waits_for_both() -> Result<()> {
+        const ROUNDS: usize = 20;
+        let (Ok(first), Ok(second)) = (Device::new_cuda(0), Device::new_cuda(1)) else {
+            eprintln!("SKIP: needs two CUDA devices");
+            return Ok(());
+        };
+        let mut wrong = vec![];
+        for (from, to) in [(&first, &second), (&second, &first)] {
+            let zeros = Tensor::zeros(64 * ELEMENTS, DType::F32, from)?;
+            for round in 1..=ROUNDS {
+                let mut x = zeros.clone();
+                for _ in 0..8 {
+                    x = x.affine(1.0, round as f64)?;
+                }
+                let copy = x.to_device(to)?;
+                drop(x);
+                drop(zeros.affine(1.0, -1.0)?);
+                let sum = copy.affine(1.0, 0.0)?;
+                let want = (8 * round) as f32;
+                let (min, max) = (
+                    sum.min_all()?.to_scalar::<f32>()?,
+                    sum.max_all()?.to_scalar::<f32>()?,
+                );
+                if (min, max) != (want, want) {
+                    wrong.push(format!(
+                        "{:?} round {round}: {min}..{max} for {want}",
+                        from.location()
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        Ok(())
+    }
 
     // a buffer kept across models must not sit in the pool a model's tensors come from, where it would pin a chunk the
     // unloaded model's memory could not trim back past

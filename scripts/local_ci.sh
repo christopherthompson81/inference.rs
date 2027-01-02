@@ -99,7 +99,8 @@ test_rayon_threads=${RAYON_NUM_THREADS:-2}
 # RLIMIT_NPROC counts every process the user runs, the llama_tiny ones read the device's free memory (which the Vulkan
 # suite moves on the same GPU), and multi-GPU tests need every GPU visible, so these never share a partitioned run.
 ALONE='(package(inference-sandbox) & test(rlimit_nproc_caps_processes))
-    | (package(inference) & test(/^llama_tiny::(a_cuda_model_reports_its_memory|a_full_device_evicts_the_idle_model|a_removed_cuda_model_frees_its_memory_before_returning)$|^tensor_parallel_tiny::|^eagle3_tiny::a_drafter_drafts_for_a_target_split_across_two_gpus$/))'
+    | (package(inference) & test(/^llama_tiny::(a_cuda_model_reports_its_memory|a_full_device_evicts_the_idle_model|a_removed_cuda_model_frees_its_memory_before_returning)$|^tensor_parallel_tiny::|^eagle3_tiny::a_drafter_drafts_for_a_target_split_across_two_gpus$/))
+    | (package(inference-tensor) & test(/a_raw_stream_selects_its_gpu|a_copy_between_gpus_waits/))'
 # What the CPU suite beside it covers, left out of the CUDA suite: crates no `cuda` feature reaches, whose test binaries
 # are the same files, and heavy tests that load on the CPU alone. Tests of code a CUDA build changes on the CPU stay.
 SAME_BINARY='package(inference-protocol) | package(inference-code-exec) | package(inference-sandbox)

@@ -32,6 +32,14 @@
   `CudaContext::without_drop_logs` keeps that quiet on one thread for a caller that expects the error and checks it
   (freeing a never-launched CUDA graph's outputs).
 >
+> - `src/driver/safe/core.rs` and `src/cublas/safe/mod.rs`: `CudaStream::cu_stream` and `CudaBlas::handle` bind their
+>   context to the calling thread. The per-thread stream is one constant handle that CUDA resolves in the current
+>   context, so a raw kernel call for one GPU ran on another that the thread had used last.
+>
+> - `src/driver/safe/core.rs`: `CudaStream::memcpy_dtod` between two contexts copies on a stream of its own, ordered
+>   after both sides' earlier work and before their later work. On the per-thread stream the copy ignored the wait for
+>   its source and read stale data, and a source dropped after the call was reused while the copy still read it.
+>
 > Everything else is upstream. To re-sync, copy a new crates.io release and reapply the changes above.
 
 # cudarc: minimal and safe api over the cuda toolkit
