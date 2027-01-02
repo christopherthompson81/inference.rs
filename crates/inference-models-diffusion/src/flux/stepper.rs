@@ -316,6 +316,7 @@ impl DiffusionModel for FluxStepper {
 
         let img = self.flux_vae.decode(&latent_img)?;
 
+        crate::finite::ensure_finite(&img)?;
         let normalized_img = ((img.clamp(-1f32, 1f32)? + 1.0)? * 127.5)?.to_dtype(DType::U8)?;
 
         Ok(normalized_img)

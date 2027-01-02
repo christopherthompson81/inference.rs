@@ -442,6 +442,7 @@ fn path_error(dir: &Path, e: &dyn std::fmt::Display) -> inference_tensor::Error 
 
 /// Patches (1, rows * cols, 3072) in [-1, 1] as an image (1, 3, height, width) in [0, 255].
 pub fn patches_to_image(z: &Tensor, width: usize, height: usize) -> Result<Tensor> {
+    crate::finite::ensure_finite(z)?;
     let (rows, cols) = (height / PATCH_SIZE, width / PATCH_SIZE);
     // the reference adds 1 in the model's dtype, then halves in F32
     z.affine(1.0, 1.0)?
