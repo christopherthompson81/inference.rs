@@ -568,6 +568,7 @@ impl DiffusionModel for Ideogram46Pipeline {
         }
 
         let decoded = self.vae.decode_packed(&latents, grid_h, grid_w)?;
+        crate::finite::ensure_finite(&decoded)?;
         (decoded.clamp(-1.0f32, 1.0f32)? + 1.0)? * 127.5
     }
 
