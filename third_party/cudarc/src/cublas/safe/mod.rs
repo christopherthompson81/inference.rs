@@ -45,6 +45,8 @@ impl CudaBlas {
 
     /// Returns a reference to the underlying cublas handle.
     pub fn handle(&self) -> &sys::cublasHandle_t {
+        let ctx = self.stream.context();
+        ctx.record_err(ctx.bind_to_thread());
         &self.handle
     }
 
