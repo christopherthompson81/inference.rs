@@ -8,6 +8,8 @@ use inference_tensor::{DType, Device, Result, Tensor};
 use rayon::prelude::*;
 use tracing::warn;
 
+use crate::is_out_of_memory;
+
 use super::linalg::{cholesky, solve_spd};
 use super::quantize::{pack_tile, quantize_tiles};
 use super::{Exl3Bits, Exl3Codebook, HAD, TILE, TILE_VALUES, tile_order};
@@ -25,8 +27,6 @@ const COLUMN_CHUNK: usize = 8192;
 const LDL_ROWS: usize = 4096;
 // the device memory a batch of experts' LDLQs may hold at once
 const EXPERT_BATCH_BYTES: usize = 2 << 30;
-// how allocation failures read: the driver's, and cuBLAS's or cuSOLVER's for their workspaces
-const OUT_OF_MEMORY: [&str; 3] = ["out of memory", "out_of_memory", "alloc_failed"];
 // the global scale search: tiles a diagonal of this width samples, a coarse grid, then a fine one around its best
 const SAMPLE_WIDTH: usize = 3;
 const COARSE_SCALES: [f64; 10] = [0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.3, 1.5, 1.7, 1.9];
@@ -781,11 +781,6 @@ pub fn encode_experts(
         encodings.extend(encode_fitting(chunk, bits, codebook)?);
     }
     Ok(encodings)
-}
-
-fn is_out_of_memory(e: &inference_tensor::Error) -> bool {
-    let message = e.to_string().to_ascii_lowercase();
-    OUT_OF_MEMORY.iter().any(|m| message.contains(m))
 }
 
 // `linears` encoded together on their device; a batch out of device memory splits in half, and a linear alone that

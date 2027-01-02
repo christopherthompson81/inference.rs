@@ -1192,6 +1192,15 @@ impl Convolution {
     }
 }
 
+// how allocation failures read: the driver's, and cuBLAS's or cuSOLVER's for their workspaces
+const OUT_OF_MEMORY: [&str; 3] = ["out of memory", "out_of_memory", "alloc_failed"];
+
+/// Whether an error is a device allocation that failed for lack of memory.
+pub fn is_out_of_memory(e: &inference_tensor::Error) -> bool {
+    let message = e.to_string().to_ascii_lowercase();
+    OUT_OF_MEMORY.iter().any(|m| message.contains(m))
+}
+
 /// In-situ quantization type specifying the format to apply to model weights.
 #[derive(Clone, Copy, Debug, PartialEq, Hash, Eq, Serialize, inference_json::FromJson)]
 pub enum IsqType {
