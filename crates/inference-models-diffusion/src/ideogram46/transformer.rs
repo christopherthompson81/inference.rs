@@ -294,6 +294,7 @@ impl Ideogram46Attention {
         hidden_states: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
+        cos_sin_half: Option<(&Tensor, &Tensor)>,
         attn_mask: &AttentionMask,
     ) -> Result<Tensor> {
         let (b, l, _) = hidden_states.dims3()?;
@@ -314,23 +315,56 @@ impl Ideogram46Attention {
             }
         };
 
-        let q = self
-            .norm_q
-            .forward(&q.reshape((b, l, self.num_heads, self.head_dim))?)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let k = self
-            .norm_k
-            .forward(&k.reshape((b, l, self.num_heads, self.head_dim))?)?
-            .transpose(1, 2)?
-            .contiguous()?;
+        let (q, k) = {
+            #[cfg(feature = "cuda")]
+            let fused_qk = if let Some((cos_half, sin_half)) = cos_sin_half {
+                let q_view = q
+                    .reshape((b, l, self.num_heads, self.head_dim))?
+                    .transpose(1, 2)?;
+                let k_view = k
+                    .reshape((b, l, self.num_heads, self.head_dim))?
+                    .transpose(1, 2)?;
+                inference_nn::ops::try_cuda_qk_rms_norm_rope(
+                    &q_view,
+                    Some(&k_view),
+                    self.norm_q.weight(),
+                    Some(self.norm_k.weight()),
+                    self.norm_q.eps() as f32,
+                    self.norm_k.eps() as f32,
+                    cos_half,
+                    sin_half,
+                    true,
+                    inference_nn::ops::QkRopeOutputLayout::HeadsFirst,
+                )?
+            } else {
+                None
+            };
+            #[cfg(not(feature = "cuda"))]
+            let fused_qk: Option<(Tensor, Option<Tensor>)> = {
+                let _ = cos_sin_half;
+                None
+            };
+
+            if let Some((qf, Some(kf))) = fused_qk {
+                (qf, kf)
+            } else {
+                let q = self
+                    .norm_q
+                    .forward(&q.reshape((b, l, self.num_heads, self.head_dim))?)?
+                    .transpose(1, 2)?
+                    .contiguous()?;
+                let k = self
+                    .norm_k
+                    .forward(&k.reshape((b, l, self.num_heads, self.head_dim))?)?
+                    .transpose(1, 2)?
+                    .contiguous()?;
+                (apply_mrope(&q, cos, sin)?, apply_mrope(&k, cos, sin)?)
+            }
+        };
         let v = v
             .reshape((b, l, self.num_heads, self.head_dim))?
             .transpose(1, 2)?
             .contiguous()?;
-
-        let q = apply_mrope(&q, cos, sin)?;
-        let k = apply_mrope(&k, cos, sin)?;
 
         let flash = FlashParams::empty(false);
         let out = Sdpa.run_attention(&q, &k, &v, attn_mask, Some(&flash), &self.sdpa_params)?;
@@ -362,9 +396,10 @@ impl Ideogram46Mlp {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let gate = inference_tensor::nn::ops::silu(&self.w1.forward(x)?)?;
+        let gate = self.w1.forward(x)?;
         let up = self.w3.forward(x)?;
-        self.w2.forward(&(gate * up)?)
+        let act = inference_quant::fused_glu(&gate, &up, inference_quant::GluActivationType::Silu)?;
+        self.w2.forward(&act)
     }
 }
 
@@ -409,6 +444,7 @@ impl Ideogram46Block {
         hidden_states: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
+        cos_sin_half: Option<(&Tensor, &Tensor)>,
         attn_mask: &AttentionMask,
         adaln_input: &Tensor,
     ) -> Result<Tensor> {
@@ -419,11 +455,44 @@ impl Ideogram46Block {
         let scale_mlp = (mod4.narrow(D::Minus1, 2 * h, h)? + 1.0)?;
         let gate_mlp = mod4.narrow(D::Minus1, 3 * h, h)?.tanh()?;
 
+        // When batch == 1 (1D modulation vector), fold the per-channel AdaLN scale/gate
+        // directly into the RmsNorm weight so norm+scale and norm+gate+residual run in
+        // single fused kernels with zero extra full-activation broadcast_mul/add passes.
+        if scale_msa.elem_count() == h {
+            let s_msa = scale_msa.reshape(h)?;
+            let g_msa = gate_msa.reshape(h)?;
+            let s_mlp = scale_mlp.reshape(h)?;
+            let g_mlp = gate_mlp.reshape(h)?;
+
+            let attn_in = RmsNorm::from_w(
+                (self.attention_norm1.weight() * &s_msa)?,
+                self.attention_norm1.eps(),
+            )?
+            .forward(hidden_states)?;
+            let attn_out = self
+                .attention
+                .forward(&attn_in, cos, sin, cos_sin_half, attn_mask)?;
+            let hidden_states = RmsNorm::from_w(
+                (self.attention_norm2.weight() * &g_msa)?,
+                self.attention_norm2.eps(),
+            )?
+            .forward_residual(&attn_out, hidden_states)?;
+
+            let mlp_in =
+                RmsNorm::from_w((self.ffn_norm1.weight() * &s_mlp)?, self.ffn_norm1.eps())?
+                    .forward(&hidden_states)?;
+            let mlp_out = self.feed_forward.forward(&mlp_in)?;
+            return RmsNorm::from_w((self.ffn_norm2.weight() * &g_mlp)?, self.ffn_norm2.eps())?
+                .forward_residual(&mlp_out, &hidden_states);
+        }
+
         let attn_in = self
             .attention_norm1
             .forward(hidden_states)?
             .broadcast_mul(&scale_msa)?;
-        let attn_out = self.attention.forward(&attn_in, cos, sin, attn_mask)?;
+        let attn_out = self
+            .attention
+            .forward(&attn_in, cos, sin, cos_sin_half, attn_mask)?;
         let hidden_states = (hidden_states
             + self
                 .attention_norm2
@@ -699,8 +768,26 @@ impl Ideogram46Transformer {
         }
         let adaln_input = inference_tensor::nn::ops::silu(&self.adaln_proj.forward(&t_cond)?)?;
 
+        // Prepare half-width (B*L, head_dim/2) cos/sin tables once per step for fused CUDA QK-norm+MRoPE.
+        let cos_sin_half_owned = if h.device().is_cuda() && cos.rank() == 4 {
+            let (cb, _, cl, cd) = cos.dims4()?;
+            let half = cd / 2;
+            let ch = cos
+                .narrow(D::Minus1, 0, half)?
+                .reshape((cb * cl, half))?
+                .contiguous()?;
+            let sh = sin
+                .narrow(D::Minus1, 0, half)?
+                .reshape((cb * cl, half))?
+                .contiguous()?;
+            Some((ch, sh))
+        } else {
+            None
+        };
+        let cos_sin_half = cos_sin_half_owned.as_ref().map(|(c, s)| (c, s));
+
         for layer in &self.layers {
-            h = layer.forward(&h, cos, sin, attn_mask, &adaln_input)?;
+            h = layer.forward(&h, cos, sin, cos_sin_half, attn_mask, &adaln_input)?;
         }
 
         let img_out = h.narrow(1, prepared.cond_len, num_img)?;

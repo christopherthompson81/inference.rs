@@ -1,5 +1,5 @@
 #[cfg(feature = "cuda")]
-mod ffi;
+pub(crate) mod ffi;
 mod fp8;
 pub(crate) mod isq;
 pub mod log;

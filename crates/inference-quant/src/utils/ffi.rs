@@ -325,5 +325,23 @@ inference_tensor::kernel_library! {
             cap: f32,
             stream: CUstream,
         );
+        pub fn fp8_quant_bf16_rowwise_pad16(
+            x: *const c_void,
+            out_q: *mut c_void,
+            out_scale: *mut c_void,
+            rows: i32,
+            padded_rows: i32,
+            cols: i32,
+            stream: CUstream,
+        );
+        pub fn fp8_epilogue_scale_bias_bf16(
+            in_ptr: *const c_void,
+            row_scale: *const c_void,
+            bias: *const c_void,
+            out_ptr: *mut c_void,
+            rows: i32,
+            cols: i32,
+            stream: CUstream,
+        );
     }
 }

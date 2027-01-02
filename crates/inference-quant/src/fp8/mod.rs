@@ -149,6 +149,141 @@ impl FP8Linear {
         let scales = self.dequant_w_scale.reshape((1, 1))?;
         crate::pertensor_fp8::cuda_fp8_gemv(x, weight, &scales, [n, k], self.lin.bias())
     }
+
+    fn cached_unit_scale(dev: &Device) -> Result<Tensor> {
+        use std::collections::HashMap;
+        use std::sync::{LazyLock, Mutex};
+        static SCALES: LazyLock<Mutex<HashMap<inference_tensor::DeviceLocation, Tensor>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        let loc = dev.location();
+        let mut map = SCALES.lock().unwrap();
+        if let Some(t) = map.get(&loc) {
+            return Ok(t.clone());
+        }
+        let t = Tensor::ones((), DType::F32, dev)?;
+        map.insert(loc, t.clone());
+        Ok(t)
+    }
+
+    fn cuda_quant_bf16_rowwise_pad16(
+        x: &Tensor,
+        rows: usize,
+        padded_rows: usize,
+        cols: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        use float8::F8E4M3;
+        use inference_tensor::cuda::cudarc::driver::{DevicePtr, DevicePtrMut};
+        use inference_tensor::cuda_backend::{CudaStorage, CudaStorageSlice};
+        use inference_tensor::{Shape, Storage};
+        use std::ffi::c_void;
+
+        let x = x.contiguous()?;
+        let (xs, xl) = x.storage_and_layout();
+        let Storage::Cuda(xc) = &*xs else {
+            inference_tensor::bail!("cuda_quant_bf16_rowwise_pad16 requires CUDA tensor");
+        };
+        let dev = xc.device.clone();
+        let stream = dev.cuda_stream();
+        let x_slice = xc.as_cuda_slice::<half::bf16>()?.slice(xl.start_offset()..);
+        let mut q_buf = unsafe { dev.alloc::<F8E4M3>(padded_rows * cols)? };
+        let mut s_buf = unsafe { dev.alloc::<f32>(rows)? };
+        {
+            let (x_ptr, _xg) = x_slice.device_ptr(&stream);
+            let (q_ptr, _qg) = q_buf.device_ptr_mut(&stream);
+            let (s_ptr, _sg) = s_buf.device_ptr_mut(&stream);
+            unsafe {
+                crate::utils::ffi::fp8_quant_bf16_rowwise_pad16(
+                    x_ptr as *const c_void,
+                    q_ptr as *mut c_void,
+                    s_ptr as *mut c_void,
+                    rows as i32,
+                    padded_rows as i32,
+                    cols as i32,
+                    stream.cu_stream(),
+                );
+            }
+        }
+        let q_t = Tensor::from((
+            Storage::Cuda(CudaStorage {
+                slice: CudaStorageSlice::F8E4M3(q_buf),
+                device: dev.clone(),
+            }),
+            Shape::from_dims(&[1, padded_rows, cols]),
+        ));
+        let s_t = Tensor::from((
+            Storage::Cuda(CudaStorage {
+                slice: CudaStorageSlice::F32(s_buf),
+                device: dev,
+            }),
+            Shape::from_dims(&[rows]),
+        ));
+        Ok((q_t, s_t))
+    }
+
+    /// Applies per-row scale and optional BF16 bias in-place on the uniquely-owned
+    /// `raw_out` buffer (`[1, padded_rows, cols]`) returned by `batch_matmul_f8`,
+    /// returning a zero-copy `[rows, cols]` view.
+    fn cuda_epilogue_scale_bias_bf16_inplace(
+        raw_out: Tensor,
+        row_scale: &Tensor,
+        bias: Option<&Tensor>,
+        rows: usize,
+        padded_rows: usize,
+        cols: usize,
+    ) -> Result<Tensor> {
+        use inference_tensor::Storage;
+        use inference_tensor::cuda::cudarc::driver::DevicePtr;
+        use std::ffi::c_void;
+
+        let raw_out = raw_out.contiguous()?;
+        let row_scale = row_scale.contiguous()?;
+        let bias_c = bias.map(Tensor::contiguous).transpose()?;
+        {
+            let (is, il) = raw_out.storage_and_layout();
+            let (ss, sl) = row_scale.storage_and_layout();
+            let (Storage::Cuda(ic), Storage::Cuda(sc)) = (&*is, &*ss) else {
+                inference_tensor::bail!(
+                    "cuda_epilogue_scale_bias_bf16_inplace requires CUDA tensors"
+                );
+            };
+            let stream = ic.device.cuda_stream();
+            let in_slice = ic.as_cuda_slice::<half::bf16>()?.slice(il.start_offset()..);
+            let sc_slice = sc.as_cuda_slice::<f32>()?.slice(sl.start_offset()..);
+            let (in_ptr, _ig) = in_slice.device_ptr(&stream);
+            let (sc_ptr, _sg) = sc_slice.device_ptr(&stream);
+            let bias_guard_storage = bias_c.as_ref().map(Tensor::storage_and_layout);
+            let bias_slice = if let Some((bs, bl)) = &bias_guard_storage {
+                let Storage::Cuda(bc) = &**bs else {
+                    inference_tensor::bail!("bias must be on CUDA");
+                };
+                Some(bc.as_cuda_slice::<half::bf16>()?.slice(bl.start_offset()..))
+            } else {
+                None
+            };
+            let (bias_ptr, _bg) = if let Some(b_slice) = &bias_slice {
+                let (bp, bg) = b_slice.device_ptr(&stream);
+                (bp as *const c_void, Some(bg))
+            } else {
+                (std::ptr::null(), None)
+            };
+            unsafe {
+                crate::utils::ffi::fp8_epilogue_scale_bias_bf16(
+                    in_ptr as *const c_void,
+                    sc_ptr as *const c_void,
+                    bias_ptr,
+                    in_ptr as *mut c_void,
+                    rows as i32,
+                    cols as i32,
+                    stream.cu_stream(),
+                );
+            }
+        }
+        if padded_rows > rows {
+            raw_out.narrow(1, 0, rows)?.reshape((rows, cols))
+        } else {
+            raw_out.reshape((rows, cols))
+        }
+    }
 }
 
 impl QuantMethod for FP8Linear {
@@ -232,6 +367,47 @@ impl QuantMethod for FP8Linear {
 
                 // Collapse all leading dims into M so batch size matches weight's (1, N, K).
                 let total_rows = x.elem_count() / k;
+                let pad_rows = (16 - (total_rows % 16)) % 16;
+
+                // Fast fused CUDA path for BF16 activations:
+                // 1) single-pass BF16 -> FP8 E4M3 per-row quant + 16-row zero pad
+                // 2) cuBLASLt FP8 GEMM (using a cached per-device unit F32 scale)
+                // 3) single-pass slice + row_scale + optional BF16 bias epilogue
+                #[cfg(feature = "cuda")]
+                if x.device().is_cuda() && x.dtype() == DType::BF16 && n.is_multiple_of(2) {
+                    let padded_rows = total_rows + pad_rows;
+                    let (b_aligned, row_scale) =
+                        Self::cuda_quant_bf16_rowwise_pad16(&x, total_rows, padded_rows, k)?;
+                    let unit_scale = Self::cached_unit_scale(x.device())?;
+                    let a = self.lin.weight().unsqueeze(0)?;
+                    let raw_out = handle.batch_matmul_f8(
+                        &a,
+                        &b_aligned,
+                        &self.dequant_w_scale,
+                        &unit_scale,
+                        &self.quant_scale,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?;
+                    let bias_bf16 = match self.lin.bias() {
+                        Some(b) if b.dtype() == DType::BF16 => Some(b.clone()),
+                        Some(b) => Some(b.to_dtype(DType::BF16)?),
+                        None => None,
+                    };
+                    let out = Self::cuda_epilogue_scale_bias_bf16_inplace(
+                        raw_out,
+                        &row_scale,
+                        bias_bf16.as_ref(),
+                        total_rows,
+                        padded_rows,
+                        n,
+                    )?;
+                    return out.reshape(tgt_shape);
+                }
+
                 let x = x.reshape((1, total_rows, k))?;
 
                 // Quantize activations per row so one request's range never alters another's scale.
@@ -245,7 +421,6 @@ impl QuantMethod for FP8Linear {
 
                 let a = self.lin.weight().unsqueeze(0)?;
                 // cuBLASLt FP8 on sm_120 requires 16-byte aligned M (total_rows); pad and slice back.
-                let pad_rows = (16 - (total_rows % 16)) % 16;
                 let b_aligned = if pad_rows > 0 {
                     b.pad_with_zeros(1, 0, pad_rows)?
                 } else {

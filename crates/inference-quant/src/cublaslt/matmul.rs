@@ -10,7 +10,21 @@ use inference_tensor::cuda::cudarc::driver::sys::{CUdevice_attribute, CUdevicept
 use inference_tensor::cuda::cudarc::driver::{
     CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr, DriverError,
 };
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Fp8HeuristicKey {
+    m: u64,
+    n: u64,
+    k: u64,
+    lda: i64,
+    ldb: i64,
+    ldc: i64,
+    batch_size: Option<c_int>,
+    has_bias: bool,
+    act: Option<u8>,
+}
 
 const CUBLASLT_SMALL_WORKSPACE_BYTES: usize = 4_194_304;
 const CUBLASLT_LARGE_WORKSPACE_BYTES: usize = 33_554_432;
@@ -28,6 +42,7 @@ pub struct CudaBlasLT {
     handle: sys::cublasLtHandle_t,
     workspace: Workspace,
     stream: Arc<CudaStream>,
+    fp8_algo_cache: Mutex<HashMap<Fp8HeuristicKey, sys::cublasLtMatmulAlgo_t>>,
 }
 
 unsafe impl Send for CudaBlasLT {}
@@ -47,6 +62,7 @@ impl CudaBlasLT {
             handle,
             workspace,
             stream,
+            fp8_algo_cache: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -321,6 +337,9 @@ pub trait MatmulShared {
 
     /// Returns a reference to the underlying stream
     fn stream(&self) -> &Arc<CudaStream>;
+
+    /// Returns the cached cuBLASLt FP8 heuristic algorithms for this handle
+    fn fp8_algo_cache(&self) -> &Mutex<HashMap<Fp8HeuristicKey, sys::cublasLtMatmulAlgo_t>>;
 }
 
 /// Configuration for [Matmul]
@@ -406,7 +425,7 @@ pub trait Matmul<T: CublasLTDType>: MatmulShared {
         scale_a: &S,
         scale_b: &S,
         scale_d: &S,
-        c: &C,
+        c: Option<&C>,
         out: &mut OB,
         bias: Option<&B>,
         act: Option<&Activation>,
@@ -439,12 +458,6 @@ pub trait Matmul<T: CublasLTDType>: MatmulShared {
                 b_layout.set_batch(batch_size, stride_b)?;
             }
 
-            let c_layout =
-                MatrixLayout::new(sys::cudaDataType_t::CUDA_R_16BF, cfg.m, cfg.n, cfg.ldc)?;
-            if let (Some(batch_size), Some(stride_c)) = (cfg.batch_size, cfg.stride_c) {
-                c_layout.set_batch(batch_size, stride_c)?;
-            }
-
             let out_ty = sys::cudaDataType_t::CUDA_R_16BF;
             let d_layout = MatrixLayout::new(out_ty, cfg.m, cfg.n, cfg.ldc)?;
             if let (Some(batch_size), Some(stride_c)) = (cfg.batch_size, cfg.stride_c) {
@@ -462,43 +475,64 @@ pub trait Matmul<T: CublasLTDType>: MatmulShared {
             matmul_desc.set_scale_ptr(&scale_b, Matrix::B)?;
             // D_SCALE is only valid when D matrix is FP8 (for requantization)
 
-            // Pass amaxd ptr
-            // unsafe {
-            //     result::set_matmul_desc_attribute(
-            //         matmul_desc.handle,
-            //         sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_AMAX_D_POINTER,
-            //         amax_d.device_ptr_mut() as *const CUdeviceptr as *const _,
-            //         mem::size_of::<CUdeviceptr>(),
-            //     )
-            //     ?;
-            // }
-
             // Epilogue system can be leveraged to fuse add and activation operations
             let (bias_ptr, _bias_ptr_guard) = bias.map(|b| b.device_ptr(self.stream())).unzip();
             matmul_desc.set_epilogue(act, bias_ptr.as_ref(), cfg.stride_bias)?;
 
-            // Create matmul heuristic search preferences
-            let matmul_pref = MatmulPref::new()?;
-
-            // Set workspace size
-            matmul_pref.set_workspace_size(self.workspace().size)?;
-
-            // Get heuristic given Config, bias, act and workspace size
-            let heuristic = result::get_matmul_algo_heuristic(
-                *self.handle(),
-                matmul_desc.handle,
-                a_layout.handle,
-                b_layout.handle,
-                c_layout.handle,
-                d_layout.handle,
-                matmul_pref.handle,
-            )?;
+            let key = Fp8HeuristicKey {
+                m: cfg.m,
+                n: cfg.n,
+                k: cfg.k,
+                lda: cfg.lda,
+                ldb: cfg.ldb,
+                ldc: cfg.ldc,
+                batch_size: cfg.batch_size,
+                has_bias: bias.is_some(),
+                act: act.map(|a| match a {
+                    Activation::Relu => 1,
+                    Activation::Gelu => 2,
+                }),
+            };
+            let algo = {
+                let cached = self
+                    .fp8_algo_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .copied();
+                if let Some(algo) = cached {
+                    algo
+                } else {
+                    let matmul_pref = MatmulPref::new()?;
+                    matmul_pref.set_workspace_size(self.workspace().size)?;
+                    let heuristic = result::get_matmul_algo_heuristic(
+                        *self.handle(),
+                        matmul_desc.handle,
+                        a_layout.handle,
+                        b_layout.handle,
+                        d_layout.handle,
+                        d_layout.handle,
+                        matmul_pref.handle,
+                    )?;
+                    self.fp8_algo_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, heuristic.algo);
+                    heuristic.algo
+                }
+            };
 
             let (out_ptr, _out_guard) = out.device_ptr_mut(self.stream());
 
             let (a, _a_guard) = a.device_ptr(self.stream());
             let (b, _b_guard) = b.device_ptr(self.stream());
-            let (c, _c_guard) = c.device_ptr(self.stream());
+            let (c_ptr, _c_guard) = match c {
+                Some(c) => {
+                    let (ptr, guard) = c.device_ptr(self.stream());
+                    (ptr, Some(guard))
+                }
+                None => (out_ptr, None),
+            };
             let workspace = &self.workspace().buffer;
             let (workspace, _workspace_guard) = workspace.device_ptr(self.stream());
             // Launch matmul kernel
@@ -511,11 +545,11 @@ pub trait Matmul<T: CublasLTDType>: MatmulShared {
                 a_layout.handle,
                 b as *const _,
                 b_layout.handle,
-                c as *const _,
-                c_layout.handle,
+                c_ptr as *const _,
+                d_layout.handle,
                 out_ptr as *mut _,
                 d_layout.handle,
-                (&heuristic.algo) as *const _,
+                (&algo) as *const _,
                 workspace as *mut _,
                 self.workspace().size,
                 self.stream().cu_stream() as *mut _,
@@ -635,6 +669,10 @@ impl MatmulShared for CudaBlasLT {
 
     fn stream(&self) -> &Arc<CudaStream> {
         &self.stream
+    }
+
+    fn fp8_algo_cache(&self) -> &Mutex<HashMap<Fp8HeuristicKey, sys::cublasLtMatmulAlgo_t>> {
+        &self.fp8_algo_cache
     }
 }
 

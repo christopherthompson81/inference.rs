@@ -129,7 +129,7 @@ impl CublasLTBatchMatmulF8Scalar {
             (None, None)
         };
 
-        let (c, stride_c) = if let Some(c) = &self.c {
+        let c = if let Some(c) = &self.c {
             let (c, c_l) = c.storage_and_layout();
             let c = match &*c {
                 Storage::Cuda(storage) => storage.as_cuda_slice::<bf16>()?,
@@ -151,20 +151,19 @@ impl CublasLTBatchMatmulF8Scalar {
                 inference_tensor::bail!("`c` does not have the correct shape");
             }
 
-            // Set beta to 0.0 if it is not set
-            (c.clone(), c_l.stride()[0])
+            Some(c.clone())
         } else {
-            // Allocate out tensor
-            (
-                unsafe { dev.alloc::<bf16>(out_shape.elem_count())? },
-                (n * m),
-            )
+            None
         };
         let (mut out, stride_c) = (
             unsafe { dev.alloc::<bf16>(out_shape.elem_count())? },
             (n * m),
         );
 
+        let c_ptr_align = c.as_ref().map_or_else(
+            || out.device_ptr(self.cublaslt.stream()).0,
+            |c| c.device_ptr(self.cublaslt.stream()).0,
+        ) as usize;
         let cases = [
             k * std::mem::size_of::<F8E4M3>(),
             k * std::mem::size_of::<F8E4M3>(),
@@ -174,7 +173,7 @@ impl CublasLTBatchMatmulF8Scalar {
             ldc * std::mem::size_of::<F8E4M3>(), // C type size
             a.device_ptr(self.cublaslt.stream()).0 as usize,
             b.device_ptr(self.cublaslt.stream()).0 as usize,
-            c.device_ptr(self.cublaslt.stream()).0 as usize,
+            c_ptr_align,
             a_scale.device_ptr(self.cublaslt.stream()).0 as usize,
             b_scale.device_ptr(self.cublaslt.stream()).0 as usize,
             d_scale.device_ptr(self.cublaslt.stream()).0 as usize,
@@ -217,7 +216,7 @@ impl CublasLTBatchMatmulF8Scalar {
                     a_scale,
                     b_scale,
                     d_scale,
-                    &c,
+                    c.as_ref(),
                     &mut out,
                     // &mut amaxd,
                     bias.as_ref(),
