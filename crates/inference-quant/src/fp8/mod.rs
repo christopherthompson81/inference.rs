@@ -220,35 +220,37 @@ impl FP8Linear {
         Ok((q_t, s_t))
     }
 
-    fn cuda_epilogue_scale_bias_bf16(
-        raw_out: &Tensor,
+    /// Applies per-row scale and optional BF16 bias in-place on the uniquely-owned
+    /// `raw_out` buffer (`[1, padded_rows, cols]`) returned by `batch_matmul_f8`,
+    /// returning a zero-copy `[rows, cols]` view.
+    fn cuda_epilogue_scale_bias_bf16_inplace(
+        raw_out: Tensor,
         row_scale: &Tensor,
         bias: Option<&Tensor>,
         rows: usize,
+        padded_rows: usize,
         cols: usize,
     ) -> Result<Tensor> {
-        use inference_tensor::cuda::cudarc::driver::{DevicePtr, DevicePtrMut};
-        use inference_tensor::cuda_backend::{CudaStorage, CudaStorageSlice};
-        use inference_tensor::{Shape, Storage};
+        use inference_tensor::Storage;
+        use inference_tensor::cuda::cudarc::driver::DevicePtr;
         use std::ffi::c_void;
 
         let raw_out = raw_out.contiguous()?;
         let row_scale = row_scale.contiguous()?;
         let bias_c = bias.map(Tensor::contiguous).transpose()?;
-        let (is, il) = raw_out.storage_and_layout();
-        let (ss, sl) = row_scale.storage_and_layout();
-        let (Storage::Cuda(ic), Storage::Cuda(sc)) = (&*is, &*ss) else {
-            inference_tensor::bail!("cuda_epilogue_scale_bias_bf16 requires CUDA tensors");
-        };
-        let dev = ic.device.clone();
-        let stream = dev.cuda_stream();
-        let in_slice = ic.as_cuda_slice::<half::bf16>()?.slice(il.start_offset()..);
-        let sc_slice = sc.as_cuda_slice::<f32>()?.slice(sl.start_offset()..);
-        let mut out_buf = unsafe { dev.alloc::<half::bf16>(rows * cols)? };
         {
+            let (is, il) = raw_out.storage_and_layout();
+            let (ss, sl) = row_scale.storage_and_layout();
+            let (Storage::Cuda(ic), Storage::Cuda(sc)) = (&*is, &*ss) else {
+                inference_tensor::bail!(
+                    "cuda_epilogue_scale_bias_bf16_inplace requires CUDA tensors"
+                );
+            };
+            let stream = ic.device.cuda_stream();
+            let in_slice = ic.as_cuda_slice::<half::bf16>()?.slice(il.start_offset()..);
+            let sc_slice = sc.as_cuda_slice::<f32>()?.slice(sl.start_offset()..);
             let (in_ptr, _ig) = in_slice.device_ptr(&stream);
             let (sc_ptr, _sg) = sc_slice.device_ptr(&stream);
-            let (out_ptr, _og) = out_buf.device_ptr_mut(&stream);
             let bias_guard_storage = bias_c.as_ref().map(Tensor::storage_and_layout);
             let bias_slice = if let Some((bs, bl)) = &bias_guard_storage {
                 let Storage::Cuda(bc) = &**bs else {
@@ -269,20 +271,18 @@ impl FP8Linear {
                     in_ptr as *const c_void,
                     sc_ptr as *const c_void,
                     bias_ptr,
-                    out_ptr as *mut c_void,
+                    in_ptr as *mut c_void,
                     rows as i32,
                     cols as i32,
                     stream.cu_stream(),
                 );
             }
         }
-        Ok(Tensor::from((
-            Storage::Cuda(CudaStorage {
-                slice: CudaStorageSlice::BF16(out_buf),
-                device: dev,
-            }),
-            Shape::from_dims(&[rows, cols]),
-        )))
+        if padded_rows > rows {
+            raw_out.narrow(1, 0, rows)?.reshape((rows, cols))
+        } else {
+            raw_out.reshape((rows, cols))
+        }
     }
 }
 
@@ -397,11 +397,12 @@ impl QuantMethod for FP8Linear {
                         Some(b) => Some(b.to_dtype(DType::BF16)?),
                         None => None,
                     };
-                    let out = Self::cuda_epilogue_scale_bias_bf16(
-                        &raw_out,
+                    let out = Self::cuda_epilogue_scale_bias_bf16_inplace(
+                        raw_out,
                         &row_scale,
                         bias_bf16.as_ref(),
                         total_rows,
+                        padded_rows,
                         n,
                     )?;
                     return out.reshape(tgt_shape);

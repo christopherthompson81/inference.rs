@@ -1293,9 +1293,10 @@ __global__ void fp8_quant_bf16_rowwise_pad16_kernel(
 
 // Fused FP8 epilogue: slices first `rows` rows of BF16 `in`, multiplies by per-row `row_scale`,
 // adds optional BF16 `bias`, and writes contiguous `[rows, cols]` BF16 `out`.
+// Safe for in-place execution (`in == out`) since each thread reads and writes the same `idx`.
 __global__ void fp8_epilogue_scale_bias_bf16_kernel(
-    const __nv_bfloat16 *__restrict__ in, const float *__restrict__ row_scale,
-    const __nv_bfloat16 *__restrict__ bias, __nv_bfloat16 *__restrict__ out,
+    const __nv_bfloat16 *in, const float *__restrict__ row_scale,
+    const __nv_bfloat16 *__restrict__ bias, __nv_bfloat16 *out,
     int64_t total_pairs, int cols_pairs) {
   const __nv_bfloat162 *in2 = reinterpret_cast<const __nv_bfloat162 *>(in);
   const __nv_bfloat162 *b2 = reinterpret_cast<const __nv_bfloat162 *>(bias);
