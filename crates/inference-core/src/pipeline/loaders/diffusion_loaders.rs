@@ -831,7 +831,7 @@ impl DiffusionModelLoader for Ideogram46Loader {
                     (cc, d)
                 })
                 .collect();
-            ranked.sort_by(|a, b| b.0.cmp(&a.0));
+            ranked.sort_by_key(|(cap, _)| std::cmp::Reverse(*cap));
             (ranked[0].1.clone(), ranked[1].1.clone())
         } else if let Some(secondary) = available_devices.iter().find(|d| !d.same_device(primary)) {
             (primary.clone(), secondary.clone())

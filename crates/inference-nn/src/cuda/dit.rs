@@ -455,7 +455,7 @@ mod tests {
         let dev = Device::new_cuda(0)?;
         for (rows, cols) in [(7, 16), (13, 19), (64, 256)] {
             let raw: Vec<u8> = (0..rows * cols)
-                .map(|i| ((i * 37 + 13) % 256) as u8)
+                .map(|i: usize| (i * 37 + 13).to_le_bytes()[0])
                 .collect();
             let w_u8 = Tensor::from_vec(raw.clone(), (rows, cols), &dev)?;
             let ref_f32: Vec<f32> = raw.iter().map(|&b| (b as i8) as f32).collect();

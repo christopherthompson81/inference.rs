@@ -377,7 +377,7 @@ impl QuantMethod for FP8Linear {
                 if x.device().is_cuda() && x.dtype() == DType::BF16 && n.is_multiple_of(2) {
                     let padded_rows = total_rows + pad_rows;
                     let (b_aligned, row_scale) =
-                        Self::cuda_quant_bf16_rowwise_pad16(&x, total_rows, padded_rows, k)?;
+                        Self::cuda_quant_bf16_rowwise_pad16(x, total_rows, padded_rows, k)?;
                     let unit_scale = Self::cached_unit_scale(x.device())?;
                     let a = self.lin.weight().unsqueeze(0)?;
                     let raw_out = handle.batch_matmul_f8(

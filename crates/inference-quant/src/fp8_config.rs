@@ -1997,7 +1997,7 @@ mod tests {
     }
 
     #[test]
-    fn compressed_tensors_int4_takes_symmetric_groups_of_32_alone() {
+    fn compressed_tensors_int4_takes_symmetric_groups_of_multiples_of_32() {
         let base = json!({
             "format": "pack-quantized",
             "config_groups": {
@@ -2029,9 +2029,16 @@ mod tests {
         );
         let attention = "language_model.model.layers.1.self_attn.q_a_proj";
         assert_eq!(resolve(&base, attention).unwrap(), None);
+        let mut wide = base.clone();
+        wide["config_groups"]["group_0"]["weights"]["group_size"] = json!(128);
+        assert_eq!(
+            resolve(&wide, expert).unwrap(),
+            Some(CheckpointLinearSpec::PackedInt4)
+        );
         for (key, value, expected) in [
-            ("group_size", json!(128), "groups of 32"),
-            ("strategy", json!("channel"), "groups of 32"),
+            ("group_size", json!(16), "multiple of 32"),
+            ("group_size", json!(48), "multiple of 32"),
+            ("strategy", json!("channel"), "multiple of 32"),
             ("symmetric", json!(false), "asymmetric"),
             ("dynamic", json!(true), "dynamic"),
             ("actorder", json!("group"), "activation ordering"),
